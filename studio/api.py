@@ -1,19 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
-"""HTTP routes for Avatar Studio (`/studio` and `/v1/studio/*`) mounted on the SparkLive gateway."""
+"""HTTP & SSE routes for Avatar Studio (`/studio` and `/v1/studio/*`) mounted on the SparkLive gateway."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 from pathlib import Path
+import random
 import tempfile
+import time
+from typing import Any
 
 from aiohttp import web
 
 from .builder import (
     DEFAULT_VOICE_SEED_TEXT,
+    MOTION_CLIP_SPECS,
+    PORTRAIT_VARIATIONS,
+    VOICE_STYLE_PRESETS,
     build_avatar_pack,
+    generate_local_motion_clips,
     generate_portrait,
     list_studio_avatars,
     mint_expressive_voice_registers,
@@ -27,6 +35,10 @@ def _decode_b64_payload(val: str) -> bytes:
     if clean.startswith("data:") and "," in clean:
         clean = clean.split(",", 1)[1]
     return base64.b64decode(clean)
+
+
+async def _sse_write(resp: web.StreamResponse, payload: dict[str, Any]) -> None:
+    await resp.write(f"data: {json.dumps(payload)}\n\n".encode("utf-8"))
 
 
 def mount_studio_routes(
@@ -49,7 +61,17 @@ def mount_studio_routes(
         return web.FileResponse(target, headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
     async def list_avatars(_req: web.Request) -> web.Response:
-        return web.json_response({"ok": True, "avatars": list_studio_avatars(eff_packs, eff_banks)})
+        return web.json_response(
+            {
+                "ok": True,
+                "avatars": list_studio_avatars(eff_packs, eff_banks),
+                "voice_styles": {k: {"label": v["label"], "text": v["text"]} for k, v in VOICE_STYLE_PRESETS.items()},
+                "motion_clips": [
+                    {"id": s["id"], "title": s["title"], "category": s["category"], "mood": s["mood"]}
+                    for s in MOTION_CLIP_SPECS
+                ],
+            }
+        )
 
     async def api_generate_portrait(req: web.Request) -> web.Response:
         try:
@@ -60,32 +82,121 @@ def mount_studio_routes(
         if not prompt:
             return web.json_response({"ok": False, "error": "prompt is required"}, status=400)
         flux2_pack = str(body.get("flux2_pack") or os.environ.get("SPARKLIVE_FLUX2_PACK", ""))
+        size = str(body.get("size") or "768x768")
+        seed = int(body.get("seed") or 0)
         loop = asyncio.get_running_loop()
         with tempfile.TemporaryDirectory(prefix="sparklive-portrait-") as td:
             out_png = Path(td) / "preview.png"
             try:
                 res = await loop.run_in_executor(
                     None,
-                    lambda: generate_portrait(engine_url, prompt, out_png, flux2_pack_path=flux2_pack),
+                    lambda: generate_portrait(
+                        engine_url, prompt, out_png, flux2_pack_path=flux2_pack, size=size, seed=seed
+                    ),
                 )
                 img_b64 = base64.b64encode(out_png.read_bytes()).decode("ascii")
-                return web.json_response({"ok": True, "image_b64": img_b64, "bytes": res["bytes"], "source": res["source"]})
+                return web.json_response(
+                    {
+                        "ok": True,
+                        "image_b64": img_b64,
+                        "bytes": res["bytes"],
+                        "seed": res.get("seed", 0),
+                        "source": res["source"],
+                    }
+                )
             except Exception as exc:
                 return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def api_generate_portraits_stream(req: web.Request) -> web.StreamResponse:
+        """Stream a batch of portraits (default 3) over SSE as each image finishes on GPU."""
+        try:
+            body = await req.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+        prompt = str(body.get("prompt") or "").strip()
+        if not prompt:
+            return web.json_response({"ok": False, "error": "prompt is required"}, status=400)
+        count = max(1, min(6, int(body.get("count") or 3)))
+        size = str(body.get("size") or "768x768")
+        flux2_pack = str(body.get("flux2_pack") or os.environ.get("SPARKLIVE_FLUX2_PACK", ""))
+
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        await resp.prepare(req)
+        await _sse_write(resp, {"type": "start", "count": count})
+
+        loop = asyncio.get_running_loop()
+        rng = random.SystemRandom()
+        var_offset = rng.randint(0, len(PORTRAIT_VARIATIONS) - 1)
+        generated = 0
+        with tempfile.TemporaryDirectory(prefix="sparklive-portraits-") as td:
+            for idx in range(count):
+                if req.transport is None or req.transport.is_closing():
+                    break
+                out_png = Path(td) / f"portrait_{idx}.png"
+                variation = PORTRAIT_VARIATIONS[(var_offset + idx) % len(PORTRAIT_VARIATIONS)]
+                seed = rng.randint(1, 2_147_483_646)
+                t0 = time.monotonic()
+                try:
+                    res = await loop.run_in_executor(
+                        None,
+                        lambda p=out_png, v=variation, sd=seed: generate_portrait(
+                            engine_url,
+                            prompt,
+                            p,
+                            flux2_pack_path=flux2_pack,
+                            size=size,
+                            seed=sd,
+                            variation=v,
+                        ),
+                    )
+                    img_b64 = base64.b64encode(out_png.read_bytes()).decode("ascii")
+                    generated += 1
+                    await _sse_write(
+                        resp,
+                        {
+                            "type": "portrait",
+                            "index": idx,
+                            "seed": res.get("seed", seed),
+                            "bytes": res["bytes"],
+                            "elapsed_s": round(time.monotonic() - t0, 2),
+                            "image_b64": img_b64,
+                        },
+                    )
+                except Exception as exc:
+                    await _sse_write(resp, {"type": "error", "index": idx, "error": str(exc)})
+                    if idx == 0:
+                        break
+        await _sse_write(resp, {"type": "done", "count": generated})
+        await resp.write_eof()
+        return resp
 
     async def api_roll_voice(req: web.Request) -> web.Response:
         try:
             body = await req.json()
         except Exception:
             body = {}
-        seed_text = str(body.get("text") or DEFAULT_VOICE_SEED_TEXT).strip()
+        style_key = str(body.get("style") or "").strip().lower()
+        preset = VOICE_STYLE_PRESETS.get(style_key)
+        seed_text = str(body.get("text") or (preset["text"] if preset else DEFAULT_VOICE_SEED_TEXT)).strip()
+        temp = float(body.get("temperature") or (preset["temperature"] if preset else 1.02))
+        seed = int(body.get("seed") or 0)
         loop = asyncio.get_running_loop()
         with tempfile.TemporaryDirectory(prefix="sparklive-voice-") as td:
             out_wav = Path(td) / "seed.wav"
             try:
                 res = await loop.run_in_executor(
                     None,
-                    lambda: roll_voice_seed(engine_url, out_wav, seed_text=seed_text),
+                    lambda: roll_voice_seed(
+                        engine_url, out_wav, seed_text=seed_text, seed=seed, temperature=temp
+                    ),
                 )
                 wav_b64 = base64.b64encode(out_wav.read_bytes()).decode("ascii")
                 return web.json_response(
@@ -95,11 +206,80 @@ def mount_studio_routes(
                         "text": res["text"],
                         "duration_s": res["duration_s"],
                         "rms_db": res["rms_db"],
+                        "seed": res.get("seed", 0),
                         **({"voice_codes": res["codes"]} if res.get("codes") else {}),
                     }
                 )
             except Exception as exc:
                 return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def api_roll_voices_stream(req: web.Request) -> web.StreamResponse:
+        """Stream a batch of distinct Drama 3 voice previews (default 3) over SSE as each finishes."""
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        count = max(1, min(6, int(body.get("count") or 3)))
+        style_key = str(body.get("style") or "warm").strip().lower()
+        preset = VOICE_STYLE_PRESETS.get(style_key, VOICE_STYLE_PRESETS["warm"])
+        custom_text = str(body.get("text") or "").strip()
+        seed_text = custom_text or str(preset["text"])
+        temp = float(body.get("temperature") or preset["temperature"])
+
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        await resp.prepare(req)
+        await _sse_write(resp, {"type": "start", "count": count, "style": style_key})
+
+        loop = asyncio.get_running_loop()
+        rng = random.SystemRandom()
+        rolled_count = 0
+        with tempfile.TemporaryDirectory(prefix="sparklive-voices-") as td:
+            for idx in range(count):
+                if req.transport is None or req.transport.is_closing():
+                    break
+                out_wav = Path(td) / f"voice_{idx}.wav"
+                seed = rng.randint(1, 2_147_483_646)
+                t0 = time.monotonic()
+                try:
+                    res = await loop.run_in_executor(
+                        None,
+                        lambda p=out_wav, sd=seed: roll_voice_seed(
+                            engine_url, p, seed_text=seed_text, seed=sd, temperature=temp
+                        ),
+                    )
+                    wav_b64 = base64.b64encode(out_wav.read_bytes()).decode("ascii")
+                    rolled_count += 1
+                    await _sse_write(
+                        resp,
+                        {
+                            "type": "voice",
+                            "index": idx,
+                            "seed": res.get("seed", seed),
+                            "style": style_key,
+                            "label": f"{preset['label']} #{idx + 1}",
+                            "text": res["text"],
+                            "duration_s": res["duration_s"],
+                            "rms_db": res["rms_db"],
+                            "elapsed_s": round(time.monotonic() - t0, 2),
+                            "wav_b64": wav_b64,
+                            **({"voice_codes": res["codes"]} if res.get("codes") else {}),
+                        },
+                    )
+                except Exception as exc:
+                    await _sse_write(resp, {"type": "error", "index": idx, "error": str(exc)})
+                    if idx == 0:
+                        break
+        await _sse_write(resp, {"type": "done", "count": rolled_count})
+        await resp.write_eof()
+        return resp
 
     async def api_build(req: web.Request) -> web.Response:
         try:
@@ -138,6 +318,72 @@ def mount_studio_routes(
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
+    async def api_build_stream(req: web.Request) -> web.StreamResponse:
+        """Stream real-time build progress (anchor encode -> 6-register voice mint -> warmup) over SSE."""
+        try:
+            body = await req.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+        name = str(body.get("name") or "").strip()
+        if not name:
+            return web.json_response({"ok": False, "error": "name is required"}, status=400)
+
+        portrait_bytes = _decode_b64_payload(body["portrait_b64"]) if body.get("portrait_b64") else None
+        voice_wav_bytes = _decode_b64_payload(body["voice_wav_b64"]) if body.get("voice_wav_b64") else None
+
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        await resp.prepare(req)
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        def _on_progress(stage: str, label: str, pct: int) -> None:
+            loop.call_soon_threadsafe(q.put_nowait, {"type": "progress", "stage": stage, "label": label, "pct": pct})
+
+        def _run() -> None:
+            try:
+                res = build_avatar_pack(
+                    name=name,
+                    packs_root=eff_packs,
+                    banks_dir=eff_banks,
+                    glitter_url=engine_url,
+                    portrait_bytes=portrait_bytes,
+                    portrait_prompt=str(body.get("portrait_prompt") or ""),
+                    voice_wav_bytes=voice_wav_bytes,
+                    voice_ref_text=str(body.get("voice_ref_text") or ""),
+                    voice_codes=body.get("voice_codes") if isinstance(body.get("voice_codes"), list) else None,
+                    flux2_pack_path=str(body.get("flux2_pack") or ""),
+                    wan_pack_path=str(body.get("wan_pack") or ""),
+                    mint_registers=bool(body.get("mint_registers", True)),
+                    generate_motion=bool(body.get("generate_motion", False)),
+                    compile_bank=bool(body.get("compile_bank", True)),
+                    register_live=bool(body.get("register_live", True)),
+                    activate=bool(body.get("activate", True)),
+                    on_progress=_on_progress,
+                )
+                loop.call_soon_threadsafe(q.put_nowait, {"type": "done", "ok": True, "avatar": res.__dict__})
+            except Exception as exc:
+                loop.call_soon_threadsafe(q.put_nowait, {"type": "error", "ok": False, "error": str(exc)})
+            finally:
+                loop.call_soon_threadsafe(q.put_nowait, None)
+
+        fut = loop.run_in_executor(None, _run)
+        while True:
+            item = await q.get()
+            if item is None:
+                break
+            await _sse_write(resp, item)
+        await fut
+        await resp.write_eof()
+        return resp
+
     async def api_mint_voices(req: web.Request) -> web.Response:
         try:
             body = await req.json()
@@ -163,9 +409,96 @@ def mount_studio_routes(
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
+    async def api_serve_clip(req: web.Request) -> web.StreamResponse:
+        slug = slugify_avatar(req.match_info.get("slug", ""))
+        cid = req.match_info.get("clip_id", "").strip()
+        if not slug or not cid or "/" in cid or ".." in cid:
+            return web.Response(status=400, text="invalid clip path")
+        clip_path = eff_packs / f"{slug}-avatar" / "clips" / f"{cid}.mp4"
+        if not clip_path.is_file():
+            return web.Response(status=404, text="clip not found")
+        return web.FileResponse(clip_path, headers={"Cache-Control": "no-cache"})
+
+    async def api_generate_motion_stream(req: web.Request) -> web.StreamResponse:
+        """Stream live Wan2.2 bookended idle/emotion/gesture clip generation over SSE."""
+        try:
+            body = await req.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+        slug = slugify_avatar(str(body.get("entity") or body.get("slug") or ""))
+        if not slug:
+            return web.json_response({"ok": False, "error": "entity slug is required"}, status=400)
+        pack_dir = eff_packs / f"{slug}-avatar"
+        home_png = pack_dir / "identity" / "home.png"
+        if not home_png.is_file():
+            return web.json_response({"ok": False, "error": f"portrait not found for '{slug}'"}, status=404)
+        clip_ids = body.get("clips") if isinstance(body.get("clips"), list) else None
+        wan_pack = str(body.get("wan_pack") or os.environ.get("SPARKLIVE_WAN_PACK", ""))
+
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        await resp.prepare(req)
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        def _on_evt(ev: dict[str, Any]) -> None:
+            if ev.get("type") == "clip_done" and ev.get("ok"):
+                ev = dict(ev)
+                ev["url"] = f"/v1/studio/clip/{slug}/{ev['id']}.mp4"
+            loop.call_soon_threadsafe(q.put_nowait, ev)
+
+        def _run() -> None:
+            try:
+                res = generate_local_motion_clips(
+                    engine_url,
+                    home_png,
+                    pack_dir / "clips",
+                    wan_pack_path=wan_pack,
+                    clip_ids=clip_ids,
+                    packs_root=eff_packs,
+                    on_clip_event=_on_evt,
+                )
+                loop.call_soon_threadsafe(
+                    q.put_nowait,
+                    {
+                        "type": "done",
+                        "ok": True,
+                        "entity": slug,
+                        "clips": {
+                            cid: f"/v1/studio/clip/{slug}/{cid}.mp4" for cid in (res.get("clips") or {})
+                        },
+                    },
+                )
+            except Exception as exc:
+                loop.call_soon_threadsafe(q.put_nowait, {"type": "error", "ok": False, "error": str(exc)})
+            finally:
+                loop.call_soon_threadsafe(q.put_nowait, None)
+
+        fut = loop.run_in_executor(None, _run)
+        while True:
+            item = await q.get()
+            if item is None:
+                break
+            await _sse_write(resp, item)
+        await fut
+        await resp.write_eof()
+        return resp
+
     app.router.add_get("/studio", studio_ui)
     app.router.add_get("/v1/studio/avatars", list_avatars)
+    app.router.add_get("/v1/studio/clip/{slug}/{clip_id}.mp4", api_serve_clip)
     app.router.add_post("/v1/studio/generate-portrait", api_generate_portrait)
+    app.router.add_post("/v1/studio/generate-portraits-stream", api_generate_portraits_stream)
     app.router.add_post("/v1/studio/roll-voice", api_roll_voice)
+    app.router.add_post("/v1/studio/roll-voices-stream", api_roll_voices_stream)
     app.router.add_post("/v1/studio/build", api_build)
+    app.router.add_post("/v1/studio/build-stream", api_build_stream)
+    app.router.add_post("/v1/studio/generate-motion-stream", api_generate_motion_stream)
     app.router.add_post("/v1/studio/mint-voices", api_mint_voices)

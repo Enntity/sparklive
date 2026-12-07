@@ -24,18 +24,61 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 import struct
 import subprocess
 import sys
 import urllib.request
 import wave
-from typing import Any
+from typing import Any, Callable
 
 DEFAULT_VOICE_SEED_TEXT = (
     "Hey there, nice to finally meet you. Take your time, settle in, and let me know "
     "whatever you want to explore or build together today."
 )
+
+PORTRAIT_VARIATIONS: list[str] = [
+    "soft natural window daylight, neutral studio background, crisp 85mm lens",
+    "warm golden rim lighting, clean minimalist indoor bokeh, relaxed natural expression",
+    "editorial diffused softbox lighting, subtle depth of field, authentic candid warmth",
+    "cool airy daylight portrait, soft neutral tones, natural skin texture, sharp eye contact",
+    "cinematic warm key light, calm approachable presence, softly blurred modern room",
+    "gentle overcast daylight, balanced contrast, natural relaxed posture, 50mm portrait",
+]
+
+VOICE_STYLE_PRESETS: dict[str, dict[str, Any]] = {
+    "warm": {
+        "label": "Warm & Friendly",
+        "text": "Hey there, nice to finally meet you! Take your time, settle in, and tell me what we're building together today.",
+        "temperature": 1.00,
+    },
+    "bright": {
+        "label": "Bright & Upbeat",
+        "text": "[excited] Oh hey! I am super excited to jump in with you — tell me what's on your mind and let's get rolling!",
+        "temperature": 1.04,
+    },
+    "calm": {
+        "label": "Calm & Grounded",
+        "text": "[soft] Hey, good to meet you. No rush at all — whenever you're ready, we can think through it together step by step.",
+        "temperature": 0.96,
+    },
+    "witty": {
+        "label": "Playful & Witty",
+        "text": "[chuckle] Alright, let's see what trouble we're getting into today. Hit me with the wild idea first!",
+        "temperature": 1.05,
+    },
+    "thoughtful": {
+        "label": "Thoughtful & Sharp",
+        "text": "Interesting — I love a good puzzle. Walk me through how you're thinking about it and let's test the edges.",
+        "temperature": 0.98,
+    },
+    "surprise": {
+        "label": "Surprise Me",
+        "text": "Hey! Good to finally put a voice to the face. Whenever you're ready, let's jump right in and make something cool.",
+        "temperature": 1.06,
+    },
+}
 
 # Proven 1st-gen Drama 3 register prompts for automatic 7-register voice bank minting
 REGISTER_SCRIPTS: dict[str, dict[str, Any]] = {
@@ -71,13 +114,64 @@ REGISTER_SCRIPTS: dict[str, dict[str, Any]] = {
     },
 }
 
-LOCAL_MOTION_CLIPS: dict[str, str] = {
-    "idle_breathe": "Subtle natural breathing, gentle blinking, relaxed warm eye contact, minimal head sway, returning to neutral pose",
-    "smile": "Warm genuine smile slowly blooming, relaxed eyes, gentle return to calm neutral expression",
-    "nod": "Two gentle attentive listening nods while maintaining soft eye contact, returning to neutral pose",
-    "think": "Brief thoughtful glance slightly upward and to the side, subtle chin tilt, returning smoothly to camera",
-    "curious": "Slight head tilt with bright curious expression and subtle raised brow, returning to neutral pose",
-}
+MOTION_CLIP_SPECS: list[dict[str, Any]] = [
+    {
+        "id": "idle_breathe",
+        "title": "Warm Presence Idle",
+        "category": "idle",
+        "mood": "warm",
+        "one_shot": False,
+        "is_base_idle": True,
+        "prompt": "Subtle natural breathing, gentle blinking, relaxed warm eye contact, minimal head sway, returning to neutral pose",
+    },
+    {
+        "id": "smile",
+        "title": "Warm Smile",
+        "category": "emotion",
+        "mood": "smile",
+        "one_shot": False,
+        "is_base_idle": False,
+        "prompt": "Warm genuine smile slowly blooming, relaxed eyes, gentle return to calm neutral expression",
+    },
+    {
+        "id": "nod",
+        "title": "Listening Nod",
+        "category": "gesture",
+        "mood": "warm",
+        "one_shot": True,
+        "is_base_idle": False,
+        "prompt": "Two gentle attentive listening nods while maintaining soft eye contact, returning to neutral pose",
+    },
+    {
+        "id": "curious",
+        "title": "Curious Tilt",
+        "category": "emotion",
+        "mood": "curious",
+        "one_shot": False,
+        "is_base_idle": False,
+        "prompt": "Slight head tilt with bright curious expression and subtle raised brow, returning to neutral pose",
+    },
+    {
+        "id": "think",
+        "title": "Thoughtful Pause",
+        "category": "emotion",
+        "mood": "think",
+        "one_shot": False,
+        "is_base_idle": False,
+        "prompt": "Brief thoughtful glance slightly upward and to the side, subtle chin tilt, returning smoothly to camera",
+    },
+    {
+        "id": "wave",
+        "title": "Friendly Wave",
+        "category": "gesture",
+        "mood": "warm",
+        "one_shot": True,
+        "is_base_idle": False,
+        "prompt": "Warm friendly hand wave near shoulder height with a gentle welcoming smile, hand lowering smoothly back to neutral pose",
+    },
+]
+
+LOCAL_MOTION_CLIPS: dict[str, str] = {s["id"]: s["prompt"] for s in MOTION_CLIP_SPECS}
 
 RESERVED_SLUGS = frozenset({"system", "admin", "root", "default", "api", "studio", "health"})
 
@@ -146,6 +240,10 @@ def generate_portrait(
     out_png: Path,
     *,
     flux2_pack_path: str = "",
+    size: str = "768x768",
+    steps: int = 4,
+    seed: int = 0,
+    variation: str = "",
 ) -> dict[str, Any]:
     """Generate a centered head-and-shoulders adult portrait locally via on-demand `flux2` Sparkle."""
     errs = validate_avatar_request("preview", portrait_prompt=prompt)
@@ -164,15 +262,23 @@ def generate_portrait(
         lres = _http_json(f"{base}/v1/sparkles/load", {"pack_path": pack_path}, timeout=120.0)
         loaded_by_us = True
         loaded_id = int(lres.get("id", 0))
+    eff_seed = int(seed) if int(seed or 0) > 0 else random.SystemRandom().randint(1, 2_147_483_646)
     try:
+        var_clause = f" {variation.strip()}." if variation.strip() else ""
         full_prompt = (
             "Photorealistic centered head-and-shoulders portrait of an adult looking naturally at camera, "
-            "calm closed-mouth warm expression, soft natural studio lighting, clean softly blurred background. "
-            f"{prompt.strip()}"
+            "calm closed-mouth warm expression, soft natural studio lighting, clean softly blurred background."
+            f"{var_clause} {prompt.strip()}"
         )
         res = _http_json(
             f"{base}/v1/images/generations",
-            {"prompt": full_prompt, "size": "1024x1024", "steps": 4, "response_format": "b64_json"},
+            {
+                "prompt": full_prompt,
+                "size": size,
+                "steps": steps,
+                "seed": eff_seed,
+                "response_format": "b64_json",
+            },
             timeout=240.0,
         )
         item = (res.get("data") or [{}])[0]
@@ -185,7 +291,7 @@ def generate_portrait(
             raise RuntimeError(f"Glitter image generation returned no image data: {res}")
         out_png.parent.mkdir(parents=True, exist_ok=True)
         out_png.write_bytes(raw_bytes)
-        return {"ok": True, "path": str(out_png), "bytes": len(raw_bytes), "source": "glitter-flux2"}
+        return {"ok": True, "path": str(out_png), "bytes": len(raw_bytes), "seed": eff_seed, "source": "glitter-flux2"}
     finally:
         if loaded_by_us and loaded_id > 0:
             try:
@@ -369,17 +475,21 @@ def roll_voice_seed(
     *,
     seed_text: str = DEFAULT_VOICE_SEED_TEXT,
     voice_hint: str = "__unconditioned__",
+    seed: int = 0,
+    temperature: float = 1.02,
 ) -> dict[str, Any]:
     """Synthesize a brand-new 44.1 kHz voice seed WAV + exact Fish DAC codes via Glitter Drama 3."""
     base = glitter_url.rstrip("/")
+    eff_seed = int(seed) if int(seed or 0) > 0 else random.SystemRandom().randint(1, 2_147_483_646)
     wav_bytes, codes = _synth_drama3_with_codes(
         base,
         {
             "input": seed_text,
             "voice": voice_hint,
-            "temperature": 1.02,
+            "temperature": temperature,
             "top_p": 0.90,
             "top_k": 30,
+            "seed": eff_seed,
         },
         timeout=120.0,
     )
@@ -394,6 +504,7 @@ def roll_voice_seed(
         "bytes": len(wav_bytes),
         "duration_s": round(dur_s, 2),
         "rms_db": round(rms_db, 1),
+        "seed": eff_seed,
         "text": seed_text,
         "codes": codes,
     }
@@ -407,6 +518,7 @@ def mint_expressive_voice_registers(
     out_dir: Path,
     *,
     seed_codes: list[list[int]] | None = None,
+    on_register_done: Callable[[str, int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Mint all 6 expressive Drama 3 register takes (`warm`, `curious`, `playful`, `excited`, `soft`, `thoughtful`)
     in a single 1st-gen pass from a registered seed voice, capturing both WAVs and exact codebook tokens.
@@ -422,6 +534,8 @@ def mint_expressive_voice_registers(
         }
     }
     warnings: list[str] = []
+    total_regs = len(REGISTER_SCRIPTS)
+    done_regs = 0
 
     for reg_name, spec in REGISTER_SCRIPTS.items():
         best_wav: bytes | None = None
@@ -467,6 +581,12 @@ def mint_expressive_voice_registers(
         else:
             warnings.append(f"register '{reg_name}' fell back to seed")
             registers[reg_name] = dict(registers["warm"])
+        done_regs += 1
+        if on_register_done is not None:
+            try:
+                on_register_done(reg_name, done_regs, total_regs)
+            except Exception:
+                pass
 
     manifest_path = out_dir / "registers.json"
     # Keep on-disk registers.json compact (metadata + WAV paths; codes live in `<slug>_voice_ref.json`)
@@ -487,14 +607,29 @@ def mint_expressive_voice_registers(
     return {"ok": True, "manifest": str(manifest_path), "registers": registers, "warnings": warnings}
 
 
+def _engine_visible_avatar_path(host_path: Path, host_packs_root: Path | None = None) -> str:
+    """Map host `packs_root` to container-visible `SPARKLIVE_ENGINE_AVATARS_DIR` when Glitter runs in Docker."""
+    eng_dir = os.environ.get("SPARKLIVE_ENGINE_AVATARS_DIR", "").strip()
+    if not eng_dir or host_packs_root is None:
+        return str(host_path)
+    try:
+        rel = host_path.resolve().relative_to(host_packs_root.resolve())
+        return str(Path(eng_dir) / rel)
+    except Exception:
+        return str(host_path)
+
+
 def generate_local_motion_clips(
     glitter_url: str,
     home_png: Path,
     clips_dir: Path,
     *,
     wan_pack_path: str = "",
+    clip_ids: list[str] | None = None,
+    packs_root: Path | None = None,
+    on_clip_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Tier-1 optional motion upgrade: synthesize subtle idle/reaction clips locally via `wan_motion` Sparkle."""
+    """Tier-1 optional motion upgrade: synthesize subtle bookended idle/emotion/gesture clips via `wan_motion` Sparkle."""
     base = glitter_url.rstrip("/")
     loaded_by_us = False
     loaded_id = 0
@@ -502,26 +637,68 @@ def generate_local_motion_clips(
     if not (health.get("capabilities") or {}).get("video_gen"):
         pack_path = wan_pack_path or os.environ.get("SPARKLIVE_WAN_PACK", "")
         if not pack_path:
-            raise RuntimeError("No video_gen Sparkle loaded and no --wan-pack / SPARKLIVE_WAN_PACK provided.")
+            raise RuntimeError(
+                "No video_gen Sparkle loaded (wan_motion). Load wan-motion.sparkle or set SPARKLIVE_WAN_PACK to generate motion clips."
+            )
         lres = _http_json(f"{base}/v1/sparkles/load", {"pack_path": pack_path}, timeout=180.0)
         loaded_by_us = True
         loaded_id = int(lres.get("id", 0))
+
+    selected = [s for s in MOTION_CLIP_SPECS if not clip_ids or s["id"] in clip_ids]
+    if not selected:
+        selected = list(MOTION_CLIP_SPECS)
+
     clips_dir.mkdir(parents=True, exist_ok=True)
     generated: dict[str, str] = {}
-    img_b64 = base64.b64encode(home_png.read_bytes()).decode("ascii")
+    eng_img = _engine_visible_avatar_path(home_png, packs_root)
     try:
-        for name, prompt in LOCAL_MOTION_CLIPS.items():
-            out_mp4 = clips_dir / f"{name}.mp4"
+        for idx, spec in enumerate(selected):
+            cid = spec["id"]
+            out_mp4 = clips_dir / f"{cid}.mp4"
+            eng_out = _engine_visible_avatar_path(out_mp4, packs_root)
+            if on_clip_event is not None:
+                on_clip_event(
+                    {
+                        "type": "clip_start",
+                        "id": cid,
+                        "title": spec["title"],
+                        "category": spec["category"],
+                        "index": idx,
+                        "total": len(selected),
+                    }
+                )
             res = _http_json(
                 f"{base}/v1/videos/generations",
-                {"image_b64": img_b64, "prompt": prompt, "num_frames": 49, "out_path": str(out_mp4)},
-                timeout=300.0,
+                {
+                    "image_path": eng_img,
+                    "first_frame_path": eng_img,
+                    "last_frame_path": eng_img,
+                    "output_path": eng_out,
+                    "prompt": spec["prompt"],
+                    "fps": 25,
+                    "duration_secs": 5,
+                    "size": 720,
+                },
+                timeout=600.0,
             )
             if out_mp4.is_file():
-                generated[name] = str(out_mp4)
+                generated[cid] = str(out_mp4)
             elif res.get("b64_mp4"):
                 out_mp4.write_bytes(base64.b64decode(res["b64_mp4"]))
-                generated[name] = str(out_mp4)
+                generated[cid] = str(out_mp4)
+            if on_clip_event is not None:
+                on_clip_event(
+                    {
+                        "type": "clip_done",
+                        "id": cid,
+                        "title": spec["title"],
+                        "category": spec["category"],
+                        "index": idx,
+                        "total": len(selected),
+                        "ok": cid in generated,
+                        "bytes": out_mp4.stat().st_size if out_mp4.is_file() else 0,
+                    }
+                )
         return {"ok": True, "clips": generated}
     finally:
         if loaded_by_us and loaded_id > 0:
@@ -563,13 +740,22 @@ def build_avatar_pack(
     compile_bank: bool = True,
     register_live: bool = True,
     activate: bool = False,
+    on_progress: Callable[[str, str, int], None] | None = None,
 ) -> AvatarBuildResult:
     """Create a complete SparkLive Avatar Pack from scratch, compile it natively via Glitter, and hot-register it live."""
+    def _emit(stage: str, label: str, pct: int) -> None:
+        if on_progress is not None:
+            try:
+                on_progress(stage, label, pct)
+            except Exception:
+                pass
+
     errs = validate_avatar_request(name, portrait_prompt=portrait_prompt)
     if errs:
         raise ValueError(" | ".join(errs))
 
     slug = slugify_avatar(name)
+    _emit("prepare", f"Preparing {name.strip()} avatar pack…", 8)
     pack_dir = (packs_root / f"{slug}-avatar").resolve()
     banks_dir = banks_dir.resolve()
     (pack_dir / "identity").mkdir(parents=True, exist_ok=True)
@@ -643,6 +829,7 @@ def build_avatar_pack(
     if compile_bank:
         native_bank_ok = False
         if pack_tier == "minimal":
+            _emit("anchor", "Encoding neural face anchor (LTX-VAE)…", 22)
             try:
                 compile_minimal_bank_via_glitter(
                     base, slug, name.strip(), home_png, banks_dir, voice_ref_file=voice_ref_file.name
@@ -692,6 +879,7 @@ def build_avatar_pack(
     eng_vref = _engine_visible_path(voice_ref_file, banks_dir) if voice_ref_file.is_file() else ""
 
     if register_live and (eng_bank or eng_vref):
+        _emit("register", "Registering avatar with Glitter live engine…", 36)
         try:
             reg_res = _http_json(
                 f"{base}/v1/live/register_entity",
@@ -713,6 +901,7 @@ def build_avatar_pack(
     # 7. Optional 6-register expressive voice bank minting (100% native via Drama 3 `return_codes`!)
     voice_registers = ["warm"]
     if mint_registers and registered_live:
+        _emit("mint", "Minting 6 expressive emotional voice registers…", 42)
         try:
             mres = mint_expressive_voice_registers(
                 base,
@@ -721,6 +910,9 @@ def build_avatar_pack(
                 effective_ref_text,
                 pack_dir / "voice" / "registers",
                 seed_codes=effective_codes,
+                on_register_done=lambda rn, idx, tot: _emit(
+                    "mint", f"Minted '{rn}' register ({idx}/{tot})", 42 + int((idx / max(1, tot)) * 44)
+                ),
             )
             regs_dict = mres.get("registers") or {}
             voice_registers = sorted(regs_dict.keys())
@@ -760,6 +952,7 @@ def build_avatar_pack(
                 },
                 timeout=60.0,
             )
+            _emit("warm", "Warming Drama 3 prefix cache & live video…", 92)
             try:
                 _http_json(f"{base}/v1/live/warm_voice_registers", {"entity": slug}, timeout=60.0)
             except Exception:
@@ -769,11 +962,14 @@ def build_avatar_pack(
         except Exception as exc:
             warnings.append(f"voice register minting skipped: {exc}")
     elif activate and registered_live and not activated_live:
+        _emit("activate", "Activating avatar on live stage…", 92)
         try:
             _http_json(f"{base}/v1/live/switch", {"entity": slug, "mood": "warm"}, timeout=15.0)
             activated_live = True
         except Exception as exc:
             warnings.append(f"activate skipped: {exc}")
+
+    _emit("done", f"{name.strip()} is live!", 100)
 
     return AvatarBuildResult(
         name=name.strip(),

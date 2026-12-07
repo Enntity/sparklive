@@ -75,7 +75,7 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         mock_app = web.Application()
 
         async def mock_health(_req):
-            return web.json_response({"ok": True, "entity": "nova", "capabilities": {"tts": True, "stt": True}})
+            return web.json_response({"ok": True, "entity": "nova", "capabilities": {"tts": True, "stt": True, "image_gen": True}})
 
         async def mock_speak(req):
             body = await req.json()
@@ -165,7 +165,18 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
             await resp.write_eof()
             return resp
 
+        async def mock_images(req):
+            body = await req.json()
+            return web.json_response(
+                {
+                    "created": 1700000000,
+                    "model": "flux2-klein-4b",
+                    "data": [{"b64_json": base64.b64encode(make_tiny_png()).decode("ascii"), "width": 768, "height": 768}],
+                }
+            )
+
         mock_app.router.add_get("/health", mock_health)
+        mock_app.router.add_post("/v1/images/generations", mock_images)
         mock_app.router.add_post("/v1/live/speak", mock_speak)
         mock_app.router.add_post("/v1/live/direct", mock_direct)
         mock_app.router.add_post("/v1/live/barge_in", mock_barge)
@@ -343,6 +354,63 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         for reg in ("warm", "curious", "playful", "excited", "soft", "thoughtful"):
             self.assertIn(reg, vref["registers"])
         self.assertGreaterEqual(len(self.registered_calls), 2)
+
+    async def test_studio_sse_streams_portraits_voices_and_build(self):
+        def _parse_sse(raw: str) -> list[dict]:
+            evs = []
+            for frame in raw.split("\n\n"):
+                for line in frame.splitlines():
+                    if line.startswith("data:"):
+                        evs.append(json.loads(line[5:].strip()))
+            return evs
+
+        # 1. Stream 3 portraits over SSE
+        async with self.client.post(
+            "/v1/studio/generate-portraits-stream",
+            json={"prompt": "Warm friendly architect", "count": 3, "size": "768x768"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            pevs = _parse_sse(await r.text())
+        portraits = [e for e in pevs if e.get("type") == "portrait"]
+        self.assertEqual(len(portraits), 3)
+        self.assertEqual([p["index"] for p in portraits], [0, 1, 2])
+        self.assertTrue(any(e.get("type") == "done" and e.get("count") == 3 for e in pevs))
+
+        # 2. Stream 3 distinct Drama 3 voices over SSE
+        async with self.client.post(
+            "/v1/studio/roll-voices-stream",
+            json={"count": 3, "style": "warm"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            vevs = _parse_sse(await r.text())
+        voices = [e for e in vevs if e.get("type") == "voice"]
+        self.assertEqual(len(voices), 3)
+        self.assertEqual(len(voices[0].get("voice_codes") or []), 10)
+
+        # 3. Stream avatar build progress over SSE
+        async with self.client.post(
+            "/v1/studio/build-stream",
+            json={
+                "name": "Sol",
+                "portrait_b64": portraits[0]["image_b64"],
+                "voice_wav_b64": voices[0]["wav_b64"],
+                "voice_ref_text": voices[0]["text"],
+                "voice_codes": voices[0]["voice_codes"],
+                "compile_bank": True,
+                "register_live": True,
+                "mint_registers": True,
+                "activate": True,
+            },
+        ) as r:
+            self.assertEqual(r.status, 200)
+            bevs = _parse_sse(await r.text())
+        stages = [e.get("stage") for e in bevs if e.get("type") == "progress"]
+        self.assertIn("anchor", stages)
+        self.assertIn("mint", stages)
+        done_evs = [e for e in bevs if e.get("type") == "done"]
+        self.assertEqual(len(done_evs), 1)
+        self.assertTrue(done_evs[0]["ok"])
+        self.assertEqual(done_evs[0]["avatar"]["slug"], "sol")
 
     async def test_stdlib_attach_bridge_roundtrip(self):
         from bridge.attach import run_attach_loop
