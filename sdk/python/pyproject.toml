@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sparklive"
+version = "0.3.0"
+description = "Python client SDK and bidirectional live voice-agent helper for SparkLive."
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+agent = ["aiohttp>=3.9"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["sparklive*"]

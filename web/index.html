@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>SparkLive — Real-Time Avatar Stage &amp; Studio</title>
+<style>
+  :root {
+    --bg: #07090f;
+    --panel: #0e131e;
+    --panel-2: #151d2e;
+    --border: rgba(255, 255, 255, 0.09);
+    --accent: #00e5ff;
+    --accent-2: #8c7aff;
+    --green: #1fe39c;
+    --amber: #ffb020;
+    --red: #ff5468;
+    --text: #eef3fb;
+    --muted: #8b9bb4;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: radial-gradient(1100px 550px at 15% -10%, rgba(0, 229, 255, 0.08), transparent 60%),
+                radial-gradient(900px 550px at 88% 110%, rgba(140, 122, 255, 0.09), transparent 60%),
+                var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 13px 22px; border-bottom: 1px solid var(--border);
+    background: rgba(7, 9, 15, 0.9); backdrop-filter: blur(12px);
+    position: sticky; top: 0; z-index: 20; gap: 12px; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .logo {
+    width: 34px; height: 34px; border-radius: 10px;
+    background: linear-gradient(135deg, rgba(0, 229, 255, 0.28), rgba(140, 122, 255, 0.28));
+    border: 1px solid rgba(0, 229, 255, 0.45);
+    display: grid; place-items: center; font-weight: 800; color: var(--accent);
+  }
+  .brand h1 { font-size: 15px; font-weight: 800; letter-spacing: -0.02em; }
+  .brand small { display: block; font: 500 10px var(--mono); color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+  .tabs { display: flex; gap: 4px; background: var(--panel); padding: 4px; border-radius: 10px; border: 1px solid var(--border); }
+  .tabs button {
+    background: transparent; border: none; color: var(--muted); font: 600 12px var(--sans);
+    padding: 7px 14px; border-radius: 7px; cursor: pointer;
+  }
+  .tabs button.active { background: var(--panel-2); color: var(--text); box-shadow: inset 0 0 0 1px rgba(0, 229, 255, 0.35); }
+  .status-pill {
+    font: 600 11px var(--mono); padding: 5px 10px; border-radius: 999px;
+    border: 1px solid var(--border); color: var(--muted); background: var(--panel);
+  }
+  .status-pill.live { color: var(--green); border-color: rgba(31, 227, 156, 0.4); }
+  main { max-width: 1280px; width: 100%; margin: 0 auto; padding: 20px; flex: 1; }
+  .grid { display: grid; grid-template-columns: minmax(360px, 1.05fr) minmax(360px, 0.95fr); gap: 18px; }
+  @media (max-width: 920px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 16px;
+    padding: 16px; display: flex; flex-direction: column; gap: 14px;
+  }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-family: var(--mono); }
+  .stage-wrap {
+    position: relative; aspect-ratio: 1 / 1; width: 100%; max-height: 520px;
+    background: #04060a; border-radius: 14px; overflow: hidden; border: 1px solid var(--border);
+  }
+  .stage-wrap video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .stage-overlay {
+    position: absolute; bottom: 12px; left: 12px; right: 12px;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  }
+  .chip {
+    font: 600 11px var(--mono); padding: 5px 10px; border-radius: 999px;
+    background: rgba(7, 9, 15, 0.78); border: 1px solid var(--border); backdrop-filter: blur(8px);
+  }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .btn {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    padding: 8px 13px; border-radius: 9px; font: 600 12px var(--sans); cursor: pointer;
+  }
+  .btn:hover { border-color: rgba(0, 229, 255, 0.45); }
+  .btn.primary { background: linear-gradient(135deg, #00b8d9, #6b5cff); border-color: transparent; color: #fff; }
+  .btn.danger { border-color: rgba(255, 84, 104, 0.45); color: var(--red); }
+  .btn.active { border-color: var(--green); color: var(--green); }
+  input, select, textarea {
+    background: #080c14; color: var(--text); border: 1px solid var(--border);
+    border-radius: 9px; padding: 9px 11px; font: 500 13px var(--sans); width: 100%;
+  }
+  textarea { resize: vertical; min-height: 70px; }
+  label { font: 600 11px var(--mono); color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; display: block; margin-bottom: 5px; }
+  .transcript {
+    flex: 1; min-height: 220px; max-height: 360px; overflow-y: auto;
+    background: #080c14; border: 1px solid var(--border); border-radius: 12px;
+    padding: 12px; display: flex; flex-direction: column; gap: 9px; font-size: 13px; line-height: 1.45;
+  }
+  .msg { padding: 8px 11px; border-radius: 10px; max-width: 92%; }
+  .msg.user { align-self: flex-end; background: rgba(0, 229, 255, 0.13); border: 1px solid rgba(0, 229, 255, 0.28); }
+  .msg.bot { align-self: flex-start; background: var(--panel-2); border: 1px solid var(--border); }
+  .msg.sys { align-self: center; font: 500 11px var(--mono); color: var(--muted); background: transparent; padding: 2px; }
+  .hidden { display: none !important; }
+  .preview-box {
+    width: 180px; height: 180px; border-radius: 12px; background: #05070c;
+    border: 1px dashed var(--border); overflow: hidden; display: grid; place-items: center;
+    color: var(--muted); font-size: 12px;
+  }
+  .preview-box img { width: 100%; height: 100%; object-fit: cover; }
+  .field-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  @media (max-width: 600px) { .field-grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo">SA</div>
+    <div>
+      <h1>SparkLive</h1>
+      <small>Glitter Real-Time Voice, Video &amp; Bot Bridge</small>
+    </div>
+  </div>
+  <div class="tabs">
+    <button class="active" data-tab="call">Live Call</button>
+    <button data-tab="studio">Avatar Studio</button>
+    <button data-tab="bot">Connect Bot</button>
+  </div>
+  <div id="healthPill" class="status-pill">Connecting…</div>
+</header>
+
+<main>
+  <!-- TAB 1: LIVE CALL STAGE -->
+  <section id="tab-call" class="grid">
+    <div class="card">
+      <div class="row" style="justify-content: space-between;">
+        <h2>Live Stage (WebRTC + AEC)</h2>
+        <select id="entitySelect" style="width: auto; min-width: 140px;"></select>
+      </div>
+      <div class="stage-wrap">
+        <video id="avatarVideo" autoplay playsinline></video>
+        <div class="stage-overlay">
+          <span id="stageState" class="chip">Idle</span>
+          <span id="visionChip" class="chip">Vision: off</span>
+        </div>
+      </div>
+      <div class="row">
+        <button id="btnCall" class="btn primary">Start Call</button>
+        <button id="btnMic" class="btn">Mic: Off</button>
+        <button id="btnCam" class="btn">Camera: Off</button>
+        <button id="btnBarge" class="btn danger">Interrupt</button>
+      </div>
+      <div class="row">
+        <span style="font: 600 11px var(--mono); color: var(--muted);">DIRECTOR:</span>
+        <button class="btn" data-mood="warm">Warm</button>
+        <button class="btn" data-mood="smile">Smile</button>
+        <button class="btn" data-mood="curious">Curious</button>
+        <button class="btn" data-mood="think">Think</button>
+        <button class="btn" data-gesture="nod">Nod</button>
+        <button class="btn" data-gesture="wave">Wave</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content: space-between;">
+        <h2>Conversation</h2>
+        <span id="adapterChip" class="status-pill">Adapter: local-glitter</span>
+      </div>
+      <div id="transcript" class="transcript">
+        <div class="msg sys">Click "Start Call" (or type below) to talk with your connected bot.</div>
+      </div>
+      <form id="chatForm" class="row" style="flex-wrap: nowrap;">
+        <input id="chatInput" type="text" placeholder="Type a message or speak into your mic…" autocomplete="off" />
+        <button class="btn primary" type="submit">Send</button>
+      </form>
+      <div class="row" style="justify-content: space-between;">
+        <span style="font: 500 11px var(--mono); color: var(--muted);">Direct TTS test (bypasses bot):</span>
+        <button id="btnDirectSpeak" class="btn" type="button">Speak Input Directly</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: FIRST-RUN AVATAR STUDIO -->
+  <section id="tab-studio" class="grid hidden">
+    <div class="card">
+      <h2>First-Run Avatar Studio</h2>
+      <p style="font-size: 13px; color: var(--muted); line-height: 1.5;">
+        Create a live 25 fps voice + video avatar from scratch in ~60 seconds. Upload any portrait + voice clip, or generate both locally with Glitter's FLUX.2 and Drama 3 Sparkles.
+      </p>
+      <div>
+        <label for="studioName">Avatar Name</label>
+        <input id="studioName" type="text" placeholder="e.g. Nova, Atlas, Aria" />
+      </div>
+
+      <div class="row" style="align-items: flex-start;">
+        <div id="portraitPreview" class="preview-box">No portrait yet</div>
+        <div style="flex: 1; display: flex; flex-direction: column; gap: 10px;">
+          <div>
+            <label for="portraitFile">Upload Portrait (PNG / JPG)</label>
+            <input id="portraitFile" type="file" accept="image/png,image/jpeg,image/webp" />
+          </div>
+          <div>
+            <label for="portraitPrompt">Or Generate Locally (FLUX.2-klein-4B)</label>
+            <textarea id="portraitPrompt" placeholder="Warm friendly adult in their 30s, cozy sunlit studio, natural smile…"></textarea>
+          </div>
+          <button id="btnGenPortrait" class="btn" type="button">Generate Portrait</button>
+        </div>
+      </div>
+
+      <div class="field-grid">
+        <div>
+          <label for="voiceFile">Upload Voice Seed (5–15 s WAV)</label>
+          <input id="voiceFile" type="file" accept="audio/wav,audio/x-wav" />
+        </div>
+        <div>
+          <label>Or Roll Synthetic Voice (Drama 3)</label>
+          <button id="btnRollVoice" class="btn" type="button" style="width: 100%;">Roll New Voice Seed</button>
+        </div>
+      </div>
+      <audio id="voiceAudioPreview" controls class="hidden" style="width: 100%;"></audio>
+      <div>
+        <label for="voiceRefText">Voice Seed Transcript</label>
+        <input id="voiceRefText" type="text" value="Hey there, nice to finally meet you. Take your time, settle in, and let me know whatever you want to explore or build together today." />
+      </div>
+
+      <div class="row">
+        <label style="display:flex; align-items:center; gap:6px; text-transform:none; cursor:pointer;">
+          <input id="chkMintRegs" type="checkbox" checked style="width:auto;" />
+          Auto-mint 6 expressive voice registers (warm, curious, playful, excited, soft, thoughtful)
+        </label>
+        <label style="display:flex; align-items:center; gap:6px; text-transform:none; cursor:pointer;">
+          <input id="chkLocalMotion" type="checkbox" style="width:auto;" />
+          Generate local motion clips (Wan 2.2 TI2V, ~3-5 min)
+        </label>
+      </div>
+      <button id="btnBuildAvatar" class="btn primary" type="button">Build &amp; Activate Avatar</button>
+      <pre id="studioLog" style="font: 500 11px var(--mono); color: var(--muted); white-space: pre-wrap;"></pre>
+    </div>
+
+    <div class="card">
+      <h2>Avatars on This Box</h2>
+      <div id="avatarList" style="display: flex; flex-direction: column; gap: 10px;"></div>
+    </div>
+  </section>
+
+  <!-- TAB 3: CONNECT ANY PERSONAL BOT -->
+  <section id="tab-bot" class="grid hidden">
+    <div class="card">
+      <h2>Voice-Call Bridge Backend</h2>
+      <p style="font-size: 13px; color: var(--muted); line-height: 1.5;">
+        Connect any streaming bot — Hermes, OpenClaw, Claude Code, Codex, Ollama, vLLM, OpenAI/Anthropic APIs, or your own daemon over <code>/ws/agent</code>.
+      </p>
+      <div class="field-grid">
+        <div>
+          <label for="botKind">Adapter Kind</label>
+          <select id="botKind">
+            <option value="local-glitter">Local Glitter LLM (All-in-One)</option>
+            <option value="openai">OpenAI-Compatible SSE (Hermes / OpenClaw / Ollama / vLLM)</option>
+            <option value="anthropic">Anthropic Messages SSE (Claude API)</option>
+            <option value="claude-code">Claude Code CLI (stream-json)</option>
+            <option value="codex">Codex CLI (exec --json)</option>
+            <option value="agent-ws">Custom Bot WebSocket (/ws/agent)</option>
+            <option value="echo">Echo Loopback (Test)</option>
+          </select>
+        </div>
+        <div>
+          <label for="botModel">Model Name</label>
+          <input id="botModel" type="text" placeholder="default / gpt-4o-mini / claude-sonnet-4-20250514" />
+        </div>
+      </div>
+      <div>
+        <label for="botUrl">Base URL (OpenAI / Hermes / Ollama / vLLM)</label>
+        <input id="botUrl" type="text" placeholder="http://127.0.0.1:11434/v1" />
+      </div>
+      <div>
+        <label for="botKey">API Key (optional, kept in memory only)</label>
+        <input id="botKey" type="password" placeholder="sk-... or leave blank to use env var" />
+      </div>
+      <div>
+        <label for="botSystem">Voice System Prompt</label>
+        <textarea id="botSystem"></textarea>
+      </div>
+      <div class="row">
+        <button id="btnSaveBot" class="btn primary" type="button">Apply Bot Backend</button>
+        <button id="btnClearHist" class="btn" type="button">Clear Call History</button>
+      </div>
+      <pre id="botStatus" style="font: 500 11px var(--mono); color: var(--muted); white-space: pre-wrap;"></pre>
+    </div>
+
+    <div class="card">
+      <h2>Embed Anywhere</h2>
+      <p style="font-size: 13px; color: var(--muted);">Drop a live 25 fps avatar into any web app with 3 lines:</p>
+      <pre style="background:#080c14; padding:12px; border-radius:10px; border:1px solid var(--border); font: 500 11.5px var(--mono); overflow-x:auto;">&lt;script type="module" src="/sdk/web/spark-live.js"&gt;&lt;/script&gt;
+&lt;spark-live url="http://localhost:8790" mic autoconnect&gt;&lt;/spark-live&gt;</pre>
+      <p style="font-size: 13px; color: var(--muted); margin-top: 6px;">Or attach your custom Python bot in 10 lines:</p>
+      <pre style="background:#080c14; padding:12px; border-radius:10px; border:1px solid var(--border); font: 500 11.5px var(--mono); overflow-x:auto;">from sparklive import SparkLiveAgent
+agent = SparkLiveAgent("ws://localhost:8790/ws/agent")
+
+@agent.on_turn
+async def handle(ctx):
+    async for tok in my_llm_stream(ctx.text, ctx.social_hint):
+        await ctx.emit_text(tok)</pre>
+    </div>
+  </section>
+</main>
+
+<script type="module">
+import { SparkLiveClient } from "/sdk/web/spark-live.js";
+
+const client = new SparkLiveClient({ url: window.location.origin });
+const videoEl = document.getElementById("avatarVideo");
+const transcriptEl = document.getElementById("transcript");
+const healthPill = document.getElementById("healthPill");
+const stageState = document.getElementById("stageState");
+const visionChip = document.getElementById("visionChip");
+const adapterChip = document.getElementById("adapterChip");
+const entitySelect = document.getElementById("entitySelect");
+
+let micOn = false;
+let camOn = false;
+let inCall = false;
+let activeBotBubble = null;
+let stagedPortraitB64 = "";
+let stagedVoiceB64 = "";
+
+// Tab navigation (supports #studio and #bot deep links)
+function activateTab(target) {
+  const valid = ["call", "studio", "bot"].includes(target) ? target : "call";
+  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === valid));
+  for (const sec of document.querySelectorAll("main > section")) {
+    sec.classList.toggle("hidden", sec.id !== `tab-${valid}`);
+  }
+  if (valid === "studio") refreshAvatars();
+  if (valid === "bot") refreshBridgeConfig();
+}
+for (const btn of document.querySelectorAll(".tabs button")) {
+  btn.addEventListener("click", () => {
+    window.history.replaceState(null, "", `#${btn.dataset.tab}`);
+    activateTab(btn.dataset.tab);
+  });
+}
+if (window.location.hash) {
+  activateTab(window.location.hash.replace(/^#/, ""));
+}
+
+function addMsg(role, text) {
+  const div = document.createElement("div");
+  div.className = `msg ${role}`;
+  div.textContent = text;
+  transcriptEl.appendChild(div);
+  transcriptEl.scrollTop = transcriptEl.scrollHeight;
+  return div;
+}
+
+client.addEventListener("state", (ev) => {
+  stageState.textContent = ev.detail.state;
+});
+client.addEventListener("user.transcript", (ev) => {
+  activeBotBubble = null;
+  addMsg("user", ev.detail.text);
+});
+client.addEventListener("assistant.text_delta", (ev) => {
+  if (!activeBotBubble) activeBotBubble = addMsg("bot", "");
+  activeBotBubble.textContent += ev.detail.text;
+  transcriptEl.scrollTop = transcriptEl.scrollHeight;
+});
+client.addEventListener("assistant.turn_end", () => { activeBotBubble = null; });
+client.addEventListener("call.barge_in", () => {
+  activeBotBubble = null;
+  addMsg("sys", "Interrupted");
+});
+client.addEventListener("call.error", (ev) => addMsg("sys", `Error: ${ev.detail.error}`));
+client.addEventListener("vision.percept", (ev) => {
+  const p = ev.detail.percept || {};
+  visionChip.textContent = p.person_present ? `Face: ${p.emotion} (${Math.round((p.emotion_confidence || 0) * 100)}%)` : "Face: away";
+});
+
+document.getElementById("btnCall").addEventListener("click", async () => {
+  const btn = document.getElementById("btnCall");
+  if (inCall) {
+    await client.disconnect();
+    inCall = false;
+    btn.textContent = "Start Call";
+    stageState.textContent = "Disconnected";
+  } else {
+    client.entity = entitySelect.value || "";
+    try {
+      await client.connect(videoEl, { mic: micOn, camera: camOn });
+      inCall = true;
+      btn.textContent = "End Call";
+      stageState.textContent = "Live";
+    } catch (err) {
+      addMsg("sys", `Call error: ${err.message || err}`);
+    }
+  }
+});
+
+document.getElementById("btnMic").addEventListener("click", async () => {
+  micOn = !micOn;
+  const btn = document.getElementById("btnMic");
+  btn.textContent = micOn ? "Mic: On (AEC)" : "Mic: Off";
+  btn.classList.toggle("active", micOn);
+  if (inCall) await client.connect(videoEl, { mic: micOn, camera: camOn });
+});
+
+document.getElementById("btnCam").addEventListener("click", async () => {
+  camOn = !camOn;
+  const btn = document.getElementById("btnCam");
+  btn.textContent = camOn ? "Camera: On" : "Camera: Off";
+  btn.classList.toggle("active", camOn);
+  visionChip.textContent = camOn ? "Vision: active" : "Vision: off";
+  if (inCall) {
+    if (camOn) await client.startCamera();
+    else await client.stopCamera();
+  }
+});
+
+document.getElementById("btnBarge").addEventListener("click", () => client.bargeIn());
+
+for (const b of document.querySelectorAll("[data-mood]")) {
+  b.addEventListener("click", () => client.direct({ mood: b.dataset.mood }));
+}
+for (const b of document.querySelectorAll("[data-gesture]")) {
+  b.addEventListener("click", () => client.direct({ gesture: b.dataset.gesture }));
+}
+
+entitySelect.addEventListener("change", () => client.switchEntity(entitySelect.value));
+
+document.getElementById("chatForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const inp = document.getElementById("chatInput");
+  const txt = inp.value.trim();
+  if (!txt) return;
+  inp.value = "";
+  client.sendText(txt, { attachCamera: camOn });
+});
+
+document.getElementById("btnDirectSpeak").addEventListener("click", async () => {
+  const inp = document.getElementById("chatInput");
+  const txt = inp.value.trim();
+  if (!txt) return;
+  inp.value = "";
+  await client.speak(txt, { entity: entitySelect.value });
+});
+
+// Avatar Studio handlers
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(String(fr.result || ""));
+    fr.onerror = reject;
+    fr.readAsDataURL(file);
+  });
+}
+
+document.getElementById("portraitFile").addEventListener("change", async (e) => {
+  const f = e.target.files?.[0];
+  if (!f) return;
+  stagedPortraitB64 = await readFileAsBase64(f);
+  document.getElementById("portraitPreview").innerHTML = `<img src="${stagedPortraitB64}" />`;
+});
+
+document.getElementById("voiceFile").addEventListener("change", async (e) => {
+  const f = e.target.files?.[0];
+  if (!f) return;
+  stagedVoiceB64 = await readFileAsBase64(f);
+  const a = document.getElementById("voiceAudioPreview");
+  a.src = stagedVoiceB64;
+  a.classList.remove("hidden");
+});
+
+document.getElementById("btnGenPortrait").addEventListener("click", async () => {
+  const log = document.getElementById("studioLog");
+  const prompt = document.getElementById("portraitPrompt").value.trim();
+  if (!prompt) { log.textContent = "Enter a portrait prompt first."; return; }
+  log.textContent = "Generating portrait via FLUX.2-klein-4B…";
+  const r = await fetch("/v1/studio/generate-portrait", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt })
+  });
+  const data = await r.json();
+  if (!data.ok) { log.textContent = `Error: ${data.error}`; return; }
+  stagedPortraitB64 = `data:image/png;base64,${data.image_b64}`;
+  document.getElementById("portraitPreview").innerHTML = `<img src="${stagedPortraitB64}" />`;
+  log.textContent = `Portrait ready (${Math.round(data.bytes / 1024)} KB).`;
+});
+
+document.getElementById("btnRollVoice").addEventListener("click", async () => {
+  const log = document.getElementById("studioLog");
+  const text = document.getElementById("voiceRefText").value.trim();
+  log.textContent = "Rolling fresh synthetic voice via Drama 3…";
+  const r = await fetch("/v1/studio/roll-voice", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text })
+  });
+  const data = await r.json();
+  if (!data.ok) { log.textContent = `Error: ${data.error}`; return; }
+  stagedVoiceB64 = `data:audio/wav;base64,${data.wav_b64}`;
+  const a = document.getElementById("voiceAudioPreview");
+  a.src = stagedVoiceB64;
+  a.classList.remove("hidden");
+  a.play().catch(() => {});
+  log.textContent = `Voice seed ready (${data.duration_s}s, ${data.rms_db} dBFS). Roll again if you want a different voice!`;
+});
+
+document.getElementById("btnBuildAvatar").addEventListener("click", async () => {
+  const log = document.getElementById("studioLog");
+  const name = document.getElementById("studioName").value.trim();
+  if (!name) { log.textContent = "Enter an avatar name first."; return; }
+  log.textContent = "Building avatar pack, compiling bank, and hot-registering…";
+  const r = await fetch("/v1/studio/build", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name,
+      portrait_b64: stagedPortraitB64 || undefined,
+      portrait_prompt: document.getElementById("portraitPrompt").value.trim(),
+      voice_wav_b64: stagedVoiceB64 || undefined,
+      voice_ref_text: document.getElementById("voiceRefText").value.trim(),
+      mint_registers: document.getElementById("chkMintRegs").checked,
+      generate_motion: document.getElementById("chkLocalMotion").checked,
+      activate: true
+    })
+  });
+  const data = await r.json();
+  log.textContent = JSON.stringify(data, null, 2);
+  if (data.ok) {
+    await refreshHealth();
+    await refreshAvatars();
+  }
+});
+
+async function refreshAvatars() {
+  const r = await fetch("/v1/studio/avatars");
+  const data = await r.json();
+  const list = document.getElementById("avatarList");
+  list.innerHTML = "";
+  const items = data.avatars || [];
+  if (!items.length) {
+    list.innerHTML = `<div style="color:var(--muted); font-size:13px;">No custom studio avatars yet — build your first one on the left!</div>`;
+    return;
+  }
+  for (const av of items) {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.style.cssText = "justify-content:space-between; padding:10px; background:#080c14; border-radius:10px; border:1px solid var(--border);";
+    row.innerHTML = `
+      <div>
+        <div style="font-weight:700;">${av.name} <span style="font:500 11px var(--mono); color:var(--muted);">(${av.slug})</span></div>
+        <div style="font:500 11px var(--mono); color:var(--muted);">tier=${av.pack_tier} · registers=${(av.voice_registers || []).join(",")}</div>
+      </div>
+      <button class="btn" type="button">Activate</button>
+    `;
+    row.querySelector("button").addEventListener("click", () => client.switchEntity(av.slug));
+    list.appendChild(row);
+  }
+}
+
+async function refreshBridgeConfig() {
+  const r = await fetch("/v1/bridge/config");
+  const data = await r.json();
+  if (!data.ok) return;
+  const c = data.config || {};
+  document.getElementById("botKind").value = c.kind || "local-glitter";
+  document.getElementById("botModel").value = c.model || "";
+  document.getElementById("botUrl").value = c.base_url || "";
+  document.getElementById("botSystem").value = c.system_prompt || "";
+  adapterChip.textContent = `Adapter: ${c.active_adapter || c.kind}`;
+  document.getElementById("botStatus").textContent = JSON.stringify(c, null, 2);
+}
+
+document.getElementById("btnSaveBot").addEventListener("click", async () => {
+  const patch = {
+    kind: document.getElementById("botKind").value,
+    model: document.getElementById("botModel").value.trim() || undefined,
+    base_url: document.getElementById("botUrl").value.trim() || undefined,
+    system_prompt: document.getElementById("botSystem").value.trim() || undefined,
+  };
+  const key = document.getElementById("botKey").value.trim();
+  if (key) patch.api_key = key;
+  const data = await client.setBridgeConfig(patch);
+  document.getElementById("botStatus").textContent = JSON.stringify(data, null, 2);
+  if (data.ok) adapterChip.textContent = `Adapter: ${data.config?.active_adapter}`;
+});
+
+document.getElementById("btnClearHist").addEventListener("click", async () => {
+  await client.setBridgeConfig({ clear_history: true });
+  transcriptEl.innerHTML = `<div class="msg sys">Conversation cleared.</div>`;
+});
+
+async function refreshHealth() {
+  try {
+    const h = await client.health();
+    if (h.ok) {
+      healthPill.textContent = `LIVE · ${h.device || "GPU"} · ${h.entity || "ready"}`;
+      healthPill.classList.add("live");
+      const ents = h.available_entities || (h.entity ? [h.entity] : []);
+      const cur = entitySelect.value || h.entity || "";
+      entitySelect.innerHTML = ents.map((e) => `<option value="${e}" ${e === cur ? "selected" : ""}>${e}</option>`).join("");
+    }
+  } catch {
+    healthPill.textContent = "Engine booting…";
+    healthPill.classList.remove("live");
+  }
+}
+
+refreshHealth();
+refreshBridgeConfig();
+setInterval(refreshHealth, 5000);
+</script>
+</body>
+</html>

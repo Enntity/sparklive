@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+FROM python:3.12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ffmpeg libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev \
+      libavutil-dev libswresample-dev libswscale-dev pkg-config build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir aiohttp aiortc av pillow numpy
+
+WORKDIR /app
+COPY gateway/ /app/gateway/
+COPY bridge/ /app/bridge/
+COPY studio/ /app/studio/
+COPY sdk/ /app/sdk/
+COPY web/ /app/web/
+COPY bin/ /app/bin/
+COPY tools/ /app/tools/
+
+EXPOSE 8790
+ENTRYPOINT ["python3", "/app/gateway/webrtc_gateway.py"]

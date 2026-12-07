@@ -1,0 +1,83 @@
+{
+  "product": "SparkLive",
+  "brand": "Enntity Labs",
+  "date": "2026-11-30",
+  "hardware": "NVIDIA DGX Spark (GB10, sm_121, 48 SMs, 128 GB LPDDR5X)",
+  "engine": {
+    "binary": "glitter serve-avatar (Enntity/glitter v0.2.0, Sparkles dynamic plugin runtime)",
+    "python_ml_runtime": false,
+    "loaded_sparkles": [
+      "libglitter_sparkle_drama3.so (arch=drama3, kind=tts, caps=[cuda-graph,trt,kv-pool,live-switch])",
+      "libglitter_sparkle_flashhead.so (arch=flashhead, kind=video_dit, caps=[cuda-graph,trt,cutlass,live-switch])"
+    ],
+    "plugin_isolation_verified": {
+      "glitter_cli_links_nvinfer": false,
+      "libglitter_runtime_links_nvinfer": false,
+      "libglitter_sparkle_qwen_links_nvinfer": false,
+      "only_trt_sparkles_link_nvinfer": true,
+      "only_flashhead_sparkle_links_cutlass_and_cublas": true
+    },
+    "voice_backbone": "Fish Audio Drama 3 NVFP4 (40L GDN/FullAttn/256E-MoE, native Blackwell cvt.rn.f16x2.e2m1x2, 48-SM Split-KV FlashDecoding, CUDA Graph)",
+    "voice_tower": "Drama 3 13L AudioDecoder NVFP4 (full 13L CUDA Graph + GPU register-resident top-30/top-p sampler)",
+    "voice_codec": "Fish Audio DAC 44.1 kHz TensorRT 10.13 (fish_dac_dec_fp16.plan, 16-frame causal stride)",
+    "video_dit": "SoulX-FlashHead 1.3B (CUTLASS 4.0 SM120F NVFP4 pre-swizzled LayoutSFB default, or BF16 cuBLAS pack, 30L CUDA Graph)",
+    "video_audio_encoder": "FlashHead Wav2Vec2 TensorRT 10.13 FP16 (wav2vec2_fp16.plan)",
+    "video_vae": "Causal LTX-VAE Decoder + 9-frame Causal Motion Encoder TensorRT 10.13 FP16 + GPU CIE Lab color lock",
+    "idle_and_moods": "Multi-entity Kling v3.0 Wander-Gesture Latent Banks (avatar_a + avatar_b co-resident in FlashHead Sparkle, 1.2 ms instant entity switch, 0% DiT idle)",
+    "transport": "Stateless WebRTC H.264 + 48 kHz Opus + Director DataChannel + paired 0x03 WebSocket (44.1 kHz PCM + JPEG) via gateway/webrtc_gateway.py"
+  },
+  "gb10_sparkles_benchmarks": {
+    "clean_build_secs": 28.95,
+    "compiler_warnings": 0,
+    "drama3_sparkle_standalone_ms_per_frame": 12.00,
+    "drama3_sparkle_standalone_backbone_ms": 8.64,
+    "drama3_sparkle_standalone_tower_ms": 3.36,
+    "drama3_sparkle_standalone_rt_factor": 3.87,
+    "drama3_sparkle_standalone_duty_pct": 25.8,
+    "drama3_fish_dac_16f_ms": 16.79,
+    "flashhead_nvfp4_sparkle_standalone_chunk_ms": 430.39,
+    "flashhead_nvfp4_sparkle_standalone_dit_step_ms": 71.37,
+    "flashhead_nvfp4_sparkle_standalone_fps": 55.8,
+    "flashhead_nvfp4_sparkle_standalone_duty_pct": 44.8,
+    "flashhead_bf16_sparkle_standalone_chunk_ms": 517.21,
+    "flashhead_bf16_sparkle_standalone_dit_step_ms": 93.28,
+    "flashhead_bf16_sparkle_standalone_fps": 46.4,
+    "flashhead_bf16_sparkle_standalone_duty_pct": 53.9,
+    "unified_load_secs": 4.15,
+    "shared_weight_arena_gib": 20.57,
+    "shared_kv_pool_mib": 64.0,
+    "unified_avatar_a_voice_ms_per_frame": 12.57,
+    "unified_avatar_a_video_24f_ms": 435.62,
+    "unified_avatar_a_video_fps": 55.1,
+    "unified_avatar_a_combined_gb10_duty_pct": 72.4,
+    "unified_avatar_a_headroom_pct": 27.6,
+    "unified_avatar_b_voice_ms_per_frame": 12.63,
+    "unified_avatar_b_video_24f_ms": 434.15,
+    "unified_avatar_b_video_fps": 55.3,
+    "unified_avatar_b_combined_gb10_duty_pct": 72.4,
+    "unified_avatar_b_headroom_pct": 27.6,
+    "idle_kling_wander_chunk_24f_ms": 107.92,
+    "idle_kling_wander_gb10_duty_pct": 11.2,
+    "unified_simultaneous_av_audio_underruns": 0
+  },
+  "live_server_and_gateway_e2e": {
+    "concurrent_health_under_gpu_load_ms": 1.94,
+    "instant_entity_switch_ms": 1.2,
+    "barge_in_ms": 1.4,
+    "director_mood_gesture_ms": 1.2,
+    "steady_live_sal1_av_chunk_wall_ms": 669.7,
+    "voice_only_api_ms_per_frame": 12.26,
+    "voice_only_api_rt_factor": 3.79,
+    "video_only_chunk_ms": 427.17,
+    "gateway_paired_ws_0x03_frames_verified": true,
+    "gateway_header_forwarding_verified": true,
+    "clean_sigterm_under_load_exit_code": 0
+  },
+  "vs_legacy_atlas": {
+    "drama3_standalone_ms_per_frame": { "atlas": 14.96, "glitter_sparkles": 12.00 },
+    "drama3_voice_only_api_ms_per_frame": { "atlas": 18.53, "glitter_sparkles": 12.26 },
+    "flashhead_nvfp4_24f_ms": { "atlas": 444.0, "glitter_sparkles": 430.39 },
+    "flashhead_bf16_24f_ms": { "atlas": 533.3, "glitter_sparkles": 517.21 },
+    "simultaneous_av_gb10_duty_pct": { "atlas_bf16": 95.3, "glitter_sparkles_nvfp4": 72.4 }
+  }
+}

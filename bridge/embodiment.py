@@ -1,0 +1,770 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Stateless real-time embodiment layer for SparkLive.
+
+Gives ANY external bot (Hermes, Claude Code, Codex, OpenClaw, Ollama, or custom agents)
+natural conversational delivery without requiring a separate private cognitive runtime:
+  - Live token-to-clause streaming splitter with fresh-KV `[whispering]` chunk isolation
+  - Expressive Drama 3 voice-register steering (warm/curious/playful/excited/soft/thoughtful)
+    using official Drama 3 sampling (`temp=1.00-1.05, top_p=0.90-0.91, top_k=30, tower=1.00/0.90`)
+  - Self-calibrating human vocal prosody EMA tracker (consumes Parakeet's zero-latency CPU prosody)
+  - Optional opportunistic SparkScore voiceTone + vision facial-expression cueing & mirror bias
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+import re
+import time
+from typing import Any
+
+VOICE_REGISTERS: tuple[str, ...] = (
+    "warm",
+    "curious",
+    "playful",
+    "excited",
+    "soft",
+    "thoughtful",
+)
+
+REGISTER_PROFILES: dict[str, dict[str, Any]] = {
+    "warm": {
+        "voice_register": "warm",
+        "cue": "",
+        "followup_cue": "",
+        "temperature": 1.00,
+        "top_p": 0.90,
+        "top_k": 30,
+        "tower_temperature": 1.00,
+        "tower_top_p": 0.90,
+        "cfg_gamma": 1.0,
+        "mood": "warm",
+    },
+    "curious": {
+        "voice_register": "curious",
+        "cue": "[curious]",
+        "followup_cue": "[curious]",
+        "temperature": 1.03,
+        "top_p": 0.90,
+        "top_k": 30,
+        "tower_temperature": 1.00,
+        "tower_top_p": 0.90,
+        "cfg_gamma": 1.0,
+        "mood": "curious",
+    },
+    "playful": {
+        "voice_register": "playful",
+        "cue": "[playful]",
+        "followup_cue": "[playful]",
+        "temperature": 1.05,
+        "top_p": 0.91,
+        "top_k": 30,
+        "tower_temperature": 1.00,
+        "tower_top_p": 0.90,
+        "cfg_gamma": 1.0,
+        "mood": "smile",
+    },
+    "excited": {
+        "voice_register": "excited",
+        "cue": "[excited]",
+        "followup_cue": "[excited]",
+        "temperature": 1.05,
+        "top_p": 0.91,
+        "top_k": 30,
+        "tower_temperature": 1.00,
+        "tower_top_p": 0.90,
+        "cfg_gamma": 1.0,
+        "mood": "smile",
+    },
+    "soft": {
+        "voice_register": "soft",
+        "cue": "[softly]",
+        "followup_cue": "[softly]",
+        "temperature": 1.00,
+        "top_p": 0.90,
+        "top_k": 30,
+        "tower_temperature": 1.00,
+        "tower_top_p": 0.90,
+        "cfg_gamma": 1.0,
+        "mood": "warm",
+    },
+    "thoughtful": {
+        "voice_register": "thoughtful",
+        "cue": "[thoughtful]",
+        "followup_cue": "[thoughtful]",
+        "temperature": 1.00,
+        "top_p": 0.90,
+        "top_k": 30,
+        "tower_temperature": 1.00,
+        "tower_top_p": 0.90,
+        "cfg_gamma": 1.0,
+        "mood": "think",
+    },
+}
+
+TONE_TO_DIRECTIVE: dict[str, dict[str, str]] = {
+    "warm": {"voice_register": "warm", "cue": "", "followup_cue": ""},
+    "smile": {"voice_register": "warm", "cue": "[warm]", "followup_cue": ""},
+    "curious": {"voice_register": "curious", "cue": "[curious]", "followup_cue": "[curious]"},
+    "playful": {"voice_register": "playful", "cue": "[playful]", "followup_cue": "[playful]"},
+    "smug": {"voice_register": "playful", "cue": "[teasing]", "followup_cue": "[playful]"},
+    "amused": {"voice_register": "playful", "cue": "[laughs softly]", "followup_cue": "[playful]"},
+    "laugh": {"voice_register": "playful", "cue": "[laughs]", "followup_cue": "[playful]"},
+    "sarcastic": {"voice_register": "playful", "cue": "[sarcastic]", "followup_cue": "[playful]"},
+    "excited": {"voice_register": "excited", "cue": "[excited]", "followup_cue": "[excited]"},
+    "surprised": {"voice_register": "excited", "cue": "[surprised]", "followup_cue": "[excited]"},
+    "soft": {"voice_register": "soft", "cue": "[softly]", "followup_cue": "[softly]"},
+    "whisper": {"voice_register": "soft", "cue": "[whispering]", "followup_cue": "[whispering]"},
+    "frown": {"voice_register": "soft", "cue": "[sighs] [softly]", "followup_cue": "[softly]"},
+    "thoughtful": {"voice_register": "thoughtful", "cue": "[thoughtful]", "followup_cue": "[thoughtful]"},
+    "think": {"voice_register": "thoughtful", "cue": "[thoughtful]", "followup_cue": "[thoughtful]"},
+    "neutral": {"voice_register": "thoughtful", "cue": "", "followup_cue": ""},
+}
+
+_INLINE_CUE_RE = re.compile(
+    r"\[([^\]]{1,40})\]|<((?:whisper|whispers|whispering|faster|slower|soft|laugh|chuckle|sigh)[^>]*)>",
+    re.I,
+)
+_WHISPER_SPLIT_RE = re.compile(r"(?=\[(?:whisper|whispers|whispering)\b|<whisper\b)", re.I)
+_WHISPER_TAG_RE = re.compile(r"\[(?:whisper|whispers|whispering)\b|<whisper\b", re.I)
+_MARKDOWN_STRIP_RE = re.compile(r"```[\s\S]*?```|`([^`]+)`|\*\*([^*]+)\*\*|\*([^*]+)\*|\[([^\]]+)\]\([^)]+\)")
+_EMOJI_RE = re.compile(r"[\U00010000-\U0010ffff]")
+_ABBREV_END_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|Jr|Sr|St|vs|etc|e\.g|i\.e)\.$", re.I)
+_LAUGH_TEXT_RE = re.compile(r"\b(?:ha(?:ha)+|he(?:he)+|heh)\b", re.I)
+
+_SOFT_RE = re.compile(
+    r"\b(?:take a breath|i'm right here|i'm sorry|so sorry|sounds rough|hard day|rough day|"
+    r"no rush|take your time|must hurt|that hurts|that's heavy|be gentle|quietly|softly|whisper|breathe)\b",
+    re.I,
+)
+_PLAYFUL_RE = re.compile(
+    r"\b(?:come on,|real talk|caught you|red-handed|don't tell me|plot twist|fair enough|"
+    r"guilty as charged|just kidding|teasing you|haha|hehe|heh)\b",
+    re.I,
+)
+_EXCITED_RE = re.compile(
+    r"\b(?:look at this|you have to see|first try|changes everything|oh,?\s*nice|hell yeah|"
+    r"no way|whoa|amazing|incredible|awesome|so cool|crushed it|nailed it|i'm excited|"
+    r"love that|can't wait|there (?:he|she|you) (?:is|are)|welcome back|you're back)\b",
+    re.I,
+)
+_EXCITED_NEG_RE = re.compile(r"\b(?:sorry|ouch|ugh|dammit|damn|stop|careful|watch out|hurts?|worried|sad|hate)\b", re.I)
+_CURIOUS_RE = re.compile(
+    r"^(?:wait(?: a second)?|hold on|hang on|curious|wait,\s*really|seriously\?|"
+    r"have you noticed|how did|what if|why does|could we|would you)\b",
+    re.I,
+)
+_THOUGHTFUL_RE = re.compile(
+    r"\b(?:honestly,|i've been thinking|the truth is|sitting with|makes sense|on paper|from the inside)\b",
+    re.I,
+)
+
+VOICE_TONE_CRITERIA: dict[str, str] = {
+    "warm": "Warm, friendly, appreciative, greeting, or glad to talk",
+    "curious": "Curious, interested, asking or exploring ideas",
+    "playful": "Playful, teasing, witty, or light banter",
+    "amused": "Funny moment, warm chuckle",
+    "excited": "Enthusiastic, delighted, or energized",
+    "soft": "Gentle, empathetic, quiet, or reflective",
+    "thoughtful": "Thoughtful, earnest, or sincere",
+    "surprised": "Startled, amazed, or pleasantly surprised",
+    "neutral": "Flat, purely matter-of-fact command or mundane status",
+}
+
+VISION_EMOTION_CRITERIA: dict[str, str] = {
+    "none": "No person visible",
+    "laughing": "Laughing, chuckling, or open-mouthed amused grin",
+    "smiling": "Smiling warmly or pleased",
+    "animated": "Excited, energetic, or lively animated expression",
+    "relaxed": "Calm, comfortable, or neutral",
+    "focused": "Concentrating, reading, or thoughtful",
+    "skeptical": "Raised eyebrow, wry, or doubtful look",
+    "tired": "Fatigued, yawning, rubbing eyes, or sleepy",
+    "frustrated": "Frowning, furrowed brow, annoyed, or stressed",
+    "surprised": "Startled, wide-eyed, or amazed",
+}
+
+VISION_ATTENTION_CRITERIA: dict[str, str] = {
+    "absent": "No person present",
+    "engaged_here": "Facing toward the monitor or camera (including looking slightly below the lens at the screen)",
+    "looking_away": "Head clearly turned far to the side, looking at a phone, or facing away from the desk",
+    "stepping_away": "Standing or walking away",
+}
+
+VISUAL_MIRROR_MOOD: dict[str, str] = {
+    "laughing": "smile",
+    "smiling": "smile",
+    "happy": "smile",
+    "animated": "smile",
+    "tired": "warm",
+    "frustrated": "warm",
+    "surprised": "curious",
+}
+
+
+def clean_speakable_text(text: str) -> str:
+    """Strip markdown/code/emojis while keeping Drama 3 inline delivery tags (`[laughs]`, `[whispering]`, `<whisper>`)."""
+    if not text:
+        return ""
+
+    def _repl(m: re.Match) -> str:
+        for g in (1, 2, 3, 4):
+            if m.group(g) is not None:
+                return m.group(g)
+        return " "
+
+    out = _MARKDOWN_STRIP_RE.sub(_repl, text)
+    out = _EMOJI_RE.sub("", out)
+    # Normalize Drama 3 whisper variants to `[whispering]` for crisp unvoiced onset
+    out = re.sub(r"\[(?:whispers|whisper)\]", "[whispering]", out, flags=re.I)
+    out = re.sub(r"<whisper>(.*?)</whisper>", r"[whispering] \1", out, flags=re.I | re.S)
+    out = re.sub(r"\s+", " ", out).strip()
+    return out
+
+
+class StreamingSentenceSplitter:
+    """Splits live streamed LLM text deltas into natural spoken segments with whisper isolation."""
+
+    def __init__(self, first_min_chars: int = 24, max_chars: int = 220) -> None:
+        self._buf = ""
+        self._emitted = 0
+        self.first_min_chars = first_min_chars
+        self.max_chars = max_chars
+
+    def push(self, delta: str) -> list[str]:
+        if not delta:
+            return []
+        self._buf += delta
+        return self._drain(final=False)
+
+    def flush(self) -> list[str]:
+        return self._drain(final=True)
+
+    def _emit_whisper_isolated(self, raw_seg: str) -> list[str]:
+        cleaned = clean_speakable_text(raw_seg)
+        if not cleaned:
+            return []
+        parts = [p.strip() for p in _WHISPER_SPLIT_RE.split(cleaned) if p and p.strip()]
+        return parts
+
+    def _drain(self, *, final: bool) -> list[str]:
+        out: list[str] = []
+        while self._buf:
+            s = self._buf
+            # Look for sentence-ending punctuation followed by whitespace (or end when final)
+            cut = -1
+            min_len = self.first_min_chars if self._emitted == 0 else 36
+            for i, ch in enumerate(s):
+                if ch in ".!?\n" and (i + 1 == len(s) and final or (i + 1 < len(s) and s[i + 1].isspace())):
+                    cand = s[: i + 1].strip()
+                    if ch == "." and _ABBREV_END_RE.search(cand):
+                        continue
+                    if ch == "." and i > 0 and i + 1 < len(s) and s[i - 1].isdigit() and s[i + 1].isdigit():
+                        continue
+                    if len(cand) >= min_len or (final and cand):
+                        cut = i + 1
+                        break
+            if cut == -1 and len(s) >= self.max_chars:
+                # Soft clause break on em-dash, semicolon, or comma
+                for sep in (" — ", "; ", ", ", " "):
+                    idx = s.rfind(sep, min_len, self.max_chars)
+                    if idx != -1:
+                        cut = idx + len(sep)
+                        break
+                if cut == -1:
+                    cut = self.max_chars
+            if cut == -1:
+                if final:
+                    seg = s.strip()
+                    self._buf = ""
+                    if seg:
+                        for piece in self._emit_whisper_isolated(seg):
+                            self._emitted += 1
+                            out.append(piece)
+                break
+            seg = s[:cut].strip()
+            self._buf = s[cut:].lstrip()
+            if seg:
+                for piece in self._emit_whisper_isolated(seg):
+                    self._emitted += 1
+                    out.append(piece)
+        return out
+
+
+@dataclass
+class SpeechSegmentPlan:
+    text: str
+    voice_register: str
+    mood: str
+    temperature: float
+    top_p: float
+    top_k: int
+    tower_temperature: float
+    tower_top_p: float
+    cfg_gamma: float
+    source: str
+    reset_conversation: bool = True
+    continue_conversation: bool = False
+
+    def to_speak_payload(self, entity: str, *, queue: bool = True) -> dict[str, Any]:
+        return {
+            "entity": entity,
+            "voice_register": self.voice_register,
+            "text": self.text,
+            "mood": self.mood,
+            "queue": queue,
+            "reset_conversation": self.reset_conversation,
+            "continue_conversation": self.continue_conversation,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "top_k": self.top_k,
+            "tower_temperature": self.tower_temperature,
+            "tower_top_p": self.tower_top_p,
+            "cfg_gamma": self.cfg_gamma,
+        }
+
+
+def _classify_inline_cue(text: str) -> str | None:
+    m = _INLINE_CUE_RE.search(text)
+    if not m:
+        return None
+    cue = (m.group(1) or m.group(2) or "").strip().lower()
+    if any(k in cue for k in ("whisper", "soft", "sigh", "gentle", "sad", "quiet", "tender")):
+        return "soft"
+    if any(k in cue for k in ("laugh", "chuckle", "giggle", "playful", "teas", "sarcas", "wry", "amused")):
+        return "playful"
+    if any(k in cue for k in ("excit", "surpris", "amaze", "delight", "faster", "cheer")):
+        return "excited"
+    if any(k in cue for k in ("curious", "wonder", "intrig", "puzzl")):
+        return "curious"
+    if any(k in cue for k in ("thought", "earnest", "sincer", "serious", "reflect", "slow")):
+        return "thoughtful"
+    if any(k in cue for k in ("warm", "smile", "friendly")):
+        return "warm"
+    return None
+
+
+def infer_segment_register(text: str) -> tuple[str, str] | None:
+    s = text.strip()
+    if len(s) < 2:
+        return None
+    has_exclaim = "!" in s
+    has_question = "?" in s
+    if _SOFT_RE.search(s):
+        return ("soft", "pragmatic_soft")
+    if _PLAYFUL_RE.search(s):
+        return ("playful", "pragmatic_playful")
+    if _EXCITED_RE.search(s) or (has_exclaim and len(s) <= 96 and not _EXCITED_NEG_RE.search(s)):
+        return ("excited", "pragmatic_excited")
+    if _CURIOUS_RE.search(s) or (has_question and not re.search(r"\b(?:want me to|should i|okay\?$)\b", s, re.I)):
+        return ("curious", "pragmatic_curious")
+    if _THOUGHTFUL_RE.search(s):
+        return ("thoughtful", "pragmatic_thoughtful")
+    return None
+
+
+@dataclass
+class ProsodyObservation:
+    observed_at: float
+    calibrated: bool
+    tags: list[str]
+    mind_phrases: list[str]
+    concise_voice_hint: str
+    metrics: dict[str, Any] = field(default_factory=dict)
+
+
+class HumanProsodyTracker:
+    """Self-calibrating speaker-relative EMA tracker over Glitter Parakeet's CPU prosody."""
+
+    def __init__(self, ema_alpha: float = 0.22, min_calibration_samples: int = 3) -> None:
+        self.ema_alpha = ema_alpha
+        self.min_calibration_samples = min_calibration_samples
+        self.reset()
+
+    def reset(self) -> None:
+        self.samples: int = 0
+        self.f0_median_hz: float | None = None
+        self.f0_range_st: float | None = None
+        self.rms_db: float | None = None
+        self.brightness_db: float | None = None
+        self.words_per_sec: float | None = None
+        self.last_observation: ProsodyObservation | None = None
+
+    def _ema(self, prev: float | None, val: float) -> float:
+        return val if prev is None else prev * (1.0 - self.ema_alpha) + val * self.ema_alpha
+
+    def observe(
+        self,
+        prosody: dict[str, Any] | None,
+        *,
+        text: str = "",
+        update_baseline: bool = True,
+        now_s: float | None = None,
+    ) -> ProsodyObservation | None:
+        if not isinstance(prosody, dict):
+            return None
+        now = time.time() if now_s is None else now_s
+        try:
+            rms_db = float(prosody["rms_db"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        active_secs = float(prosody.get("active_secs") or 0.0)
+        if active_secs < 0.15:
+            return None
+
+        brightness_raw = prosody.get("brightness_db")
+        brightness_db = float(brightness_raw) if brightness_raw is not None else None
+        f0_median_hz = float(prosody.get("f0_median_hz") or 0.0)
+        f0_range_st = float(prosody.get("f0_range_st") or 0.0)
+        f0_end_rise_st = float(prosody.get("f0_end_rise_st") or 0.0)
+        voicing_pct = float(prosody.get("voicing_pct") or 0.0)
+        words_per_sec = float(prosody.get("words_per_sec") or 0.0)
+
+        calibrated = self.samples >= self.min_calibration_samples
+        rms_delta = (rms_db - self.rms_db) if (calibrated and self.rms_db is not None) else None
+        pitch_delta = (
+            12.0 * math.log2(f0_median_hz / self.f0_median_hz)
+            if (calibrated and self.f0_median_hz and f0_median_hz >= 65.0)
+            else None
+        )
+        range_delta = (
+            (f0_range_st - self.f0_range_st)
+            if (calibrated and self.f0_range_st is not None and f0_range_st > 0.0)
+            else None
+        )
+        bright_delta = (
+            (brightness_db - self.brightness_db)
+            if (calibrated and self.brightness_db is not None and brightness_db is not None)
+            else None
+        )
+        pace_ratio = (
+            (words_per_sec / self.words_per_sec)
+            if (calibrated and self.words_per_sec and self.words_per_sec > 0.5 and words_per_sec > 0.3)
+            else None
+        )
+
+        tags: list[str] = []
+        mind_phrases: list[str] = []
+        if text.strip() and _LAUGH_TEXT_RE.search(text):
+            tags.append("laughing")
+            mind_phrases.append("laughing")
+
+        is_whispered = (voicing_pct > 0 and voicing_pct < 30 and rms_db < -27.0) or (
+            brightness_db is not None and brightness_db >= -3.5 and voicing_pct < 40 and rms_db < -27.0
+        )
+        if is_whispered:
+            tags.append("whispered/breathy")
+            mind_phrases.append("whispering")
+        elif (rms_delta is not None and rms_delta >= 4.5) or (not calibrated and rms_db >= -14.5):
+            tags.append("louder/emphatic")
+            mind_phrases.append("noticeably louder and more emphatic")
+        elif rms_delta is not None and rms_delta <= -5.0:
+            tags.append("quiet/soft")
+            mind_phrases.append("noticeably quieter and softer")
+
+        if not is_whispered and f0_median_hz >= 65.0 and voicing_pct >= 40.0:
+            if calibrated and active_secs >= 1.2:
+                if pitch_delta is not None and pitch_delta >= 3.5:
+                    tags.append("elevated pitch")
+                    mind_phrases.append("higher and brighter than usual")
+                elif pitch_delta is not None and pitch_delta <= -3.5:
+                    tags.append("lowered pitch")
+                    mind_phrases.append("lower and heavier than usual")
+                if range_delta is not None and range_delta >= 4.5 and f0_range_st >= 11.5:
+                    tags.append("extra animated pitch")
+                    mind_phrases.append("extra animated")
+                elif 0.0 < f0_range_st <= 2.4 and (range_delta is None or range_delta <= -3.0):
+                    tags.append("flat/monotone pitch")
+                    mind_phrases.append("unusually flat")
+            if f0_end_rise_st >= 3.8 and active_secs >= 0.7:
+                tags.append("rising question inflection")
+            elif f0_end_rise_st <= -5.5 and active_secs >= 1.1:
+                tags.append("falling/trailing pitch")
+
+        if not is_whispered and calibrated and active_secs >= 1.0 and voicing_pct >= 45.0 and bright_delta is not None:
+            if bright_delta >= 3.0:
+                tags.append("bright/smiling voice tone")
+            elif bright_delta <= -3.2:
+                tags.append("muted/low-energy voice")
+
+        if calibrated and words_per_sec > 0.4 and active_secs >= 1.2 and pace_ratio is not None:
+            if pace_ratio >= 1.45:
+                tags.append("fast pace")
+                mind_phrases.append("speaking noticeably faster")
+            elif pace_ratio <= 0.65 and active_secs >= 1.4:
+                tags.append("slow/measured pace")
+                mind_phrases.append("speaking slowly")
+
+        if (
+            update_baseline
+            and not is_whispered
+            and active_secs >= 0.6
+            and voicing_pct >= 35.0
+            and 65.0 <= f0_median_hz <= 420.0
+            and rms_db > -45.0
+        ):
+            self.samples += 1
+            self.f0_median_hz = self._ema(self.f0_median_hz, f0_median_hz)
+            self.rms_db = self._ema(self.rms_db, rms_db)
+            if f0_range_st > 0.0 and active_secs >= 0.8:
+                self.f0_range_st = self._ema(self.f0_range_st, f0_range_st)
+            if brightness_db is not None:
+                self.brightness_db = self._ema(self.brightness_db, brightness_db)
+            if 0.8 <= words_per_sec <= 9.0 and active_secs >= 0.9:
+                self.words_per_sec = self._ema(self.words_per_sec, words_per_sec)
+
+        concise_tags = tags[:4]
+        obs = ProsodyObservation(
+            observed_at=now,
+            calibrated=calibrated,
+            tags=concise_tags,
+            mind_phrases=mind_phrases[:2],
+            concise_voice_hint=", ".join(concise_tags),
+            metrics={
+                "rms_db": rms_db,
+                "rms_delta_db": rms_delta,
+                "f0_median_hz": f0_median_hz,
+                "pitch_delta_st": pitch_delta,
+                "f0_range_st": f0_range_st,
+                "f0_end_rise_st": f0_end_rise_st,
+                "voicing_pct": voicing_pct,
+                "words_per_sec": words_per_sec,
+            },
+        )
+        self.last_observation = obs
+        return obs
+
+    def latest(self, max_age_s: float = 15.0, now_s: float | None = None) -> ProsodyObservation | None:
+        if self.last_observation is None:
+            return None
+        now = time.time() if now_s is None else now_s
+        if max(0.0, now - self.last_observation.observed_at) > max_age_s:
+            return None
+        return self.last_observation
+
+
+class EmbodimentDirector:
+    """Turns plain streamed bot text + optional Parakeet/Vision signals into expressive speech plans."""
+
+    def __init__(self) -> None:
+        self.prosody = HumanProsodyTracker()
+        self.last_vision: dict[str, Any] | None = None
+        self._last_mirror_at: float = 0.0
+        self._last_mirror_mood: str = ""
+
+    def reset(self) -> None:
+        self.prosody.reset()
+        self.last_vision = None
+        self._last_mirror_at = 0.0
+        self._last_mirror_mood = ""
+
+    def record_vision(self, percept: dict[str, Any], now_s: float | None = None) -> str | None:
+        """Store latest vision percept and return an optional rate-limited FlashHead mirror mood."""
+        now = time.time() if now_s is None else now_s
+        percept = dict(percept)
+        percept.setdefault("observed_at", now)
+        self.last_vision = percept
+        if not percept.get("person_present"):
+            return None
+        emo = str(percept.get("emotion") or "").strip().lower()
+        conf = float(percept.get("emotion_confidence") or 0.0)
+        if conf < 0.58:
+            return None
+        mirror_mood = VISUAL_MIRROR_MOOD.get(emo)
+        if not mirror_mood:
+            return None
+        if (now - self._last_mirror_at) < 10.0:
+            return None
+        if mirror_mood == self._last_mirror_mood and (now - self._last_mirror_at) < 22.0:
+            return None
+        self._last_mirror_at = now
+        self._last_mirror_mood = mirror_mood
+        return mirror_mood
+
+    def fresh_vision_emotion(self, max_age_s: float = 15.0, min_conf: float = 0.55, now_s: float | None = None) -> str | None:
+        v = self.last_vision
+        if not v or not v.get("person_present"):
+            return None
+        now = time.time() if now_s is None else now_s
+        if max(0.0, now - float(v.get("observed_at") or 0.0)) > max_age_s:
+            return None
+        emo = str(v.get("emotion") or "").strip().lower()
+        conf = float(v.get("emotion_confidence") or 0.0)
+        if not emo or emo in ("none", "relaxed") or conf < min_conf:
+            return None
+        return emo
+
+    def format_delivery_hint(self, prosody_obs: ProsodyObservation | None = None, now_s: float | None = None) -> str:
+        """Compact `(voice: ...; face: ...)` hint for SparkScore tone classification."""
+        parts: list[str] = []
+        obs = prosody_obs or self.prosody.latest(now_s=now_s)
+        if obs and obs.concise_voice_hint:
+            parts.append(f"voice: {obs.concise_voice_hint}")
+        emo = self.fresh_vision_emotion(now_s=now_s)
+        if emo:
+            parts.append(f"face: {emo}")
+        return "; ".join(parts)
+
+    def format_bot_context_note(self, prosody_obs: ProsodyObservation | None = None, now_s: float | None = None) -> str:
+        """Sparse, natural background feel for external bots (never robotic telemetry)."""
+        cues: list[str] = []
+        emo = self.fresh_vision_emotion(now_s=now_s)
+        if emo:
+            emo_map = {
+                "laughing": "seems to be laughing",
+                "smiling": "seems smiling",
+                "animated": "looks animated",
+                "focused": "looks focused",
+                "skeptical": "looks skeptical",
+                "tired": "looks tired",
+                "frustrated": "looks frustrated",
+                "surprised": "looks surprised",
+            }
+            cues.append(f"the user {emo_map.get(emo, f'seems {emo}')}")
+        obs = prosody_obs or self.prosody.latest(now_s=now_s)
+        if obs and obs.mind_phrases:
+            voice_str = " and ".join(obs.mind_phrases[:2])
+            cues.append(f"their voice sounded {voice_str}")
+        if not cues:
+            return ""
+        return (
+            "Background social feel (let this subtly color your tone without announcing "
+            f"or narrating their voice or facial expression out loud): {'; '.join(cues)}."
+        )
+
+    def mirror_register_bias(self, prosody_obs: ProsodyObservation | None = None, now_s: float | None = None) -> str | None:
+        obs = prosody_obs or self.prosody.latest(now_s=now_s)
+        tags = set(obs.tags if obs else [])
+        emo = self.fresh_vision_emotion(min_conf=0.58, now_s=now_s) or ""
+        if emo == "laughing" or "laughing" in tags:
+            return "playful"
+        if "whispered/breathy" in tags or emo in ("tired", "frustrated"):
+            return "soft"
+        if emo in ("animated", "surprised") or (
+            "louder/emphatic" in tags and bool(tags & {"extra animated pitch", "elevated pitch", "fast pace"})
+        ):
+            return "excited"
+        if emo == "smiling":
+            return "playful" if bool(tags & {"bright/smiling voice tone", "extra animated pitch", "elevated pitch"}) else "warm"
+        if emo == "skeptical":
+            return "curious"
+        if "quiet/soft" in tags and bool(tags & {"slow/measured pace", "falling/trailing pitch", "muted/low-energy voice"}):
+            return "soft"
+        return None
+
+    def plan_segment(
+        self,
+        text: str,
+        *,
+        explicit_tone: str = "",
+        knee_tone: str = "",
+        mirror_register: str | None = None,
+        is_followup: bool = False,
+    ) -> SpeechSegmentPlan:
+        cleaned = clean_speakable_text(text)
+        if not cleaned:
+            p = REGISTER_PROFILES["warm"]
+            return SpeechSegmentPlan(
+                text="",
+                voice_register="warm",
+                mood=p["mood"],
+                temperature=p["temperature"],
+                top_p=p["top_p"],
+                top_k=p["top_k"],
+                tower_temperature=p["tower_temperature"],
+                tower_top_p=p["tower_top_p"],
+                cfg_gamma=p["cfg_gamma"],
+                source="empty",
+            )
+
+        # 1. Explicit inline tag written directly by the bot (`[whispering]`, `[laughs]`, etc.)
+        inline_reg = _classify_inline_cue(cleaned)
+        if inline_reg:
+            p = REGISTER_PROFILES[inline_reg]
+            return SpeechSegmentPlan(
+                text=cleaned,
+                voice_register=inline_reg,
+                mood=p["mood"],
+                temperature=p["temperature"],
+                top_p=p["top_p"],
+                top_k=p["top_k"],
+                tower_temperature=p["tower_temperature"],
+                tower_top_p=p["tower_top_p"],
+                cfg_gamma=p["cfg_gamma"],
+                source="inline-cue",
+            )
+
+        # 2. Explicit tone passed by caller (`avatar_speak(tone=...)` or WS `assistant.direct`)
+        exp_key = explicit_tone.strip().lower()
+        if exp_key and exp_key in TONE_TO_DIRECTIVE:
+            d = TONE_TO_DIRECTIVE[exp_key]
+            p = REGISTER_PROFILES[d["voice_register"]]
+            cue = d["followup_cue"] if is_followup else d["cue"]
+            return SpeechSegmentPlan(
+                text=f"{cue} {cleaned}".strip() if cue else cleaned,
+                voice_register=d["voice_register"],
+                mood=p["mood"],
+                temperature=p["temperature"],
+                top_p=p["top_p"],
+                top_k=p["top_k"],
+                tower_temperature=p["tower_temperature"],
+                tower_top_p=p["tower_top_p"],
+                cfg_gamma=p["cfg_gamma"],
+                source="explicit-tone",
+            )
+
+        # 3. Subconscious pragmatic prosody on the bot's own clause (exclamations, questions, warmth, banter)
+        prag = infer_segment_register(cleaned)
+        knee_key = knee_tone.strip().lower()
+        knee_dir = TONE_TO_DIRECTIVE.get(knee_key) if knee_key and knee_key != "neutral" else None
+
+        if prag and (is_followup or knee_dir is None or prag[0] in ("soft", "playful", "excited")):
+            reg, reason = prag
+            p = REGISTER_PROFILES[reg]
+            cue = p["followup_cue"] if is_followup else p["cue"]
+            return SpeechSegmentPlan(
+                text=f"{cue} {cleaned}".strip() if cue else cleaned,
+                voice_register=reg,
+                mood=p["mood"],
+                temperature=p["temperature"],
+                top_p=p["top_p"],
+                top_k=p["top_k"],
+                tower_temperature=p["tower_temperature"],
+                tower_top_p=p["tower_top_p"],
+                cfg_gamma=p["cfg_gamma"],
+                source=reason,
+            )
+
+        # 4. SparkScore knee-jerk tone (from user's words + voice prosody + face)
+        if knee_dir:
+            p = REGISTER_PROFILES[knee_dir["voice_register"]]
+            cue = knee_dir["followup_cue"] if is_followup else knee_dir["cue"]
+            return SpeechSegmentPlan(
+                text=f"{cue} {cleaned}".strip() if cue else cleaned,
+                voice_register=knee_dir["voice_register"],
+                mood=p["mood"],
+                temperature=p["temperature"],
+                top_p=p["top_p"],
+                top_k=p["top_k"],
+                tower_temperature=p["tower_temperature"],
+                tower_top_p=p["tower_top_p"],
+                cfg_gamma=p["cfg_gamma"],
+                source="sparkscore-tone",
+            )
+
+        # 5. Soft human emotional mirror baseline, else warm default
+        reg = mirror_register if mirror_register in REGISTER_PROFILES else "warm"
+        p = REGISTER_PROFILES[reg]
+        cue = p["cue"] if reg != "warm" else ""
+        return SpeechSegmentPlan(
+            text=f"{cue} {cleaned}".strip() if cue else cleaned,
+            voice_register=reg,
+            mood=p["mood"],
+            temperature=p["temperature"],
+            top_p=p["top_p"],
+            top_k=p["top_k"],
+            tower_temperature=p["tower_temperature"],
+            tower_top_p=p["tower_top_p"],
+            cfg_gamma=p["cfg_gamma"],
+            source=f"mirror-{reg}" if reg != "warm" else "default-warm",
+        )

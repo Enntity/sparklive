@@ -1,0 +1,1501 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Low-latency, stutter-free media gateway for SparkLive.
+
+100% of neural inference (Drama 3 NVFP4, Fish DAC TRT, FlashHead 1.3B NVFP4/BF16,
+Wav2Vec2 TRT, Causal LTX-VAE TRT, Bookended Wander Banks, and Director) runs
+inside the native Glitter C++/CUDA Sparkles binary (`glitter serve-avatar` on :8791).
+
+Key real-time hardening:
+- Low idle queue depth (8 frames = 320 ms) + instant idle trim on speech onset
+  eliminates the ~1.6-2.0 s idle-backlog latency before first word.
+- Off-loop ThreadPoolExecutor JPEG pre-encoding so the 25 fps broadcast clock
+  does ZERO blocking CPU work and never stalls behind HTTP proxy requests.
+- Atomic paired A/V binary frames (`0x03` `[seq:u32][flags:u8][pcm_len:u32][pcm44][jpeg]`)
+  for native Apple clients (`?paired=1`) guaranteeing 1:1 sample-locked playout
+  with TCP_NODELAY, alongside backwards-compatible `0x01`/`0x02` for browsers.
+- Optional GPL-free mode (`SPARKLIVE_ENABLE_WEBRTC=0` skips importing PyAV/libx264).
+"""
+import argparse
+import asyncio
+import base64
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import fractions
+import hashlib
+import mimetypes
+import re
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import sys
+import time
+
+import aiohttp
+from aiohttp import web
+import numpy as np
+from PIL import Image, ImageOps
+
+ENABLE_WEBRTC = os.environ.get("SPARKLIVE_ENABLE_WEBRTC", "1") != "0"
+if ENABLE_WEBRTC:
+    try:
+        import av
+        from aiortc import MediaStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
+        from aiortc.codecs import get_capabilities, h264 as aiortc_h264, vpx as aiortc_vpx
+
+        aiortc_vpx.DEFAULT_BITRATE = 4_000_000
+        aiortc_vpx.MIN_BITRATE = 2_000_000
+        aiortc_vpx.MAX_BITRATE = 8_000_000
+        aiortc_h264.DEFAULT_BITRATE = 4_000_000
+        aiortc_h264.MIN_BITRATE = 2_000_000
+        aiortc_h264.MAX_BITRATE = 8_000_000
+    except Exception:
+        ENABLE_WEBRTC = False
+
+VIDEO_FPS = 25
+VIDEO_W = 512
+VIDEO_H = 512
+CHUNK_FRAMES = 24
+FRAME_BYTES = VIDEO_W * VIDEO_H * 3
+OPUS_SR = 48000
+OPUS_SAMPLES_PER_PKT = 960  # 20 ms @ 48 kHz
+SRC_SR = 44100
+PCM44_SAMPLES_PER_FRAME = 1764  # 40 ms @ 44.1 kHz (exact 1:1 with 25 fps)
+IDLE_TARGET_FRAMES = 20  # 800 ms smooth idle cover (3-frame / 120 ms Glitter slices -> gives Inkling full 315 ms idle burst with 0 dry ticks!)
+IDLE_REFILL_LOW_WATER = 19  # 760 ms cushion drains ~4f during 150ms Drama 3 prefill -> >=600ms left (<= Speech Chunk 0 ~700ms -> zero added onset latency!)
+SPEAK_TARGET_FRAMES = 44  # 1.76 s speech cushion lets Glitter grant 240 ms FG Inkling bursts while keeping >= 32f (1.28 s) floor ahead of long Segment 2 prefills!
+FIRST_BATCH_FRAMES = 3  # Encode & push first 3 frames (~6 ms) before the remaining frames!
+WS_CLIENT_QUEUE_MAX = 48  # 1.92 s per-client write buffer; slow/backgrounded clients never stall broadcast clock
+WS_SEND_TIMEOUT_SECS = 12.0
+UNREACHABLE_PREFIXES = ("10.100.", "172.17.", "172.18.", "172.19.")
+
+
+@dataclass(slots=True)
+class PreparedFrame:
+    rgb: np.ndarray | None
+    jpeg: bytes
+    pcm44: bytes  # empty when silent
+    pcm48_pkts: tuple[np.ndarray, np.ndarray]
+    is_speaking: bool
+
+
+@dataclass(slots=True)
+class WsClient:
+    ws: web.WebSocketResponse
+    pcm_rate: int
+    paired: bool
+    send_q: asyncio.Queue
+    writer_task: asyncio.Task | None = None
+
+    def enqueue(self, is_bytes: bool, payload: bytes | str) -> None:
+        if self.ws.closed:
+            return
+        if self.send_q.full():
+            try:
+                self.send_q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            self.send_q.put_nowait((is_bytes, payload))
+        except asyncio.QueueFull:
+            pass
+
+
+def resample_i16_44k_to_48k(pcm_44k: np.ndarray) -> np.ndarray:
+    if pcm_44k.size == 0:
+        return np.zeros(0, dtype=np.int16)
+    n_out = int(round(pcm_44k.size * OPUS_SR / SRC_SR))
+    x_old = np.linspace(0.0, 1.0, pcm_44k.size, endpoint=False)
+    x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
+    y = np.interp(x_new, x_old, pcm_44k.astype(np.float32))
+    return np.clip(np.rint(y), -32768, 32767).astype(np.int16)
+
+
+def encode_jpeg_rgb(arr: np.ndarray, quality: int = 93, subsampling: int = 0) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(arr, mode="RGB").save(buf, format="JPEG", quality=quality, subsampling=subsampling)
+    return buf.getvalue()
+
+
+def decode_overlay_image(raw_bytes: bytes, fit: str = "contain") -> tuple[np.ndarray, bytes]:
+    """Decode PNG/JPEG/WebP bytes to a 512x512 RGB array + pre-encoded crisp 4:4:4 JPEG."""
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        img = ImageOps.exif_transpose(img).convert("RGB")
+        if fit == "cover":
+            canvas = ImageOps.fit(img, (VIDEO_W, VIDEO_H), method=Image.Resampling.LANCZOS)
+        else:
+            img.thumbnail((VIDEO_W, VIDEO_H), Image.Resampling.LANCZOS)
+            canvas = Image.new("RGB", (VIDEO_W, VIDEO_H), (13, 15, 20))
+            ox = (VIDEO_W - img.width) // 2
+            oy = (VIDEO_H - img.height) // 2
+            canvas.paste(img, (ox, oy))
+    rgb = np.asarray(canvas, dtype=np.uint8).copy()
+    jpg = encode_jpeg_rgb(rgb, quality=93, subsampling=0)
+    return rgb, jpg
+
+
+def prepare_frame_slice(
+    frames_rgb: np.ndarray | None,
+    p44: np.ndarray,
+    p48_all: np.ndarray,
+    start_idx: int,
+    end_idx: int,
+    is_speaking: bool,
+    need_jpeg: bool,
+    need_webrtc: bool,
+) -> list[PreparedFrame]:
+    """Runs in ThreadPoolExecutor — never blocks the asyncio broadcast clock!"""
+    zero48 = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
+    out: list[PreparedFrame] = []
+    for i in range(start_idx, end_idx):
+        rgb = frames_rgb[i].copy() if (frames_rgb is not None and i < len(frames_rgb)) else None
+        jpg = encode_jpeg_rgb(rgb, quality=93, subsampling=0) if (need_jpeg and rgb is not None) else b""
+        s44 = i * PCM44_SAMPLES_PER_FRAME
+        seg44 = p44[s44 : s44 + PCM44_SAMPLES_PER_FRAME]
+        if seg44.size < PCM44_SAMPLES_PER_FRAME:
+            seg44 = np.pad(seg44, (0, PCM44_SAMPLES_PER_FRAME - seg44.size))
+        # Always send exact 40 ms PCM while speaking (even across brief stops) to keep 1:1 A/V lock
+        pcm44_bytes = seg44.tobytes() if (is_speaking and p44.size > 0) else (seg44.tobytes() if np.any(seg44) else b"")
+
+        if p48_all.size > 0:
+            s48a = (i * 2) * OPUS_SAMPLES_PER_PKT
+            s48b = s48a + OPUS_SAMPLES_PER_PKT
+            pkt_a = p48_all[s48a : s48a + OPUS_SAMPLES_PER_PKT]
+            pkt_b = p48_all[s48b : s48b + OPUS_SAMPLES_PER_PKT]
+            if pkt_a.size < OPUS_SAMPLES_PER_PKT:
+                pkt_a = np.pad(pkt_a, (0, OPUS_SAMPLES_PER_PKT - pkt_a.size))
+            if pkt_b.size < OPUS_SAMPLES_PER_PKT:
+                pkt_b = np.pad(pkt_b, (0, OPUS_SAMPLES_PER_PKT - pkt_b.size))
+            pkts48 = (pkt_a, pkt_b)
+        else:
+            pkts48 = (zero48, zero48)
+
+        out.append(
+            PreparedFrame(
+                rgb=rgb if need_webrtc else None,
+                jpeg=jpg,
+                pcm44=pcm44_bytes,
+                pcm48_pkts=pkts48,
+                is_speaking=is_speaking,
+            )
+        )
+    return out
+
+
+def filter_answer_sdp(sdp: str) -> str:
+    """Drop unreachable RoCE/Docker ICE candidates so browsers hit Tailscale/LAN first."""
+    lines = sdp.splitlines()
+    kept_ipv4: list[tuple[str, str]] = []
+    for line in lines:
+        if line.startswith("a=candidate:"):
+            parts = line.split()
+            if len(parts) >= 6:
+                ip, port = parts[4], parts[5]
+                if ":" not in ip and not ip.startswith(UNREACHABLE_PREFIXES):
+                    kept_ipv4.append((ip, port))
+    if not kept_ipv4:
+        return sdp
+    primary = next((p for p in kept_ipv4 if p[0].startswith("100.")), None)
+    if primary is None:
+        primary = next((p for p in kept_ipv4 if p[0].startswith("192.168.")), kept_ipv4[0])
+    pri_ip, pri_port = primary
+    out: list[str] = []
+    for line in lines:
+        if line.startswith("a=candidate:"):
+            parts = line.split()
+            if len(parts) >= 6 and parts[4].startswith(UNREACHABLE_PREFIXES):
+                continue
+        elif line.startswith("c=IN IP4 "):
+            ip = line.split()[-1]
+            if ip.startswith(UNREACHABLE_PREFIXES):
+                line = f"c=IN IP4 {pri_ip}"
+        elif line.startswith(("m=video ", "m=audio ", "m=application ")):
+            parts = line.split()
+            if len(parts) >= 3 and parts[1].isdigit():
+                parts[1] = pri_port
+                line = " ".join(parts)
+        out.append(line)
+    return "\r\n".join(out) + "\r\n"
+
+
+class GlitterMediaHub:
+    """Pulls sample-locked SAL1 chunks from Glitter (`glitter serve-avatar` on :8791),
+    pre-encodes JPEGs off the event loop, and broadcasts lockstep A/V frames at steady 25 fps."""
+
+    def __init__(self, engine_url: str):
+        self.engine_url = engine_url.rstrip("/")
+        self.atlas_url = self.engine_url  # backward-compatible attribute alias
+        self.frame_q: deque[PreparedFrame] = deque(maxlen=120)
+        self.last_rgb = np.zeros((VIDEO_H, VIDEO_W, 3), dtype=np.uint8)
+        self.last_jpeg = b""
+        self.has_live_frame = False
+        self.has_live_rgb = False
+        self.last_frame_at = 0.0
+        self.speaking_hint = False
+        self._speech_prefilling = False
+        self.force_speech_pulls = 0
+        self.frame_seq = 0
+        self._barge_gen = 0
+        self._flush_gen = 0
+        self._speak_gen = 0
+        self._pending_tail_frames = 0
+        self.pull_chunks_total = 0
+        self.telemetry: dict = {"ok": False, "state": "booting"}
+        self.datachannels: set = set()
+        self.pcs: set = set()
+        self.video_subscribers: dict[int, deque[np.ndarray]] = {}
+        self.audio_subscribers: dict[int, deque[np.ndarray]] = {}
+        self.ws_clients: dict[web.WebSocketResponse, WsClient] = {}
+        self._peer_seq = 0
+        self._encode_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="sal-jpeg")
+        self._pull_wake = asyncio.Event()
+        self._http: aiohttp.ClientSession | None = None
+        self._task: asyncio.Task | None = None
+        self._tel_task: asyncio.Task | None = None
+        self._clock_task: asyncio.Task | None = None
+        self._overlay_rgb: np.ndarray | None = None
+        self._overlay_jpeg: bytes = b""
+        self._overlay_caption: str = ""
+        self._overlay_alpha: float = 0.0
+        self._overlay_fade_from: float = 0.0
+        self._overlay_fade_to: float = 0.0
+        self._overlay_fade_start: float = 0.0
+        self._overlay_fade_dur: float = 0.0
+        self._overlay_auto_clear_at: float = 0.0
+        self._overlay_auto_fade_dur: float = 0.45
+
+    async def start(self):
+        self._http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120.0))
+        self._task = asyncio.create_task(self._pull_loop())
+        self._clock_task = asyncio.create_task(self._broadcast_loop())
+        self._tel_task = asyncio.create_task(self._telemetry_loop())
+
+    async def stop(self):
+        for t in (self._task, self._clock_task, self._tel_task):
+            if t:
+                t.cancel()
+        for c in list(self.ws_clients.values()):
+            if c.writer_task:
+                c.writer_task.cancel()
+        await asyncio.gather(*(pc.close() for pc in list(self.pcs)), return_exceptions=True)
+        await asyncio.gather(*(ws.close() for ws in list(self.ws_clients)), return_exceptions=True)
+        if self._http:
+            await self._http.close()
+        self._encode_pool.shutdown(wait=False)
+
+    def has_active_viewers(self) -> bool:
+        return bool(self.ws_clients) or bool(self.video_subscribers) or bool(self.audio_subscribers)
+
+    def _standby_if_no_viewers(self) -> None:
+        if self.has_active_viewers():
+            return
+        self._flush_gen += 1
+        self.frame_q.clear()
+        self.last_jpeg = b""
+        self.has_live_frame = False
+        self.has_live_rgb = False
+        self.last_frame_at = 0.0
+        self.clear_overlay(fade_ms=0)
+        self.speaking_hint = False
+        self._speech_prefilling = False
+        self.force_speech_pulls = 0
+        # Ensure Glitter immediately exits speaking/settle and clears urgent_live_work
+        # so background Presence LLM calls are never preempted while disconnected.
+        if self._http is not None:
+            async def _notify_standby():
+                try:
+                    await self._http.post(
+                        f"{self.engine_url}/v1/live/barge_in",
+                        json={"standby": True},
+                        timeout=aiohttp.ClientTimeout(total=2.0),
+                    )
+                except Exception:
+                    pass
+            try:
+                asyncio.get_running_loop().create_task(_notify_standby())
+            except RuntimeError:
+                pass
+
+    def register_ws_client(self, ws: web.WebSocketResponse, pcm_rate: int, paired: bool) -> WsClient:
+        was_idle = not self.has_active_viewers()
+        client = WsClient(
+            ws=ws,
+            pcm_rate=pcm_rate,
+            paired=paired,
+            send_q=asyncio.Queue(maxsize=WS_CLIENT_QUEUE_MAX),
+        )
+        client.writer_task = asyncio.create_task(self._ws_writer_loop(client))
+        self.ws_clients[ws] = client
+        if was_idle:
+            self._pull_wake.set()
+        return client
+
+    def unregister_ws_client(self, ws: web.WebSocketResponse) -> None:
+        client = self.ws_clients.pop(ws, None)
+        if client and client.writer_task and not client.writer_task.done():
+            client.writer_task.cancel()
+        self._standby_if_no_viewers()
+
+    async def _ws_writer_loop(self, client: WsClient):
+        """Single serialized writer per WebSocket so slow/backgrounded clients never stall `_broadcast_loop`."""
+        try:
+            while not client.ws.closed:
+                is_bytes, payload = await client.send_q.get()
+                if client.ws.closed:
+                    break
+                if is_bytes:
+                    await asyncio.wait_for(client.ws.send_bytes(payload), timeout=WS_SEND_TIMEOUT_SECS)
+                else:
+                    await asyncio.wait_for(client.ws.send_str(payload), timeout=WS_SEND_TIMEOUT_SECS)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"[WS] writer closed client ({type(exc).__name__}: {exc})", flush=True)
+            try:
+                await client.ws.close()
+            except Exception:
+                pass
+        finally:
+            self.ws_clients.pop(client.ws, None)
+            self._standby_if_no_viewers()
+
+    def begin_speech_prefill(self) -> bool:
+        """Pause idle slice refills while cold Segment 1 Drama 3 prefill (~150 ms) runs so
+        existing idle frames drain naturally instead of stacking another +160 ms idle slice."""
+        if self.speaking_hint:
+            return False
+        self._speech_prefilling = True
+        return True
+
+    def end_speech_prefill(self) -> None:
+        self._speech_prefilling = False
+        self._pull_wake.set()
+
+    def trim_idle_for_speech_onset(self):
+        """Wake pull loop immediately for speech chunk 0 WITHOUT popping any buffered idle frames.
+        Glitter already keeps the idle buffer tight via 2-frame (80 ms) slices and syncs FlashHead's
+        causal motion prefix to the exact last frame sent — strict FIFO guarantees zero teleports!"""
+        self._speak_gen += 1
+        self._speech_prefilling = False
+        self.speaking_hint = True
+        self.force_speech_pulls = max(self.force_speech_pulls, 2)
+        self._pull_wake.set()
+
+    def trim_idle_for_gesture(self):
+        """Wake pull loop immediately when a gesture or mood fires WITHOUT popping any buffered frames."""
+        if self.speaking_hint:
+            return
+        self._pull_wake.set()
+
+    def silence_audio_queues(self):
+        """Immediately mute all buffered audio frames on barge-in while keeping video smooth."""
+        self._barge_gen += 1
+        z48 = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
+        for f in self.frame_q:
+            f.pcm44 = b""
+            f.pcm48_pkts = (z48, z48)
+            f.is_speaking = False
+        for aq in list(self.audio_subscribers.values()):
+            aq.clear()
+        self.speaking_hint = False
+        self._speech_prefilling = False
+        self.force_speech_pulls = 0
+        self._pull_wake.set()
+
+    def flush_media_queues(self):
+        """Instant clean cut on entity switch."""
+        self._flush_gen += 1
+        self.frame_q.clear()
+        self.last_jpeg = b""
+        self.has_live_frame = False
+        self.has_live_rgb = False
+        self.last_frame_at = 0.0
+        for q in list(self.video_subscribers.values()):
+            q.clear()
+        for aq in list(self.audio_subscribers.values()):
+            aq.clear()
+        self.speaking_hint = False
+        self._speech_prefilling = False
+        self.force_speech_pulls = 0
+        self._pull_wake.set()
+
+    def set_overlay(
+        self,
+        rgb: np.ndarray,
+        jpeg: bytes,
+        caption: str = "",
+        fade_ms: int = 450,
+        duration_sec: float = 0.0,
+    ) -> None:
+        now = time.monotonic()
+        cur = self._current_overlay_alpha(now) if self._overlay_rgb is not None else 0.0
+        self._overlay_rgb = rgb
+        self._overlay_jpeg = jpeg
+        self._overlay_caption = str(caption or "")[:200]
+        dur = max(0.0, min(3.0, float(fade_ms) / 1000.0))
+        self._overlay_fade_from = cur if cur < 0.99 else 0.0
+        self._overlay_fade_to = 1.0
+        self._overlay_fade_start = now
+        self._overlay_fade_dur = dur
+        self._overlay_auto_fade_dur = max(0.2, dur if dur > 0 else 0.45)
+        self._overlay_auto_clear_at = (now + float(duration_sec)) if float(duration_sec or 0) > 0 else 0.0
+
+    def clear_overlay(self, fade_ms: int = 450) -> None:
+        if self._overlay_rgb is None:
+            return
+        now = time.monotonic()
+        cur = self._current_overlay_alpha(now)
+        dur = max(0.0, min(3.0, float(fade_ms) / 1000.0))
+        self._overlay_auto_clear_at = 0.0
+        if dur <= 0.001 or cur <= 0.002:
+            self._overlay_rgb = None
+            self._overlay_jpeg = b""
+            self._overlay_caption = ""
+            self._overlay_alpha = 0.0
+            self._overlay_fade_from = 0.0
+            self._overlay_fade_to = 0.0
+            return
+        self._overlay_fade_from = cur
+        self._overlay_fade_to = 0.0
+        self._overlay_fade_start = now
+        self._overlay_fade_dur = dur
+
+    def _current_overlay_alpha(self, now: float) -> float:
+        if self._overlay_rgb is None:
+            return 0.0
+        if self._overlay_fade_dur <= 0.001:
+            return self._overlay_fade_to
+        t = max(0.0, min(1.0, (now - self._overlay_fade_start) / self._overlay_fade_dur))
+        eased = t * t * (3.0 - 2.0 * t)
+        return self._overlay_fade_from + (self._overlay_fade_to - self._overlay_fade_from) * eased
+
+    def overlay_status(self) -> dict:
+        now = time.monotonic()
+        alpha = self._current_overlay_alpha(now) if self._overlay_rgb is not None else 0.0
+        return {
+            "active": self._overlay_rgb is not None and (alpha > 0.002 or self._overlay_fade_to > 0.0),
+            "alpha": round(alpha, 3),
+            "caption": self._overlay_caption if self._overlay_rgb is not None else "",
+        }
+
+    def compose_output_frame(self, base_rgb: np.ndarray, base_jpeg: bytes, now: float) -> tuple[np.ndarray, bytes]:
+        if self._overlay_rgb is None:
+            return base_rgb, base_jpeg
+        if self._overlay_auto_clear_at > 0.0 and now >= self._overlay_auto_clear_at and self._overlay_fade_to > 0.0:
+            self.clear_overlay(fade_ms=int(round(self._overlay_auto_fade_dur * 1000)))
+        alpha = self._current_overlay_alpha(now)
+        self._overlay_alpha = alpha
+        if alpha <= 0.002 and self._overlay_fade_to == 0.0:
+            self._overlay_rgb = None
+            self._overlay_jpeg = b""
+            self._overlay_caption = ""
+            self._overlay_alpha = 0.0
+            return base_rgb, base_jpeg
+        if alpha >= 0.998:
+            return self._overlay_rgb, self._overlay_jpeg
+        blended = (
+            (1.0 - alpha) * base_rgb.astype(np.float32) + alpha * self._overlay_rgb.astype(np.float32)
+        ).clip(0, 255).astype(np.uint8)
+        return blended, encode_jpeg_rgb(blended, quality=93, subsampling=0)
+
+    async def capture_live_snapshot(
+        self,
+        include_overlay: bool = False,
+        pull_if_idle: bool = True,
+    ) -> dict | None:
+        """Capture a crisp JPEG of the avatar's live video frame (zero GPU cost while streaming,
+        optional single-slice render when idle with no active viewers)."""
+        loop = asyncio.get_running_loop()
+        if self.has_active_viewers() and not self.has_live_frame:
+            deadline = time.monotonic() + 0.45
+            while self.has_active_viewers() and not self.has_live_frame and time.monotonic() < deadline:
+                await asyncio.sleep(0.025)
+
+        if self.has_live_frame and (self.last_jpeg or (self.has_live_rgb and self.last_rgb is not None)):
+            if include_overlay:
+                base_rgb = self.last_rgb
+                if not self.has_live_rgb and self.last_jpeg and self._overlay_rgb is not None:
+                    def _decode_rgb(raw_jpg: bytes) -> np.ndarray:
+                        with Image.open(io.BytesIO(raw_jpg)) as im:
+                            return np.asarray(im.convert("RGB"), dtype=np.uint8).copy()
+                    base_rgb = await loop.run_in_executor(self._encode_pool, _decode_rgb, self.last_jpeg)
+                rgb, jpg = self.compose_output_frame(base_rgb, self.last_jpeg, time.monotonic())
+            else:
+                rgb, jpg = self.last_rgb, self.last_jpeg
+            if not jpg:
+                rgb_copy = rgb.copy()
+                jpg = await loop.run_in_executor(self._encode_pool, encode_jpeg_rgb, rgb_copy, 93, 0)
+            w = int(rgb.shape[1]) if (self.has_live_rgb and rgb is not None) else VIDEO_W
+            h = int(rgb.shape[0]) if (self.has_live_rgb and rgb is not None) else VIDEO_H
+            captured_iso = datetime.fromtimestamp(self.last_frame_at or time.time(), timezone.utc).isoformat().replace("+00:00", "Z")
+            return {
+                "jpeg": jpg,
+                "width": w,
+                "height": h,
+                "source": "live_stream",
+                "captured_at": captured_iso,
+                "overlay_active": bool(self.overlay_status().get("active")),
+            }
+
+        if pull_if_idle and self._http is not None and not self.has_active_viewers():
+            try:
+                async with self._http.get(
+                    f"{self.engine_url}/v1/live/next_chunk?buffered_frames=0",
+                    timeout=aiohttp.ClientTimeout(total=5.0),
+                ) as resp:
+                    if resp.status != 200:
+                        return None
+                    blob = await resp.read()
+                if len(blob) < 16 or blob[:4] != b"SAL1":
+                    return None
+                _flags, rgb_len, _pcm_len = struct.unpack_from("<III", blob, 4)
+                if rgb_len < FRAME_BYTES:
+                    return None
+                arr = np.frombuffer(blob, dtype=np.uint8, count=FRAME_BYTES, offset=16)
+                rgb = arr.reshape(VIDEO_H, VIDEO_W, 3).copy()
+                if include_overlay:
+                    rgb, jpg = self.compose_output_frame(rgb, b"", time.monotonic())
+                    if not jpg:
+                        jpg = await loop.run_in_executor(self._encode_pool, encode_jpeg_rgb, rgb, 93, 0)
+                else:
+                    jpg = await loop.run_in_executor(self._encode_pool, encode_jpeg_rgb, rgb, 93, 0)
+                captured_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                return {
+                    "jpeg": jpg,
+                    "width": VIDEO_W,
+                    "height": VIDEO_H,
+                    "source": "on_demand_render",
+                    "captured_at": captured_iso,
+                    "overlay_active": bool(self.overlay_status().get("active")),
+                }
+            except Exception:
+                return None
+        return None
+
+    async def _broadcast_loop(self):
+        t0 = time.monotonic()
+        v_idx = 0
+        zero48 = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
+        while True:
+            if not self.has_active_viewers():
+                await asyncio.sleep(0.08)
+                t0 = time.monotonic() - v_idx / VIDEO_FPS
+                continue
+            target = t0 + v_idx / VIDEO_FPS
+            delay = target - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            elif delay < -0.06:
+                # Re-anchor clock after any stall so frames NEVER burst faster than 25 fps
+                t0 = time.monotonic() - v_idx / VIDEO_FPS
+
+            frame = self.frame_q.popleft() if self.frame_q else None
+            if len(self.frame_q) <= IDLE_TARGET_FRAMES:
+                self._pull_wake.set()
+
+            if frame is not None:
+                if frame.rgb is not None:
+                    self.last_rgb = frame.rgb
+                    self.has_live_rgb = True
+                    self.has_live_frame = True
+                    self.last_frame_at = time.time()
+                if frame.jpeg:
+                    self.last_jpeg = frame.jpeg
+                    self.has_live_frame = True
+                    self.last_frame_at = time.time()
+                pkts48 = frame.pcm48_pkts
+                pcm44 = frame.pcm44
+                is_spk = frame.is_speaking
+            else:
+                pkts48 = (zero48, zero48)
+                pcm44 = b""
+                is_spk = False
+
+            out_rgb, out_jpeg = self.compose_output_frame(self.last_rgb, self.last_jpeg, time.monotonic())
+            for q in list(self.video_subscribers.values()):
+                q.append(out_rgb)
+            for aq in list(self.audio_subscribers.values()):
+                aq.append(pkts48[0])
+                aq.append(pkts48[1])
+
+            if self.ws_clients and out_jpeg:
+                self.frame_seq = (self.frame_seq + 1) & 0xFFFFFFFF
+                jpg = out_jpeg
+                legacy_jpg = b"\x01" + jpg
+                legacy_pcm44 = (b"\x02" + pcm44) if pcm44 else None
+                pcm48_cat = np.concatenate(pkts48)
+                legacy_pcm48 = (b"\x02" + pcm48_cat.tobytes()) if np.any(pcm48_cat) else None
+                paired_44 = struct.pack("<BIBI", 0x03, self.frame_seq, 1 if is_spk else 0, len(pcm44)) + pcm44 + jpg
+
+                dead = []
+                for ws, client in list(self.ws_clients.items()):
+                    if ws.closed:
+                        dead.append(ws)
+                        continue
+                    if client.paired:
+                        client.enqueue(True, paired_44)
+                    else:
+                        client.enqueue(True, legacy_jpg)
+                        p = legacy_pcm44 if client.pcm_rate == SRC_SR else legacy_pcm48
+                        if p is not None:
+                            client.enqueue(True, p)
+                for ws in dead:
+                    self.unregister_ws_client(ws)
+            v_idx += 1
+
+    async def _pull_loop(self):
+        loop = asyncio.get_running_loop()
+        assert self._http is not None
+        tail_task: asyncio.Task | None = None
+        zero48 = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
+
+        async def _finish_tail(
+            frames_rgb, p44, p48_all, first_n, n_frames, is_speaking, need_jpeg, need_webrtc, barge_gen, flush_gen
+        ):
+            try:
+                tail = await loop.run_in_executor(
+                    self._encode_pool,
+                    prepare_frame_slice,
+                    frames_rgb,
+                    p44,
+                    p48_all,
+                    first_n,
+                    n_frames,
+                    is_speaking,
+                    need_jpeg,
+                    need_webrtc,
+                )
+                if self._flush_gen != flush_gen:
+                    return
+                if self._barge_gen != barge_gen:
+                    for f in tail:
+                        f.pcm44 = b""
+                        f.pcm48_pkts = (zero48, zero48)
+                        f.is_speaking = False
+                self.frame_q.extend(tail)
+            finally:
+                self._pending_tail_frames = 0
+
+        while True:
+            try:
+                if not self.has_active_viewers():
+                    # Zero avatar video generation when no call / viewer is connected!
+                    if tail_task is not None:
+                        tail_task.cancel()
+                        tail_task = None
+                        self._pending_tail_frames = 0
+                    self.frame_q.clear()
+                    self.speaking_hint = False
+                    self._speech_prefilling = False
+                    self.force_speech_pulls = 0
+                    self._pull_wake.clear()
+                    try:
+                        await asyncio.wait_for(self._pull_wake.wait(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                eff_q = len(self.frame_q) + self._pending_tail_frames
+                target_q = SPEAK_TARGET_FRAMES if self.speaking_hint else IDLE_TARGET_FRAMES
+                if self.force_speech_pulls > 0:
+                    self.force_speech_pulls -= 1
+                elif self._speech_prefilling and not self.speaking_hint and eff_q >= 17:
+                    # Segment 1 Drama 3 prefill (~150 ms) is in flight: let existing idle frames
+                    # drain cleanly instead of pulling another 3-frame idle slice on top!
+                    self._pull_wake.clear()
+                    try:
+                        await asyncio.wait_for(self._pull_wake.wait(), timeout=0.02)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                elif not self.speaking_hint and eff_q >= IDLE_REFILL_LOW_WATER:
+                    # Idle hysteresis: don't hammer Glitter with idle pulls while cushion is healthy
+                    self._pull_wake.clear()
+                    try:
+                        await asyncio.wait_for(self._pull_wake.wait(), timeout=0.04)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                elif eff_q >= target_q:
+                    self._pull_wake.clear()
+                    try:
+                        await asyncio.wait_for(self._pull_wake.wait(), timeout=0.04)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                # Always report live buffer depth (including in-flight tail frames) so Glitter
+                # yields idle pulls politely AND gates FG LLM yields safely during speech.
+                speak_gen = self._speak_gen
+                buf_qs = f"?buffered_frames={eff_q}"
+                async with self._http.get(f"{self.engine_url}/v1/live/next_chunk{buf_qs}") as resp:
+                    if resp.status != 200:
+                        await asyncio.sleep(0.10)
+                        continue
+                    blob = await resp.read()
+                self.pull_chunks_total += 1
+                if len(blob) < 16 or blob[:4] != b"SAL1":
+                    await asyncio.sleep(0.05)
+                    continue
+                # Ensure previous chunk's pipelined tail finished and appended before pushing new head (strict FIFO!)
+                if tail_task is not None:
+                    await tail_task
+                    tail_task = None
+                barge_gen = self._barge_gen
+                flush_gen = self._flush_gen
+                flags, rgb_len, pcm_len = struct.unpack_from("<III", blob, 4)
+                is_speaking = bool(flags & 1)
+                if is_speaking or self._speak_gen == speak_gen:
+                    self.speaking_hint = is_speaking
+                off = 16
+                frames_rgb = None
+                n_frames = CHUNK_FRAMES
+                if rgb_len > 0 and rgb_len % FRAME_BYTES == 0:
+                    n_frames = rgb_len // FRAME_BYTES
+                    arr = np.frombuffer(blob, dtype=np.uint8, count=rgb_len, offset=off)
+                    frames_rgb = arr.reshape(n_frames, VIDEO_H, VIDEO_W, 3)
+                off += rgb_len
+                p44 = (
+                    np.frombuffer(blob, dtype=np.int16, count=pcm_len // 2, offset=off).copy()
+                    if pcm_len > 0
+                    else np.zeros(0, dtype=np.int16)
+                )
+                need_jpeg = bool(self.ws_clients) or not self.last_jpeg
+                need_webrtc = bool(self.video_subscribers)
+                p48_all = (
+                    await loop.run_in_executor(self._encode_pool, resample_i16_44k_to_48k, p44)
+                    if (p44.size > 0 and (need_webrtc or any(not c.paired and c.pcm_rate != SRC_SR for c in self.ws_clients.values())))
+                    else np.zeros(0, dtype=np.int16)
+                )
+                first_n = min(FIRST_BATCH_FRAMES, n_frames)
+                # Micro-batch first 4 frames (~8 ms) so Frame 0 hits the wire immediately, then
+                # overlap encoding the remaining 20 JPEGs (~50 ms) IN PARALLEL with Glitter's next
+                # GPU chunk render so inter-chunk dead time drops from ~60 ms to <10 ms!
+                head = await loop.run_in_executor(
+                    self._encode_pool,
+                    prepare_frame_slice,
+                    frames_rgb,
+                    p44,
+                    p48_all,
+                    0,
+                    first_n,
+                    is_speaking,
+                    need_jpeg,
+                    need_webrtc,
+                )
+                if self._flush_gen == flush_gen:
+                    if self._barge_gen != barge_gen:
+                        for f in head:
+                            f.pcm44 = b""
+                            f.pcm48_pkts = (zero48, zero48)
+                            f.is_speaking = False
+                    self.frame_q.extend(head)
+                    if first_n < n_frames:
+                        self._pending_tail_frames = n_frames - first_n
+                        tail_task = asyncio.create_task(
+                            _finish_tail(
+                                frames_rgb,
+                                p44,
+                                p48_all,
+                                first_n,
+                                n_frames,
+                                is_speaking,
+                                need_jpeg,
+                                need_webrtc,
+                                barge_gen,
+                                flush_gen,
+                            )
+                        )
+            except asyncio.CancelledError:
+                if tail_task is not None:
+                    tail_task.cancel()
+                raise
+            except Exception as exc:
+                print(f"[Gateway] pull error: {exc}", flush=True)
+                await asyncio.sleep(0.20)
+
+    async def _telemetry_loop(self):
+        assert self._http is not None
+        while True:
+            try:
+                async with self._http.get(f"{self.engine_url}/health", timeout=aiohttp.ClientTimeout(total=4.0)) as r:
+                    if r.status == 200:
+                        self.telemetry = await r.json()
+                        self.telemetry["buf_frames"] = len(self.frame_q)
+                        self.telemetry["webrtc_peers"] = len(self.pcs)
+                        self.telemetry["ws_viewers"] = len(self.ws_clients)
+                        self.telemetry["video_active"] = self.has_active_viewers()
+                        self.telemetry["pull_chunks_total"] = self.pull_chunks_total
+                        if self.telemetry.get("state") == "speaking":
+                            self.speaking_hint = True
+                        msg = json.dumps({"type": "telemetry", **self.telemetry})
+                        for dc in list(self.datachannels):
+                            if dc.readyState == "open":
+                                try:
+                                    dc.send(msg)
+                                except Exception:
+                                    pass
+                        for ws, client in list(self.ws_clients.items()):
+                            if not ws.closed:
+                                client.enqueue(False, msg)
+                            else:
+                                self.unregister_ws_client(ws)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            await asyncio.sleep(0.5)
+
+
+AtlasMediaHub = GlitterMediaHub  # backward-compatible alias
+
+
+if ENABLE_WEBRTC:
+    class GlitterVideoTrack(MediaStreamTrack):
+        kind = "video"
+
+        def __init__(self, hub: GlitterMediaHub):
+            super().__init__()
+            self.hub = hub
+            self.q: deque[np.ndarray] = deque(maxlen=4)
+            self.hub.video_subscribers[id(self.q)] = self.q
+            self.hub._pull_wake.set()
+            self._pts = 0
+            self._t0 = time.monotonic()
+
+        def stop(self):
+            self.hub.video_subscribers.pop(id(self.q), None)
+            self.hub._standby_if_no_viewers()
+            super().stop()
+
+        async def recv(self):
+            target = self._t0 + self._pts / VIDEO_FPS
+            delay = target - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            arr = self.q.popleft() if self.q else self.hub.last_rgb
+            frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+            frame.pts = self._pts
+            frame.time_base = fractions.Fraction(1, VIDEO_FPS)
+            self._pts += 1
+            return frame
+
+    class GlitterAudioTrack(MediaStreamTrack):
+        kind = "audio"
+
+        def __init__(self, hub: GlitterMediaHub):
+            super().__init__()
+            self.hub = hub
+            self.q: deque[np.ndarray] = deque(maxlen=16)
+            self.hub.audio_subscribers[id(self.q)] = self.q
+            self._pts = 0
+            self._t0 = time.monotonic()
+
+        def stop(self):
+            self.hub.audio_subscribers.pop(id(self.q), None)
+            self.hub._standby_if_no_viewers()
+            super().stop()
+
+        async def recv(self):
+            target = self._t0 + self._pts / OPUS_SR
+            delay = target - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            pcm = self.q.popleft() if self.q else np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
+            frame = av.AudioFrame.from_ndarray(pcm.reshape(1, -1), format="s16", layout="mono")
+            frame.sample_rate = OPUS_SR
+            frame.pts = self._pts
+            frame.time_base = fractions.Fraction(1, OPUS_SR)
+            self._pts += OPUS_SAMPLES_PER_PKT
+            return frame
+
+
+# --- Entity Portrait Endpoint Helpers ---
+_PORTRAIT_CACHE: dict[str, tuple[str, int, int, bytes, str, str]] = {}
+
+
+def _sanitize_entity_slug(raw: str | None) -> str:
+    slug = re.sub(r"[^a-z0-9_-]", "", (raw or "").strip().lower())
+    if slug.endswith("-rig"):
+        slug = slug[:-4]
+    return slug or "default"
+
+
+def _find_entity_portrait_path(repo_root: Path, entity: str) -> Path | None:
+    slug = _sanitize_entity_slug(entity)
+    candidates: list[Path] = [
+        repo_root / "sparklive" / "avatars" / f"{slug}-avatar" / "identity" / "home.png",
+        repo_root / "avatars" / f"{slug}-avatar" / "identity" / "home.png",
+        repo_root / f"{slug}_expr" / "home.png",
+        repo_root / f"{slug}_expr" / "home.jpg",
+        repo_root / "portraits" / f"{slug}_home_1080.png",
+        repo_root / "portraits" / f"{slug}_home.png",
+        repo_root / "portraits" / f"{slug}.png",
+        repo_root / "portraits" / f"{slug}.jpg",
+        repo_root / "portraits" / "moods" / f"{slug}_warm.png",
+    ]
+    portraits_dir = repo_root / "portraits"
+    if portraits_dir.is_dir():
+        for p in sorted(portraits_dir.glob(f"{slug}_base_*.png")):
+            candidates.insert(4, p)
+        for p in sorted(portraits_dir.glob(f"{slug}_base_*.jpg")):
+            candidates.insert(4, p)
+    for cand in candidates:
+        try:
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _load_entity_portrait(repo_root: Path, entity: str) -> tuple[bytes, str, str] | None:
+    slug = _sanitize_entity_slug(entity)
+    path = _find_entity_portrait_path(repo_root, slug)
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    cached = _PORTRAIT_CACHE.get(slug)
+    if cached and cached[0] == str(path) and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+        return cached[3], cached[4], cached[5]
+    raw = path.read_bytes()
+    sha256 = hashlib.sha256(raw).hexdigest()
+    ctype = mimetypes.guess_type(path.name)[0] or "image/png"
+    _PORTRAIT_CACHE[slug] = (str(path), st.st_mtime_ns, st.st_size, raw, ctype, sha256)
+    return raw, ctype, sha256
+
+
+def create_app(engine_url: str, web_root: Path) -> web.Application:
+    hub = GlitterMediaHub(engine_url)
+    engine_url = engine_url.rstrip("/")
+    voice_bridge_key = None
+
+    async def on_startup(_app):
+        await hub.start()
+
+    async def on_cleanup(_app):
+        await hub.stop()
+
+    async def index(_req):
+        return web.FileResponse(
+            web_root / "index.html",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
+
+    async def offer(req):
+        if not ENABLE_WEBRTC:
+            return web.json_response({"ok": False, "error": "WebRTC disabled; use /ws/stream"}, status=503)
+        params = await req.json()
+        hub._peer_seq += 1
+        pid = hub._peer_seq
+        t0 = time.monotonic()
+        pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=[]))
+        hub.pcs.add(pc)
+        v_track = GlitterVideoTrack(hub)
+        a_track = GlitterAudioTrack(hub)
+        closed = False
+
+        async def cleanup(reason: str):
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            v_track.stop()
+            a_track.stop()
+            hub.pcs.discard(pc)
+            try:
+                await pc.close()
+            except Exception:
+                pass
+            print(f"[WebRTC #{pid}] closed ({reason}); active_peers={len(hub.pcs)}", flush=True)
+
+        @pc.on("datachannel")
+        def on_dc(dc):
+            hub.datachannels.add(dc)
+
+            @dc.on("message")
+            def on_msg(raw):
+                async def fwd():
+                    try:
+                        data = json.loads(raw)
+                        if data.get("type") == "direct" and hub._http:
+                            await hub._http.post(f"{engine_url}/v1/live/direct", json=data)
+                    except Exception:
+                        pass
+
+                asyncio.create_task(fwd())
+
+            @dc.on("close")
+            def on_close():
+                hub.datachannels.discard(dc)
+
+        @pc.on("track")
+        def on_track(track):
+            if track.kind != "audio":
+                return
+            bridge_ref = app.get(voice_bridge_key) if voice_bridge_key is not None else None
+            if bridge_ref is None:
+                return
+
+            async def _pump_mic():
+                resampler = av.AudioResampler(format="s16", layout="mono", rate=16000) if ENABLE_WEBRTC else None
+                try:
+                    while not closed:
+                        frame = await track.recv()
+                        if resampler is not None:
+                            for rf in resampler.resample(frame):
+                                arr = rf.to_ndarray()
+                                await bridge_ref.ingest_mic_pcm16k(arr.astype(np.int16, copy=False).tobytes())
+                        else:
+                            arr = frame.to_ndarray()
+                            await bridge_ref.ingest_mic_pcm16k(arr.astype(np.int16, copy=False).tobytes())
+                except Exception:
+                    pass
+
+            asyncio.create_task(_pump_mic())
+
+        @pc.on("connectionstatechange")
+        async def on_state():
+            if pc.connectionState in ("failed", "closed", "disconnected"):
+                await cleanup(f"conn={pc.connectionState}")
+
+        @pc.on("iceconnectionstatechange")
+        async def on_ice():
+            if pc.iceConnectionState in ("failed", "closed"):
+                await cleanup(f"ice={pc.iceConnectionState}")
+
+        pc.addTrack(v_track)
+        pc.addTrack(a_track)
+        try:
+            v_caps = get_capabilities("video").codecs
+            h264_first = [c for c in v_caps if c.mimeType == "video/H264"] + [
+                c for c in v_caps if c.mimeType != "video/H264"
+            ]
+            for tr in pc.getTransceivers():
+                if tr.kind == "video" and h264_first:
+                    tr.setCodecPreferences(h264_first)
+        except Exception:
+            pass
+        await pc.setRemoteDescription(RTCSessionDescription(sdp=params["sdp"], type=params["type"]))
+        ans = await pc.createAnswer()
+        await pc.setLocalDescription(ans)
+        clean_sdp = filter_answer_sdp(pc.localDescription.sdp)
+        print(f"[WebRTC #{pid}] answered in {(time.monotonic()-t0)*1000:.1f} ms", flush=True)
+        return web.json_response({"sdp": clean_sdp, "type": pc.localDescription.type})
+
+    async def ws_stream(req):
+        # No aiohttp PING/PONG heartbeat: 25 fps binary writes + WS_SEND_TIMEOUT_SECS
+        # already detect dead peers without tripping URLSessionWebSocketTask's 7.5s PONG race.
+        ws = web.WebSocketResponse(heartbeat=None, max_msg_size=1024 * 1024)
+        await ws.prepare(req)
+        # Disable Nagle's algorithm so 40 ms paired A/V frames leave immediately
+        try:
+            sock = req.transport.get_extra_info("socket") if req.transport else None
+            if sock is not None:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+
+        req_rate = int(req.query.get("pcm_rate", str(OPUS_SR)))
+        rate = SRC_SR if req_rate == SRC_SR else OPUS_SR
+        paired = req.query.get("paired", "0") in ("1", "true", "yes")
+        req_entity = req.query.get("entity", "").strip().lower()
+        if req_entity and req_entity != str(hub.telemetry.get("entity", "")).lower() and hub._http:
+            try:
+                await hub._http.post(f"{engine_url}/v1/live/switch", json={"entity": req_entity})
+                hub.flush_media_queues()
+            except Exception:
+                pass
+        client = hub.register_ws_client(ws, pcm_rate=rate, paired=paired)
+        print(
+            f"[WS] viewer connected from {req.remote} (rate={rate}, paired={paired}, entity={req_entity or 'current'}); ws_viewers={len(hub.ws_clients)}",
+            flush=True,
+        )
+        try:
+            if not req_entity and hub.last_jpeg:
+                if paired:
+                    pkt = struct.pack("<BIBI", 0x03, hub.frame_seq, 0, 0) + hub.last_jpeg
+                    client.enqueue(True, pkt)
+                else:
+                    client.enqueue(True, b"\x01" + hub.last_jpeg)
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.TEXT and hub._http:
+                    try:
+                        data = json.loads(msg.data)
+                        mtype = data.get("type")
+                        if mtype == "direct":
+                            if data.get("gesture"):
+                                hub.trim_idle_for_gesture()
+                            await hub._http.post(f"{engine_url}/v1/live/direct", json=data)
+                        elif mtype == "barge_in":
+                            hub.silence_audio_queues()
+                            await hub._http.post(f"{engine_url}/v1/live/barge_in")
+                        elif mtype == "switch" and data.get("entity"):
+                            await hub._http.post(f"{engine_url}/v1/live/switch", json=data)
+                            hub.flush_media_queues()
+                    except Exception:
+                        pass
+                elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR):
+                    break
+        finally:
+            hub.unregister_ws_client(ws)
+            print(
+                f"[WS] viewer closed (code={ws.close_code}, err={ws.exception()}); ws_viewers={len(hub.ws_clients)}",
+                flush=True,
+            )
+        return ws
+
+    async def proxy_post(req: web.Request, target_path: str):
+        body = await req.read()
+        if target_path == "/v1/live/barge_in":
+            hub.silence_audio_queues()
+            if not hub.has_active_viewers():
+                body = b'{"standby":true}'
+        qs = f"?{req.query_string}" if req.query_string else ""
+        assert hub._http is not None
+        fwd_headers = {"Content-Type": req.headers.get("Content-Type", "application/json")}
+        for hk in (
+            "x-lloom-request-class",
+            "x-enntity-entity",
+            "x-enntity-purpose",
+            "x-client-name",
+        ):
+            hv = req.headers.get(hk)
+            if hv:
+                fwd_headers[hk] = hv
+        is_speech_onset_post = target_path in ("/v1/live/speak", "/v1/live/play_pcm", "/v1/live/preset", "/v1/presence/turn")
+        prefill_marked = hub.begin_speech_prefill() if is_speech_onset_post else False
+        try:
+            async with hub._http.post(
+                f"{engine_url}{target_path}{qs}",
+                data=body,
+                headers=fwd_headers,
+            ) as r:
+                if r.content_type == "text/event-stream":
+                    sresp = web.StreamResponse(
+                        status=r.status,
+                        headers={
+                            "Content-Type": "text/event-stream",
+                            "Cache-Control": "no-cache",
+                            "Access-Control-Allow-Origin": "*",
+                        },
+                    )
+                    try:
+                        await sresp.prepare(req)
+                        async for chunk in r.content.iter_any():
+                            if chunk:
+                                await sresp.write(chunk)
+                        await sresp.write_eof()
+                    except (ConnectionResetError, aiohttp.ClientConnectionResetError, asyncio.CancelledError):
+                        pass
+                    return sresp
+                raw = await r.read()
+                if target_path in ("/v1/live/switch", "/v1/live/entity") and r.status == 200:
+                    hub.flush_media_queues()
+                elif target_path == "/v1/live/direct" and r.status == 200 and (b'"gesture"' in body or b'"mood"' in body):
+                    hub.trim_idle_for_gesture()
+                elif is_speech_onset_post and r.status == 200:
+                    prefill_marked = False
+                    hub.trim_idle_for_speech_onset()
+                resp = web.Response(status=r.status, body=raw, content_type=r.content_type)
+                for k in (
+                    "x-sparklive-ms-per-frame",
+                    "x-sparklive-rt-factor",
+                    "x-sparklive-video-ms",
+                    "x-glitter-chunk-ms",
+                    "x-lloom-error-code",
+                    "retry-after",
+                    "retry-after-ms",
+                ):
+                    if k in r.headers:
+                        resp.headers[k] = r.headers[k]
+                return resp
+        except (ConnectionResetError, aiohttp.ClientConnectionResetError, asyncio.CancelledError):
+            return web.Response(status=499)
+        finally:
+            if prefill_marked:
+                hub.end_speech_prefill()
+
+    portrait_repo_root = Path(__file__).resolve().parent.parent.parent
+
+    async def live_overlay(req: web.Request):
+        ctype = (req.content_type or "").lower()
+        caption = ""
+        fade_ms = 450
+        duration_sec = 0.0
+        fit = "contain"
+        if "application/json" in ctype:
+            try:
+                body = await req.json()
+            except Exception:
+                return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+            b64 = str(body.get("image_b64") or "").strip()
+            if not b64:
+                return web.json_response({"ok": False, "error": "image_b64 is required"}, status=400)
+            if "," in b64 and b64.startswith("data:"):
+                b64 = b64.split(",", 1)[1]
+            try:
+                raw_bytes = base64.b64decode(b64, validate=False)
+            except Exception:
+                return web.json_response({"ok": False, "error": "invalid_base64"}, status=400)
+            caption = str(body.get("caption") or "").strip()
+            fade_ms = int(body.get("fade_ms", 450))
+            duration_sec = float(body.get("duration_sec", 0.0) or 0.0)
+            fit = "cover" if str(body.get("fit") or "contain").lower() == "cover" else "contain"
+        else:
+            raw_bytes = await req.read()
+            if not raw_bytes:
+                return web.json_response({"ok": False, "error": "empty image body"}, status=400)
+            caption = str(req.query.get("caption") or "").strip()
+            fade_ms = int(req.query.get("fade_ms", "450"))
+            duration_sec = float(req.query.get("duration_sec", "0") or 0.0)
+            fit = "cover" if str(req.query.get("fit") or "contain").lower() == "cover" else "contain"
+        try:
+            loop = asyncio.get_running_loop()
+            rgb, jpg = await loop.run_in_executor(hub._encode_pool, decode_overlay_image, raw_bytes, fit)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": f"invalid_image: {exc}"}, status=400)
+        hub.set_overlay(rgb, jpg, caption=caption, fade_ms=fade_ms, duration_sec=duration_sec)
+        return web.json_response({"ok": True, "overlay": hub.overlay_status(), "fade_ms": fade_ms, "duration_sec": duration_sec, "fit": fit})
+
+    async def live_overlay_clear(req: web.Request):
+        fade_ms = 450
+        if req.method == "POST" and "application/json" in (req.content_type or "").lower():
+            try:
+                body = await req.json()
+                fade_ms = int(body.get("fade_ms", 450))
+            except Exception:
+                pass
+        elif req.query.get("fade_ms"):
+            try:
+                fade_ms = int(req.query.get("fade_ms", "450"))
+            except Exception:
+                pass
+        hub.clear_overlay(fade_ms=fade_ms)
+        return web.json_response({"ok": True, "overlay": hub.overlay_status(), "fade_ms": fade_ms})
+
+    async def live_portrait(req: web.Request):
+        entity = _sanitize_entity_slug(req.query.get("entity") or str(hub.telemetry.get("entity") or "default"))
+        loaded = _load_entity_portrait(portrait_repo_root, entity)
+        if loaded is None:
+            return web.json_response({"ok": False, "error": f"portrait not found for {entity}"}, status=404)
+        raw, ctype, sha256 = loaded
+        etag = f'"{sha256}"'
+        inm = (req.headers.get("If-None-Match") or "").strip()
+        inm_clean = inm[2:].strip() if inm.startswith("W/") else inm
+        inm_clean = inm_clean.strip('"')
+        cache_ctrl = "public, max-age=31536000, immutable" if req.query.get("v") else "public, max-age=300, must-revalidate"
+        headers = {
+            "ETag": etag,
+            "X-Portrait-Sha256": sha256,
+            "X-Portrait-Entity": entity,
+            "Cache-Control": cache_ctrl,
+            "Access-Control-Allow-Origin": "*",
+        }
+        if inm_clean and (inm_clean == sha256 or inm_clean == sha256[:12]):
+            return web.Response(status=304, headers=headers)
+        return web.Response(status=200, body=raw, content_type=ctype, headers=headers)
+
+    async def live_snapshot(req: web.Request):
+        inc_ov = str(req.query.get("include_overlay", "0")).strip().lower() in ("1", "true", "yes")
+        pull_idle = str(req.query.get("pull_if_idle", "1")).strip().lower() not in ("0", "false", "no")
+        fmt = str(req.query.get("format", "json")).strip().lower()
+        snap = await hub.capture_live_snapshot(include_overlay=inc_ov, pull_if_idle=pull_idle)
+        if snap is None or not snap.get("jpeg"):
+            return web.json_response(
+                {"ok": False, "camera_off": True, "error": "no live camera frame available"},
+                status=404,
+            )
+        if fmt in ("jpeg", "jpg", "image"):
+            return web.Response(
+                status=200,
+                body=snap["jpeg"],
+                content_type="image/jpeg",
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Snapshot-Source": snap["source"],
+                    "X-Snapshot-Captured-At": snap["captured_at"],
+                    "Access-Control-Allow-Origin": "*",
+                },
+            )
+        return web.json_response(
+            {
+                "ok": True,
+                "mime_type": "image/jpeg",
+                "width": snap["width"],
+                "height": snap["height"],
+                "captured_at": snap["captured_at"],
+                "source": snap["source"],
+                "entity": str(hub.telemetry.get("entity") or "default"),
+                "mood": str(hub.telemetry.get("mood") or ""),
+                "overlay_active": snap["overlay_active"],
+                "jpeg_base64": base64.b64encode(snap["jpeg"]).decode("ascii"),
+            }
+        )
+
+    async def health(req: web.Request):
+        try:
+            assert hub._http is not None
+            async with hub._http.get(f"{engine_url}/health", timeout=aiohttp.ClientTimeout(total=3.0)) as r:
+                data = await r.json()
+                data["buf_frames"] = len(hub.frame_q)
+                data["webrtc_peers"] = len(hub.pcs)
+                data["ws_viewers"] = len(hub.ws_clients)
+                data["video_active"] = hub.has_active_viewers()
+                data["overlay"] = hub.overlay_status()
+                data["pull_chunks_total"] = hub.pull_chunks_total
+                data["webrtc_enabled"] = ENABLE_WEBRTC
+                active_ent = _sanitize_entity_slug(req.query.get("entity") or str(data.get("entity") or "default"))
+                portraits_map = {}
+                for cand_ent in list(data.get("available_entities") or []) + [active_ent]:
+                    slug = _sanitize_entity_slug(str(cand_ent))
+                    if slug in portraits_map:
+                        continue
+                    loaded = _load_entity_portrait(portrait_repo_root, slug)
+                    if loaded is not None:
+                        _, _, sha = loaded
+                        portraits_map[slug] = {
+                            "url": f"/v1/live/portrait?entity={slug}&v={sha[:12]}",
+                            "sha256": sha,
+                        }
+                if portraits_map:
+                    data["portraits"] = portraits_map
+                if active_ent in portraits_map:
+                    data["portrait_url"] = portraits_map[active_ent]["url"]
+                    data["portrait_sha256"] = portraits_map[active_ent]["sha256"]
+                return web.json_response(data)
+        except Exception:
+            return web.json_response({"ok": False, "state": "booting"}, status=503)
+
+    async def proxy_get(req: web.Request, target_path: str):
+        qs = f"?{req.query_string}" if req.query_string else ""
+        assert hub._http is not None
+        async with hub._http.get(f"{engine_url}{target_path}{qs}") as r:
+            raw = await r.read()
+            return web.Response(status=r.status, body=raw, content_type=r.content_type)
+
+    @web.middleware
+    async def cors_middleware(req: web.Request, handler):
+        if req.method == "OPTIONS":
+            return web.Response(
+                status=204,
+                headers={
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+                    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+                },
+            )
+        resp = await handler(req)
+        if not isinstance(resp, web.WebSocketResponse):
+            resp.headers.setdefault("Access-Control-Allow-Origin", "*")
+        return resp
+
+    app = web.Application(client_max_size=64 * 1024 * 1024, middlewares=[cors_middleware])
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+    app.router.add_get("/", index)
+    app.router.add_get("/health", health)
+    app.router.add_get("/v1/live/portrait", live_portrait)
+    app.router.add_get("/v1/live/snapshot", live_snapshot)
+    app.router.add_post("/v1/live/overlay", live_overlay)
+    app.router.add_post("/v1/live/overlay/clear", live_overlay_clear)
+    app.router.add_delete("/v1/live/overlay", live_overlay_clear)
+    app.router.add_get("/ws/stream", ws_stream)
+    app.router.add_post("/offer", offer)
+    for gpath in (
+        "/v1/models",
+        "/v1/limits",
+        "/v1/sparkles",
+        "/v1/live/state",
+        "/v1/live/entities",
+        "/v1/live/presets",
+    ):
+        app.router.add_get(gpath, lambda req, d=gpath: proxy_get(req, d))
+    routes = [
+        ("/api/speak", "/v1/live/speak"),
+        ("/api/preset", "/v1/live/preset"),
+        ("/api/switch", "/v1/live/switch"),
+        ("/api/mode", "/v1/live/mode"),
+        ("/api/barge-in", "/v1/live/barge_in"),
+        ("/v1/live/direct", "/v1/live/direct"),
+        ("/v1/live/gesture", "/v1/live/gesture"),
+        ("/v1/live/register_entity", "/v1/live/register_entity"),
+        ("/v1/live/warm_voice_registers", "/v1/live/warm_voice_registers"),
+        ("/v1/sparkles/load", "/v1/sparkles/load"),
+        ("/v1/sparkles/unload", "/v1/sparkles/unload"),
+        ("/v1/systemone", "/v1/systemone"),
+        ("/v1/score", "/v1/score"),
+        ("/v1/embeddings", "/v1/embeddings"),
+        ("/v1/chat/warm", "/v1/chat/warm"),
+        ("/v1/chat/interrupt", "/v1/chat/interrupt"),
+        ("/v1/chat/completions", "/v1/chat/completions"),
+        ("/v1/images/generations", "/v1/images/generations"),
+        ("/v1/videos/generations", "/v1/videos/generations"),
+        ("/v1/presence/turn", "/v1/presence/turn"),
+        ("/v1/audio/speech", "/v1/audio/speech"),
+        ("/v1/audio/transcriptions", "/v1/audio/transcriptions"),
+        ("/v1/live/video_chunk", "/v1/live/video_chunk"),
+        ("/v1/live/speak", "/v1/live/speak"),
+        ("/v1/live/play_pcm", "/v1/live/play_pcm"),
+        ("/v1/live/barge_in", "/v1/live/barge_in"),
+        ("/v1/live/interrupt", "/v1/live/interrupt"),
+        ("/v1/live/switch", "/v1/live/switch"),
+        ("/v1/live/entity", "/v1/live/entity"),
+        ("/v1/live/mode", "/v1/live/mode"),
+    ]
+    for src, dst in routes:
+        app.router.add_post(src, lambda req, d=dst: proxy_post(req, d))
+
+    # Serve embeddable zero-dep browser SDK (`/sdk/web/spark-live.js`)
+    repo_root_path = Path(__file__).resolve().parent.parent
+    sdk_web_dir = repo_root_path / "sdk" / "web"
+    if sdk_web_dir.is_dir():
+        app.router.add_static("/sdk/web", sdk_web_dir)
+
+    # Mount Avatar Studio (`/studio`, `/v1/studio/*`) and Voice-Call Bridge (`/ws/call`, `/ws/agent`, `/v1/bridge/*`)
+    repo_root_str = str(repo_root_path)
+    if repo_root_str not in sys.path:
+        sys.path.insert(0, repo_root_str)
+    try:
+        from studio.api import mount_studio_routes
+
+        mount_studio_routes(app, engine_url=engine_url, web_root=Path(web_root))
+    except Exception as exc:
+        print(f"[gateway] studio routes skipped: {exc}", flush=True)
+    try:
+        from bridge.call_session import VOICE_BRIDGE_KEY, mount_bridge_routes
+
+        voice_bridge_key = VOICE_BRIDGE_KEY
+        mount_bridge_routes(app, engine_url=engine_url, hub=hub)
+    except Exception as exc:
+        print(f"[gateway] bridge routes skipped: {exc}", flush=True)
+
+    return app
+
+
+def main():
+    default_web_root = str(Path(__file__).resolve().parent.parent / "web")
+    ap = argparse.ArgumentParser(description="SparkLive WebRTC/WS media gateway (Glitter Sparkles)")
+    ap.add_argument(
+        "--engine-url",
+        "--glitter-url",
+        "--atlas-url",
+        dest="engine_url",
+        default="http://127.0.0.1:8791",
+        help="Upstream Glitter `glitter serve-avatar` HTTP base URL",
+    )
+    ap.add_argument("--web-root", default=default_web_root)
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8790)
+    args = ap.parse_args()
+    web.run_app(create_app(args.engine_url, Path(args.web_root)), host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()

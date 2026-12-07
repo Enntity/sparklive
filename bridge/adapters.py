@@ -1,0 +1,710 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Streaming Bot Adapters for SparkLive Voice-Call Bridge.
+
+Every adapter supports true token-by-token streaming AND instant mid-turn cancellation
+(`cancel_event`) so barge-in stops generation and speech in <30 ms:
+  - `OpenAISSEAdapter`: OpenAI-compatible `/v1/chat/completions` SSE
+    (Hermes, OpenClaw, Ollama, vLLM, LiteLLM, OpenAI, or Glitter's local LLM)
+  - `AnthropicSSEAdapter`: Direct Anthropic `/v1/messages` SSE
+  - `ClaudeCodeAdapter`: Persistent bidirectional `claude --input-format stream-json --output-format stream-json`
+  - `CodexAdapter`: Streaming `codex exec --json` adapter with instant subprocess cancel
+  - `AgentWSAdapter`: Thin 5-event bidirectional WebSocket hub (`/ws/agent`) for custom personal bots
+  - `EchoAdapter`: Zero-dependency local demo/test adapter
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+import json
+import os
+import shlex
+import signal
+import uuid
+from typing import Any, AsyncIterator
+
+try:
+    import aiohttp  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - allows zero-dep stdlib usage of embodiment & MCP server
+    aiohttp = None  # type: ignore[assignment]
+
+DEFAULT_VOICE_SYSTEM_PROMPT = (
+    "You are speaking live face-to-face in a real-time voice and video conversation. "
+    "Keep replies natural, warm, concise, and spoken (usually 1-3 short sentences, no markdown, "
+    "bullet lists, or code blocks unless asked). You may occasionally use subtle inline speech cues "
+    "like [laughs], [sighs], or [whispering] when they genuinely fit the moment."
+)
+
+
+@dataclass
+class BotEvent:
+    kind: str  # "text_delta" | "direct" | "overlay" | "clear_overlay" | "turn_end" | "error"
+    text: str = ""
+    tone: str = ""
+    mood: str = ""
+    gesture: str = ""
+    image_b64: str = ""
+    caption: str = ""
+    error: str = ""
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+class BotAdapter:
+    name: str = "base"
+
+    async def stream_turn(
+        self,
+        user_text: str,
+        *,
+        system_hint: str = "",
+        history: list[dict[str, str]] | None = None,
+        snapshot_b64: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[BotEvent]:
+        raise NotImplementedError
+        yield  # pragma: no cover
+
+    async def notify_barge_in(self) -> None:
+        return None
+
+    async def close(self) -> None:
+        return None
+
+
+class EchoAdapter(BotAdapter):
+    """Zero-LLM loopback adapter for offline pipeline verification."""
+
+    name = "echo"
+
+    async def stream_turn(
+        self,
+        user_text: str,
+        *,
+        system_hint: str = "",
+        history: list[dict[str, str]] | None = None,
+        snapshot_b64: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[BotEvent]:
+        reply = f"I heard you say: {user_text}"
+        for tok in reply.split(" "):
+            if cancel_event and cancel_event.is_set():
+                return
+            yield BotEvent(kind="text_delta", text=tok + " ")
+            await asyncio.sleep(0.01)
+        yield BotEvent(kind="turn_end")
+
+
+class OpenAISSEAdapter(BotAdapter):
+    """Streaming OpenAI-compatible `/v1/chat/completions` SSE backend."""
+
+    name = "openai"
+
+    def __init__(
+        self,
+        base_url: str,
+        model: str = "default",
+        api_key: str = "",
+        system_prompt: str = DEFAULT_VOICE_SYSTEM_PROMPT,
+        temperature: float = 0.7,
+        max_tokens: int = 256,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.api_key = api_key
+        self.system_prompt = system_prompt
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.extra_headers = dict(extra_headers or {})
+        self._session: aiohttp.ClientSession | None = None
+
+    async def _http(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120))
+        return self._session
+
+    async def close(self) -> None:
+        if self._session and not self._session.closed:
+            await self._session.close()
+            self._session = None
+
+    def _endpoint(self) -> str:
+        if self.base_url.endswith("/chat/completions"):
+            return self.base_url
+        if self.base_url.endswith("/v1"):
+            return f"{self.base_url}/chat/completions"
+        return f"{self.base_url}/v1/chat/completions"
+
+    async def stream_turn(
+        self,
+        user_text: str,
+        *,
+        system_hint: str = "",
+        history: list[dict[str, str]] | None = None,
+        snapshot_b64: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[BotEvent]:
+        sys_text = self.system_prompt
+        if system_hint:
+            sys_text = f"{sys_text}\n\n{system_hint}"
+        messages: list[dict[str, Any]] = [{"role": "system", "content": sys_text}]
+        for turn in (history or [])[-12:]:
+            role = turn.get("role")
+            content = turn.get("content")
+            if role in ("user", "assistant") and content:
+                messages.append({"role": role, "content": content})
+        if snapshot_b64:
+            url = snapshot_b64 if snapshot_b64.startswith("data:") else f"data:image/jpeg;base64,{snapshot_b64}"
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": user_text},
+                        {"type": "image_url", "image_url": {"url": url}},
+                    ],
+                }
+            )
+        else:
+            messages.append({"role": "user", "content": user_text})
+
+        headers = {"Content-Type": "application/json", **self.extra_headers}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "stream": True,
+        }
+        http = await self._http()
+        try:
+            async with http.post(self._endpoint(), json=payload, headers=headers) as resp:
+                if resp.status != 200:
+                    err_body = (await resp.text())[:300]
+                    yield BotEvent(kind="error", error=f"upstream HTTP {resp.status}: {err_body}")
+                    return
+                ctype = (resp.content_type or "").lower()
+                if "event-stream" not in ctype:
+                    # Graceful fallback for non-streaming endpoints
+                    data = await resp.json()
+                    txt = (((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
+                    if txt:
+                        yield BotEvent(kind="text_delta", text=txt)
+                    yield BotEvent(kind="turn_end")
+                    return
+                async for raw_line in resp.content:
+                    if cancel_event and cancel_event.is_set():
+                        return
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    content = delta.get("content")
+                    if isinstance(content, str) and content:
+                        yield BotEvent(kind="text_delta", text=content)
+            yield BotEvent(kind="turn_end")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            yield BotEvent(kind="error", error=str(exc))
+
+
+class AnthropicSSEAdapter(BotAdapter):
+    """Direct Anthropic `/v1/messages` SSE streaming adapter."""
+
+    name = "anthropic"
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "claude-sonnet-4-20250514",
+        base_url: str = "https://api.anthropic.com",
+        system_prompt: str = DEFAULT_VOICE_SYSTEM_PROMPT,
+        max_tokens: int = 320,
+    ) -> None:
+        self.api_key = api_key
+        self.model = model
+        self.base_url = base_url.rstrip("/")
+        self.system_prompt = system_prompt
+        self.max_tokens = max_tokens
+        self._session: aiohttp.ClientSession | None = None
+
+    async def _http(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120))
+        return self._session
+
+    async def close(self) -> None:
+        if self._session and not self._session.closed:
+            await self._session.close()
+            self._session = None
+
+    async def stream_turn(
+        self,
+        user_text: str,
+        *,
+        system_hint: str = "",
+        history: list[dict[str, str]] | None = None,
+        snapshot_b64: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[BotEvent]:
+        sys_text = self.system_prompt
+        if system_hint:
+            sys_text = f"{sys_text}\n\n{system_hint}"
+        messages: list[dict[str, Any]] = []
+        for turn in (history or [])[-12:]:
+            role = turn.get("role")
+            content = turn.get("content")
+            if role in ("user", "assistant") and content:
+                messages.append({"role": role, "content": content})
+        if snapshot_b64:
+            raw_b64 = snapshot_b64.split(",", 1)[1] if snapshot_b64.startswith("data:") and "," in snapshot_b64 else snapshot_b64
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": raw_b64}},
+                        {"type": "text", "text": user_text},
+                    ],
+                }
+            )
+        else:
+            messages.append({"role": "user", "content": user_text})
+
+        headers = {
+            "Content-Type": "application/json",
+            "x-api-key": self.api_key,
+            "anthropic-version": "2023-06-01",
+        }
+        payload = {
+            "model": self.model,
+            "system": sys_text,
+            "messages": messages,
+            "max_tokens": self.max_tokens,
+            "stream": True,
+        }
+        http = await self._http()
+        try:
+            async with http.post(f"{self.base_url}/v1/messages", json=payload, headers=headers) as resp:
+                if resp.status != 200:
+                    err_body = (await resp.text())[:300]
+                    yield BotEvent(kind="error", error=f"anthropic HTTP {resp.status}: {err_body}")
+                    return
+                async for raw_line in resp.content:
+                    if cancel_event and cancel_event.is_set():
+                        return
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    try:
+                        evt = json.loads(line[5:].strip())
+                    except json.JSONDecodeError:
+                        continue
+                    if evt.get("type") == "content_block_delta":
+                        delta = evt.get("delta") or {}
+                        if delta.get("type") == "text_delta" and delta.get("text"):
+                            yield BotEvent(kind="text_delta", text=str(delta["text"]))
+                    elif evt.get("type") == "message_stop":
+                        break
+            yield BotEvent(kind="turn_end")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            yield BotEvent(kind="error", error=str(exc))
+
+
+class ClaudeCodeAdapter(BotAdapter):
+    """Persistent streaming Claude Code CLI session (`claude --input-format stream-json --output-format stream-json`)."""
+
+    name = "claude-code"
+
+    def __init__(
+        self,
+        binary: str = "claude",
+        cwd: str | None = None,
+        extra_args: list[str] | None = None,
+        system_prompt: str = DEFAULT_VOICE_SYSTEM_PROMPT,
+    ) -> None:
+        self.binary = binary
+        self.cwd = cwd
+        self.extra_args = list(extra_args or [])
+        self.system_prompt = system_prompt
+        self._proc: asyncio.subprocess.Process | None = None
+        self._lock = asyncio.Lock()
+
+    async def _ensure_proc(self) -> asyncio.subprocess.Process:
+        if self._proc is not None and self._proc.returncode is None:
+            return self._proc
+        cmd = [
+            self.binary,
+            "--print",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--include-partial-messages",
+            "--append-system-prompt",
+            self.system_prompt,
+            *self.extra_args,
+        ]
+        self._proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            cwd=self.cwd,
+        )
+        return self._proc
+
+    async def notify_barge_in(self) -> None:
+        if self._proc is not None and self._proc.returncode is None:
+            try:
+                self._proc.send_signal(signal.SIGINT)
+            except ProcessLookupError:
+                pass
+
+    async def close(self) -> None:
+        if self._proc is not None and self._proc.returncode is None:
+            self._proc.terminate()
+            try:
+                await asyncio.wait_for(self._proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                self._proc.kill()
+        self._proc = None
+
+    async def stream_turn(
+        self,
+        user_text: str,
+        *,
+        system_hint: str = "",
+        history: list[dict[str, str]] | None = None,
+        snapshot_b64: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[BotEvent]:
+        async with self._lock:
+            proc = await self._ensure_proc()
+            assert proc.stdin is not None and proc.stdout is not None
+            prompt = f"{system_hint}\n\n{user_text}" if system_hint else user_text
+            msg = {
+                "type": "user",
+                "message": {"role": "user", "content": [{"type": "text", "text": prompt}]},
+            }
+            proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
+            await proc.stdin.drain()
+
+            emitted_text = ""
+            while True:
+                if cancel_event and cancel_event.is_set():
+                    await self.notify_barge_in()
+                    return
+                try:
+                    raw = await asyncio.wait_for(proc.stdout.readline(), timeout=0.25)
+                except asyncio.TimeoutError:
+                    if proc.returncode is not None:
+                        yield BotEvent(kind="error", error=f"claude exited ({proc.returncode})")
+                        return
+                    continue
+                if not raw:
+                    break
+                try:
+                    evt = json.loads(raw.decode("utf-8", errors="replace"))
+                except json.JSONDecodeError:
+                    continue
+                etype = evt.get("type")
+                if etype == "stream_event":
+                    inner = evt.get("event") or {}
+                    if inner.get("type") == "content_block_delta":
+                        delta = inner.get("delta") or {}
+                        if delta.get("type") == "text_delta" and delta.get("text"):
+                            chunk = str(delta["text"])
+                            emitted_text += chunk
+                            yield BotEvent(kind="text_delta", text=chunk)
+                elif etype == "assistant":
+                    # Non-partial fallback if CLI emits complete assistant message
+                    content = ((evt.get("message") or {}).get("content")) or []
+                    full = "".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+                    if full and full.startswith(emitted_text) and len(full) > len(emitted_text):
+                        diff = full[len(emitted_text) :]
+                        emitted_text = full
+                        yield BotEvent(kind="text_delta", text=diff)
+                elif etype == "result":
+                    if evt.get("is_error"):
+                        yield BotEvent(kind="error", error=str(evt.get("result") or "claude_error"))
+                        return
+                    yield BotEvent(kind="turn_end")
+                    return
+            yield BotEvent(kind="turn_end")
+
+
+class CodexAdapter(BotAdapter):
+    """Streaming Codex CLI adapter (`codex exec --json`) with instant cancellation on barge-in."""
+
+    name = "codex"
+
+    def __init__(
+        self,
+        binary: str = "codex",
+        cwd: str | None = None,
+        extra_args: list[str] | None = None,
+        system_prompt: str = DEFAULT_VOICE_SYSTEM_PROMPT,
+    ) -> None:
+        self.binary = binary
+        self.cwd = cwd
+        self.extra_args = list(extra_args or [])
+        self.system_prompt = system_prompt
+        self._active_proc: asyncio.subprocess.Process | None = None
+
+    async def notify_barge_in(self) -> None:
+        proc = self._active_proc
+        if proc is not None and proc.returncode is None:
+            proc.terminate()
+
+    async def close(self) -> None:
+        await self.notify_barge_in()
+
+    async def stream_turn(
+        self,
+        user_text: str,
+        *,
+        system_hint: str = "",
+        history: list[dict[str, str]] | None = None,
+        snapshot_b64: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[BotEvent]:
+        ctx_lines = [self.system_prompt]
+        if system_hint:
+            ctx_lines.append(system_hint)
+        for turn in (history or [])[-6:]:
+            role = "User" if turn.get("role") == "user" else "Assistant"
+            ctx_lines.append(f"{role}: {turn.get('content', '')}")
+        ctx_lines.append(f"User: {user_text}")
+        prompt = "\n".join(ctx_lines)
+
+        cmd = [self.binary, "exec", "--json", *self.extra_args, prompt]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            cwd=self.cwd,
+        )
+        self._active_proc = proc
+        assert proc.stdout is not None
+        try:
+            while True:
+                if cancel_event and cancel_event.is_set():
+                    proc.terminate()
+                    return
+                try:
+                    raw = await asyncio.wait_for(proc.stdout.readline(), timeout=0.25)
+                except asyncio.TimeoutError:
+                    if proc.returncode is not None:
+                        break
+                    continue
+                if not raw:
+                    break
+                try:
+                    evt = json.loads(raw.decode("utf-8", errors="replace"))
+                except json.JSONDecodeError:
+                    continue
+                etype = str(evt.get("type") or "")
+                if etype in ("item.agent_message.delta", "agent_message_delta"):
+                    delta = str(evt.get("delta") or evt.get("text") or "")
+                    if delta:
+                        yield BotEvent(kind="text_delta", text=delta)
+                elif etype == "item.completed":
+                    item = evt.get("item") or {}
+                    if item.get("type") == "agent_message" and item.get("text"):
+                        yield BotEvent(kind="text_delta", text=str(item["text"]))
+                elif etype == "turn.failed":
+                    yield BotEvent(kind="error", error=str(evt.get("error") or "codex_turn_failed"))
+                    return
+            await proc.wait()
+            yield BotEvent(kind="turn_end")
+        finally:
+            if self._active_proc is proc:
+                self._active_proc = None
+            if proc.returncode is None:
+                proc.terminate()
+
+
+class AgentWSAdapter(BotAdapter):
+    """Thin 5-event bidirectional WebSocket adapter for custom personal bots & daemons.
+
+    External bots connect to `ws://<host>:8790/ws/agent` (optional `?token=...`) and speak:
+      Bridge -> Bot:
+        {"type": "user.speech_start"}
+        {"type": "user.turn", "turn_id": "...", "text": "...", "voice_feel": "...", "face_emotion": "...", "snapshot_b64": "..."}
+      Bot -> Bridge:
+        {"type": "assistant.text_delta", "turn_id": "...", "text": "...", "tone": "..."}
+        {"type": "assistant.direct", "mood": "smile", "gesture": "nod"}
+        {"type": "assistant.overlay", "image_b64": "...", "caption": "..."}
+        {"type": "assistant.clear_overlay"}
+        {"type": "assistant.turn_end", "turn_id": "..."}
+    """
+
+    name = "agent-ws"
+
+    def __init__(self) -> None:
+        self._ws: Any = None
+        self._turn_queues: dict[str, asyncio.Queue[BotEvent]] = {}
+        self._connected_evt = asyncio.Event()
+        self.agent_info: dict[str, Any] = {}
+
+    @property
+    def connected(self) -> bool:
+        return self._ws is not None and not self._ws.closed
+
+    def attach(self, ws: Any, info: dict[str, Any] | None = None) -> None:
+        self._ws = ws
+        self.agent_info = dict(info or {})
+        self._connected_evt.set()
+
+    def detach(self, ws: Any) -> None:
+        if self._ws is ws:
+            self._ws = None
+            self._connected_evt.clear()
+            for q in list(self._turn_queues.values()):
+                q.put_nowait(BotEvent(kind="error", error="external agent disconnected"))
+
+    def handle_incoming(self, msg: dict[str, Any]) -> None:
+        mtype = str(msg.get("type") or "")
+        turn_id = str(msg.get("turn_id") or "")
+        if mtype == "agent.hello":
+            self.agent_info.update({k: v for k, v in msg.items() if k != "type"})
+            return
+        target_q = self._turn_queues.get(turn_id)
+        if target_q is None and self._turn_queues:
+            # Allow simple bots that omit turn_id to stream into the active turn
+            target_q = next(iter(self._turn_queues.values()))
+        if target_q is None:
+            return
+        if mtype == "assistant.text_delta":
+            target_q.put_nowait(BotEvent(kind="text_delta", text=str(msg.get("text") or ""), tone=str(msg.get("tone") or "")))
+        elif mtype == "assistant.direct":
+            target_q.put_nowait(BotEvent(kind="direct", mood=str(msg.get("mood") or ""), gesture=str(msg.get("gesture") or "")))
+        elif mtype == "assistant.overlay":
+            target_q.put_nowait(BotEvent(kind="overlay", image_b64=str(msg.get("image_b64") or ""), caption=str(msg.get("caption") or "")))
+        elif mtype == "assistant.clear_overlay":
+            target_q.put_nowait(BotEvent(kind="clear_overlay"))
+        elif mtype == "assistant.turn_end":
+            target_q.put_nowait(BotEvent(kind="turn_end"))
+        elif mtype == "assistant.error":
+            target_q.put_nowait(BotEvent(kind="error", error=str(msg.get("error") or "agent_error")))
+
+    async def notify_barge_in(self) -> None:
+        if self.connected:
+            try:
+                await self._ws.send_json({"type": "user.speech_start"})
+            except Exception:
+                pass
+
+    async def stream_turn(
+        self,
+        user_text: str,
+        *,
+        system_hint: str = "",
+        history: list[dict[str, str]] | None = None,
+        snapshot_b64: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[BotEvent]:
+        if not self.connected:
+            yield BotEvent(kind="error", error="No external bot connected to /ws/agent")
+            return
+        turn_id = uuid.uuid4().hex[:12]
+        q: asyncio.Queue[BotEvent] = asyncio.Queue()
+        self._turn_queues[turn_id] = q
+        try:
+            await self._ws.send_json(
+                {
+                    "type": "user.turn",
+                    "turn_id": turn_id,
+                    "text": user_text,
+                    "social_hint": system_hint,
+                    "snapshot_b64": snapshot_b64 or "",
+                }
+            )
+            while True:
+                if cancel_event and cancel_event.is_set():
+                    await self.notify_barge_in()
+                    return
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=0.25)
+                except asyncio.TimeoutError:
+                    if not self.connected:
+                        yield BotEvent(kind="error", error="external agent disconnected")
+                        return
+                    continue
+                yield ev
+                if ev.kind in ("turn_end", "error"):
+                    return
+        finally:
+            self._turn_queues.pop(turn_id, None)
+
+
+def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http://127.0.0.1:8791", agent_ws: AgentWSAdapter | None = None) -> BotAdapter:
+    kind = str(cfg.get("kind") or "local-glitter").strip().lower()
+    sys_prompt = str(cfg.get("system_prompt") or DEFAULT_VOICE_SYSTEM_PROMPT)
+    if kind in ("local", "local-glitter", "local_glitter", "glitter"):
+        return OpenAISSEAdapter(
+            base_url=engine_url,
+            model=str(cfg.get("model") or "default"),
+            system_prompt=sys_prompt,
+            temperature=float(cfg.get("temperature", 0.7)),
+            max_tokens=int(cfg.get("max_tokens", 256)),
+        )
+    if kind in ("openai", "openai-sse", "openai_sse", "hermes", "openclaw", "ollama", "vllm"):
+        api_key = str(cfg.get("api_key") or os.environ.get(str(cfg.get("api_key_env") or "OPENAI_API_KEY"), ""))
+        return OpenAISSEAdapter(
+            base_url=str(cfg.get("base_url") or "https://api.openai.com/v1"),
+            model=str(cfg.get("model") or "gpt-4o-mini"),
+            api_key=api_key,
+            system_prompt=sys_prompt,
+            temperature=float(cfg.get("temperature", 0.7)),
+            max_tokens=int(cfg.get("max_tokens", 256)),
+        )
+    if kind in ("anthropic", "claude", "claude-api", "claude_api"):
+        api_key = str(cfg.get("api_key") or os.environ.get(str(cfg.get("api_key_env") or "ANTHROPIC_API_KEY"), ""))
+        return AnthropicSSEAdapter(
+            api_key=api_key,
+            model=str(cfg.get("model") or "claude-sonnet-4-20250514"),
+            base_url=str(cfg.get("base_url") or "https://api.anthropic.com"),
+            system_prompt=sys_prompt,
+            max_tokens=int(cfg.get("max_tokens", 320)),
+        )
+    if kind in ("claude-code", "claude_code"):
+        extra = cfg.get("extra_args")
+        if isinstance(extra, str):
+            extra = shlex.split(extra)
+        return ClaudeCodeAdapter(
+            binary=str(cfg.get("binary") or "claude"),
+            cwd=cfg.get("cwd") or None,
+            extra_args=list(extra or []),
+            system_prompt=sys_prompt,
+        )
+    if kind == "codex":
+        extra = cfg.get("extra_args")
+        if isinstance(extra, str):
+            extra = shlex.split(extra)
+        return CodexAdapter(
+            binary=str(cfg.get("binary") or "codex"),
+            cwd=cfg.get("cwd") or None,
+            extra_args=list(extra or []),
+            system_prompt=sys_prompt,
+        )
+    if kind in ("agent-ws", "agent_ws", "agent", "ws"):
+        return agent_ws if agent_ws is not None else AgentWSAdapter()
+    if kind == "echo":
+        return EchoAdapter()
+    raise ValueError(f"Unsupported bot adapter kind: {kind}")

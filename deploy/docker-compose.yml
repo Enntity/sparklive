@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: Apache-2.0
+# SparkLive Compose Stack (Glitter Engine + WebRTC Gateway + Voice-Call Bridge + Avatar Studio).
+#
+# Deployment profiles:
+#   1. Single-Box All-in-One (voice, 25fps video, STT+prosody, SparkScore, local LLM):
+#        SPARKLIVE_BUNDLE=single_box_bundle.json docker compose up -d
+#   2. Presence Service (voice, 25fps video, STT+prosody, SparkScore — connect any external bot):
+#        SPARKLIVE_BUNDLE=presence_only_bundle.json docker compose up -d
+#   3. Avatar-Only Service (Drama 3 + FlashHead only):
+#        SPARKLIVE_BUNDLE=avatar_only_bundle.json docker compose up -d
+
+services:
+  glitter:
+    image: ${SPARKLIVE_GLITTER_IMAGE:-sparklive-glitter:sm121}
+    container_name: sparklive-glitter
+    restart: unless-stopped
+    gpus: all
+    ipc: host
+    network_mode: host
+    volumes:
+      - ${SPARKLIVE_PACKS_DIR:-./packs}:/packs:rw
+      - ${SPARKLIVE_ASSETS_DIR:-./assets}:/assets:rw
+    command:
+      - glitter
+      - serve-presence
+      - --bundle
+      - /packs/${SPARKLIVE_BUNDLE:-presence_only_bundle.json}
+      - --entity
+      - ${SPARKLIVE_ENTITY:-default}
+      - --mood
+      - ${SPARKLIVE_MOOD:-warm}
+      - --headroom-gib
+      - ${SPARKLIVE_HEADROOM_GIB:-4}
+      - --port
+      - "${SPARKLIVE_ENGINE_PORT:-8791}"
+
+  gateway:
+    image: ${SPARKLIVE_GATEWAY_IMAGE:-sparklive-gateway:latest}
+    container_name: sparklive-gateway
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      - glitter
+    environment:
+      SPARKLIVE_PACKS_DIR: /state/avatars
+      SPARKLIVE_BANKS_DIR: /assets/banks
+      SPARKLIVE_FLUX2_PACK: /packs/flux2-klein-4b.sparkle
+      SPARKLIVE_WAN_PACK: /packs/wan22-ti2v-5b.sparkle
+      SPARKLIVE_BOT_KIND: ${SPARKLIVE_BOT_KIND:-local-glitter}
+      SPARKLIVE_BOT_URL: ${SPARKLIVE_BOT_URL:-}
+      SPARKLIVE_BOT_MODEL: ${SPARKLIVE_BOT_MODEL:-default}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    volumes:
+      - ${SPARKLIVE_STATE_DIR:-./state}:/state:rw
+      - ${SPARKLIVE_PACKS_DIR:-./packs}:/packs:rw
+      - ${SPARKLIVE_ASSETS_DIR:-./assets}:/assets:rw
+    command:
+      - python3
+      - /app/gateway/webrtc_gateway.py
+      - --glitter-url
+      - http://127.0.0.1:${SPARKLIVE_ENGINE_PORT:-8791}
+      - --port
+      - "${SPARKLIVE_PORT:-8790}"

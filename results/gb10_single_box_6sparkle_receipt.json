@@ -1,0 +1,117 @@
+{
+  "schema": "enntity.sparklive.receipt.v2",
+  "date": "2026-12-01",
+  "hardware": "NVIDIA DGX Spark (GB10, SM121 Blackwell, 128 GiB unified memory)",
+  "profile": "single-box",
+  "runtime": "glitter-sm121-sparkles",
+  "sparkles_loaded": [
+    {
+      "name": "drama3-nvfp4",
+      "arch": "drama3",
+      "role": "tts",
+      "precision": "NVFP4 + Fish DAC FP16 TRT"
+    },
+    {
+      "name": "flashhead-nvfp4",
+      "arch": "flashhead",
+      "role": "video",
+      "precision": "NVFP4 30L DiT (CUDA Graph) + Wav2Vec2/LTX-VAE FP16 TRT"
+    },
+    {
+      "name": "parakeet-0.6b",
+      "arch": "parakeet",
+      "role": "stt",
+      "precision": "FastConformer-TDT 0.6B"
+    },
+    {
+      "name": "sparkscore-d3",
+      "arch": "sparkscore",
+      "role": "scorer",
+      "precision": "NVFP4 27B knee-jerk / systemone"
+    },
+    {
+      "name": "inkling-2-mini",
+      "arch": "inkling",
+      "role": "llm",
+      "precision": "NVFP4 26.4B MoE (Blackwell cuBLASLt NVFP4 + BM128xBN256 MoE prefill)"
+    },
+    {
+      "name": "qwen3-embedding-4b",
+      "arch": "qwen",
+      "role": "embeddings",
+      "precision": "NVFP4 4B (2.63 GiB .glit, 2560-d L2-normalized)"
+    }
+  ],
+  "on_demand_bootstrap_sparkles": [
+    {
+      "name": "flux2-klein-4b",
+      "arch": "flux2",
+      "role": "image_gen",
+      "dynamic_load_unload_verified": true
+    },
+    {
+      "name": "wan22-ti2v-5b",
+      "arch": "wan_motion",
+      "role": "video_gen",
+      "dynamic_load_unload_verified": true
+    }
+  ],
+  "memory": {
+    "weight_arena_gib": 55.625,
+    "weight_arena_cap_gib": 59.77,
+    "headroom_gib": 4.0,
+    "boot_load_s": 152.35
+  },
+  "benchmarks": {
+    "parakeet_0_6b_warm_1s_gpu_ms": 13.0,
+    "parakeet_0_6b_warm_http_ms": 39.2,
+    "parakeet_0_6b_1_72s_16k_http_ms": 60.1,
+    "parakeet_0_6b_rt_priority_during_inkling_6_78s_http_ms": 313.9,
+    "drama3_cold_voice_ref_prefill_ms": 1055.0,
+    "drama3_warm_prefix_cache_prefill_ms": 72.4,
+    "drama3_prefix_cache_bit_exact_sha256_max_abs_diff": 0,
+    "drama3_decode_ms_per_frame": 12.49,
+    "drama3_rt_factor": 3.72,
+    "flashhead_4step_dit_ms": 285.0,
+    "flashhead_steady_vae_ms": 139.4,
+    "inkling_cold_prefill_8818_tok_per_s": 2523,
+    "inkling_cold_prefill_20918_tok_per_s": 2577,
+    "inkling_cold_prefill_8728_under_live_25fps_tok_per_s": 2160,
+    "inkling_m1_cuda_graph_decode_tok_per_s": 75.2,
+    "inkling_turn1_post_warm_raw_ttft_ms": 222,
+    "enntity_runtime_voice_fast_context_pre_llm_ms": 35,
+    "enntity_runtime_acp_20k_turn2_cached_tokens": 20036,
+    "enntity_runtime_acp_20k_turn2_prompt_tokens": 20534,
+    "enntity_runtime_acp_20k_turn2_ttft_ms": 585,
+    "enntity_runtime_acp_20k_turn2_first_say_delta_ms": 1365,
+    "enntity_runtime_acp_20k_turn2_speech_start_ms": 1538,
+    "enntity_runtime_acp_20k_turn2_first_live_paired_av_ms": 3009,
+    "enntity_runtime_acp_20k_turn3_cached_tokens": 20195,
+    "enntity_runtime_acp_20k_turn3_prompt_tokens": 20618,
+    "enntity_runtime_acp_20k_turn3_ttft_ms": 605,
+    "qwen3_embedding_4b_dims": 2560,
+    "qwen3_embedding_4b_ms_per_text": 270.7,
+    "qwen3_embedding_4b_cosine_related": 0.7466,
+    "qwen3_embedding_4b_cosine_unrelated": 0.1051,
+    "audio_underruns": 0
+  },
+  "verifications": {
+    "six_sparkle_health": true,
+    "drama3_bit_exact_prefix_cache_sha256_parity": true,
+    "drama3_clean_16f_causal_fish_dac": true,
+    "flashhead_full_4step_dit_quality": true,
+    "parakeet_stt_rt_gpu_priority": true,
+    "inkling_m1_cuda_graph_and_gpu_topk": true,
+    "inkling_6slot_history_prefix_cache_resumption_safe": true,
+    "enntity_runtime_voice_fast_context_zero_blocking_embeddings": true,
+    "multi_turn_20q_memory_and_reasoning_verified": true,
+    "embeddings_semantic_separation": true,
+    "session_open_prefix_prewarm_parity": true,
+    "dynamic_sparkle_hot_load_unload": true,
+    "zero_restart_register_entity": true,
+    "studio_bootstrap_ui_and_stage": true,
+    "studio_stage_assets": "15/15",
+    "studio_stage_ready": false,
+    "audio_underruns": 0
+  }
+}

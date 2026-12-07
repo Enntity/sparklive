@@ -1,0 +1,618 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Avatar Studio cold-start builder for SparkLive.
+
+Supports a 3-tier cold-start ladder from zero assets to live 25 fps voice + video:
+  - Tier 0 (Instant, ~60 s, 100% local):
+      * Face: upload any portrait photo (PNG/JPG) OR generate locally via on-demand `flux2` Sparkle
+      * Voice: upload/record a 5-15 s WAV OR roll a fresh synthetic voice via Drama 3
+      * Expressive Voice Bank: optionally mint all 6 emotional registers
+        (`warm`, `curious`, `playful`, `excited`, `soft`, `thoughtful`) in one 1st-gen Drama 3 pass
+      * Compile via `tools/compile_entity_pack.py` and hot-register via `/v1/live/register_entity`
+  - Tier 1 (Local Motion, ~3-5 min):
+      * Optionally synthesize short subtle idle/reaction clips via local `wan_motion` Sparkle
+  - Tier 2 (Studio Pack):
+      * Bring your own multi-clip video pack + `tools/build_wander_bank.py` / `tools/train_entity_lora.py`
+"""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import io
+import json
+import math
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import urllib.request
+import wave
+from typing import Any
+
+DEFAULT_VOICE_SEED_TEXT = (
+    "Hey there, nice to finally meet you. Take your time, settle in, and let me know "
+    "whatever you want to explore or build together today."
+)
+
+# Proven 1st-gen Drama 3 register prompts for automatic 7-register voice bank minting
+REGISTER_SCRIPTS: dict[str, dict[str, Any]] = {
+    "curious": {
+        "text": "[curious] Wait a second, hold on — how did you actually get that working so cleanly? Tell me what changed.",
+        "temperature": 1.03,
+        "top_p": 0.90,
+        "top_k": 30,
+    },
+    "playful": {
+        "text": "[playful] Oh come on, caught you red-handed! [laughs softly] Don't tell me you wandered back over just to tweak one more knob.",
+        "temperature": 1.05,
+        "top_p": 0.91,
+        "top_k": 30,
+    },
+    "excited": {
+        "text": "[excited] Oh no way — look at this, it actually worked on the very first try! That changes everything!",
+        "temperature": 1.05,
+        "top_p": 0.91,
+        "top_k": 30,
+    },
+    "soft": {
+        "text": "[sighs] [softly] Hey, take a breath. No rush at all — we can leave it right here and pick it up tomorrow.",
+        "temperature": 1.00,
+        "top_p": 0.90,
+        "top_k": 30,
+    },
+    "thoughtful": {
+        "text": "[thoughtful] Honestly, I've been turning that over, and it makes a lot of sense once you see how the pieces fit together.",
+        "temperature": 1.00,
+        "top_p": 0.90,
+        "top_k": 30,
+    },
+}
+
+LOCAL_MOTION_CLIPS: dict[str, str] = {
+    "idle_breathe": "Subtle natural breathing, gentle blinking, relaxed warm eye contact, minimal head sway, returning to neutral pose",
+    "smile": "Warm genuine smile slowly blooming, relaxed eyes, gentle return to calm neutral expression",
+    "nod": "Two gentle attentive listening nods while maintaining soft eye contact, returning to neutral pose",
+    "think": "Brief thoughtful glance slightly upward and to the side, subtle chin tilt, returning smoothly to camera",
+    "curious": "Slight head tilt with bright curious expression and subtle raised brow, returning to neutral pose",
+}
+
+RESERVED_SLUGS = frozenset({"system", "admin", "root", "default", "api", "studio", "health"})
+
+_MINOR_RE = re.compile(
+    r"\b(?:child|kid|toddler|infant|preteen|tween|schoolgirl|schoolboy|minor|"
+    r"(?:1[0-7]|[1-9])\s*(?:years?\s*old|yo|y/o)|under\s*18)\b",
+    re.I,
+)
+
+
+def slugify_avatar(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9_-]+", "-", str(name or "").strip().lower()).strip("-_")
+    return slug[:40]
+
+
+def validate_avatar_request(name: str, *, portrait_prompt: str = "") -> list[str]:
+    errs: list[str] = []
+    slug = slugify_avatar(name)
+    if not slug or len(slug) < 2:
+        errs.append("Avatar name must contain at least 2 alphanumeric characters.")
+    if slug in RESERVED_SLUGS:
+        errs.append(f"Avatar slug '{slug}' is reserved; choose a different name.")
+    if portrait_prompt and _MINOR_RE.search(portrait_prompt):
+        errs.append("Avatars must depict adults (18+).")
+    return errs
+
+
+def _http_json(
+    url: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    timeout: float = 60.0,
+) -> dict[str, Any]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _wav_stats(wav_bytes: bytes) -> tuple[float, float]:
+    """Return `(duration_secs, rms_db)` for a PCM16 WAV buffer."""
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        sr = wf.getframerate()
+        ch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        n = wf.getnframes()
+        raw = wf.readframes(n)
+    if sw != 2 or n <= 0 or sr <= 0:
+        return 0.0, -90.0
+    samples = struct.unpack(f"<{len(raw) // 2}h", raw)
+    acc = 0.0
+    for s in samples:
+        v = s / 32768.0
+        acc += v * v
+    rms = math.sqrt(acc / max(1, len(samples)))
+    db = 20.0 * math.log10(rms + 1e-9)
+    return n / float(sr * max(1, ch)), db
+
+
+def generate_portrait(
+    glitter_url: str,
+    prompt: str,
+    out_png: Path,
+    *,
+    flux2_pack_path: str = "",
+) -> dict[str, Any]:
+    """Generate a centered head-and-shoulders adult portrait locally via on-demand `flux2` Sparkle."""
+    errs = validate_avatar_request("preview", portrait_prompt=prompt)
+    if errs:
+        raise ValueError("; ".join(errs))
+    base = glitter_url.rstrip("/")
+    loaded_by_us = False
+    loaded_id = 0
+    health = _http_json(f"{base}/health", timeout=10.0)
+    if not (health.get("capabilities") or {}).get("image_gen"):
+        pack_path = flux2_pack_path or os.environ.get("SPARKLIVE_FLUX2_PACK", "")
+        if not pack_path:
+            raise RuntimeError(
+                "No image_gen Sparkle loaded. Upload a portrait photo directly or pass --flux2-pack / SPARKLIVE_FLUX2_PACK."
+            )
+        lres = _http_json(f"{base}/v1/sparkles/load", {"pack_path": pack_path}, timeout=120.0)
+        loaded_by_us = True
+        loaded_id = int(lres.get("id", 0))
+    try:
+        full_prompt = (
+            "Photorealistic centered head-and-shoulders portrait of an adult looking naturally at camera, "
+            "calm closed-mouth warm expression, soft natural studio lighting, clean softly blurred background. "
+            f"{prompt.strip()}"
+        )
+        res = _http_json(
+            f"{base}/v1/images/generations",
+            {"prompt": full_prompt, "size": "1024x1024", "steps": 4, "response_format": "b64_json"},
+            timeout=240.0,
+        )
+        item = (res.get("data") or [{}])[0]
+        raw_bytes: bytes | None = None
+        if item.get("b64_json"):
+            raw_bytes = base64.b64decode(item["b64_json"])
+        elif item.get("path") and Path(item["path"]).is_file():
+            raw_bytes = Path(item["path"]).read_bytes()
+        if not raw_bytes:
+            raise RuntimeError(f"Glitter image generation returned no image data: {res}")
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        out_png.write_bytes(raw_bytes)
+        return {"ok": True, "path": str(out_png), "bytes": len(raw_bytes), "source": "glitter-flux2"}
+    finally:
+        if loaded_by_us and loaded_id > 0:
+            try:
+                _http_json(f"{base}/v1/sparkles/unload", {"id": loaded_id}, timeout=30.0)
+            except Exception:
+                pass
+
+
+def roll_voice_seed(
+    glitter_url: str,
+    out_wav: Path,
+    *,
+    seed_text: str = DEFAULT_VOICE_SEED_TEXT,
+    voice_hint: str = "__unconditioned__",
+) -> dict[str, Any]:
+    """Synthesize a brand-new 44.1 kHz voice seed WAV using Glitter Drama 3 zero-ref sampling."""
+    base = glitter_url.rstrip("/")
+    req = urllib.request.Request(
+        f"{base}/v1/audio/speech",
+        data=json.dumps(
+            {
+                "input": seed_text,
+                "voice": voice_hint,
+                "response_format": "wav",
+                "temperature": 1.02,
+                "top_p": 0.90,
+                "top_k": 30,
+            }
+        ).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=120.0) as resp:
+        wav_bytes = resp.read()
+    dur_s, rms_db = _wav_stats(wav_bytes)
+    if dur_s < 1.5 or rms_db < -48.0:
+        raise RuntimeError(f"Generated voice seed failed acoustic check (dur={dur_s:.2f}s, rms={rms_db:.1f}dB)")
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    out_wav.write_bytes(wav_bytes)
+    return {
+        "ok": True,
+        "path": str(out_wav),
+        "bytes": len(wav_bytes),
+        "duration_s": round(dur_s, 2),
+        "rms_db": round(rms_db, 1),
+        "text": seed_text,
+    }
+
+
+def mint_expressive_voice_registers(
+    glitter_url: str,
+    entity_slug: str,
+    seed_wav: Path,
+    seed_text: str,
+    out_dir: Path,
+) -> dict[str, Any]:
+    """Mint all 6 expressive Drama 3 register takes (`warm`, `curious`, `playful`, `excited`, `soft`, `thoughtful`)
+    in a single 1st-gen pass from a registered seed voice, validating acoustic quality automatically.
+    """
+    base = glitter_url.rstrip("/")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    registers: dict[str, dict[str, Any]] = {
+        "warm": {
+            "wav": str(seed_wav.resolve()),
+            "text": seed_text,
+            "source": "seed",
+        }
+    }
+    warnings: list[str] = []
+
+    for reg_name, spec in REGISTER_SCRIPTS.items():
+        best_wav: bytes | None = None
+        best_stats = (0.0, -90.0)
+        for _attempt in range(2):
+            try:
+                req = urllib.request.Request(
+                    f"{base}/v1/audio/speech",
+                    data=json.dumps(
+                        {
+                            "input": spec["text"],
+                            "voice": entity_slug,
+                            "response_format": "wav",
+                            "temperature": spec["temperature"],
+                            "top_p": spec["top_p"],
+                            "top_k": spec["top_k"],
+                            "tower_temperature": 1.00,
+                            "tower_top_p": 0.90,
+                            "cfg_gamma": 1.0,
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=120.0) as resp:
+                    cand = resp.read()
+                dur_s, rms_db = _wav_stats(cand)
+                if dur_s >= 2.2 and rms_db >= -38.0:
+                    best_wav = cand
+                    best_stats = (dur_s, rms_db)
+                    break
+            except Exception as exc:
+                warnings.append(f"register '{reg_name}' synth error: {exc}")
+        if best_wav is not None:
+            reg_wav = out_dir / f"{reg_name}.wav"
+            reg_wav.write_bytes(best_wav)
+            registers[reg_name] = {
+                "wav": str(reg_wav.resolve()),
+                "text": spec["text"],
+                "duration_s": round(best_stats[0], 2),
+                "rms_db": round(best_stats[1], 1),
+                "source": "drama3-1st-gen",
+            }
+        else:
+            warnings.append(f"register '{reg_name}' fell back to seed")
+            registers[reg_name] = dict(registers["warm"])
+
+    manifest_path = out_dir / "registers.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "entity": entity_slug,
+                "minted_at": datetime.now(timezone.utc).isoformat(),
+                "registers": registers,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return {"ok": True, "manifest": str(manifest_path), "registers": registers, "warnings": warnings}
+
+
+def generate_local_motion_clips(
+    glitter_url: str,
+    home_png: Path,
+    clips_dir: Path,
+    *,
+    wan_pack_path: str = "",
+) -> dict[str, Any]:
+    """Tier-1 optional motion upgrade: synthesize subtle idle/reaction clips locally via `wan_motion` Sparkle."""
+    base = glitter_url.rstrip("/")
+    loaded_by_us = False
+    loaded_id = 0
+    health = _http_json(f"{base}/health", timeout=10.0)
+    if not (health.get("capabilities") or {}).get("video_gen"):
+        pack_path = wan_pack_path or os.environ.get("SPARKLIVE_WAN_PACK", "")
+        if not pack_path:
+            raise RuntimeError("No video_gen Sparkle loaded and no --wan-pack / SPARKLIVE_WAN_PACK provided.")
+        lres = _http_json(f"{base}/v1/sparkles/load", {"pack_path": pack_path}, timeout=180.0)
+        loaded_by_us = True
+        loaded_id = int(lres.get("id", 0))
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    generated: dict[str, str] = {}
+    img_b64 = base64.b64encode(home_png.read_bytes()).decode("ascii")
+    try:
+        for name, prompt in LOCAL_MOTION_CLIPS.items():
+            out_mp4 = clips_dir / f"{name}.mp4"
+            res = _http_json(
+                f"{base}/v1/videos/generations",
+                {"image_b64": img_b64, "prompt": prompt, "num_frames": 49, "out_path": str(out_mp4)},
+                timeout=300.0,
+            )
+            if out_mp4.is_file():
+                generated[name] = str(out_mp4)
+            elif res.get("b64_mp4"):
+                out_mp4.write_bytes(base64.b64decode(res["b64_mp4"]))
+                generated[name] = str(out_mp4)
+        return {"ok": True, "clips": generated}
+    finally:
+        if loaded_by_us and loaded_id > 0:
+            try:
+                _http_json(f"{base}/v1/sparkles/unload", {"id": loaded_id}, timeout=30.0)
+            except Exception:
+                pass
+
+
+@dataclass
+class AvatarBuildResult:
+    name: str
+    slug: str
+    pack_dir: str
+    banks_dir: str
+    pack_tier: str
+    voice_registers: list[str] = field(default_factory=list)
+    compiled: bool = False
+    registered_live: bool = False
+    activated: bool = False
+    warnings: list[str] = field(default_factory=list)
+
+
+def build_avatar_pack(
+    *,
+    name: str,
+    packs_root: Path,
+    banks_dir: Path,
+    glitter_url: str = "http://127.0.0.1:8791",
+    portrait_bytes: bytes | None = None,
+    portrait_prompt: str = "",
+    voice_wav_bytes: bytes | None = None,
+    voice_ref_text: str = "",
+    flux2_pack_path: str = "",
+    wan_pack_path: str = "",
+    mint_registers: bool = True,
+    generate_motion: bool = False,
+    compile_bank: bool = True,
+    register_live: bool = True,
+    activate: bool = False,
+) -> AvatarBuildResult:
+    """Create a complete SparkLive Avatar Pack from scratch, compile it, and hot-register it live."""
+    errs = validate_avatar_request(name, portrait_prompt=portrait_prompt)
+    if errs:
+        raise ValueError(" | ".join(errs))
+
+    slug = slugify_avatar(name)
+    pack_dir = (packs_root / f"{slug}-avatar").resolve()
+    banks_dir = banks_dir.resolve()
+    (pack_dir / "identity").mkdir(parents=True, exist_ok=True)
+    (pack_dir / "voice").mkdir(parents=True, exist_ok=True)
+    banks_dir.mkdir(parents=True, exist_ok=True)
+    warnings: list[str] = []
+
+    # 1. Portrait (`identity/home.png`)
+    home_png = pack_dir / "identity" / "home.png"
+    if portrait_bytes:
+        home_png.write_bytes(portrait_bytes)
+    elif portrait_prompt.strip():
+        generate_portrait(glitter_url, portrait_prompt, home_png, flux2_pack_path=flux2_pack_path)
+    elif not home_png.is_file():
+        raise ValueError("Provide either a portrait image upload or a portrait_prompt.")
+
+    # 2. Seed Voice (`voice/reference.wav`)
+    ref_wav = pack_dir / "voice" / "reference.wav"
+    effective_ref_text = voice_ref_text.strip() or DEFAULT_VOICE_SEED_TEXT
+    if voice_wav_bytes:
+        ref_wav.write_bytes(voice_wav_bytes)
+    elif not ref_wav.is_file():
+        rolled = roll_voice_seed(glitter_url, ref_wav, seed_text=effective_ref_text)
+        effective_ref_text = str(rolled.get("text") or effective_ref_text)
+
+    # 3. Optional Tier-1 local motion clips (`clips/*.mp4`)
+    pack_tier = "minimal"
+    if generate_motion:
+        try:
+            mres = generate_local_motion_clips(
+                glitter_url, home_png, pack_dir / "clips", wan_pack_path=wan_pack_path
+            )
+            if mres.get("clips"):
+                pack_tier = "core"
+        except Exception as exc:
+            warnings.append(f"local motion skipped: {exc}")
+
+    # 4. Write clean v2 `manifest.json` compatible with `tools/compile_entity_pack.py`
+    pack_meta = {
+        "schema_version": 2,
+        "entityId": slug,
+        "displayName": name.strip(),
+        "name": name.strip(),
+        "slug": slug,
+        "pack_tier": pack_tier,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "home": "identity/home.png",
+        "framing": {"faceCrop": [0.0, 0.0, 1.0, 1.0]},
+        "voice": {
+            "refAudio": "voice/reference.wav",
+            "refText": effective_ref_text,
+        },
+        "portraitPrompt": portrait_prompt.strip(),
+    }
+    (pack_dir / "manifest.json").write_text(json.dumps(pack_meta, indent=2) + "\n", encoding="utf-8")
+
+    # 5. Compile wander bank + voice_ref.json
+    compiled = False
+    compiler = Path(__file__).resolve().parent.parent / "tools" / "compile_entity_pack.py"
+    if compile_bank and compiler.is_file():
+        cmd = [
+            sys.executable,
+            str(compiler),
+            "--pack",
+            str(pack_dir),
+            "--entity",
+            slug,
+            "--out-dir",
+            str(banks_dir),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if proc.returncode == 0:
+            compiled = True
+        else:
+            warnings.append(f"compile_entity_pack failed: {(proc.stderr or proc.stdout).strip()[-240:]}")
+
+    # 6. Hot-register with running Glitter engine (zero restart!)
+    registered_live = False
+    activated_live = False
+    base = glitter_url.rstrip("/")
+    bank_file = banks_dir / f"{slug}_wander_bank.safetensors"
+    manifest_file = banks_dir / f"{slug}_wander_manifest.json"
+    voice_ref_file = banks_dir / f"{slug}_voice_ref.json"
+    if register_live and bank_file.is_file() and voice_ref_file.is_file():
+        try:
+            reg_res = _http_json(
+                f"{base}/v1/live/register_entity",
+                {
+                    "entity": slug,
+                    "voice_ref_path": str(voice_ref_file),
+                    "bank_path": str(bank_file),
+                    "manifest_path": str(manifest_file) if manifest_file.is_file() else "",
+                    "switch_to": False,
+                },
+                timeout=30.0,
+            )
+            registered_live = bool(reg_res.get("ok"))
+        except Exception as exc:
+            warnings.append(f"live register skipped: {exc}")
+
+    # 7. Optional 7-register expressive voice bank minting (requires live Drama 3)
+    voice_registers = ["warm"]
+    if mint_registers and registered_live:
+        try:
+            mres = mint_expressive_voice_registers(
+                base, slug, ref_wav, effective_ref_text, pack_dir / "voice" / "registers"
+            )
+            voice_registers = sorted(mres.get("registers", {}).keys())
+            warnings.extend(mres.get("warnings") or [])
+            # Re-compile voice ref if compiler supports register directory, then warm prefix slots
+            if compile_bank and compiler.is_file():
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(compiler),
+                        "--pack",
+                        str(pack_dir),
+                        "--entity",
+                        slug,
+                        "--out-dir",
+                        str(banks_dir),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                )
+                _http_json(
+                    f"{base}/v1/live/register_entity",
+                    {
+                        "entity": slug,
+                        "voice_ref_path": str(voice_ref_file),
+                        "bank_path": str(bank_file),
+                        "manifest_path": str(manifest_file) if manifest_file.is_file() else "",
+                        "switch_to": activate,
+                    },
+                    timeout=30.0,
+                )
+            try:
+                _http_json(f"{base}/v1/live/warm_voice_registers", {"entity": slug}, timeout=30.0)
+            except Exception:
+                pass
+            if activate:
+                activated_live = True
+        except Exception as exc:
+            warnings.append(f"voice register minting skipped: {exc}")
+    elif activate and registered_live:
+        try:
+            _http_json(f"{base}/v1/live/switch", {"entity": slug, "mood": "warm"}, timeout=15.0)
+            activated_live = True
+        except Exception as exc:
+            warnings.append(f"activate skipped: {exc}")
+
+    return AvatarBuildResult(
+        name=name.strip(),
+        slug=slug,
+        pack_dir=str(pack_dir),
+        banks_dir=str(banks_dir),
+        pack_tier=pack_tier,
+        voice_registers=voice_registers,
+        compiled=compiled,
+        registered_live=registered_live,
+        activated=activated_live,
+        warnings=warnings,
+    )
+
+
+def list_studio_avatars(packs_root: Path, banks_dir: Path) -> list[dict[str, Any]]:
+    avatars: dict[str, dict[str, Any]] = {}
+    if packs_root.is_dir():
+        for child in sorted(packs_root.iterdir()):
+            meta_file = child / "manifest.json" if (child / "manifest.json").is_file() else (child / "pack.json")
+            if not child.is_dir() or not meta_file.is_file():
+                continue
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            slug = slugify_avatar(meta.get("slug") or meta.get("name") or child.name)
+            if not slug:
+                continue
+            reg_file = child / "voice" / "registers" / "registers.json"
+            regs = ["warm"]
+            if reg_file.is_file():
+                try:
+                    regs = sorted((json.loads(reg_file.read_text()).get("registers") or {}).keys())
+                except Exception:
+                    pass
+            avatars[slug] = {
+                "slug": slug,
+                "name": str(meta.get("name") or slug),
+                "pack_tier": str(meta.get("pack_tier") or "minimal"),
+                "pack_dir": str(child),
+                "has_portrait": (child / "identity" / "home.png").is_file(),
+                "has_voice": (child / "voice" / "reference.wav").is_file(),
+                "voice_registers": regs,
+                "compiled": (banks_dir / f"{slug}_wander_bank.safetensors").is_file()
+                and (banks_dir / f"{slug}_voice_ref.json").is_file(),
+                "created_at": meta.get("created_at"),
+            }
+    if banks_dir.is_dir():
+        for bank in sorted(banks_dir.glob("*_wander_bank.safetensors")):
+            slug = bank.name[: -len("_wander_bank.safetensors")]
+            if slug and slug not in avatars:
+                avatars[slug] = {
+                    "slug": slug,
+                    "name": slug,
+                    "pack_tier": "compiled",
+                    "pack_dir": "",
+                    "has_portrait": False,
+                    "has_voice": (banks_dir / f"{slug}_voice_ref.json").is_file(),
+                    "voice_registers": ["warm"],
+                    "compiled": True,
+                    "created_at": None,
+                }
+    return list(avatars.values())

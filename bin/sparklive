@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""sparklive — CLI for SparkLive (Glitter Engine, WebRTC Gateway, Avatar Studio & Bot Bridge)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import urllib.request
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from studio.builder import DEFAULT_VOICE_SEED_TEXT, build_avatar_pack, mint_expressive_voice_registers, slugify_avatar
+
+PROFILES = {
+    "single-box": {
+        "bundle": "single_box_bundle.json",
+        "est_gpu_gib": "~58-64 GiB (NVIDIA GB10 128 GB)",
+        "sparkles": ["drama3", "flashhead", "parakeet", "sparkscore", "sparkqwen", "qwen3-embedding"],
+        "description": "All-in-one single-Spark stack: natural Drama 3 voice, 25 fps video, STT+prosody, SparkScore, and local LLM.",
+    },
+    "presence": {
+        "bundle": "presence_only_bundle.json",
+        "est_gpu_gib": "~38 GiB",
+        "sparkles": ["drama3", "flashhead", "parakeet", "sparkscore"],
+        "description": "Real-time voice, 25 fps video, STT+prosody, and SparkScore for connecting external bots (Hermes, Claude, Codex, OpenClaw).",
+    },
+    "avatar-only": {
+        "bundle": "avatar_only_bundle.json",
+        "est_gpu_gib": "~19-24 GiB",
+        "sparkles": ["drama3", "flashhead"],
+        "description": "Minimal voice + 25 fps neural video engine only.",
+    },
+}
+
+
+def _req(url: str, payload: dict | None = None, timeout: float = 60.0) -> dict:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def cmd_profiles(_args: argparse.Namespace) -> int:
+    for name, info in PROFILES.items():
+        print(f"{name:12s}  bundle={info['bundle']}  gpu={info['est_gpu_gib']}")
+        print(f"              sparkles={', '.join(info['sparkles'])}")
+        print(f"              {info['description']}")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    print(json.dumps(_req(f"{args.url.rstrip('/')}/health", timeout=10.0), indent=2))
+    return 0
+
+
+def cmd_create(args: argparse.Namespace) -> int:
+    portrait_bytes = args.image.read_bytes() if args.image else None
+    voice_bytes = args.voice.read_bytes() if args.voice else None
+    res = build_avatar_pack(
+        name=args.name,
+        packs_root=args.packs_dir,
+        banks_dir=args.banks_dir,
+        glitter_url=args.url,
+        portrait_bytes=portrait_bytes,
+        portrait_prompt=args.prompt,
+        voice_wav_bytes=voice_bytes,
+        voice_ref_text=args.ref_text,
+        flux2_pack_path=args.flux2_pack,
+        wan_pack_path=args.wan_pack,
+        mint_registers=not args.no_mint_registers,
+        generate_motion=args.local_motion,
+        compile_bank=not args.no_compile,
+        register_live=not args.no_register,
+        activate=args.activate,
+    )
+    print(json.dumps(res.__dict__, indent=2))
+    return 0
+
+
+def cmd_mint_voices(args: argparse.Namespace) -> int:
+    res = mint_expressive_voice_registers(
+        args.url,
+        slugify_avatar(args.entity),
+        args.seed_wav,
+        args.seed_text,
+        args.out_dir,
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_bridge(args: argparse.Namespace) -> int:
+    base = args.url.rstrip("/")
+    if not args.kind and not args.base_url and not args.model:
+        print(json.dumps(_req(f"{base}/v1/bridge/config", timeout=10.0), indent=2))
+        return 0
+    patch = {}
+    if args.kind:
+        patch["kind"] = args.kind
+    if args.base_url:
+        patch["base_url"] = args.base_url
+    if args.model:
+        patch["model"] = args.model
+    if args.api_key:
+        patch["api_key"] = args.api_key
+    if args.system_prompt:
+        patch["system_prompt"] = args.system_prompt
+    if args.clear_history:
+        patch["clear_history"] = True
+    print(json.dumps(_req(f"{base}/v1/bridge/config", patch, timeout=15.0), indent=2))
+    return 0
+
+
+def cmd_register(args: argparse.Namespace) -> int:
+    res = _req(
+        f"{args.url.rstrip('/')}/v1/live/register_entity",
+        {
+            "entity": args.entity,
+            "voice_ref_path": str(args.voice_ref),
+            "bank_path": str(args.bank),
+            "manifest_path": str(args.manifest or ""),
+            "switch_to": bool(args.activate),
+        },
+        timeout=30.0,
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_up(args: argparse.Namespace) -> int:
+    prof = PROFILES[args.profile]
+    env = os.environ.copy()
+    env["SPARKLIVE_BUNDLE"] = prof["bundle"]
+    env["SPARKLIVE_ENTITY"] = args.entity
+    if args.bot_kind:
+        env["SPARKLIVE_BOT_KIND"] = args.bot_kind
+    if args.bot_url:
+        env["SPARKLIVE_BOT_URL"] = args.bot_url
+    if args.bot_model:
+        env["SPARKLIVE_BOT_MODEL"] = args.bot_model
+    compose_file = REPO_ROOT / "deploy" / "docker-compose.yml"
+    cmd = ["docker", "compose", "-f", str(compose_file), "up", "-d"]
+    if args.dry_run:
+        print(f"SPARKLIVE_BUNDLE={prof['bundle']} SPARKLIVE_ENTITY={args.entity} " + " ".join(cmd))
+        return 0
+    return subprocess.call(cmd, env=env)
+
+
+def cmd_mcp(_args: argparse.Namespace) -> int:
+    from bridge.mcp_server import main as mcp_main
+
+    mcp_main()
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="sparklive", description="SparkLive CLI — Avatar Studio, Bot Bridge & Engine")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("profiles", help="List modular GPU profiles").set_defaults(func=cmd_profiles)
+
+    p_st = sub.add_parser("status", help="Inspect live gateway/engine health")
+    p_st.add_argument("--url", default="http://127.0.0.1:8790")
+    p_st.set_defaults(func=cmd_status)
+
+    p_cr = sub.add_parser("create", help="Cold-start create, compile, and register a new avatar via Avatar Studio")
+    p_cr.add_argument("--name", required=True, help="Display name for the new avatar (e.g. Nova)")
+    p_cr.add_argument("--image", type=Path, default=None, help="Portrait photo (PNG/JPG); omit to generate via FLUX.2")
+    p_cr.add_argument("--prompt", default="", help="Portrait generation prompt (used when --image is omitted)")
+    p_cr.add_argument("--voice", type=Path, default=None, help="5-15 s seed WAV; omit to roll a synthetic voice via Drama 3")
+    p_cr.add_argument("--ref-text", default=DEFAULT_VOICE_SEED_TEXT, help="Transcript of seed WAV")
+    p_cr.add_argument("--packs-dir", type=Path, default=REPO_ROOT / "avatars")
+    p_cr.add_argument("--banks-dir", type=Path, default=REPO_ROOT / "banks")
+    p_cr.add_argument("--url", default="http://127.0.0.1:8791")
+    p_cr.add_argument("--flux2-pack", default="")
+    p_cr.add_argument("--wan-pack", default="")
+    p_cr.add_argument("--no-mint-registers", action="store_true", help="Skip 6-register expressive voice bank minting")
+    p_cr.add_argument("--local-motion", action="store_true", help="Generate Tier-1 local motion clips via wan_motion")
+    p_cr.add_argument("--no-compile", action="store_true")
+    p_cr.add_argument("--no-register", action="store_true")
+    p_cr.add_argument("--activate", action="store_true")
+    p_cr.set_defaults(func=cmd_create)
+
+    p_mv = sub.add_parser("mint-voices", help="Mint 6 expressive Drama 3 voice registers from one seed WAV")
+    p_mv.add_argument("--entity", required=True)
+    p_mv.add_argument("--seed-wav", type=Path, required=True)
+    p_mv.add_argument("--seed-text", default=DEFAULT_VOICE_SEED_TEXT)
+    p_mv.add_argument("--out-dir", type=Path, required=True)
+    p_mv.add_argument("--url", default="http://127.0.0.1:8791")
+    p_mv.set_defaults(func=cmd_mint_voices)
+
+    p_br = sub.add_parser("bridge", help="Inspect or switch the live Voice-Call Bridge bot backend")
+    p_br.add_argument("--url", default="http://127.0.0.1:8790")
+    p_br.add_argument("--kind", choices=["local-glitter", "openai", "anthropic", "claude-code", "codex", "agent-ws", "echo"])
+    p_br.add_argument("--base-url", default="")
+    p_br.add_argument("--model", default="")
+    p_br.add_argument("--api-key", default="")
+    p_br.add_argument("--system-prompt", default="")
+    p_br.add_argument("--clear-history", action="store_true")
+    p_br.set_defaults(func=cmd_bridge)
+
+    p_reg = sub.add_parser("register", help="Hot-register a compiled avatar bank + voice ref with live Glitter")
+    p_reg.add_argument("--entity", required=True)
+    p_reg.add_argument("--voice-ref", type=Path, required=True)
+    p_reg.add_argument("--bank", type=Path, required=True)
+    p_reg.add_argument("--manifest", type=Path, default=None)
+    p_reg.add_argument("--activate", action="store_true")
+    p_reg.add_argument("--url", default="http://127.0.0.1:8790")
+    p_reg.set_defaults(func=cmd_register)
+
+    p_up = sub.add_parser("up", help="Launch SparkLive docker compose profile")
+    p_up.add_argument("--profile", choices=list(PROFILES.keys()), default="presence")
+    p_up.add_argument("--entity", default="default")
+    p_up.add_argument("--bot-kind", default="")
+    p_up.add_argument("--bot-url", default="")
+    p_up.add_argument("--bot-model", default="")
+    p_up.add_argument("--dry-run", action="store_true")
+    p_up.set_defaults(func=cmd_up)
+
+    sub.add_parser("mcp", help="Run optional ambient desk-presence stdio MCP server").set_defaults(func=cmd_mcp)
+
+    args = ap.parse_args()
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

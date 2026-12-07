@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# Reproducible NVIDIA DGX Spark (GB10 / SM121) Glitter Sparkles presence image.
+FROM nvcr.io/nvidia/pytorch:25.10-py3
+
+RUN apt-get update && apt-get install -y --no-install-recommends ninja-build cmake zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG GLITTER_REPO=https://github.com/Enntity/glitter.git
+ARG GLITTER_REF=main
+WORKDIR /src
+RUN git clone --depth 1 --branch "${GLITTER_REF}" "${GLITTER_REPO}" glitter \
+    && cmake -S /src/glitter -B /src/glitter/build -G Ninja \
+         -DGLITTER_CUDA=ON -DGLITTER_CUDA_ARCH=120f \
+    && cmake --build /src/glitter/build -j"$(nproc)" \
+    && ln -sf /src/glitter/build/glitter /usr/local/bin/glitter
+
+EXPOSE 8791
+ENTRYPOINT ["glitter"]
