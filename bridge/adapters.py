@@ -365,6 +365,7 @@ class ClaudeCodeAdapter(BotAdapter):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             cwd=self.cwd,
+            limit=4 * 1024 * 1024,
         )
         return self._proc
 
@@ -492,15 +493,17 @@ class CodexAdapter(BotAdapter):
         ctx_lines.append(f"User: {user_text}")
         prompt = "\n".join(ctx_lines)
 
-        cmd = [self.binary, "exec", "--json", *self.extra_args, prompt]
+        cmd = [self.binary, "exec", "--json", "--skip-git-repo-check", *self.extra_args, prompt]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             cwd=self.cwd,
+            limit=4 * 1024 * 1024,
         )
         self._active_proc = proc
         assert proc.stdout is not None
+        emitted_any_delta = False
         try:
             while True:
                 if cancel_event and cancel_event.is_set():
@@ -522,10 +525,11 @@ class CodexAdapter(BotAdapter):
                 if etype in ("item.agent_message.delta", "agent_message_delta"):
                     delta = str(evt.get("delta") or evt.get("text") or "")
                     if delta:
+                        emitted_any_delta = True
                         yield BotEvent(kind="text_delta", text=delta)
                 elif etype == "item.completed":
                     item = evt.get("item") or {}
-                    if item.get("type") == "agent_message" and item.get("text"):
+                    if item.get("type") == "agent_message" and item.get("text") and not emitted_any_delta:
                         yield BotEvent(kind="text_delta", text=str(item["text"]))
                 elif etype == "turn.failed":
                     yield BotEvent(kind="error", error=str(evt.get("error") or "codex_turn_failed"))

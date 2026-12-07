@@ -68,6 +68,7 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         self.tmp_path = Path(self._tmp.name)
         self.spoken_calls: list[dict] = []
         self.direct_calls: list[dict] = []
+        self.registered_calls: list[dict] = []
         self.barge_count = 0
 
         # Dedicated mock Glitter server started before gateway app is frozen
@@ -90,6 +91,31 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
             self.barge_count += 1
             return web.json_response({"ok": True})
 
+        async def mock_encode_anchor(req):
+            raw = await req.read()
+            if len(raw) != 512 * 512 * 3:
+                return web.json_response({"ok": False, "error": f"bad rgb size {len(raw)}"}, status=400)
+            lat = bytes(16 * 5 * 64 * 64 * 2)
+            return web.json_response(
+                {
+                    "ok": True,
+                    "shape": [16, 5, 64, 64],
+                    "dtype": "BF16",
+                    "encode_ms": 3.8,
+                    "bytes": len(lat),
+                    "latent_b64": base64.b64encode(lat).decode("ascii"),
+                }
+            )
+
+        async def mock_register(req):
+            body = await req.json()
+            self.registered_calls.append(body)
+            return web.json_response({"ok": True, "entity": body.get("entity")})
+
+        async def mock_warm_regs(req):
+            body = await req.json()
+            return web.json_response({"ok": True, "entity": body.get("entity"), "warmed": 7})
+
         async def mock_stt(_req):
             return web.json_response(
                 {
@@ -108,8 +134,21 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
                 }
             )
 
-        async def mock_speech(_req):
-            return web.Response(body=pcm16k_to_wav(make_sine_pcm16k(180.0, 2.5, amp=0.15), 16000), content_type="audio/wav")
+        async def mock_speech(req):
+            body = await req.json()
+            wav_raw = pcm16k_to_wav(make_sine_pcm16k(180.0, 2.5, amp=0.15), 16000)
+            if body.get("return_codes") or body.get("response_format") == "json":
+                codes = [[(cb * 10 + t) % 1024 for t in range(12)] for cb in range(10)]
+                return web.json_response(
+                    {
+                        "ok": True,
+                        "sample_rate": 44100,
+                        "frames": 12,
+                        "wav_b64": base64.b64encode(wav_raw).decode("ascii"),
+                        "codes": codes,
+                    }
+                )
+            return web.Response(body=wav_raw, content_type="audio/wav")
 
         async def mock_systemone(_req):
             return web.json_response({"answers": {"voiceTone": {"choice": "curious", "confidence": 0.78}}})
@@ -130,6 +169,9 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         mock_app.router.add_post("/v1/live/speak", mock_speak)
         mock_app.router.add_post("/v1/live/direct", mock_direct)
         mock_app.router.add_post("/v1/live/barge_in", mock_barge)
+        mock_app.router.add_post("/v1/live/encode_anchor", mock_encode_anchor)
+        mock_app.router.add_post("/v1/live/register_entity", mock_register)
+        mock_app.router.add_post("/v1/live/warm_voice_registers", mock_warm_regs)
         mock_app.router.add_post("/v1/audio/transcriptions", mock_stt)
         mock_app.router.add_post("/v1/audio/speech", mock_speech)
         mock_app.router.add_post("/v1/systemone", mock_systemone)
@@ -247,6 +289,89 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
             listed = await r.json()
         self.assertEqual(len(listed["avatars"]), 1)
         self.assertEqual(listed["avatars"][0]["slug"], "nova")
+
+    async def test_studio_native_glitter_compile_and_6register_mint(self):
+        # Full cold-start compile + 6-register minting with ZERO PyTorch or external repos!
+        async with self.client.post("/v1/studio/roll-voice", json={"text": "Hey there, ready to build!"}) as r:
+            self.assertEqual(r.status, 200)
+            rv = await r.json()
+        self.assertTrue(rv["ok"])
+        self.assertEqual(len(rv.get("voice_codes") or []), 10)
+
+        async with self.client.post(
+            "/v1/studio/build",
+            json={
+                "name": "Aria",
+                "portrait_b64": base64.b64encode(make_tiny_png()).decode("ascii"),
+                "voice_wav_b64": rv["wav_b64"],
+                "voice_ref_text": rv["text"],
+                "voice_codes": rv["voice_codes"],
+                "compile_bank": True,
+                "register_live": True,
+                "mint_registers": True,
+                "activate": True,
+            },
+        ) as r:
+            self.assertEqual(r.status, 200)
+            res = await r.json()
+        self.assertTrue(res["ok"])
+        av = res["avatar"]
+        self.assertTrue(av["compiled"])
+        self.assertTrue(av["registered_live"])
+        self.assertTrue(av["activated"])
+        self.assertGreaterEqual(len(av["voice_registers"]), 6)
+
+        banks_dir = Path(av["banks_dir"])
+        bank_file = banks_dir / "aria_wander_bank.safetensors"
+        vref_file = banks_dir / "aria_voice_ref.json"
+        self.assertTrue(bank_file.is_file())
+        self.assertTrue(vref_file.is_file())
+
+        # Verify safetensors header layout matches WanderBank::load expectations
+        raw = bank_file.read_bytes()
+        hdr_len = struct.unpack("<Q", raw[:8])[0]
+        hdr = json.loads(raw[8 : 8 + hdr_len].decode("utf-8"))
+        for key in ("anchor.neutral", "color.neutral", "anchor.warm", "color.warm"):
+            self.assertIn(key, hdr)
+        self.assertEqual(hdr["anchor.neutral"]["dtype"], "BF16")
+        self.assertEqual(hdr["anchor.neutral"]["shape"], [16, 5, 64, 64])
+
+        # Verify nested 6-register voice_ref.json
+        vref = json.loads(vref_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(vref["codes"]), 10)
+        self.assertIn("registers", vref)
+        for reg in ("warm", "curious", "playful", "excited", "soft", "thoughtful"):
+            self.assertIn(reg, vref["registers"])
+        self.assertGreaterEqual(len(self.registered_calls), 2)
+
+    async def test_stdlib_attach_bridge_roundtrip(self):
+        from bridge.attach import run_attach_loop
+
+        gw_url = str(self.client.make_url("")).rstrip("/")
+        attach_task = asyncio.create_task(
+            run_attach_loop(sparklive_url=gw_url, bot_kind="echo", name="laptop-echo-test", auto_config=True)
+        )
+        try:
+            # Wait for zero-dep RFC 6455 client to connect to /ws/agent
+            for _ in range(40):
+                async with self.client.get("/v1/bridge/config") as r:
+                    cfg = (await r.json())["config"]
+                if cfg.get("agent_ws_connected"):
+                    break
+                await asyncio.sleep(0.05)
+            self.assertTrue(cfg.get("agent_ws_connected"))
+
+            async with self.client.post("/v1/bridge/turn", json={"text": "Testing laptop attach!"}) as r:
+                self.assertEqual(r.status, 200)
+                turn = await r.json()
+            self.assertTrue(turn["ok"])
+            self.assertIn("Testing laptop attach!", turn["reply_text"])
+        finally:
+            attach_task.cancel()
+            try:
+                await attach_task
+            except asyncio.CancelledError:
+                pass
 
 
 if __name__ == "__main__":

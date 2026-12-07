@@ -1426,6 +1426,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         ("/v1/live/direct", "/v1/live/direct"),
         ("/v1/live/gesture", "/v1/live/gesture"),
         ("/v1/live/register_entity", "/v1/live/register_entity"),
+        ("/v1/live/encode_anchor", "/v1/live/encode_anchor"),
         ("/v1/live/warm_voice_registers", "/v1/live/warm_voice_registers"),
         ("/v1/sparkles/load", "/v1/sparkles/load"),
         ("/v1/sparkles/unload", "/v1/sparkles/unload"),

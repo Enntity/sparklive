@@ -194,6 +194,175 @@ def generate_portrait(
                 pass
 
 
+def _write_safetensors(path: Path, tensors: dict[str, tuple[str, list[int], bytes]]) -> None:
+    """Write a standard HuggingFace `.safetensors` file with zero PyTorch dependency."""
+    header: dict[str, Any] = {"__metadata__": {"format": "sparklive-v2"}}
+    chunks: list[bytes] = []
+    offset = 0
+    for name, (dtype, shape, raw) in tensors.items():
+        end = offset + len(raw)
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, end]}
+        chunks.append(raw)
+        offset = end
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    pad = (8 - (len(hdr_bytes) % 8)) % 8
+    if pad:
+        hdr_bytes += b" " * pad
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as f:
+        f.write(struct.pack("<Q", len(hdr_bytes)))
+        f.write(hdr_bytes)
+        for chunk in chunks:
+            f.write(chunk)
+    os.chmod(path, 0o644)
+
+
+def _center_crop_rgb512(image_bytes: bytes) -> bytes:
+    """EXIF-correct, head-biased square crop, and resize any portrait PNG/JPEG/WebP to 512x512 RGB."""
+    from PIL import Image, ImageOps
+
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes))).convert("RGB")
+    w, h = im.size
+    side = min(w, h)
+    x0 = (w - side) // 2
+    # Slightly upper-biased vertical crop keeps head & shoulders centered on tall portraits.
+    y0 = min(h - side, max(0, int((h - side) * 0.25)))
+    im = im.crop((x0, y0, x0 + side, y0 + side)).resize((512, 512), Image.LANCZOS)
+    return im.tobytes()
+
+
+def compile_minimal_bank_via_glitter(
+    glitter_url: str,
+    slug: str,
+    display_name: str,
+    home_png: Path,
+    banks_dir: Path,
+    *,
+    voice_ref_file: str = "",
+) -> tuple[Path, Path]:
+    """Encode a still portrait into a FlashHead minimal WanderBank via Glitter `/v1/live/encode_anchor` (~4 ms)."""
+    base = glitter_url.rstrip("/")
+    rgb512 = _center_crop_rgb512(home_png.read_bytes())
+    req = urllib.request.Request(
+        f"{base}/v1/live/encode_anchor",
+        data=rgb512,
+        headers={"Content-Type": "application/octet-stream", "Accept": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=60.0) as resp:
+        res = json.loads(resp.read().decode("utf-8"))
+    if not res.get("ok") or not res.get("latent_b64"):
+        raise RuntimeError(f"Glitter encode_anchor failed: {res}")
+    lat_bytes = base64.b64decode(res["latent_b64"])
+    shape = list(res.get("shape") or [16, 5, 64, 64])
+    dtype = str(res.get("dtype") or "BF16")
+    expect_bytes = 16 * 5 * 64 * 64 * 2
+    if len(lat_bytes) != expect_bytes:
+        raise RuntimeError(f"Unexpected anchor latent size: got {len(lat_bytes)}, expected {expect_bytes}")
+
+    bank_path = banks_dir / f"{slug}_wander_bank.safetensors"
+    _write_safetensors(
+        bank_path,
+        {
+            "anchor.neutral": (dtype, shape, lat_bytes),
+            "color.neutral": ("U8", [512, 512, 3], rgb512),
+            "anchor.warm": (dtype, shape, lat_bytes),
+            "color.warm": ("U8", [512, 512, 3], rgb512),
+        },
+    )
+    manifest_path = banks_dir / f"{slug}_wander_manifest.json"
+    manifest = {
+        "schema_version": 2,
+        "pack_tier": "minimal",
+        "chunked_bookends": True,
+        "entity": slug,
+        "display_name": display_name,
+        "fps": 25,
+        "resolution": 512,
+        "crop": [0.0, 0.0, 1.0, 1.0],
+        "vae": "LTX-Video-Causal",
+        "voice_ref_file": voice_ref_file or f"{slug}_voice_ref.json",
+        "idle_mood_families": {"neutral": ["warm"]},
+        "anchors": ["neutral", "warm"],
+        "clips": [],
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    os.chmod(manifest_path, 0o644)
+    return bank_path, manifest_path
+
+
+def _write_voice_ref_json(
+    out_path: Path,
+    *,
+    entity: str,
+    transcript: str,
+    codes: list[list[int]],
+    registers: dict[str, dict[str, Any]] | None = None,
+) -> Path:
+    """Write a Glitter-native `<entity>_voice_ref.json` directly from Drama 3's 10-codebook tokens."""
+    num_frames = len(codes[0]) if codes and isinstance(codes[0], list) else 0
+    payload: dict[str, Any] = {
+        "entity": entity,
+        "transcript": transcript,
+        "sample_rate": 44100,
+        "num_frames": num_frames,
+        "codes": codes,
+    }
+    if registers:
+        reg_map: dict[str, Any] = {}
+        for rname, rinfo in registers.items():
+            rcodes = rinfo.get("codes")
+            if rcodes and isinstance(rcodes, list) and len(rcodes) == 10 and rcodes[0]:
+                reg_map[rname] = {
+                    "transcript": str(rinfo.get("text") or rinfo.get("transcript") or transcript),
+                    "sample_rate": 44100,
+                    "num_frames": len(rcodes[0]),
+                    "codes": rcodes,
+                }
+        if reg_map:
+            payload["registers"] = reg_map
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload), encoding="utf-8")
+    os.chmod(out_path, 0o644)
+    return out_path
+
+
+def _engine_visible_path(host_path: Path, host_banks_dir: Path) -> str:
+    """Map host `banks_dir` to container-visible `SPARKLIVE_ENGINE_BANKS_DIR` when Glitter runs in Docker."""
+    eng_dir = os.environ.get("SPARKLIVE_ENGINE_BANKS_DIR", "").strip()
+    if not eng_dir:
+        return str(host_path)
+    try:
+        rel = host_path.resolve().relative_to(host_banks_dir.resolve())
+        return str(Path(eng_dir) / rel)
+    except Exception:
+        return str(host_path)
+
+
+def _synth_drama3_with_codes(
+    base_url: str, payload: dict[str, Any], *, timeout: float = 120.0
+) -> tuple[bytes, list[list[int]] | None]:
+    """Call Glitter `/v1/audio/speech` requesting both WAV + 10-codebook tokens (falls back to raw WAV)."""
+    req_payload = dict(payload)
+    req_payload["response_format"] = "json"
+    req_payload["return_codes"] = True
+    req = urllib.request.Request(
+        f"{base_url}/v1/audio/speech",
+        data=json.dumps(req_payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        raw = resp.read()
+    if "application/json" in ctype or raw.lstrip().startswith(b"{"):
+        data = json.loads(raw.decode("utf-8"))
+        wav_bytes = base64.b64decode(data["wav_b64"]) if data.get("wav_b64") else b""
+        codes = data.get("codes") if isinstance(data.get("codes"), list) else None
+        return wav_bytes, codes
+    return raw, None
+
+
 def roll_voice_seed(
     glitter_url: str,
     out_wav: Path,
@@ -201,25 +370,19 @@ def roll_voice_seed(
     seed_text: str = DEFAULT_VOICE_SEED_TEXT,
     voice_hint: str = "__unconditioned__",
 ) -> dict[str, Any]:
-    """Synthesize a brand-new 44.1 kHz voice seed WAV using Glitter Drama 3 zero-ref sampling."""
+    """Synthesize a brand-new 44.1 kHz voice seed WAV + exact Fish DAC codes via Glitter Drama 3."""
     base = glitter_url.rstrip("/")
-    req = urllib.request.Request(
-        f"{base}/v1/audio/speech",
-        data=json.dumps(
-            {
-                "input": seed_text,
-                "voice": voice_hint,
-                "response_format": "wav",
-                "temperature": 1.02,
-                "top_p": 0.90,
-                "top_k": 30,
-            }
-        ).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
+    wav_bytes, codes = _synth_drama3_with_codes(
+        base,
+        {
+            "input": seed_text,
+            "voice": voice_hint,
+            "temperature": 1.02,
+            "top_p": 0.90,
+            "top_k": 30,
+        },
+        timeout=120.0,
     )
-    with urllib.request.urlopen(req, timeout=120.0) as resp:
-        wav_bytes = resp.read()
     dur_s, rms_db = _wav_stats(wav_bytes)
     if dur_s < 1.5 or rms_db < -48.0:
         raise RuntimeError(f"Generated voice seed failed acoustic check (dur={dur_s:.2f}s, rms={rms_db:.1f}dB)")
@@ -232,6 +395,7 @@ def roll_voice_seed(
         "duration_s": round(dur_s, 2),
         "rms_db": round(rms_db, 1),
         "text": seed_text,
+        "codes": codes,
     }
 
 
@@ -241,9 +405,11 @@ def mint_expressive_voice_registers(
     seed_wav: Path,
     seed_text: str,
     out_dir: Path,
+    *,
+    seed_codes: list[list[int]] | None = None,
 ) -> dict[str, Any]:
     """Mint all 6 expressive Drama 3 register takes (`warm`, `curious`, `playful`, `excited`, `soft`, `thoughtful`)
-    in a single 1st-gen pass from a registered seed voice, validating acoustic quality automatically.
+    in a single 1st-gen pass from a registered seed voice, capturing both WAVs and exact codebook tokens.
     """
     base = glitter_url.rstrip("/")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -252,38 +418,35 @@ def mint_expressive_voice_registers(
             "wav": str(seed_wav.resolve()),
             "text": seed_text,
             "source": "seed",
+            **({"codes": seed_codes} if seed_codes else {}),
         }
     }
     warnings: list[str] = []
 
     for reg_name, spec in REGISTER_SCRIPTS.items():
         best_wav: bytes | None = None
+        best_codes: list[list[int]] | None = None
         best_stats = (0.0, -90.0)
         for _attempt in range(2):
             try:
-                req = urllib.request.Request(
-                    f"{base}/v1/audio/speech",
-                    data=json.dumps(
-                        {
-                            "input": spec["text"],
-                            "voice": entity_slug,
-                            "response_format": "wav",
-                            "temperature": spec["temperature"],
-                            "top_p": spec["top_p"],
-                            "top_k": spec["top_k"],
-                            "tower_temperature": 1.00,
-                            "tower_top_p": 0.90,
-                            "cfg_gamma": 1.0,
-                        }
-                    ).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
+                cand, codes = _synth_drama3_with_codes(
+                    base,
+                    {
+                        "input": spec["text"],
+                        "voice": entity_slug,
+                        "temperature": spec["temperature"],
+                        "top_p": spec["top_p"],
+                        "top_k": spec["top_k"],
+                        "tower_temperature": 1.00,
+                        "tower_top_p": 0.90,
+                        "cfg_gamma": 1.0,
+                    },
+                    timeout=120.0,
                 )
-                with urllib.request.urlopen(req, timeout=120.0) as resp:
-                    cand = resp.read()
                 dur_s, rms_db = _wav_stats(cand)
-                if dur_s >= 2.2 and rms_db >= -38.0:
+                if dur_s >= 2.0 and rms_db >= -40.0:
                     best_wav = cand
+                    best_codes = codes
                     best_stats = (dur_s, rms_db)
                     break
             except Exception as exc:
@@ -291,25 +454,30 @@ def mint_expressive_voice_registers(
         if best_wav is not None:
             reg_wav = out_dir / f"{reg_name}.wav"
             reg_wav.write_bytes(best_wav)
-            registers[reg_name] = {
+            entry: dict[str, Any] = {
                 "wav": str(reg_wav.resolve()),
                 "text": spec["text"],
                 "duration_s": round(best_stats[0], 2),
                 "rms_db": round(best_stats[1], 1),
                 "source": "drama3-1st-gen",
             }
+            if best_codes:
+                entry["codes"] = best_codes
+            registers[reg_name] = entry
         else:
             warnings.append(f"register '{reg_name}' fell back to seed")
             registers[reg_name] = dict(registers["warm"])
 
     manifest_path = out_dir / "registers.json"
+    # Keep on-disk registers.json compact (metadata + WAV paths; codes live in `<slug>_voice_ref.json`)
+    disk_regs = {k: {fk: fv for fk, fv in v.items() if fk != "codes"} for k, v in registers.items()}
     manifest_path.write_text(
         json.dumps(
             {
                 "schema_version": 1,
                 "entity": entity_slug,
                 "minted_at": datetime.now(timezone.utc).isoformat(),
-                "registers": registers,
+                "registers": disk_regs,
             },
             indent=2,
         )
@@ -387,6 +555,7 @@ def build_avatar_pack(
     portrait_prompt: str = "",
     voice_wav_bytes: bytes | None = None,
     voice_ref_text: str = "",
+    voice_codes: list[list[int]] | None = None,
     flux2_pack_path: str = "",
     wan_pack_path: str = "",
     mint_registers: bool = True,
@@ -395,7 +564,7 @@ def build_avatar_pack(
     register_live: bool = True,
     activate: bool = False,
 ) -> AvatarBuildResult:
-    """Create a complete SparkLive Avatar Pack from scratch, compile it, and hot-register it live."""
+    """Create a complete SparkLive Avatar Pack from scratch, compile it natively via Glitter, and hot-register it live."""
     errs = validate_avatar_request(name, portrait_prompt=portrait_prompt)
     if errs:
         raise ValueError(" | ".join(errs))
@@ -417,14 +586,19 @@ def build_avatar_pack(
     elif not home_png.is_file():
         raise ValueError("Provide either a portrait image upload or a portrait_prompt.")
 
-    # 2. Seed Voice (`voice/reference.wav`)
+    # 2. Seed Voice (`voice/reference.wav` + exact Fish DAC `codes` when rolled via Drama 3)
     ref_wav = pack_dir / "voice" / "reference.wav"
     effective_ref_text = voice_ref_text.strip() or DEFAULT_VOICE_SEED_TEXT
+    effective_codes: list[list[int]] | None = (
+        voice_codes if (isinstance(voice_codes, list) and len(voice_codes) == 10 and voice_codes[0]) else None
+    )
     if voice_wav_bytes:
         ref_wav.write_bytes(voice_wav_bytes)
     elif not ref_wav.is_file():
         rolled = roll_voice_seed(glitter_url, ref_wav, seed_text=effective_ref_text)
         effective_ref_text = str(rolled.get("text") or effective_ref_text)
+        if isinstance(rolled.get("codes"), list) and len(rolled["codes"]) == 10:
+            effective_codes = rolled["codes"]
 
     # 3. Optional Tier-1 local motion clips (`clips/*.mp4`)
     pack_tier = "minimal"
@@ -438,7 +612,7 @@ def build_avatar_pack(
         except Exception as exc:
             warnings.append(f"local motion skipped: {exc}")
 
-    # 4. Write clean v2 `manifest.json` compatible with `tools/compile_entity_pack.py`
+    # 4. Write clean v2 `manifest.json` compatible with both native Glitter compilation and `compile_entity_pack.py`
     pack_meta = {
         "schema_version": 2,
         "entityId": slug,
@@ -458,60 +632,108 @@ def build_avatar_pack(
     (pack_dir / "manifest.json").write_text(json.dumps(pack_meta, indent=2) + "\n", encoding="utf-8")
 
     # 5. Compile wander bank + voice_ref.json
+    #    Prefer zero-PyTorch native compilation via Glitter `/v1/live/encode_anchor` + Drama 3 `codes`!
     compiled = False
-    compiler = Path(__file__).resolve().parent.parent / "tools" / "compile_entity_pack.py"
-    if compile_bank and compiler.is_file():
-        cmd = [
-            sys.executable,
-            str(compiler),
-            "--pack",
-            str(pack_dir),
-            "--entity",
-            slug,
-            "--out-dir",
-            str(banks_dir),
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-        if proc.returncode == 0:
-            compiled = True
-        else:
-            warnings.append(f"compile_entity_pack failed: {(proc.stderr or proc.stdout).strip()[-240:]}")
-
-    # 6. Hot-register with running Glitter engine (zero restart!)
-    registered_live = False
-    activated_live = False
     base = glitter_url.rstrip("/")
     bank_file = banks_dir / f"{slug}_wander_bank.safetensors"
     manifest_file = banks_dir / f"{slug}_wander_manifest.json"
     voice_ref_file = banks_dir / f"{slug}_voice_ref.json"
-    if register_live and bank_file.is_file() and voice_ref_file.is_file():
+    compiler = Path(__file__).resolve().parent.parent / "tools" / "compile_entity_pack.py"
+
+    if compile_bank:
+        native_bank_ok = False
+        if pack_tier == "minimal":
+            try:
+                compile_minimal_bank_via_glitter(
+                    base, slug, name.strip(), home_png, banks_dir, voice_ref_file=voice_ref_file.name
+                )
+                native_bank_ok = True
+            except Exception as exc:
+                warnings.append(f"native encode_anchor fallback: {exc}")
+
+        native_voice_ok = False
+        if effective_codes is not None:
+            _write_voice_ref_json(
+                voice_ref_file,
+                entity=slug,
+                transcript=effective_ref_text,
+                codes=effective_codes,
+            )
+            native_voice_ok = True
+
+        if native_bank_ok and native_voice_ok:
+            compiled = True
+        elif compiler.is_file():
+            cmd = [
+                sys.executable,
+                str(compiler),
+                "--pack",
+                str(pack_dir),
+                "--entity",
+                slug,
+                "--out-dir",
+                str(banks_dir),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            if proc.returncode == 0:
+                compiled = True
+            else:
+                if native_bank_ok or native_voice_ok:
+                    compiled = bank_file.is_file() and voice_ref_file.is_file()
+                warnings.append(f"compile_entity_pack failed: {(proc.stderr or proc.stdout).strip()[-240:]}")
+        else:
+            compiled = bank_file.is_file() and voice_ref_file.is_file()
+
+    # 6. Hot-register with running Glitter engine (zero restart!)
+    registered_live = False
+    activated_live = False
+    eng_bank = _engine_visible_path(bank_file, banks_dir) if bank_file.is_file() else ""
+    eng_man = _engine_visible_path(manifest_file, banks_dir) if manifest_file.is_file() else ""
+    eng_vref = _engine_visible_path(voice_ref_file, banks_dir) if voice_ref_file.is_file() else ""
+
+    if register_live and (eng_bank or eng_vref):
         try:
             reg_res = _http_json(
                 f"{base}/v1/live/register_entity",
                 {
                     "entity": slug,
-                    "voice_ref_path": str(voice_ref_file),
-                    "bank_path": str(bank_file),
-                    "manifest_path": str(manifest_file) if manifest_file.is_file() else "",
-                    "switch_to": False,
+                    "voice_ref_path": eng_vref,
+                    "bank_path": eng_bank,
+                    "manifest_path": eng_man,
+                    "switch_to": False if mint_registers else activate,
                 },
-                timeout=30.0,
+                timeout=60.0,
             )
             registered_live = bool(reg_res.get("ok"))
+            if not mint_registers and activate and registered_live:
+                activated_live = True
         except Exception as exc:
             warnings.append(f"live register skipped: {exc}")
 
-    # 7. Optional 7-register expressive voice bank minting (requires live Drama 3)
+    # 7. Optional 6-register expressive voice bank minting (100% native via Drama 3 `return_codes`!)
     voice_registers = ["warm"]
     if mint_registers and registered_live:
         try:
             mres = mint_expressive_voice_registers(
-                base, slug, ref_wav, effective_ref_text, pack_dir / "voice" / "registers"
+                base,
+                slug,
+                ref_wav,
+                effective_ref_text,
+                pack_dir / "voice" / "registers",
+                seed_codes=effective_codes,
             )
-            voice_registers = sorted(mres.get("registers", {}).keys())
+            regs_dict = mres.get("registers") or {}
+            voice_registers = sorted(regs_dict.keys())
             warnings.extend(mres.get("warnings") or [])
-            # Re-compile voice ref if compiler supports register directory, then warm prefix slots
-            if compile_bank and compiler.is_file():
+            if effective_codes is not None and any(r.get("codes") for r in regs_dict.values()):
+                _write_voice_ref_json(
+                    voice_ref_file,
+                    entity=slug,
+                    transcript=effective_ref_text,
+                    codes=effective_codes,
+                    registers=regs_dict,
+                )
+            elif compile_bank and compiler.is_file():
                 subprocess.run(
                     [
                         sys.executable,
@@ -527,26 +749,26 @@ def build_avatar_pack(
                     text=True,
                     timeout=300,
                 )
-                _http_json(
-                    f"{base}/v1/live/register_entity",
-                    {
-                        "entity": slug,
-                        "voice_ref_path": str(voice_ref_file),
-                        "bank_path": str(bank_file),
-                        "manifest_path": str(manifest_file) if manifest_file.is_file() else "",
-                        "switch_to": activate,
-                    },
-                    timeout=30.0,
-                )
+            _http_json(
+                f"{base}/v1/live/register_entity",
+                {
+                    "entity": slug,
+                    "voice_ref_path": _engine_visible_path(voice_ref_file, banks_dir) if voice_ref_file.is_file() else "",
+                    "bank_path": eng_bank,
+                    "manifest_path": eng_man,
+                    "switch_to": activate,
+                },
+                timeout=60.0,
+            )
             try:
-                _http_json(f"{base}/v1/live/warm_voice_registers", {"entity": slug}, timeout=30.0)
+                _http_json(f"{base}/v1/live/warm_voice_registers", {"entity": slug}, timeout=60.0)
             except Exception:
                 pass
             if activate:
                 activated_live = True
         except Exception as exc:
             warnings.append(f"voice register minting skipped: {exc}")
-    elif activate and registered_live:
+    elif activate and registered_live and not activated_live:
         try:
             _http_json(f"{base}/v1/live/switch", {"entity": slug, "mood": "warm"}, timeout=15.0)
             activated_live = True

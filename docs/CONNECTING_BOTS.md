@@ -31,19 +31,28 @@ export ANTHROPIC_API_KEY="sk-ant-..."
 
 ---
 
-## 3. Local Claude Code Session (Bidirectional `stream-json`)
+## 3. Claude Code or Codex Running on Your Laptop (`sparklive attach`, zero `pip install`)
 
-Runs a persistent Claude Code CLI session with live token streaming and `SIGINT` cancellation when you interrupt:
+Most people keep `claude` or `codex` authenticated on their Mac/Linux laptop while SparkLive runs on a headless DGX Spark over LAN or Tailscale. Use `sparklive attach` right from your laptop (pure Python stdlib — zero `pip install` needed!) to bridge your laptop's CLI or local HTTP bot into the remote SparkLive server over `/ws/agent` with live token streaming and `<30 ms` barge-in:
 
 ```bash
-./bin/sparklive bridge --kind claude-code
+# On your Mac / laptop — bridge your laptop's Claude Code or Codex to your Spark:
+./bin/sparklive attach --url https://<your-spark>.ts.net:8790 claude
+./bin/sparklive attach --url https://<your-spark>.ts.net:8790 codex
+
+# Or bridge a laptop-local OpenAI-compatible server (Ollama, Hermes, vLLM, etc.):
+./bin/sparklive attach --url https://<your-spark>.ts.net:8790 openai \
+  --bot-url http://127.0.0.1:11434/v1 --model qwen3
 ```
 
 ---
 
-## 4. Local Codex CLI (`codex exec --json`)
+## 4. Same-Host Claude Code or Codex CLI
+
+If `claude` or `codex` is installed directly on the SparkLive host, the gateway can also spawn it directly:
 
 ```bash
+./bin/sparklive bridge --kind claude-code
 ./bin/sparklive bridge --kind codex
 ```
 

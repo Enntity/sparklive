@@ -162,6 +162,34 @@ def cmd_mcp(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_attach(args: argparse.Namespace) -> int:
+    import asyncio
+    from bridge.attach import run_attach_loop
+
+    try:
+        asyncio.run(
+            run_attach_loop(
+                sparklive_url=args.url,
+                bot_kind=args.bot,
+                name=args.name,
+                entity=args.entity,
+                token=args.token,
+                bot_url=args.bot_url,
+                model=args.model,
+                api_key=args.api_key,
+                binary=args.binary,
+                cwd=args.cwd,
+                extra_args=args.extra_args,
+                system_prompt=args.system_prompt,
+                auto_config=not args.no_auto_config,
+                insecure=args.insecure,
+            )
+        )
+    except KeyboardInterrupt:
+        print("\n[sparklive-attach] stopped.", flush=True)
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="sparklive", description="SparkLive CLI — Avatar Studio, Bot Bridge & Engine")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -227,6 +255,30 @@ def main() -> int:
     p_up.set_defaults(func=cmd_up)
 
     sub.add_parser("mcp", help="Run optional ambient desk-presence stdio MCP server").set_defaults(func=cmd_mcp)
+
+    p_at = sub.add_parser(
+        "attach",
+        help="Bridge a local laptop bot (claude, codex, openai/hermes/ollama/neon) into a remote SparkLive server (zero pip deps)",
+    )
+    p_at.add_argument(
+        "bot",
+        choices=["claude", "codex", "openai", "hermes", "openclaw", "ollama", "vllm", "neon", "anthropic", "echo"],
+        help="Local or HTTP bot backend to attach",
+    )
+    p_at.add_argument("--url", default=os.environ.get("SPARKLIVE_URL", "http://127.0.0.1:8790"), help="Remote SparkLive gateway URL (http/https/ws/wss)")
+    p_at.add_argument("--name", default="", help="Display name reported to /ws/agent")
+    p_at.add_argument("--entity", default="", help="Optional avatar slug to bind")
+    p_at.add_argument("--token", default=os.environ.get("SPARKLIVE_AGENT_TOKEN", ""), help="Optional bearer token if SPARKLIVE_AGENT_TOKEN is set")
+    p_at.add_argument("--bot-url", default="", help="Base URL for OpenAI/Anthropic-compatible HTTP bots (e.g. http://127.0.0.1:11434/v1)")
+    p_at.add_argument("--model", default="", help="Model name for OpenAI/Anthropic-compatible HTTP bots")
+    p_at.add_argument("--api-key", default="", help="Optional API key override")
+    p_at.add_argument("--binary", default="", help="Optional path override for claude or codex binary")
+    p_at.add_argument("--cwd", default="", help="Working directory for claude or codex")
+    p_at.add_argument("--extra-args", default="", help="Extra CLI arguments passed to claude or codex")
+    p_at.add_argument("--system-prompt", default="", help="Optional voice system prompt override")
+    p_at.add_argument("--no-auto-config", action="store_true", help="Do not POST /v1/bridge/config {kind: agent-ws}")
+    p_at.add_argument("--insecure", action="store_true", help="Skip TLS certificate verification for self-signed LAN certs")
+    p_at.set_defaults(func=cmd_attach)
 
     args = ap.parse_args()
     return int(args.func(args))

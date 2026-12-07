@@ -95,6 +95,7 @@ def mount_studio_routes(
                         "text": res["text"],
                         "duration_s": res["duration_s"],
                         "rms_db": res["rms_db"],
+                        **({"voice_codes": res["codes"]} if res.get("codes") else {}),
                     }
                 )
             except Exception as exc:
@@ -123,6 +124,7 @@ def mount_studio_routes(
                     portrait_prompt=str(body.get("portrait_prompt") or ""),
                     voice_wav_bytes=voice_wav_bytes,
                     voice_ref_text=str(body.get("voice_ref_text") or ""),
+                    voice_codes=body.get("voice_codes") if isinstance(body.get("voice_codes"), list) else None,
                     flux2_pack_path=str(body.get("flux2_pack") or ""),
                     wan_pack_path=str(body.get("wan_pack") or ""),
                     mint_registers=bool(body.get("mint_registers", True)),

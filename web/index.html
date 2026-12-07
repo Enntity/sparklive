@@ -324,6 +324,7 @@ let inCall = false;
 let activeBotBubble = null;
 let stagedPortraitB64 = "";
 let stagedVoiceB64 = "";
+let stagedVoiceCodes = null;
 
 // Tab navigation (supports #studio and #bot deep links)
 function activateTab(target) {
@@ -466,6 +467,7 @@ document.getElementById("voiceFile").addEventListener("change", async (e) => {
   const f = e.target.files?.[0];
   if (!f) return;
   stagedVoiceB64 = await readFileAsBase64(f);
+  stagedVoiceCodes = null;
   const a = document.getElementById("voiceAudioPreview");
   a.src = stagedVoiceB64;
   a.classList.remove("hidden");
@@ -496,6 +498,7 @@ document.getElementById("btnRollVoice").addEventListener("click", async () => {
   const data = await r.json();
   if (!data.ok) { log.textContent = `Error: ${data.error}`; return; }
   stagedVoiceB64 = `data:audio/wav;base64,${data.wav_b64}`;
+  stagedVoiceCodes = Array.isArray(data.voice_codes) ? data.voice_codes : null;
   const a = document.getElementById("voiceAudioPreview");
   a.src = stagedVoiceB64;
   a.classList.remove("hidden");
@@ -517,6 +520,7 @@ document.getElementById("btnBuildAvatar").addEventListener("click", async () => 
       portrait_prompt: document.getElementById("portraitPrompt").value.trim(),
       voice_wav_b64: stagedVoiceB64 || undefined,
       voice_ref_text: document.getElementById("voiceRefText").value.trim(),
+      voice_codes: stagedVoiceCodes || undefined,
       mint_registers: document.getElementById("chkMintRegs").checked,
       generate_motion: document.getElementById("chkLocalMotion").checked,
       activate: true
