@@ -924,25 +924,52 @@ def _sanitize_entity_slug(raw: str | None) -> str:
     return slug or "default"
 
 
+def _portrait_search_roots(repo_root: Path) -> list[Path]:
+    roots: list[Path] = []
+    for env_key in ("SPARKLIVE_PACKS_DIR", "SPARKLIVE_ASSETS_DIR"):
+        raw = (os.environ.get(env_key) or "").strip()
+        if raw:
+            roots.append(Path(raw))
+    banks_raw = (os.environ.get("SPARKLIVE_BANKS_DIR") or "").strip()
+    if banks_raw:
+        roots.append(Path(banks_raw).parent)
+    app_root = Path(__file__).resolve().parent.parent
+    roots.append(app_root)
+    roots.append(repo_root)
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for r in roots:
+        key = str(r)
+        if key not in seen:
+            seen.add(key)
+            unique.append(r)
+    return unique
+
+
 def _find_entity_portrait_path(repo_root: Path, entity: str) -> Path | None:
     slug = _sanitize_entity_slug(entity)
-    candidates: list[Path] = [
-        repo_root / "sparklive" / "avatars" / f"{slug}-avatar" / "identity" / "home.png",
-        repo_root / "avatars" / f"{slug}-avatar" / "identity" / "home.png",
-        repo_root / f"{slug}_expr" / "home.png",
-        repo_root / f"{slug}_expr" / "home.jpg",
-        repo_root / "portraits" / f"{slug}_home_1080.png",
-        repo_root / "portraits" / f"{slug}_home.png",
-        repo_root / "portraits" / f"{slug}.png",
-        repo_root / "portraits" / f"{slug}.jpg",
-        repo_root / "portraits" / "moods" / f"{slug}_warm.png",
-    ]
-    portraits_dir = repo_root / "portraits"
-    if portraits_dir.is_dir():
-        for p in sorted(portraits_dir.glob(f"{slug}_base_*.png")):
-            candidates.insert(4, p)
-        for p in sorted(portraits_dir.glob(f"{slug}_base_*.jpg")):
-            candidates.insert(4, p)
+    candidates: list[Path] = []
+    for root in _portrait_search_roots(repo_root):
+        base: list[Path] = [
+            root / f"{slug}-avatar" / "identity" / "home.png",
+            root / f"{slug}-avatar" / "identity" / "home.jpg",
+            root / "sparklive" / "avatars" / f"{slug}-avatar" / "identity" / "home.png",
+            root / "avatars" / f"{slug}-avatar" / "identity" / "home.png",
+            root / f"{slug}_expr" / "home.png",
+            root / f"{slug}_expr" / "home.jpg",
+            root / "portraits" / f"{slug}_home_1080.png",
+            root / "portraits" / f"{slug}_home.png",
+            root / "portraits" / f"{slug}.png",
+            root / "portraits" / f"{slug}.jpg",
+            root / "portraits" / "moods" / f"{slug}_warm.png",
+        ]
+        portraits_dir = root / "portraits"
+        if portraits_dir.is_dir():
+            for p in sorted(portraits_dir.glob(f"{slug}_base_*.png")):
+                base.insert(6, p)
+            for p in sorted(portraits_dir.glob(f"{slug}_base_*.jpg")):
+                base.insert(6, p)
+        candidates.extend(base)
     for cand in candidates:
         try:
             if cand.is_file() and cand.stat().st_size > 0:

@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import sys
@@ -440,6 +441,38 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
                 await attach_task
             except asyncio.CancelledError:
                 pass
+
+    def test_portrait_lookup_honors_docker_env_roots(self):
+        from gateway.webrtc_gateway import _find_entity_portrait_path
+
+        empty_root = self.tmp_path / "empty-root"
+        empty_root.mkdir(exist_ok=True)
+        assets_dir = self.tmp_path / "mounted-assets"
+        (assets_dir / "pixel_expr").mkdir(parents=True, exist_ok=True)
+        asset_portrait = assets_dir / "pixel_expr" / "home.png"
+        asset_portrait.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+
+        packs_dir = self.tmp_path / "state-avatars"
+        (packs_dir / "nova-avatar" / "identity").mkdir(parents=True, exist_ok=True)
+        studio_portrait = packs_dir / "nova-avatar" / "identity" / "home.png"
+        studio_portrait.write_bytes(b"\x89PNG\r\n\x1a\n" + b"1" * 32)
+
+        prev_packs = os.environ.get("SPARKLIVE_PACKS_DIR")
+        prev_assets = os.environ.get("SPARKLIVE_ASSETS_DIR")
+        try:
+            os.environ["SPARKLIVE_PACKS_DIR"] = str(packs_dir)
+            os.environ["SPARKLIVE_ASSETS_DIR"] = str(assets_dir)
+            self.assertEqual(_find_entity_portrait_path(empty_root, "pixel"), asset_portrait)
+            self.assertEqual(_find_entity_portrait_path(empty_root, "nova"), studio_portrait)
+        finally:
+            if prev_packs is None:
+                os.environ.pop("SPARKLIVE_PACKS_DIR", None)
+            else:
+                os.environ["SPARKLIVE_PACKS_DIR"] = prev_packs
+            if prev_assets is None:
+                os.environ.pop("SPARKLIVE_ASSETS_DIR", None)
+            else:
+                os.environ["SPARKLIVE_ASSETS_DIR"] = prev_assets
 
 
 if __name__ == "__main__":

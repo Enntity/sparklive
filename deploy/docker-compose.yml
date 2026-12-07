@@ -43,6 +43,7 @@ services:
       - glitter
     environment:
       SPARKLIVE_PACKS_DIR: /state/avatars
+      SPARKLIVE_ASSETS_DIR: /assets
       SPARKLIVE_BANKS_DIR: /assets/banks
       SPARKLIVE_FLUX2_PACK: /packs/flux2-klein-4b.sparkle
       SPARKLIVE_WAN_PACK: /packs/wan22-ti2v-5b.sparkle
