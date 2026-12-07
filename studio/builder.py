@@ -254,9 +254,9 @@ def compile_minimal_bank_via_glitter(
     if not res.get("ok") or not res.get("latent_b64"):
         raise RuntimeError(f"Glitter encode_anchor failed: {res}")
     lat_bytes = base64.b64decode(res["latent_b64"])
-    shape = list(res.get("shape") or [16, 5, 64, 64])
+    shape = list(res.get("shape") or [128, 5, 16, 16])
     dtype = str(res.get("dtype") or "BF16")
-    expect_bytes = 16 * 5 * 64 * 64 * 2
+    expect_bytes = 128 * 5 * 16 * 16 * 2
     if len(lat_bytes) != expect_bytes:
         raise RuntimeError(f"Unexpected anchor latent size: got {len(lat_bytes)}, expected {expect_bytes}")
 

@@ -95,11 +95,11 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
             raw = await req.read()
             if len(raw) != 512 * 512 * 3:
                 return web.json_response({"ok": False, "error": f"bad rgb size {len(raw)}"}, status=400)
-            lat = bytes(16 * 5 * 64 * 64 * 2)
+            lat = bytes(128 * 5 * 16 * 16 * 2)
             return web.json_response(
                 {
                     "ok": True,
-                    "shape": [16, 5, 64, 64],
+                    "shape": [128, 5, 16, 16],
                     "dtype": "BF16",
                     "encode_ms": 3.8,
                     "bytes": len(lat),
@@ -334,7 +334,7 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         for key in ("anchor.neutral", "color.neutral", "anchor.warm", "color.warm"):
             self.assertIn(key, hdr)
         self.assertEqual(hdr["anchor.neutral"]["dtype"], "BF16")
-        self.assertEqual(hdr["anchor.neutral"]["shape"], [16, 5, 64, 64])
+        self.assertEqual(hdr["anchor.neutral"]["shape"], [128, 5, 16, 16])
 
         # Verify nested 6-register voice_ref.json
         vref = json.loads(vref_file.read_text(encoding="utf-8"))
