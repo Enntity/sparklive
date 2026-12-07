@@ -14,5 +14,7 @@ RUN git clone --depth 1 --branch "${GLITTER_REF}" "${GLITTER_REPO}" glitter \
     && cmake --build /src/glitter/build -j"$(nproc)" \
     && ln -sf /src/glitter/build/glitter /usr/local/bin/glitter
 
+ENV GLITTER_SPARKLE_PATH=/src/glitter/build/sparkles
+WORKDIR /src/glitter
 EXPOSE 8791
-ENTRYPOINT ["glitter"]
+CMD ["glitter", "serve-presence"]

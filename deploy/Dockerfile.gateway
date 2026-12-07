@@ -18,4 +18,4 @@ COPY bin/ /app/bin/
 COPY tools/ /app/tools/
 
 EXPOSE 8790
-ENTRYPOINT ["python3", "/app/gateway/webrtc_gateway.py"]
+CMD ["python3", "/app/gateway/webrtc_gateway.py"]
