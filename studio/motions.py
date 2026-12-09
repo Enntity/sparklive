@@ -1020,7 +1020,13 @@ def render_avatar_video_sync(
         if scene_img_b64 and not payload.get("scene_image_path"):
             raw = _decode_data_uri_or_b64(scene_img_b64)
             if raw:
-                tf = Path(tempfile.gettempdir()) / f"sparklive_av_scene_{os.getpid()}_{random.randint(1, 999999)}.png"
+                assets_dir = os.environ.get("SPARKLIVE_ASSETS_DIR", "").strip()
+                shared_dir = (Path(assets_dir) / "scene_cache") if assets_dir else None
+                if shared_dir is not None and shared_dir.is_dir():
+                    tf_dir = shared_dir
+                else:
+                    tf_dir = Path(tempfile.gettempdir())
+                tf = tf_dir / f".tmp_av_scene_{os.getpid()}_{random.randint(1, 999999)}.png"
                 tf.write_bytes(raw)
                 temp_files.append(tf)
                 payload["scene_image_path"] = str(tf)
@@ -1044,7 +1050,15 @@ def render_avatar_video_sync(
                 else:
                     payload["scene_prompt"] = scene_name
 
-        return _http_json(f"{base}/v1/live/render_avatar_video", payload, timeout=600.0)
+        # Wait politely if a live voice-call utterance (e.g. speakBeforeTools filler) is finishing.
+        for attempt in range(45):
+            try:
+                return _http_json(f"{base}/v1/live/render_avatar_video", payload, timeout=600.0)
+            except RuntimeError as exc:
+                if "HTTP 503" in str(exc) and "Live speech" in str(exc) and attempt < 44:
+                    time.sleep(0.35)
+                    continue
+                raise
     finally:
         for tf in temp_files:
             try:
@@ -1095,7 +1109,11 @@ def compose_open_video_sync(
     response_format = str(body.get("response_format") or "b64_json")
 
     keyframe_data_uri = ""
-    # Stage 1: Multi-reference keyframe composition via Glitter Qwen-Image when references supplied
+    # Stage 1: Compose opening keyframe via Glitter Qwen-Image whenever first_frame is omitted:
+    #   - With references -> /v1/images/edits (multi-reference identity/scene fusion)
+    #   - Pure text-to-video (no references, local Glitter path) -> /v1/images/generations
+    #     so Qwen3-VL-8B paints the exact arbitrary scene before LTX-2.5 animates it!
+    lloom_url = os.environ.get("SPARKLIVE_LLOOM_VIDEO_URL", "").strip().rstrip("/")
     if not first_frame and references:
         imgs_b64 = []
         for ref in references[:4]:
@@ -1104,17 +1122,20 @@ def compose_open_video_sync(
                 imgs_b64.append(base64.b64encode(raw).decode("ascii"))
         if imgs_b64:
             try:
+                edit_body: dict[str, Any] = {
+                    "prompt": prompt,
+                    "width": w,
+                    "height": h,
+                    "seed": seed,
+                    "response_format": "b64_json",
+                }
+                if len(imgs_b64) == 1:
+                    edit_body["image_b64"] = imgs_b64[0]
+                else:
+                    edit_body["images_b64"] = imgs_b64
                 edit_res = _http_json(
                     f"{base}/v1/images/edits",
-                    {
-                        "prompt": prompt,
-                        "image_b64": imgs_b64[0],
-                        "images_b64": imgs_b64,
-                        "width": w,
-                        "height": h,
-                        "seed": seed,
-                        "response_format": "b64_json",
-                    },
+                    edit_body,
                     timeout=240.0,
                 )
                 item0 = (edit_res.get("data") or [{}])[0]
@@ -1124,9 +1145,27 @@ def compose_open_video_sync(
             except Exception:
                 # Fall back to passing the first reference directly if Qwen-Image edit isn't loaded
                 first_frame = _read_image_data_uri(references[0])
+    elif not first_frame and not lloom_url:
+        try:
+            gen_res = _http_json(
+                f"{base}/v1/images/generations",
+                {
+                    "prompt": prompt,
+                    "width": w,
+                    "height": h,
+                    "seed": seed,
+                    "response_format": "b64_json",
+                },
+                timeout=240.0,
+            )
+            item0 = (gen_res.get("data") or [{}])[0]
+            if item0.get("b64_json"):
+                keyframe_data_uri = _encode_data_uri(base64.b64decode(item0["b64_json"]), "image/png")
+                first_frame = keyframe_data_uri
+        except Exception:
+            pass
 
     # Optional LLooM native LTX-2.5 path for full free-text open-ended video (with live Gemma-4-12B)
-    lloom_url = os.environ.get("SPARKLIVE_LLOOM_VIDEO_URL", "").strip().rstrip("/")
     lloom_model = os.environ.get("SPARKLIVE_LLOOM_VIDEO_MODEL", "Lightricks/LTX-2.5-Distilled").strip()
     lloom_key = os.environ.get("SPARKLIVE_LLOOM_API_KEY") or os.environ.get("LLOOM_API_KEY") or ""
     if lloom_url:

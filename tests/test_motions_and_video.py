@@ -162,6 +162,13 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
                 {"ok": True, "data": [{"b64_json": base64.b64encode(TINY_PNG).decode("ascii")}]}
             )
 
+        async def mock_images_gen(req):
+            body = await req.json()
+            self.glitter_requests.append(("/v1/images/generations", body))
+            return web.json_response(
+                {"ok": True, "data": [{"b64_json": base64.b64encode(TINY_PNG).decode("ascii")}]}
+            )
+
         async def mock_videos_gen(req):
             body = await req.json()
             self.glitter_requests.append(("/v1/videos/generations", body))
@@ -182,6 +189,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         mock_glitter.router.add_post("/v1/live/direct", mock_direct)
         mock_glitter.router.add_post("/v1/live/render_avatar_video", mock_render_avatar)
         mock_glitter.router.add_post("/v1/images/edits", mock_images_edits)
+        mock_glitter.router.add_post("/v1/images/generations", mock_images_gen)
         mock_glitter.router.add_post("/v1/videos/generations", mock_videos_gen)
 
         self.glitter_server = TestServer(mock_glitter)
@@ -312,6 +320,24 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         vg_req = [b for p, b in self.glitter_requests if p == "/v1/videos/generations"][-1]
         self.assertEqual(vg_req["script"], "Look at this view!")
         self.assertTrue(vg_req["image"].startswith("data:image/png;base64,"))
+
+        # 3. Pure text-to-video (no references, no firstFrame -> Qwen-Image T2I keyframe -> LTX-2.5 I2V)
+        async with self.client.post(
+            "/v1/videos/compose",
+            json={
+                "entity": "nova",
+                "prompt": "A retro arcade cabinet in a dark room, camera slowly pushing in",
+                "duration": 4,
+            },
+        ) as r:
+            self.assertEqual(r.status, 200)
+            t2v = await r.json()
+        self.assertTrue(t2v["ok"])
+        self.assertTrue(t2v.get("staged_keyframe"))
+        gen_req = [b for p, b in self.glitter_requests if p == "/v1/images/generations"][-1]
+        self.assertIn("retro arcade cabinet", gen_req["prompt"])
+        vg_t2v = [b for p, b in self.glitter_requests if p == "/v1/videos/generations"][-1]
+        self.assertTrue(vg_t2v["image"].startswith("data:image/png;base64,"))
 
     async def test_auto_forge_opt_in_default_and_standby_gate(self):
         from studio.api import MOTION_MANAGER_KEY
