@@ -397,7 +397,8 @@ class GlitterMediaHub:
     def __init__(self, engine_url: str):
         self.engine_url = engine_url.rstrip("/")
         self.atlas_url = self.engine_url  # backward-compatible attribute alias
-        self.frame_q: deque[PreparedFrame] = deque(maxlen=120)
+        self.frame_q: deque[PreparedFrame] = deque(maxlen=180)
+        self._active_chunk_frames: int = CHUNK_FRAMES
         self.last_rgb = np.zeros((VIDEO_H, VIDEO_W, 3), dtype=np.uint8)
         self.last_jpeg = b""
         self.has_live_frame = False
@@ -463,6 +464,17 @@ class GlitterMediaHub:
 
     def has_active_viewers(self) -> bool:
         return bool(self.ws_clients) or bool(self.video_subscribers) or bool(self.audio_subscribers)
+
+    def _speak_target_frames(self) -> int:
+        # FlashHead renders 24f in ~0.27s (SPEAK_TARGET_FRAMES=44). Live LTX-2.5 renders 56f in ~2.0s,
+        # so give it a 74f (~2.96s) cushion so Chunk N+1 always lands before Chunk N drains!
+        if self._active_chunk_frames > 32:
+            return max(SPEAK_TARGET_FRAMES, self._active_chunk_frames + 18)
+        return SPEAK_TARGET_FRAMES
+
+    def note_engine_chunk_frames(self, chunk_frames: int) -> None:
+        if 8 <= chunk_frames <= 96:
+            self._active_chunk_frames = int(chunk_frames)
 
     def _standby_if_no_viewers(self) -> None:
         if self.has_active_viewers():
@@ -921,7 +933,8 @@ class GlitterMediaHub:
                 t0 = time.monotonic() - v_idx / VIDEO_FPS
 
             frame = self.frame_q.popleft() if self.frame_q else None
-            if len(self.frame_q) <= IDLE_TARGET_FRAMES:
+            wake_thresh = self._speak_target_frames() if self.speaking_hint else IDLE_TARGET_FRAMES
+            if len(self.frame_q) <= wake_thresh:
                 self._pull_wake.set()
 
             if frame is not None:
@@ -1042,7 +1055,7 @@ class GlitterMediaHub:
                         pass
                     continue
                 eff_q = len(self.frame_q) + self._pending_tail_frames
-                target_q = SPEAK_TARGET_FRAMES if self.speaking_hint else IDLE_TARGET_FRAMES
+                target_q = self._speak_target_frames() if self.speaking_hint else IDLE_TARGET_FRAMES
                 if self.force_speech_pulls > 0:
                     self.force_speech_pulls -= 1
                 elif self._speech_prefilling and not self.speaking_hint and eff_q >= 17:
@@ -1099,6 +1112,8 @@ class GlitterMediaHub:
                     n_frames = rgb_len // FRAME_BYTES
                     arr = np.frombuffer(blob, dtype=np.uint8, count=rgb_len, offset=off)
                     frames_rgb = arr.reshape(n_frames, VIDEO_H, VIDEO_W, 3)
+                    if is_speaking and n_frames >= 24:
+                        self.note_engine_chunk_frames(n_frames)
                 off += rgb_len
                 p44 = (
                     np.frombuffer(blob, dtype=np.int16, count=pcm_len // 2, offset=off).copy()
@@ -1602,9 +1617,16 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                     asyncio.create_task(_maybe_auto_forge(req.app, sw_ent))
                 elif target_path == "/v1/live/direct" and r.status == 200 and (b'"gesture"' in body or b'"mood"' in body):
                     hub.trim_idle_for_gesture()
-                elif target_path in ("/v1/scenes/compile", "/v1/live/scene") and r.status == 200:
+                elif target_path in ("/v1/scenes/compile", "/v1/live/scene", "/v1/live/video_engine") and r.status == 200:
                     if hub._has_overlay_media():
                         hub.clear_overlay(fade_ms=250)
+                    try:
+                        parsed_resp = json.loads(raw.decode("utf-8")) if raw else {}
+                        cf = int(parsed_resp.get("chunk_frames") or 0)
+                        if cf > 0:
+                            hub.note_engine_chunk_frames(cf)
+                    except Exception:
+                        pass
                 elif is_speech_onset_post and r.status == 200:
                     prefill_marked = False
                     hub.trim_idle_for_speech_onset()

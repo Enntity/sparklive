@@ -414,6 +414,19 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertEqual(res["engine"], "ltx25")
         self.assertEqual(set(res["clips"].keys()), {"idle-warm", "wave"})
 
+    async def test_gateway_media_hub_chunk_cushion_scales_for_ltx25(self):
+        from gateway.webrtc_gateway import GlitterMediaHub, SPEAK_TARGET_FRAMES
+
+        hub = GlitterMediaHub("http://127.0.0.1:8791")
+        self.assertGreaterEqual(hub.frame_q.maxlen or 0, 180)
+        self.assertEqual(hub._speak_target_frames(), SPEAK_TARGET_FRAMES)
+        hub.note_engine_chunk_frames(56)
+        self.assertEqual(hub._speak_target_frames(), 74)
+        hub.note_engine_chunk_frames(64)
+        self.assertEqual(hub._speak_target_frames(), 82)
+        hub.note_engine_chunk_frames(24)
+        self.assertEqual(hub._speak_target_frames(), SPEAK_TARGET_FRAMES)
+
 
 if __name__ == "__main__":
     unittest.main()
