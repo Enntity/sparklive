@@ -139,6 +139,173 @@ def decode_overlay_image(raw_bytes: bytes, fit: str = "contain") -> tuple[np.nda
     return rgb, jpg
 
 
+def _fit_pil_frame(img: Image.Image, fit: str = "cover") -> np.ndarray:
+    img = img.convert("RGB")
+    if img.width == VIDEO_W and img.height == VIDEO_H:
+        return np.asarray(img, dtype=np.uint8).copy()
+    if fit == "cover":
+        canvas = ImageOps.fit(img, (VIDEO_W, VIDEO_H), method=Image.Resampling.LANCZOS)
+    else:
+        img.thumbnail((VIDEO_W, VIDEO_H), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGB", (VIDEO_W, VIDEO_H), (13, 15, 20))
+        ox = (VIDEO_W - img.width) // 2
+        oy = (VIDEO_H - img.height) // 2
+        canvas.paste(img, (ox, oy))
+    return np.asarray(canvas, dtype=np.uint8).copy()
+
+
+def _decode_jpeg_to_rgb(jpg: bytes) -> np.ndarray:
+    with Image.open(io.BytesIO(jpg)) as im:
+        return np.asarray(im.convert("RGB"), dtype=np.uint8).copy()
+
+
+def decode_overlay_video(
+    raw_bytes: bytes,
+    fit: str = "cover",
+    target_fps: int = VIDEO_FPS,
+    include_audio: bool = True,
+    max_frames: int = 1500,
+) -> dict:
+    """Decode MP4/WebM/MOV bytes into 25 fps 512x512 JPEGs + optional 44.1k/48k PCM per frame.
+
+    Stores compact JPEGs (~25-40 KB/frame) instead of uncompressed RGB arrays so even 30-60 s
+    in-call videos use < 50 MB RAM while playing at exact 25.0 fps over WS & WebRTC.
+    """
+    import av as _av
+
+    frames_jpeg: list[bytes] = []
+    pcm44_chunks: list[np.ndarray] = []
+
+    with _av.open(io.BytesIO(raw_bytes)) as container:
+        v_streams = [s for s in container.streams if s.type == "video"]
+        if not v_streams:
+            raise ValueError("Video file contains no video stream")
+        vstream = v_streams[0]
+        vstream.thread_type = "AUTO"
+        tb = float(vstream.time_base) if vstream.time_base else (1.0 / float(target_fps))
+        avg_fps = float(vstream.average_rate) if vstream.average_rate else float(target_fps)
+        if avg_fps <= 0.1 or avg_fps > 240.0:
+            avg_fps = float(target_fps)
+
+        first_pts_s: float | None = None
+        raw_jpegs_with_t: list[tuple[float, bytes]] = []
+        frame_counter = 0
+        for frame in container.decode(video=0):
+            if frame.pts is not None:
+                ts = float(frame.pts) * tb
+            else:
+                ts = frame_counter / avg_fps
+            if first_pts_s is None:
+                first_pts_s = ts
+            rel_t = max(0.0, ts - first_pts_s)
+            pil_img = frame.to_image()
+            rgb = _fit_pil_frame(pil_img, fit=fit)
+            raw_jpegs_with_t.append((rel_t, encode_jpeg_rgb(rgb, quality=91, subsampling=0)))
+            frame_counter += 1
+            if rel_t >= (max_frames / float(target_fps)) + 0.5 or len(raw_jpegs_with_t) >= max_frames * 3:
+                break
+
+        if not raw_jpegs_with_t:
+            raise ValueError("Video stream produced zero decodable frames")
+
+        # Resample timeline cleanly onto exact target_fps (25 Hz) grid
+        last_t = raw_jpegs_with_t[-1][0]
+        est_dur = max(last_t + (1.0 / avg_fps), len(raw_jpegs_with_t) / avg_fps)
+        n_out = max(1, min(max_frames, int(round(est_dur * target_fps))))
+        src_idx = 0
+        n_src = len(raw_jpegs_with_t)
+        for out_i in range(n_out):
+            t_out = out_i / float(target_fps)
+            while src_idx + 1 < n_src and raw_jpegs_with_t[src_idx + 1][0] <= t_out + 1e-6:
+                src_idx += 1
+            frames_jpeg.append(raw_jpegs_with_t[src_idx][1])
+
+        if include_audio and any(s.type == "audio" for s in container.streams):
+            try:
+                container.seek(0)
+                resampler = _av.AudioResampler(format="s16", layout="mono", rate=SRC_SR)
+                for aframe in container.decode(audio=0):
+                    out_frames = resampler.resample(aframe)
+                    if not isinstance(out_frames, list):
+                        out_frames = [out_frames] if out_frames is not None else []
+                    for of in out_frames:
+                        arr = of.to_ndarray()
+                        if arr.ndim > 1:
+                            arr = arr.reshape(-1)
+                        pcm44_chunks.append(arr.astype(np.int16, copy=False))
+                # Flush resampler
+                flushed = resampler.resample(None)
+                if not isinstance(flushed, list):
+                    flushed = [flushed] if flushed is not None else []
+                for of in flushed:
+                    arr = of.to_ndarray()
+                    if arr.ndim > 1:
+                        arr = arr.reshape(-1)
+                    pcm44_chunks.append(arr.astype(np.int16, copy=False))
+            except Exception:
+                pcm44_chunks = []
+
+    n_frames = len(frames_jpeg)
+    pcm44_frames: list[bytes] | None = None
+    pcm48_frames: list[tuple[np.ndarray, np.ndarray]] | None = None
+    has_audio = False
+    if pcm44_chunks:
+        full44 = np.concatenate(pcm44_chunks)
+        if full44.size > 0 and np.any(full44):
+            has_audio = True
+            total_needed = n_frames * PCM44_SAMPLES_PER_FRAME
+            if full44.size < total_needed:
+                full44 = np.pad(full44, (0, total_needed - full44.size), mode="constant")
+            else:
+                full44 = full44[:total_needed]
+            full48 = resample_i16_44k_to_48k(full44)
+            zero48 = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
+            pcm44_frames = []
+            pcm48_frames = []
+            for i in range(n_frames):
+                s44 = i * PCM44_SAMPLES_PER_FRAME
+                pcm44_frames.append(full44[s44 : s44 + PCM44_SAMPLES_PER_FRAME].tobytes())
+                s48 = i * (2 * OPUS_SAMPLES_PER_PKT)
+                p0 = full48[s48 : s48 + OPUS_SAMPLES_PER_PKT]
+                p1 = full48[s48 + OPUS_SAMPLES_PER_PKT : s48 + 2 * OPUS_SAMPLES_PER_PKT]
+                if p0.size < OPUS_SAMPLES_PER_PKT:
+                    p0 = np.pad(p0, (0, OPUS_SAMPLES_PER_PKT - p0.size)) if p0.size else zero48
+                if p1.size < OPUS_SAMPLES_PER_PKT:
+                    p1 = np.pad(p1, (0, OPUS_SAMPLES_PER_PKT - p1.size)) if p1.size else zero48
+                pcm48_frames.append((p0.copy(), p1.copy()))
+
+    return {
+        "frames_jpeg": frames_jpeg,
+        "pcm44_frames": pcm44_frames,
+        "pcm48_frames": pcm48_frames,
+        "has_audio": has_audio,
+        "frames": n_frames,
+        "duration_s": round(n_frames / float(target_fps), 3),
+    }
+
+
+def _mix_pcm16_bytes(a: bytes, b: bytes) -> bytes:
+    if not a:
+        return b
+    if not b:
+        return a
+    aa = np.frombuffer(a, dtype=np.int16).astype(np.int32)
+    bb = np.frombuffer(b, dtype=np.int16).astype(np.int32)
+    n = max(aa.size, bb.size)
+    out = np.zeros(n, dtype=np.int32)
+    out[: aa.size] += aa
+    out[: bb.size] += bb
+    return np.clip(out, -32768, 32767).astype(np.int16).tobytes()
+
+
+def _mix_pcm16_arr(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    if a.size == 0 or not np.any(a):
+        return b
+    if b.size == 0 or not np.any(b):
+        return a
+    return np.clip(a.astype(np.int32) + b.astype(np.int32), -32768, 32767).astype(np.int16)
+
+
 def prepare_frame_slice(
     frames_rgb: np.ndarray | None,
     p44: np.ndarray,
@@ -260,6 +427,12 @@ class GlitterMediaHub:
         self._clock_task: asyncio.Task | None = None
         self._overlay_rgb: np.ndarray | None = None
         self._overlay_jpeg: bytes = b""
+        self._overlay_video_jpeg: list[bytes] | None = None
+        self._overlay_video_pcm44: list[bytes] | None = None
+        self._overlay_video_pcm48: list[tuple[np.ndarray, np.ndarray]] | None = None
+        self._overlay_video_idx: int = 0
+        self._overlay_video_loop: bool = False
+        self._overlay_video_has_audio: bool = False
         self._overlay_caption: str = ""
         self._overlay_alpha: float = 0.0
         self._overlay_fade_from: float = 0.0
@@ -424,6 +597,25 @@ class GlitterMediaHub:
         self.force_speech_pulls = 0
         self._pull_wake.set()
 
+    def _has_overlay_media(self) -> bool:
+        return self._overlay_rgb is not None or bool(self._overlay_video_jpeg)
+
+    def _reset_overlay_media(self) -> None:
+        self._overlay_rgb = None
+        self._overlay_jpeg = b""
+        self._overlay_video_jpeg = None
+        self._overlay_video_pcm44 = None
+        self._overlay_video_pcm48 = None
+        self._overlay_video_idx = 0
+        self._overlay_video_loop = False
+        self._overlay_video_has_audio = False
+        self._overlay_caption = ""
+        self._overlay_alpha = 0.0
+        self._overlay_fade_from = 0.0
+        self._overlay_fade_to = 0.0
+        self._overlay_auto_clear_at = 0.0
+        self._pull_wake.set()
+
     def set_overlay(
         self,
         rgb: np.ndarray,
@@ -433,7 +625,13 @@ class GlitterMediaHub:
         duration_sec: float = 0.0,
     ) -> None:
         now = time.monotonic()
-        cur = self._current_overlay_alpha(now) if self._overlay_rgb is not None else 0.0
+        cur = self._current_overlay_alpha(now) if self._has_overlay_media() else 0.0
+        self._overlay_video_jpeg = None
+        self._overlay_video_pcm44 = None
+        self._overlay_video_pcm48 = None
+        self._overlay_video_idx = 0
+        self._overlay_video_loop = False
+        self._overlay_video_has_audio = False
         self._overlay_rgb = rgb
         self._overlay_jpeg = jpeg
         self._overlay_caption = str(caption or "")[:200]
@@ -445,20 +643,49 @@ class GlitterMediaHub:
         self._overlay_auto_fade_dur = max(0.2, dur if dur > 0 else 0.45)
         self._overlay_auto_clear_at = (now + float(duration_sec)) if float(duration_sec or 0) > 0 else 0.0
 
-    def clear_overlay(self, fade_ms: int = 450) -> None:
-        if self._overlay_rgb is None:
+    def set_video_overlay(
+        self,
+        frames_jpeg: list[bytes],
+        pcm44_frames: list[bytes] | None = None,
+        pcm48_frames: list[tuple[np.ndarray, np.ndarray]] | None = None,
+        *,
+        caption: str = "",
+        fade_ms: int = 350,
+        loop: bool = False,
+        duration_sec: float = 0.0,
+        has_audio: bool = False,
+    ) -> None:
+        if not frames_jpeg:
             return
+        now = time.monotonic()
+        cur = self._current_overlay_alpha(now) if self._has_overlay_media() else 0.0
+        self._overlay_rgb = None
+        self._overlay_jpeg = b""
+        self._overlay_video_jpeg = frames_jpeg
+        self._overlay_video_pcm44 = pcm44_frames
+        self._overlay_video_pcm48 = pcm48_frames
+        self._overlay_video_idx = 0
+        self._overlay_video_loop = bool(loop)
+        self._overlay_video_has_audio = bool(has_audio)
+        self._overlay_caption = str(caption or "")[:200]
+        dur = max(0.0, min(3.0, float(fade_ms) / 1000.0))
+        self._overlay_fade_from = cur if cur < 0.99 else 0.0
+        self._overlay_fade_to = 1.0
+        self._overlay_fade_start = now
+        self._overlay_fade_dur = dur
+        self._overlay_auto_fade_dur = max(0.2, dur if dur > 0 else 0.35)
+        self._overlay_auto_clear_at = (now + float(duration_sec)) if float(duration_sec or 0) > 0 else 0.0
+
+    def clear_overlay(self, fade_ms: int = 450) -> None:
+        if not self._has_overlay_media():
+            return
+        self._pull_wake.set()
         now = time.monotonic()
         cur = self._current_overlay_alpha(now)
         dur = max(0.0, min(3.0, float(fade_ms) / 1000.0))
         self._overlay_auto_clear_at = 0.0
         if dur <= 0.001 or cur <= 0.002:
-            self._overlay_rgb = None
-            self._overlay_jpeg = b""
-            self._overlay_caption = ""
-            self._overlay_alpha = 0.0
-            self._overlay_fade_from = 0.0
-            self._overlay_fade_to = 0.0
+            self._reset_overlay_media()
             return
         self._overlay_fade_from = cur
         self._overlay_fade_to = 0.0
@@ -466,7 +693,7 @@ class GlitterMediaHub:
         self._overlay_fade_dur = dur
 
     def _current_overlay_alpha(self, now: float) -> float:
-        if self._overlay_rgb is None:
+        if not self._has_overlay_media():
             return 0.0
         if self._overlay_fade_dur <= 0.001:
             return self._overlay_fade_to
@@ -474,34 +701,133 @@ class GlitterMediaHub:
         eased = t * t * (3.0 - 2.0 * t)
         return self._overlay_fade_from + (self._overlay_fade_to - self._overlay_fade_from) * eased
 
+    def is_overlay_pausing_idle_pulls(self, now: float) -> bool:
+        """Pause FlashHead idle chunk pulls when an opaque fullscreen overlay covers the frame
+        and Pixel isn't speaking, freeing 100% of GPU for LTX/LLM until ~1s before fade-back."""
+        if not self._has_overlay_media():
+            return False
+        if self.speaking_hint or self._speech_prefilling or self.force_speech_pulls > 0:
+            return False
+        if self._overlay_fade_to < 0.995:
+            return False
+        if self._current_overlay_alpha(now) < 0.995:
+            return False
+        if self._overlay_auto_clear_at > 0.0 and (self._overlay_auto_clear_at - now) <= 1.0:
+            return False
+        if self._overlay_video_jpeg and not self._overlay_video_loop:
+            remaining = len(self._overlay_video_jpeg) - self._overlay_video_idx
+            if remaining <= VIDEO_FPS:
+                return False
+        return True
+
     def overlay_status(self) -> dict:
         now = time.monotonic()
-        alpha = self._current_overlay_alpha(now) if self._overlay_rgb is not None else 0.0
+        has_media = self._has_overlay_media()
+        alpha = self._current_overlay_alpha(now) if has_media else 0.0
+        is_vid = bool(self._overlay_video_jpeg)
         return {
-            "active": self._overlay_rgb is not None and (alpha > 0.002 or self._overlay_fade_to > 0.0),
+            "active": has_media and (alpha > 0.002 or self._overlay_fade_to > 0.0),
+            "kind": "video" if is_vid else ("image" if self._overlay_rgb is not None else "none"),
             "alpha": round(alpha, 3),
-            "caption": self._overlay_caption if self._overlay_rgb is not None else "",
+            "caption": self._overlay_caption if has_media else "",
+            **(
+                {
+                    "frames": len(self._overlay_video_jpeg),
+                    "frame_index": self._overlay_video_idx,
+                    "loop": self._overlay_video_loop,
+                    "has_audio": self._overlay_video_has_audio,
+                }
+                if is_vid
+                else {}
+            ),
         }
 
     def compose_output_frame(self, base_rgb: np.ndarray, base_jpeg: bytes, now: float) -> tuple[np.ndarray, bytes]:
-        if self._overlay_rgb is None:
-            return base_rgb, base_jpeg
+        out_rgb, out_jpeg, _, _, _ = self.compose_output_tick(
+            base_rgb, base_jpeg, b"", (np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16), np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)), False, now, advance_video=False
+        )
+        return out_rgb, out_jpeg
+
+    def compose_output_tick(
+        self,
+        base_rgb: np.ndarray,
+        base_jpeg: bytes,
+        base_pcm44: bytes,
+        base_pkts48: tuple[np.ndarray, np.ndarray],
+        base_speaking: bool,
+        now: float,
+        *,
+        advance_video: bool = True,
+        need_rgb: bool = True,
+    ) -> tuple[np.ndarray, bytes, bytes, tuple[np.ndarray, np.ndarray], bool]:
+        if not self._has_overlay_media():
+            return base_rgb, base_jpeg, base_pcm44, base_pkts48, base_speaking
+
         if self._overlay_auto_clear_at > 0.0 and now >= self._overlay_auto_clear_at and self._overlay_fade_to > 0.0:
             self.clear_overlay(fade_ms=int(round(self._overlay_auto_fade_dur * 1000)))
+
+        out_pcm44 = base_pcm44
+        out_pkts48 = base_pkts48
+        out_speaking = base_speaking
+
+        if self._overlay_video_jpeg:
+            n_vid = len(self._overlay_video_jpeg)
+            idx = min(self._overlay_video_idx, n_vid - 1)
+            ov_jpeg = self._overlay_video_jpeg[idx]
+
+            # Wake FlashHead pull loop 1s before video finishes so return-to-face is 100% seamless
+            if advance_video and not self._overlay_video_loop:
+                remaining = n_vid - 1 - idx
+                if remaining == VIDEO_FPS:
+                    self._pull_wake.set()
+                fade_frames = max(2, int(round(self._overlay_auto_fade_dur * VIDEO_FPS)))
+                if remaining <= fade_frames and self._overlay_fade_to > 0.0:
+                    self.clear_overlay(fade_ms=int(round(self._overlay_auto_fade_dur * 1000)))
+
+            alpha = self._current_overlay_alpha(now)
+            self._overlay_alpha = alpha
+
+            # Mix video audio while overlay is audible
+            if self._overlay_video_has_audio and alpha > 0.15:
+                if self._overlay_video_pcm44 and idx < len(self._overlay_video_pcm44):
+                    out_pcm44 = _mix_pcm16_bytes(out_pcm44, self._overlay_video_pcm44[idx])
+                    out_speaking = True
+                if self._overlay_video_pcm48 and idx < len(self._overlay_video_pcm48):
+                    vp0, vp1 = self._overlay_video_pcm48[idx]
+                    out_pkts48 = (_mix_pcm16_arr(out_pkts48[0], vp0), _mix_pcm16_arr(out_pkts48[1], vp1))
+
+            if advance_video:
+                if self._overlay_video_loop:
+                    self._overlay_video_idx = (idx + 1) % n_vid
+                elif idx + 1 < n_vid:
+                    self._overlay_video_idx = idx + 1
+
+            if alpha <= 0.002 and self._overlay_fade_to == 0.0:
+                self._reset_overlay_media()
+                return base_rgb, base_jpeg, base_pcm44, base_pkts48, base_speaking
+
+            if alpha >= 0.998:
+                ov_rgb = _decode_jpeg_to_rgb(ov_jpeg) if need_rgb else base_rgb
+                return ov_rgb, ov_jpeg, out_pcm44, out_pkts48, out_speaking
+
+            ov_rgb = _decode_jpeg_to_rgb(ov_jpeg)
+            blended = (
+                (1.0 - alpha) * base_rgb.astype(np.float32) + alpha * ov_rgb.astype(np.float32)
+            ).clip(0, 255).astype(np.uint8)
+            return blended, encode_jpeg_rgb(blended, quality=91, subsampling=0), out_pcm44, out_pkts48, out_speaking
+
+        # Static image overlay
         alpha = self._current_overlay_alpha(now)
         self._overlay_alpha = alpha
         if alpha <= 0.002 and self._overlay_fade_to == 0.0:
-            self._overlay_rgb = None
-            self._overlay_jpeg = b""
-            self._overlay_caption = ""
-            self._overlay_alpha = 0.0
-            return base_rgb, base_jpeg
+            self._reset_overlay_media()
+            return base_rgb, base_jpeg, base_pcm44, base_pkts48, base_speaking
         if alpha >= 0.998:
-            return self._overlay_rgb, self._overlay_jpeg
+            return self._overlay_rgb, self._overlay_jpeg, base_pcm44, base_pkts48, base_speaking
         blended = (
             (1.0 - alpha) * base_rgb.astype(np.float32) + alpha * self._overlay_rgb.astype(np.float32)
         ).clip(0, 255).astype(np.uint8)
-        return blended, encode_jpeg_rgb(blended, quality=93, subsampling=0)
+        return blended, encode_jpeg_rgb(blended, quality=93, subsampling=0), base_pcm44, base_pkts48, base_speaking
 
     async def capture_live_snapshot(
         self,
@@ -519,7 +845,7 @@ class GlitterMediaHub:
         if self.has_live_frame and (self.last_jpeg or (self.has_live_rgb and self.last_rgb is not None)):
             if include_overlay:
                 base_rgb = self.last_rgb
-                if not self.has_live_rgb and self.last_jpeg and self._overlay_rgb is not None:
+                if not self.has_live_rgb and self.last_jpeg and self._has_overlay_media():
                     def _decode_rgb(raw_jpg: bytes) -> np.ndarray:
                         with Image.open(io.BytesIO(raw_jpg)) as im:
                             return np.asarray(im.convert("RGB"), dtype=np.uint8).copy()
@@ -616,7 +942,16 @@ class GlitterMediaHub:
                 pcm44 = b""
                 is_spk = False
 
-            out_rgb, out_jpeg = self.compose_output_frame(self.last_rgb, self.last_jpeg, time.monotonic())
+            out_rgb, out_jpeg, pcm44, pkts48, is_spk = self.compose_output_tick(
+                self.last_rgb,
+                self.last_jpeg,
+                pcm44,
+                pkts48,
+                is_spk,
+                time.monotonic(),
+                advance_video=True,
+                need_rgb=bool(self.video_subscribers),
+            )
             for q in list(self.video_subscribers.values()):
                 q.append(out_rgb)
             for aq in list(self.audio_subscribers.values()):
@@ -696,6 +1031,13 @@ class GlitterMediaHub:
                     self._pull_wake.clear()
                     try:
                         await asyncio.wait_for(self._pull_wake.wait(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                if self.is_overlay_pausing_idle_pulls(time.monotonic()):
+                    self._pull_wake.clear()
+                    try:
+                        await asyncio.wait_for(self._pull_wake.wait(), timeout=0.05)
                     except asyncio.TimeoutError:
                         pass
                     continue
@@ -1295,9 +1637,11 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                 body = await req.json()
             except Exception:
                 return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+            if str(body.get("video_b64") or "").strip():
+                return await _apply_video_overlay_json(body)
             b64 = str(body.get("image_b64") or "").strip()
             if not b64:
-                return web.json_response({"ok": False, "error": "image_b64 is required"}, status=400)
+                return web.json_response({"ok": False, "error": "image_b64 or video_b64 is required"}, status=400)
             if "," in b64 and b64.startswith("data:"):
                 b64 = b64.split(",", 1)[1]
             try:
@@ -1323,6 +1667,100 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
             return web.json_response({"ok": False, "error": f"invalid_image: {exc}"}, status=400)
         hub.set_overlay(rgb, jpg, caption=caption, fade_ms=fade_ms, duration_sec=duration_sec)
         return web.json_response({"ok": True, "overlay": hub.overlay_status(), "fade_ms": fade_ms, "duration_sec": duration_sec, "fit": fit})
+
+    async def _apply_video_overlay_json(body: dict) -> web.Response:
+        b64 = str(body.get("video_b64") or "").strip()
+        if not b64:
+            return web.json_response({"ok": False, "error": "video_b64 is required"}, status=400)
+        if "," in b64 and b64.startswith("data:"):
+            b64 = b64.split(",", 1)[1]
+        try:
+            raw_bytes = base64.b64decode(b64, validate=False)
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid_base64"}, status=400)
+        caption = str(body.get("caption") or "").strip()
+        fade_ms = int(body.get("fade_ms", 350))
+        duration_sec = float(body.get("duration_sec", 0.0) or 0.0)
+        fit = "contain" if str(body.get("fit") or "cover").lower() == "contain" else "cover"
+        loop_vid = bool(body.get("loop", False))
+        include_audio = bool(body.get("audio", True))
+        return await _decode_and_set_video_overlay(
+            raw_bytes,
+            caption=caption,
+            fade_ms=fade_ms,
+            duration_sec=duration_sec,
+            fit=fit,
+            loop_vid=loop_vid,
+            include_audio=include_audio,
+        )
+
+    async def _decode_and_set_video_overlay(
+        raw_bytes: bytes,
+        *,
+        caption: str,
+        fade_ms: int,
+        duration_sec: float,
+        fit: str,
+        loop_vid: bool,
+        include_audio: bool,
+    ) -> web.Response:
+        try:
+            loop = asyncio.get_running_loop()
+            decoded = await loop.run_in_executor(
+                hub._encode_pool,
+                lambda: decode_overlay_video(raw_bytes, fit=fit, target_fps=VIDEO_FPS, include_audio=include_audio),
+            )
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": f"invalid_video: {exc}"}, status=400)
+        hub.set_video_overlay(
+            decoded["frames_jpeg"],
+            decoded["pcm44_frames"],
+            decoded["pcm48_frames"],
+            caption=caption,
+            fade_ms=fade_ms,
+            loop=loop_vid,
+            duration_sec=duration_sec,
+            has_audio=decoded["has_audio"],
+        )
+        return web.json_response(
+            {
+                "ok": True,
+                "overlay": hub.overlay_status(),
+                "frames": decoded["frames"],
+                "duration_s": decoded["duration_s"],
+                "has_audio": decoded["has_audio"],
+                "fade_ms": fade_ms,
+                "fit": fit,
+                "loop": loop_vid,
+            }
+        )
+
+    async def live_overlay_video(req: web.Request):
+        ctype = (req.content_type or "").lower()
+        if "application/json" in ctype:
+            try:
+                body = await req.json()
+            except Exception:
+                return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+            return await _apply_video_overlay_json(body)
+        raw_bytes = await req.read()
+        if not raw_bytes:
+            return web.json_response({"ok": False, "error": "empty video body"}, status=400)
+        caption = str(req.query.get("caption") or "").strip()
+        fade_ms = int(req.query.get("fade_ms", "350"))
+        duration_sec = float(req.query.get("duration_sec", "0") or 0.0)
+        fit = "contain" if str(req.query.get("fit") or "cover").lower() == "contain" else "cover"
+        loop_vid = str(req.query.get("loop") or "0").lower() in ("1", "true", "yes")
+        include_audio = str(req.query.get("audio") or "1").lower() not in ("0", "false", "no")
+        return await _decode_and_set_video_overlay(
+            raw_bytes,
+            caption=caption,
+            fade_ms=fade_ms,
+            duration_sec=duration_sec,
+            fit=fit,
+            loop_vid=loop_vid,
+            include_audio=include_audio,
+        )
 
     async def live_overlay_clear(req: web.Request):
         fade_ms = 450
@@ -1464,6 +1902,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
     app.router.add_get("/v1/live/portrait", live_portrait)
     app.router.add_get("/v1/live/snapshot", live_snapshot)
     app.router.add_post("/v1/live/overlay", live_overlay)
+    app.router.add_post("/v1/live/overlay_video", live_overlay_video)
     app.router.add_post("/v1/live/overlay/clear", live_overlay_clear)
     app.router.add_delete("/v1/live/overlay", live_overlay_clear)
     app.router.add_get("/ws/stream", ws_stream)

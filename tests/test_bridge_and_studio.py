@@ -474,6 +474,67 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
             else:
                 os.environ["SPARKLIVE_ASSETS_DIR"] = prev_assets
 
+    def test_video_overlay_playback_and_idle_pull_pause(self):
+        import numpy as np
+        from gateway.webrtc_gateway import (
+            LiveStreamHub,
+            OPUS_SAMPLES_PER_PKT,
+            PCM44_SAMPLES_PER_FRAME,
+            VIDEO_H,
+            VIDEO_W,
+            encode_jpeg_rgb,
+        )
+
+        hub = LiveStreamHub("http://127.0.0.1:1")
+        base_rgb = np.zeros((VIDEO_H, VIDEO_W, 3), dtype=np.uint8)
+        base_jpg = encode_jpeg_rgb(base_rgb)
+        vid_frames = [
+            encode_jpeg_rgb(np.full((VIDEO_H, VIDEO_W, 3), (i * 4) % 255, dtype=np.uint8))
+            for i in range(40)
+        ]
+        tone44 = (np.ones(PCM44_SAMPLES_PER_FRAME, dtype=np.int16) * 500).tobytes()
+        zero48 = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
+        tone48 = np.ones(OPUS_SAMPLES_PER_PKT, dtype=np.int16) * 500
+
+        hub.set_video_overlay(
+            vid_frames,
+            pcm44_frames=[tone44] * len(vid_frames),
+            pcm48_frames=[(tone48, tone48)] * len(vid_frames),
+            caption="Galaga live",
+            fade_ms=0,
+            loop=False,
+            has_audio=True,
+        )
+        st = hub.overlay_status()
+        self.assertTrue(st["active"])
+        self.assertEqual(st["kind"], "video")
+        self.assertEqual(st["frames"], 40)
+        # While >1s remains and not speaking, FlashHead idle pulls pause (0% GPU contention)
+        now = time.monotonic()
+        self.assertTrue(hub.is_overlay_pausing_idle_pulls(now))
+
+        # Tick through frames: verifies 25fps progression + embedded audio mix + automatic fade-out wake
+        _, jpg0, pcm0, pkts0, spk0 = hub.compose_output_tick(
+            base_rgb, base_jpg, b"", (zero48, zero48), False, now, advance_video=True, need_rgb=False
+        )
+        self.assertEqual(jpg0, vid_frames[0])
+        self.assertEqual(pcm0, tone44)
+        self.assertTrue(spk0)
+        self.assertTrue(np.array_equal(pkts0[0], tone48))
+
+        # Advance near end (<25 frames left) -> idle pulls resume for seamless return to face
+        for _ in range(20):
+            hub.compose_output_tick(
+                base_rgb, base_jpg, b"", (zero48, zero48), False, now, advance_video=True, need_rgb=False
+            )
+        self.assertFalse(hub.is_overlay_pausing_idle_pulls(now))
+        # Advance to end + fade duration -> cleanly returns to base face
+        for _ in range(25):
+            hub.compose_output_tick(
+                base_rgb, base_jpg, b"", (zero48, zero48), False, now + 2.0, advance_video=True, need_rgb=False
+            )
+        self.assertFalse(hub.overlay_status()["active"])
+
 
 if __name__ == "__main__":
     unittest.main()
