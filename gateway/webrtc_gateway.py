@@ -1602,6 +1602,9 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                     asyncio.create_task(_maybe_auto_forge(req.app, sw_ent))
                 elif target_path == "/v1/live/direct" and r.status == 200 and (b'"gesture"' in body or b'"mood"' in body):
                     hub.trim_idle_for_gesture()
+                elif target_path in ("/v1/scenes/compile", "/v1/live/scene") and r.status == 200:
+                    if hub._has_overlay_media():
+                        hub.clear_overlay(fade_ms=250)
                 elif is_speech_onset_post and r.status == 200:
                     prefill_marked = False
                     hub.trim_idle_for_speech_onset()
@@ -2018,6 +2021,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         ("/v1/live/video_engine", "/v1/live/video_engine"),
         ("/v1/live/forge_gesture", "/v1/live/forge_gesture"),
         ("/v1/live/scene", "/v1/live/scene"),
+        ("/v1/live/encode_prompt", "/v1/live/encode_prompt"),
         ("/v1/live/ltx_prompts", "/v1/live/ltx_prompts"),
         ("/v1/live/render_avatar_video", "/v1/live/render_avatar_video"),
         ("/v1/scenes/compile", "/v1/scenes/compile"),
