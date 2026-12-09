@@ -477,7 +477,7 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
     def test_video_overlay_playback_and_idle_pull_pause(self):
         import numpy as np
         from gateway.webrtc_gateway import (
-            LiveStreamHub,
+            GlitterMediaHub,
             OPUS_SAMPLES_PER_PKT,
             PCM44_SAMPLES_PER_FRAME,
             VIDEO_H,
@@ -485,7 +485,7 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
             encode_jpeg_rgb,
         )
 
-        hub = LiveStreamHub("http://127.0.0.1:1")
+        hub = GlitterMediaHub("http://127.0.0.1:1")
         base_rgb = np.zeros((VIDEO_H, VIDEO_W, 3), dtype=np.uint8)
         base_jpg = encode_jpeg_rgb(base_rgb)
         vid_frames = [
