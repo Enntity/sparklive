@@ -11,7 +11,7 @@ from pathlib import Path
 import random
 import tempfile
 import time
-from typing import Any
+from typing import Any, Callable
 
 from aiohttp import web
 
@@ -27,6 +27,19 @@ from .builder import (
     mint_expressive_voice_registers,
     roll_voice_seed,
     slugify_avatar,
+)
+from .motions import (
+    STANDARD_MOTION_CATALOG,
+    MotionForgeManager,
+    canon_motion_id,
+    compose_open_video_sync,
+    render_avatar_video_sync,
+)
+
+MOTION_MANAGER_KEY: Any = (
+    web.AppKey("sparklive_motion_manager", MotionForgeManager)
+    if hasattr(web, "AppKey")
+    else "sparklive_motion_manager"
 )
 
 
@@ -48,12 +61,20 @@ def mount_studio_routes(
     web_root: Path,
     packs_root: Path | None = None,
     banks_dir: Path | None = None,
+    is_live_active: Callable[[], bool] | None = None,
 ) -> None:
     repo_root = Path(__file__).resolve().parent.parent
     eff_packs = Path(packs_root or os.environ.get("SPARKLIVE_PACKS_DIR") or (repo_root / "avatars")).resolve()
     eff_banks = Path(banks_dir or os.environ.get("SPARKLIVE_BANKS_DIR") or (repo_root / "banks")).resolve()
     eff_packs.mkdir(parents=True, exist_ok=True)
     eff_banks.mkdir(parents=True, exist_ok=True)
+    motion_mgr = MotionForgeManager(
+        engine_url=engine_url,
+        packs_root=eff_packs,
+        banks_dir=eff_banks,
+        is_live_active=is_live_active,
+    )
+    app[MOTION_MANAGER_KEY] = motion_mgr
 
     async def studio_ui(_req: web.Request) -> web.StreamResponse:
         studio_html = web_root / "studio.html"
@@ -67,8 +88,16 @@ def mount_studio_routes(
                 "avatars": list_studio_avatars(eff_packs, eff_banks),
                 "voice_styles": {k: {"label": v["label"], "text": v["text"]} for k, v in VOICE_STYLE_PRESETS.items()},
                 "motion_clips": [
-                    {"id": s["id"], "title": s["title"], "category": s["category"], "mood": s["mood"]}
-                    for s in MOTION_CLIP_SPECS
+                    {
+                        "id": s["id"],
+                        "title": s["title"],
+                        "category": s["category"],
+                        "mood": s["mood"],
+                        "tier": s.get("tier", "core"),
+                        "one_shot": s.get("one_shot", True),
+                        "prompt": s.get("prompt", ""),
+                    }
+                    for s in STANDARD_MOTION_CATALOG
                 ],
             }
         )
@@ -314,6 +343,10 @@ def mount_studio_routes(
                     activate=bool(body.get("activate", True)),
                 ),
             )
+            if bool(body.get("auto_forge_motions", True)) and motion_mgr.auto_forge_enabled:
+                inv = await loop.run_in_executor(None, lambda: motion_mgr.inspect_entity_motions(res.slug))
+                if inv.get("motion_forge") and inv.get("missing_core_ids"):
+                    await motion_mgr.ensure_standard_motions(res.slug, background=True)
             return web.json_response({"ok": True, "avatar": res.__dict__})
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
@@ -375,12 +408,19 @@ def mount_studio_routes(
                 loop.call_soon_threadsafe(q.put_nowait, None)
 
         fut = loop.run_in_executor(None, _run)
+        built_slug = ""
         while True:
             item = await q.get()
             if item is None:
                 break
+            if item.get("type") == "done" and item.get("ok"):
+                built_slug = str((item.get("avatar") or {}).get("slug") or "")
             await _sse_write(resp, item)
         await fut
+        if built_slug and bool(body.get("auto_forge_motions", True)) and motion_mgr.auto_forge_enabled:
+            inv = await loop.run_in_executor(None, lambda: motion_mgr.inspect_entity_motions(built_slug))
+            if inv.get("motion_forge") and inv.get("missing_core_ids"):
+                await motion_mgr.ensure_standard_motions(built_slug, background=True)
         await resp.write_eof()
         return resp
 
@@ -411,16 +451,82 @@ def mount_studio_routes(
 
     async def api_serve_clip(req: web.Request) -> web.StreamResponse:
         slug = slugify_avatar(req.match_info.get("slug", ""))
-        cid = req.match_info.get("clip_id", "").strip()
+        cid = canon_motion_id(req.match_info.get("clip_id", "").strip())
         if not slug or not cid or "/" in cid or ".." in cid:
             return web.Response(status=400, text="invalid clip path")
         clip_path = eff_packs / f"{slug}-avatar" / "clips" / f"{cid}.mp4"
         if not clip_path.is_file():
-            return web.Response(status=404, text="clip not found")
+            raw_cid = req.match_info.get("clip_id", "").strip()
+            alt_path = eff_packs / f"{slug}-avatar" / "clips" / f"{raw_cid}.mp4"
+            if alt_path.is_file():
+                clip_path = alt_path
+            else:
+                return web.Response(status=404, text="clip not found")
         return web.FileResponse(clip_path, headers={"Cache-Control": "no-cache"})
 
+    async def api_list_motions(req: web.Request) -> web.Response:
+        slug = slugify_avatar(req.match_info.get("slug", "") or req.query.get("entity", ""))
+        if not slug:
+            return web.json_response({"ok": False, "error": "entity slug is required"}, status=400)
+        loop = asyncio.get_running_loop()
+        inv = await loop.run_in_executor(None, lambda: motion_mgr.inspect_entity_motions(slug))
+        return web.json_response(inv)
+
+    async def api_ensure_motions(req: web.Request) -> web.Response:
+        """Automatically forge any missing standard idles & gestures for an entity."""
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        slug = slugify_avatar(str(body.get("entity") or body.get("slug") or ""))
+        if not slug:
+            return web.json_response({"ok": False, "error": "entity slug is required"}, status=400)
+        tier = str(body.get("tier") or "core").strip().lower()
+        clip_ids = body.get("clips") if isinstance(body.get("clips"), list) else None
+        background = bool(body.get("background", True))
+        force = bool(body.get("force", False))
+        try:
+            res = await motion_mgr.ensure_standard_motions(
+                slug,
+                tier=tier,
+                clip_ids=clip_ids,
+                only_missing=not force,
+                background=background,
+                force=force,
+            )
+            return web.json_response(res, status=202 if (background and res.get("queued")) else 200)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def api_preview_motion_live(req: web.Request) -> web.Response:
+        """Play any forged idle/emotion/gesture live on the active avatar stage."""
+        try:
+            body = await req.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+        cid = canon_motion_id(str(body.get("id") or body.get("gesture") or ""))
+        cat = str(body.get("category") or "gesture").strip().lower()
+        mood = str(body.get("mood") or "").strip().lower()
+        if not cid and not mood:
+            return web.json_response({"ok": False, "error": "id or mood is required"}, status=400)
+        direct_body: dict[str, Any] = {"source": "avatar-studio"}
+        if cat == "idle":
+            direct_body["mood"] = mood or cid.removeprefix("idle-") or "warm"
+        else:
+            direct_body["gesture"] = cid
+        loop = asyncio.get_running_loop()
+        try:
+            from .motions import _http_json as _m_http_json
+
+            res = await loop.run_in_executor(
+                None, lambda: _m_http_json(f"{engine_url.rstrip('/')}/v1/live/direct", direct_body, timeout=15.0)
+            )
+            return web.json_response({"ok": True, "directed": direct_body, "engine": res})
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
     async def api_generate_motion_stream(req: web.Request) -> web.StreamResponse:
-        """Stream live Wan2.2 bookended idle/emotion/gesture clip generation over SSE."""
+        """Stream live LTX-2.5 (or Wan2.2 fallback) bookended idle/emotion/gesture generation over SSE."""
         try:
             body = await req.json()
         except Exception:
@@ -428,11 +534,13 @@ def mount_studio_routes(
         slug = slugify_avatar(str(body.get("entity") or body.get("slug") or ""))
         if not slug:
             return web.json_response({"ok": False, "error": "entity slug is required"}, status=400)
-        pack_dir = eff_packs / f"{slug}-avatar"
-        home_png = pack_dir / "identity" / "home.png"
-        if not home_png.is_file():
-            return web.json_response({"ok": False, "error": f"portrait not found for '{slug}'"}, status=404)
         clip_ids = body.get("clips") if isinstance(body.get("clips"), list) else None
+        custom_clips = body.get("custom_clips") if isinstance(body.get("custom_clips"), list) else None
+        tier = str(body.get("tier") or "core").strip().lower()
+        only_missing = bool(body.get("only_missing", False))
+        force = bool(body.get("force", False))
+        seed = int(body.get("seed") or 0)
+        engine = str(body.get("engine") or "auto").strip().lower()
         wan_pack = str(body.get("wan_pack") or os.environ.get("SPARKLIVE_WAN_PACK", ""))
 
         resp = web.StreamResponse(
@@ -445,55 +553,66 @@ def mount_studio_routes(
             },
         )
         await resp.prepare(req)
-        loop = asyncio.get_running_loop()
-        q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-
-        def _on_evt(ev: dict[str, Any]) -> None:
-            if ev.get("type") == "clip_done" and ev.get("ok"):
-                ev = dict(ev)
-                ev["url"] = f"/v1/studio/clip/{slug}/{ev['id']}.mp4"
-            loop.call_soon_threadsafe(q.put_nowait, ev)
-
-        def _run() -> None:
-            try:
-                res = generate_local_motion_clips(
-                    engine_url,
-                    home_png,
-                    pack_dir / "clips",
-                    wan_pack_path=wan_pack,
-                    clip_ids=clip_ids,
-                    packs_root=eff_packs,
-                    on_clip_event=_on_evt,
-                )
-                loop.call_soon_threadsafe(
-                    q.put_nowait,
-                    {
-                        "type": "done",
-                        "ok": True,
-                        "entity": slug,
-                        "clips": {
-                            cid: f"/v1/studio/clip/{slug}/{cid}.mp4" for cid in (res.get("clips") or {})
-                        },
-                    },
-                )
-            except Exception as exc:
-                loop.call_soon_threadsafe(q.put_nowait, {"type": "error", "ok": False, "error": str(exc)})
-            finally:
-                loop.call_soon_threadsafe(q.put_nowait, None)
-
-        fut = loop.run_in_executor(None, _run)
-        while True:
-            item = await q.get()
-            if item is None:
-                break
-            await _sse_write(resp, item)
-        await fut
+        try:
+            async for ev in motion_mgr.stream_generate_motions(
+                slug,
+                tier=tier,
+                clip_ids=clip_ids,
+                custom_clips=custom_clips,
+                only_missing=only_missing,
+                force=force,
+                seed=seed,
+                engine=engine,
+                wan_pack_path=wan_pack,
+            ):
+                if req.transport is None or req.transport.is_closing():
+                    break
+                await _sse_write(resp, ev)
+        except Exception as exc:
+            await _sse_write(resp, {"type": "error", "ok": False, "error": str(exc)})
         await resp.write_eof()
         return resp
+
+    async def api_render_avatar_video(req: web.Request) -> web.Response:
+        """Render an integrated FlashHead + LTX-2.5 spoken avatar video (with gestures & optional scene)."""
+        try:
+            body = await req.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+        loop = asyncio.get_running_loop()
+        try:
+            res = await loop.run_in_executor(
+                None, lambda: render_avatar_video_sync(engine_url, body, packs_root=eff_packs)
+            )
+            return web.json_response(res)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def api_compose_open_video(req: web.Request) -> web.Response:
+        """Compose an open-ended prompted video (full-body, vlog, surreal, home, multi-ref, optional voice)."""
+        try:
+            body = await req.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+        loop = asyncio.get_running_loop()
+        try:
+            res = await loop.run_in_executor(
+                None, lambda: compose_open_video_sync(engine_url, body, packs_root=eff_packs)
+            )
+            return web.json_response(res)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
     app.router.add_get("/studio", studio_ui)
     app.router.add_get("/v1/studio/avatars", list_avatars)
     app.router.add_get("/v1/studio/clip/{slug}/{clip_id}.mp4", api_serve_clip)
+    app.router.add_get("/v1/studio/motions/{slug}", api_list_motions)
+    app.router.add_post("/v1/studio/motions/ensure", api_ensure_motions)
+    app.router.add_post("/v1/studio/motions/generate-stream", api_generate_motion_stream)
+    app.router.add_post("/v1/studio/motions/preview-live", api_preview_motion_live)
+    app.router.add_post("/v1/live/motion_clips/ensure", api_ensure_motions)
+    app.router.add_post("/v1/videos/avatar", api_render_avatar_video)
+    app.router.add_post("/v1/videos/compose", api_compose_open_video)
     app.router.add_post("/v1/studio/generate-portrait", api_generate_portrait)
     app.router.add_post("/v1/studio/generate-portraits-stream", api_generate_portraits_stream)
     app.router.add_post("/v1/studio/roll-voice", api_roll_voice)

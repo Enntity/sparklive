@@ -624,21 +624,76 @@ def generate_local_motion_clips(
     home_png: Path,
     clips_dir: Path,
     *,
+    slug: str = "",
     wan_pack_path: str = "",
     clip_ids: list[str] | None = None,
+    tier: str = "core",
     packs_root: Path | None = None,
+    banks_dir: Path | None = None,
     on_clip_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Tier-1 optional motion upgrade: synthesize subtle bookended idle/emotion/gesture clips via `wan_motion` Sparkle."""
+    """Synthesize bookended idle/emotion/gesture clips locally via resident LTX-2.5 (or `wan_motion` fallback)."""
     base = glitter_url.rstrip("/")
+    health = _http_json(f"{base}/health", timeout=10.0)
+    caps = health.get("capabilities") or {}
+
+    if caps.get("motion_forge") or caps.get("ltx_video"):
+        from .motions import STANDARD_MOTION_CATALOG, MotionForgeManager, canon_motion_id
+
+        eff_slug = slugify_avatar(slug or home_png.parent.parent.name.removesuffix("-avatar"))
+        eff_packs = (packs_root or home_png.parent.parent.parent).resolve()
+        eff_banks = (banks_dir or (eff_packs.parent / "banks")).resolve()
+        mgr = MotionForgeManager(engine_url=base, packs_root=eff_packs, banks_dir=eff_banks)
+        want_ids = {canon_motion_id(c) for c in (clip_ids or [])} if clip_ids else None
+        selected_ltx = [
+            dict(s)
+            for s in STANDARD_MOTION_CATALOG
+            if (want_ids is not None and canon_motion_id(s["id"]) in want_ids)
+            or (want_ids is None and (tier != "core" or s.get("tier") == "core"))
+        ]
+        clips_dir.mkdir(parents=True, exist_ok=True)
+        generated_ltx: dict[str, str] = {}
+        for idx, spec in enumerate(selected_ltx):
+            cid = spec["id"]
+            if on_clip_event is not None:
+                on_clip_event(
+                    {
+                        "type": "clip_start",
+                        "id": cid,
+                        "title": spec["title"],
+                        "category": spec["category"],
+                        "index": idx,
+                        "total": len(selected_ltx),
+                    }
+                )
+            res = mgr.forge_single_motion_sync(eff_slug, spec, engine="ltx25")
+            mp4_p = res.get("mp4_path") or ""
+            if mp4_p and Path(mp4_p).is_file():
+                generated_ltx[cid] = str(mp4_p)
+            elif res.get("ok"):
+                generated_ltx[cid] = str(res.get("disk_path") or cid)
+            if on_clip_event is not None:
+                on_clip_event(
+                    {
+                        "type": "clip_done",
+                        "id": cid,
+                        "title": spec["title"],
+                        "category": spec["category"],
+                        "index": idx,
+                        "total": len(selected_ltx),
+                        "ok": cid in generated_ltx,
+                        "bytes": int(res.get("bytes") or 0),
+                    }
+                )
+        return {"ok": True, "engine": "ltx25", "clips": generated_ltx}
+
     loaded_by_us = False
     loaded_id = 0
-    health = _http_json(f"{base}/health", timeout=10.0)
-    if not (health.get("capabilities") or {}).get("video_gen"):
+    if not caps.get("video_gen"):
         pack_path = wan_pack_path or os.environ.get("SPARKLIVE_WAN_PACK", "")
         if not pack_path:
             raise RuntimeError(
-                "No video_gen Sparkle loaded (wan_motion). Load wan-motion.sparkle or set SPARKLIVE_WAN_PACK to generate motion clips."
+                "No video_gen Sparkle loaded (ltx25 or wan_motion). Load ltx25 or wan-motion.sparkle to generate motion clips."
             )
         lres = _http_json(f"{base}/v1/sparkles/load", {"pack_path": pack_path}, timeout=180.0)
         loaded_by_us = True
@@ -670,6 +725,7 @@ def generate_local_motion_clips(
             res = _http_json(
                 f"{base}/v1/videos/generations",
                 {
+                    "engine": "wan_motion",
                     "image_path": eng_img,
                     "first_frame_path": eng_img,
                     "last_frame_path": eng_img,
@@ -786,17 +842,8 @@ def build_avatar_pack(
         if isinstance(rolled.get("codes"), list) and len(rolled["codes"]) == 10:
             effective_codes = rolled["codes"]
 
-    # 3. Optional Tier-1 local motion clips (`clips/*.mp4`)
+    # 3. Initialize tier (`core` upgrade runs after live registration so LTX-2.5 hot-registers `.glitclip` live!)
     pack_tier = "minimal"
-    if generate_motion:
-        try:
-            mres = generate_local_motion_clips(
-                glitter_url, home_png, pack_dir / "clips", wan_pack_path=wan_pack_path
-            )
-            if mres.get("clips"):
-                pack_tier = "core"
-        except Exception as exc:
-            warnings.append(f"local motion skipped: {exc}")
 
     # 4. Write clean v2 `manifest.json` compatible with both native Glitter compilation and `compile_entity_pack.py`
     pack_meta = {
@@ -968,6 +1015,24 @@ def build_avatar_pack(
             activated_live = True
         except Exception as exc:
             warnings.append(f"activate skipped: {exc}")
+
+    # 8. Optional local motion pack forging (prefers resident LTX-2.5 -> `.glitclip` + `clips/*.mp4`, falls back to Wan2.2)
+    if generate_motion:
+        _emit("motion", "Forging core idles & gestures with local LTX-2.5…", 94)
+        try:
+            mres = generate_local_motion_clips(
+                base,
+                home_png,
+                pack_dir / "clips",
+                slug=slug,
+                wan_pack_path=wan_pack_path,
+                packs_root=packs_root,
+                banks_dir=banks_dir,
+            )
+            if mres.get("clips"):
+                pack_tier = "core"
+        except Exception as exc:
+            warnings.append(f"local motion skipped: {exc}")
 
     _emit("done", f"{name.strip()} is live!", 100)
 

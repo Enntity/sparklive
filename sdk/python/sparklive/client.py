@@ -128,3 +128,113 @@ class SparkLiveClient:
 
     def bridge_turn(self, text: str, *, attach_camera: bool = False) -> dict[str, Any]:
         return self._req("POST", "/v1/bridge/turn", {"text": text, "attach_camera": attach_camera})
+
+    def list_motions(self, entity: str | None = None) -> dict[str, Any]:
+        ent = entity or self.entity or "default"
+        return self._req("GET", f"/v1/studio/motions/{ent}")
+
+    def ensure_motions(
+        self,
+        entity: str | None = None,
+        *,
+        tier: str = "core",
+        clips: list[str] | None = None,
+        background: bool = True,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "entity": entity or self.entity or "default",
+            "tier": tier,
+            "background": background,
+            "force": force,
+        }
+        if clips is not None:
+            payload["clips"] = clips
+        return self._req("POST", "/v1/studio/motions/ensure", payload)
+
+    def forge_motion(
+        self,
+        motion_id: str,
+        *,
+        prompt: str = "",
+        category: str = "",
+        mood: str = "",
+        decoupled_return: bool | None = None,
+        enqueue: bool = False,
+        seed: int = 0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"id": motion_id, "gesture": motion_id, "enqueue": enqueue}
+        if prompt:
+            payload["prompt"] = prompt
+        if category:
+            payload["category"] = category
+        if mood:
+            payload["mood"] = mood
+        if decoupled_return is not None:
+            payload["decoupled_return"] = decoupled_return
+        if seed:
+            payload["seed"] = seed
+        return self._req("POST", "/v1/live/forge_gesture", payload)
+
+    def set_scene(self, scene: str, *, prompt: str = "", activate: bool = True, force: bool = False) -> dict[str, Any]:
+        if prompt:
+            return self._req(
+                "POST",
+                "/v1/scenes/compile",
+                {"scene": scene, "prompt": prompt, "activate": activate, "force": force},
+            )
+        return self._req("POST", "/v1/live/scene", {"scene": scene})
+
+    def set_video_engine(self, engine: str, *, handoff: str = "live_frame") -> dict[str, Any]:
+        return self._req("POST", "/v1/live/video_engine", {"engine": engine, "handoff": handoff})
+
+    def render_avatar_video(
+        self,
+        script: str,
+        *,
+        entity: str | None = None,
+        direction: str = "",
+        gestures: list[str] | None = None,
+        scene: str = "",
+        bookend: bool = True,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"script": script, "bookend": bookend}
+        if entity or self.entity:
+            payload["entity"] = entity or self.entity
+        if direction:
+            payload["direction"] = direction
+        if gestures:
+            payload["gestures"] = gestures
+        if scene:
+            payload["scene"] = scene
+        return self._req("POST", "/v1/videos/avatar", payload)
+
+    def compose_video(
+        self,
+        prompt: str,
+        *,
+        references: list[str] | None = None,
+        first_frame: str = "",
+        last_frame: str = "",
+        aspect_ratio: str = "",
+        script: str = "",
+        duration: float = 5.0,
+        entity: str | None = None,
+        seed: int = 0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"prompt": prompt, "duration": duration}
+        if references:
+            payload["references"] = references
+        if first_frame:
+            payload["first_frame"] = first_frame
+        if last_frame:
+            payload["last_frame"] = last_frame
+        if aspect_ratio:
+            payload["aspect_ratio"] = aspect_ratio
+        if script:
+            payload["script"] = script
+        if entity or self.entity:
+            payload["entity"] = entity or self.entity
+        if seed:
+            payload["seed"] = seed
+        return self._req("POST", "/v1/videos/compose", payload)

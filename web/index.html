@@ -698,8 +698,31 @@
         <span class="pill-dot live"></span>
         <span id="step3LivePill">Avatar is live with real-time voice & lip-sync</span>
       </div>
-      <h1>Add lifelike idles & gestures?</h1>
-      <p>Optional upgrade (~3–5 min). Watch each breathing idle, smile, nod, and wave render live — or skip straight to connecting your agent now.</p>
+      <h1>Idles, emotions & gestures</h1>
+      <p id="step3Subtitle">Auto-forge any missing standard idles and gestures locally via LTX-2.5 (~3–4s/clip), regenerate individual takes, preview live on stage, or create custom gestures.</p>
+    </div>
+
+    <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:12px;">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button id="btnGenMissingMotion" class="btn btn-primary btn-sm">⚡ Generate Missing Standard Clips</button>
+        <button id="btnToggleCustomMotion" class="btn btn-ghost btn-sm">＋ Custom Gesture / Idle</button>
+      </div>
+      <span id="motionEngineBadge" class="motion-badge" style="padding:4px 10px;">Checking engine…</span>
+    </div>
+
+    <div id="customMotionDrawer" class="hidden" style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.1);border-radius:12px;padding:12px;margin-bottom:14px;">
+      <div style="display:grid;grid-template-columns:1fr 130px;gap:8px;margin-bottom:8px;">
+        <input id="customMotionName" class="input" placeholder="Motion name (e.g. heart-hands, coffee-sip)" />
+        <select id="customMotionCat" class="input">
+          <option value="gesture">Gesture</option>
+          <option value="idle">Idle</option>
+          <option value="emotion">Emotion</option>
+        </select>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <input id="customMotionPrompt" class="input" style="flex:1;" placeholder="Simple plain-English prompt (e.g. Form a playful heart with both hands and smile)" />
+        <button id="btnForgeCustomMotion" class="btn btn-primary btn-sm">Forge Clip</button>
+      </div>
     </div>
 
     <div class="motion-grid" id="motionGrid"></div>
@@ -858,15 +881,19 @@ const state = {
   playingCardId: null,
   // Built avatar
   builtAvatar: null,
-  // Step 3: Motion
+  // Step 3: Motion (hydrated live from `/v1/studio/motions/<slug>`)
   motionSpecs: [
-    { id: "idle_breathe", title: "Warm Presence Idle", category: "idle", selected: true },
-    { id: "smile", title: "Warm Smile", category: "emotion", selected: true },
-    { id: "nod", title: "Listening Nod", category: "gesture", selected: true },
-    { id: "curious", title: "Curious Tilt", category: "emotion", selected: true },
-    { id: "think", title: "Thoughtful Pause", category: "emotion", selected: false },
-    { id: "wave", title: "Friendly Wave", category: "gesture", selected: true },
+    { id: "idle-warm", title: "Warm Presence Idle", category: "idle", mood: "warm", selected: true, status: "missing" },
+    { id: "idle-curious", title: "Curious Idle", category: "idle", mood: "curious", selected: true, status: "missing" },
+    { id: "idle-think", title: "Thoughtful Idle", category: "idle", mood: "think", selected: true, status: "missing" },
+    { id: "smile", title: "Warm Smile", category: "emotion", mood: "warm", selected: true, status: "missing" },
+    { id: "laugh", title: "Natural Laugh", category: "emotion", mood: "warm", selected: true, status: "missing" },
+    { id: "nod", title: "Listening Nod", category: "gesture", mood: "warm", selected: true, status: "missing" },
+    { id: "head-shake", title: "Gentle Head Shake", category: "gesture", mood: "warm", selected: true, status: "missing" },
+    { id: "wave", title: "Friendly Wave", category: "gesture", mood: "warm", selected: true, status: "missing" },
+    { id: "thumbs-up", title: "Thumbs Up", category: "gesture", mood: "warm", selected: true, status: "missing" },
   ],
+  motionInventory: null,
   motionGenerating: false,
   // Step 4: Agent
   selectedAgentCard: "claude",
@@ -1590,69 +1617,133 @@ $("btnBringToLife").addEventListener("click", async () => {
 });
 
 /* =====================================================================
-   STEP 3: MOTION, IDLES & GESTURES (LIVE STREAMING 3x2 VIDEO GALLERY)
+   STEP 3: MOTION, IDLES & GESTURES (LIVE LTX-2.5 FORGE + GALLERY)
    ===================================================================== */
-function renderMotionGrid() {
+async function refreshMotionInventory() {
+  const slug = state.builtAvatar?.slug || state.health?.entity;
+  if (!slug) return;
+  try {
+    const r = await fetch(`/v1/studio/motions/${encodeURIComponent(slug)}`);
+    const data = await r.json();
+    if (data && data.ok) {
+      state.motionInventory = data;
+      const all = [...(data.standard || []), ...(data.custom || [])];
+      const prevSel = new Map(state.motionSpecs.map((s) => [s.id, s.selected]));
+      state.motionSpecs = all.map((item) => ({
+        ...item,
+        selected: prevSel.has(item.id)
+          ? prevSel.get(item.id)
+          : (item.status !== "ready" && (item.tier === "core" || !item.tier)),
+      }));
+    }
+  } catch (_) {}
+}
+
+async function renderMotionGrid() {
+  await refreshMotionInventory();
   const grid = $("motionGrid");
   const still = getSelectedPortraitDataUrl();
   grid.innerHTML = "";
+  const slug = state.builtAvatar?.slug || state.health?.entity || "";
+
   for (const spec of state.motionSpecs) {
+    const isReady = spec.status === "ready";
     const card = document.createElement("div");
-    card.className = `motion-card${spec.selected ? " selected" : ""}`;
+    card.className = `motion-card${spec.selected ? " selected" : ""}${isReady ? " done" : ""}`;
     card.dataset.clipId = spec.id;
+    const mediaInner = isReady && spec.preview_url
+      ? `<video src="${spec.preview_url}?t=${Date.now()}" autoplay loop muted playsinline></video>`
+      : `${still ? `<img class="ghost-still" src="${still}" alt="" />` : ""}
+         <div class="motion-overlay-state">
+           <div style="font-size:22px;opacity:0.85;">${spec.category === "idle" ? "🌬" : spec.category === "gesture" ? "👋" : "✨"}</div>
+           <div class="skel-label">${isReady ? "Ready (live bank)" : (spec.selected ? "Selected" : "Click to include")}</div>
+         </div>`;
     card.innerHTML = `
-      <div class="motion-media">
-        ${still ? `<img class="ghost-still" src="${still}" alt="" />` : ""}
-        <div class="motion-overlay-state">
-          <div style="font-size:22px;opacity:0.85;">${spec.category === "idle" ? "🌬" : spec.category === "gesture" ? "👋" : "✨"}</div>
-          <div class="skel-label">${spec.selected ? "Selected" : "Click to include"}</div>
+      <div class="motion-media">${mediaInner}</div>
+      <div class="motion-foot" style="gap:6px;">
+        <span class="motion-name" title="${escapeHtml(spec.prompt || "")}">${escapeHtml(spec.title)}</span>
+        <div style="display:flex;gap:4px;align-items:center;">
+          ${isReady ? `<button class="btn btn-ghost btn-sm btn-live-test" title="Play live on avatar" style="padding:2px 6px;font-size:11px;">▶</button>` : ""}
+          <button class="btn btn-ghost btn-sm btn-regen" title="Forge / Regenerate clip" style="padding:2px 6px;font-size:11px;">↻</button>
+          <span class="motion-badge">${escapeHtml(isReady ? "Ready" : spec.category)}</span>
         </div>
-      </div>
-      <div class="motion-foot">
-        <span class="motion-name">${escapeHtml(spec.title)}</span>
-        <span class="motion-badge">${escapeHtml(spec.category)}</span>
       </div>`;
-    card.addEventListener("click", () => {
-      if (state.motionGenerating) return;
+    card.addEventListener("click", (ev) => {
+      if (ev.target.closest("button") || state.motionGenerating) return;
       spec.selected = !spec.selected;
       card.classList.toggle("selected", spec.selected);
       const lbl = card.querySelector(".skel-label");
-      if (lbl) lbl.textContent = spec.selected ? "Selected" : "Click to include";
+      if (lbl && !isReady) lbl.textContent = spec.selected ? "Selected" : "Click to include";
     });
+    const regenBtn = card.querySelector(".btn-regen");
+    if (regenBtn) {
+      regenBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        runMotionStream({ entity: slug, clips: [spec.id], force: true });
+      });
+    }
+    const testBtn = card.querySelector(".btn-live-test");
+    if (testBtn) {
+      testBtn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        try {
+          await fetch("/v1/studio/motions/preview-live", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: spec.id, category: spec.category, mood: spec.mood }),
+          });
+        } catch (_) {}
+      });
+    }
     grid.appendChild(card);
   }
-  const hasVideoGen = Boolean(state.health?.capabilities?.video_gen);
+
+  const caps = state.health?.capabilities || {};
+  const hasLtx = Boolean(caps.motion_forge || caps.ltx_video || state.motionInventory?.motion_forge);
+  const hasVideoGen = hasLtx || Boolean(caps.video_gen || state.motionInventory?.video_gen);
+  const badge = $("motionEngineBadge");
+  if (badge) {
+    badge.textContent = hasLtx
+      ? "⚡ LTX-2.5 Motion Forge · ~3–4s/clip"
+      : (hasVideoGen ? "Wan2.2 Motion Sparkle" : "No video generator loaded");
+  }
   $("motionNotice").classList.toggle("hidden", hasVideoGen);
   if (!hasVideoGen) {
     $("motionNotice").innerHTML =
-      `<strong>Note:</strong> Local video generation (<code>wan_motion</code> Sparkle) isn't loaded on this Spark profile yet. ` +
+      `<strong>Note:</strong> Neither resident <code>ltx25</code> nor <code>wan_motion</code> is loaded on this Spark profile yet. ` +
       `You can skip straight to connecting your agent — your avatar already talks with live 25 fps FlashHead lip-sync!`;
+  }
+  const missingCount = (state.motionInventory?.missing_ids || []).length;
+  if ($("btnGenMissingMotion")) {
+    $("btnGenMissingMotion").textContent =
+      missingCount > 0 ? `⚡ Generate Missing (${missingCount})` : "✓ All Standard Clips Ready";
   }
 }
 
-$("btnSkipMotion").addEventListener("click", () => goToStep(4));
-$("btnMotionContinue").addEventListener("click", () => goToStep(4));
-
-$("btnGenMotion").addEventListener("click", async () => {
-  const slug = state.builtAvatar?.slug || state.health?.entity;
-  const chosen = state.motionSpecs.filter((s) => s.selected).map((s) => s.id);
-  if (!slug || chosen.length === 0) return;
-
+async function runMotionStream(payload) {
+  if (state.motionGenerating) return;
   state.motionGenerating = true;
   $("btnGenMotion").disabled = true;
+  if ($("btnGenMissingMotion")) $("btnGenMissingMotion").disabled = true;
+  if ($("btnForgeCustomMotion")) $("btnForgeCustomMotion").disabled = true;
   $("motionError").classList.add("hidden");
   let activeTimer = null;
 
   try {
-    await readSSE("/v1/studio/generate-motion-stream", { entity: slug, clips: chosen }, (ev) => {
+    await readSSE("/v1/studio/motions/generate-stream", payload, (ev) => {
       if (ev.type === "clip_start") {
         if (activeTimer) clearInterval(activeTimer);
         const card = $("motionGrid").querySelector(`[data-clip-id="${ev.id}"]`);
         if (card) {
           card.classList.add("generating");
           const t0 = Date.now();
-          const box = card.querySelector(".motion-overlay-state");
-          box.innerHTML = `<div class="spinner"></div><div class="skel-label">Rendering ${ev.index + 1}/${ev.total}… <span class="tm">0s</span></div>`;
+          let box = card.querySelector(".motion-overlay-state");
+          if (!box) {
+            const media = card.querySelector(".motion-media");
+            media.innerHTML = `<div class="motion-overlay-state"></div>`;
+            box = card.querySelector(".motion-overlay-state");
+          }
+          box.innerHTML = `<div class="spinner"></div><div class="skel-label">Forging ${ev.index + 1}/${ev.total}… <span class="tm">0s</span></div>`;
           const tmEl = box.querySelector(".tm");
           activeTimer = setInterval(() => {
             if (tmEl) tmEl.textContent = `${Math.round((Date.now() - t0) / 1000)}s`;
@@ -1667,7 +1758,7 @@ $("btnGenMotion").addEventListener("click", async () => {
           const media = card.querySelector(".motion-media");
           media.innerHTML = `<video src="${ev.url}?t=${Date.now()}" autoplay loop muted playsinline></video>`;
           const badge = card.querySelector(".motion-badge");
-          if (badge) badge.textContent = "Ready";
+          if (badge) badge.textContent = ev.bookend_psnr_db ? `Ready` : "Ready";
         } else if (card) {
           card.classList.remove("generating");
           const box = card.querySelector(".motion-overlay-state");
@@ -1677,10 +1768,10 @@ $("btnGenMotion").addEventListener("click", async () => {
         $("motionError").textContent = ev.error;
         $("motionError").classList.remove("hidden");
       } else if (ev.type === "done") {
-        $("btnGenMotion").classList.add("hidden");
         $("btnMotionContinue").classList.remove("hidden");
       }
     });
+    await renderMotionGrid();
   } catch (err) {
     $("motionError").textContent = err.message || "Motion clip generation failed.";
     $("motionError").classList.remove("hidden");
@@ -1688,7 +1779,40 @@ $("btnGenMotion").addEventListener("click", async () => {
     if (activeTimer) clearInterval(activeTimer);
     state.motionGenerating = false;
     $("btnGenMotion").disabled = false;
+    if ($("btnGenMissingMotion")) $("btnGenMissingMotion").disabled = false;
+    if ($("btnForgeCustomMotion")) $("btnForgeCustomMotion").disabled = false;
   }
+}
+
+$("btnSkipMotion").addEventListener("click", () => goToStep(4));
+$("btnMotionContinue").addEventListener("click", () => goToStep(4));
+$("btnToggleCustomMotion").addEventListener("click", () => {
+  $("customMotionDrawer").classList.toggle("hidden");
+});
+$("btnForgeCustomMotion").addEventListener("click", async () => {
+  const slug = state.builtAvatar?.slug || state.health?.entity;
+  const name = ($("customMotionName").value || "").trim();
+  const prompt = ($("customMotionPrompt").value || "").trim();
+  const category = $("customMotionCat").value || "gesture";
+  if (!slug || !name || !prompt) return;
+  await runMotionStream({
+    entity: slug,
+    custom_clips: [{ id: name, title: name, category, prompt }],
+    force: true,
+  });
+  $("customMotionName").value = "";
+  $("customMotionPrompt").value = "";
+});
+$("btnGenMissingMotion").addEventListener("click", async () => {
+  const slug = state.builtAvatar?.slug || state.health?.entity;
+  if (!slug) return;
+  await runMotionStream({ entity: slug, tier: "all", only_missing: true });
+});
+$("btnGenMotion").addEventListener("click", async () => {
+  const slug = state.builtAvatar?.slug || state.health?.entity;
+  const chosen = state.motionSpecs.filter((s) => s.selected).map((s) => s.id);
+  if (!slug || chosen.length === 0) return;
+  await runMotionStream({ entity: slug, clips: chosen, force: true });
 });
 
 /* =====================================================================

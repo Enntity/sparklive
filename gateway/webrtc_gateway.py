@@ -1003,10 +1003,36 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
     engine_url = engine_url.rstrip("/")
     voice_bridge_key = None
 
-    async def on_startup(_app):
-        await hub.start()
+    motion_manager_key = None
 
-    async def on_cleanup(_app):
+    async def _maybe_auto_forge(app_ref: web.Application, slug_hint: str = "") -> None:
+        if motion_manager_key is None or motion_manager_key not in app_ref:
+            return
+        mgr = app_ref[motion_manager_key]
+        if not mgr.auto_forge_enabled or hub.has_active_viewers():
+            return
+        try:
+            assert hub._http is not None
+            async with hub._http.get(f"{engine_url}/health", timeout=aiohttp.ClientTimeout(total=4.0)) as r:
+                if r.status != 200:
+                    return
+                data = await r.json()
+            caps = data.get("capabilities") or {}
+            if not (caps.get("motion_forge") or caps.get("ltx_video")):
+                return
+            slug = _sanitize_entity_slug(slug_hint or str(data.get("entity") or ""))
+            if slug:
+                await mgr.ensure_standard_motions(slug, background=True)
+        except Exception:
+            pass
+
+    async def on_startup(app_ref):
+        await hub.start()
+        asyncio.create_task(_maybe_auto_forge(app_ref), name="sparklive-startup-auto-forge")
+
+    async def on_cleanup(app_ref):
+        if motion_manager_key is not None and motion_manager_key in app_ref:
+            app_ref[motion_manager_key].close()
         await hub.stop()
 
     async def index(_req):
@@ -1223,8 +1249,15 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                         pass
                     return sresp
                 raw = await r.read()
-                if target_path in ("/v1/live/switch", "/v1/live/entity") and r.status == 200:
-                    hub.flush_media_queues()
+                if target_path in ("/v1/live/switch", "/v1/live/entity", "/v1/live/register_entity") and r.status == 200:
+                    if target_path in ("/v1/live/switch", "/v1/live/entity"):
+                        hub.flush_media_queues()
+                    try:
+                        parsed_req = json.loads(body.decode("utf-8")) if body else {}
+                        sw_ent = str(parsed_req.get("entity") or "")
+                    except Exception:
+                        sw_ent = ""
+                    asyncio.create_task(_maybe_auto_forge(req.app, sw_ent))
                 elif target_path == "/v1/live/direct" and r.status == 200 and (b'"gesture"' in body or b'"mood"' in body):
                     hub.trim_idle_for_gesture()
                 elif is_speech_onset_post and r.status == 200:
@@ -1442,6 +1475,9 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         "/v1/live/state",
         "/v1/live/entities",
         "/v1/live/presets",
+        "/v1/live/dynamic_pack",
+        "/v1/live/motion_clips",
+        "/v1/live/ltx_prompts",
     ):
         app.router.add_get(gpath, lambda req, d=gpath: proxy_get(req, d))
     routes = [
@@ -1455,8 +1491,15 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         ("/v1/live/register_entity", "/v1/live/register_entity"),
         ("/v1/live/encode_anchor", "/v1/live/encode_anchor"),
         ("/v1/live/warm_voice_registers", "/v1/live/warm_voice_registers"),
+        ("/v1/live/video_engine", "/v1/live/video_engine"),
+        ("/v1/live/forge_gesture", "/v1/live/forge_gesture"),
+        ("/v1/live/scene", "/v1/live/scene"),
+        ("/v1/live/ltx_prompts", "/v1/live/ltx_prompts"),
+        ("/v1/live/render_avatar_video", "/v1/live/render_avatar_video"),
+        ("/v1/scenes/compile", "/v1/scenes/compile"),
         ("/v1/sparkles/load", "/v1/sparkles/load"),
         ("/v1/sparkles/unload", "/v1/sparkles/unload"),
+        ("/v1/sparkles/prefetch", "/v1/sparkles/prefetch"),
         ("/v1/systemone", "/v1/systemone"),
         ("/v1/score", "/v1/score"),
         ("/v1/embeddings", "/v1/embeddings"),
@@ -1464,6 +1507,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         ("/v1/chat/interrupt", "/v1/chat/interrupt"),
         ("/v1/chat/completions", "/v1/chat/completions"),
         ("/v1/images/generations", "/v1/images/generations"),
+        ("/v1/images/edits", "/v1/images/edits"),
         ("/v1/videos/generations", "/v1/videos/generations"),
         ("/v1/presence/turn", "/v1/presence/turn"),
         ("/v1/audio/speech", "/v1/audio/speech"),
@@ -1491,9 +1535,15 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
     if repo_root_str not in sys.path:
         sys.path.insert(0, repo_root_str)
     try:
-        from studio.api import mount_studio_routes
+        from studio.api import MOTION_MANAGER_KEY, mount_studio_routes
 
-        mount_studio_routes(app, engine_url=engine_url, web_root=Path(web_root))
+        motion_manager_key = MOTION_MANAGER_KEY
+        mount_studio_routes(
+            app,
+            engine_url=engine_url,
+            web_root=Path(web_root),
+            is_live_active=hub.has_active_viewers,
+        )
     except Exception as exc:
         print(f"[gateway] studio routes skipped: {exc}", flush=True)
     try:
