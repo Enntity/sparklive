@@ -1099,7 +1099,7 @@ def compose_open_video_sync(
     if w <= 0 or h <= 0:
         w, h = 512, 512
 
-    duration = float(body.get("duration") or body.get("duration_secs") or 5.0)
+    duration = float(body.get("duration") or body.get("duration_secs") or 4.0)
     seed = int(body.get("seed") or random.SystemRandom().randint(1, 2_147_483_646))
     entity = str(body.get("entity") or "").strip()
     script = str(body.get("script") or "").strip()
@@ -1146,24 +1146,35 @@ def compose_open_video_sync(
                 # Fall back to passing the first reference directly if Qwen-Image edit isn't loaded
                 first_frame = _read_image_data_uri(references[0])
     elif not first_frame and not lloom_url:
+        # Pure T2V: when Glitter has a native Gemma-4 LTX-2.5 prompt encoder, skip Qwen-Image
+        # static keyframe staging (saves ~8s AND lets LTX-2.5 generate dynamic full-motion T2V
+        # instead of pinning frame 0 to a still painting!). Only fall back to Qwen-Image when
+        # no local prompt encoder is loaded.
+        has_native_ltx_enc = False
         try:
-            gen_res = _http_json(
-                f"{base}/v1/images/generations",
-                {
-                    "prompt": prompt,
-                    "width": w,
-                    "height": h,
-                    "seed": seed,
-                    "response_format": "b64_json",
-                },
-                timeout=240.0,
-            )
-            item0 = (gen_res.get("data") or [{}])[0]
-            if item0.get("b64_json"):
-                keyframe_data_uri = _encode_data_uri(base64.b64decode(item0["b64_json"]), "image/png")
-                first_frame = keyframe_data_uri
+            health_res = _http_json(f"{base}/health", None, timeout=3.0)
+            has_native_ltx_enc = bool((health_res.get("capabilities") or {}).get("ltx_prompt_encoder"))
         except Exception:
-            pass
+            has_native_ltx_enc = False
+        if not has_native_ltx_enc:
+            try:
+                gen_res = _http_json(
+                    f"{base}/v1/images/generations",
+                    {
+                        "prompt": prompt,
+                        "width": w,
+                        "height": h,
+                        "seed": seed,
+                        "response_format": "b64_json",
+                    },
+                    timeout=240.0,
+                )
+                item0 = (gen_res.get("data") or [{}])[0]
+                if item0.get("b64_json"):
+                    keyframe_data_uri = _encode_data_uri(base64.b64decode(item0["b64_json"]), "image/png")
+                    first_frame = keyframe_data_uri
+            except Exception:
+                pass
 
     # Optional LLooM native LTX-2.5 path for full free-text open-ended video (with live Gemma-4-12B)
     lloom_model = os.environ.get("SPARKLIVE_LLOOM_VIDEO_MODEL", "Lightricks/LTX-2.5-Distilled").strip()

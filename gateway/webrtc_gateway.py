@@ -399,6 +399,20 @@ class GlitterMediaHub:
         self.atlas_url = self.engine_url  # backward-compatible attribute alias
         self.frame_q: deque[PreparedFrame] = deque(maxlen=180)
         self._active_chunk_frames: int = CHUNK_FRAMES
+        self._live_world_mode: bool = False
+        self._scene_gen: int = 0
+        self._trans_from_rgb: np.ndarray | None = None
+        self._trans_waiting_new: bool = False
+        self._trans_pending_cut: bool = False
+        self._force_scene_pull: bool = False
+        self._trans_start: float = 0.0
+        self._trans_dur: float = 0.0
+        self._drop_silent_on_next_speech: bool = False
+        self._last_broadcast_was_speaking: bool = False
+        self._used_idle_pingpong: bool = False
+        self._idle_loop_frames: list[PreparedFrame] = []
+        self._idle_ping_idx: int = 0
+        self._idle_ping_dir: int = -1
         self.last_rgb = np.zeros((VIDEO_H, VIDEO_W, 3), dtype=np.uint8)
         self.last_jpeg = b""
         self.has_live_frame = False
@@ -466,15 +480,56 @@ class GlitterMediaHub:
         return bool(self.ws_clients) or bool(self.video_subscribers) or bool(self.audio_subscribers)
 
     def _speak_target_frames(self) -> int:
-        # FlashHead renders 24f in ~0.27s (SPEAK_TARGET_FRAMES=44). Live LTX-2.5 renders 56f in ~2.0s,
-        # so give it a 74f (~2.96s) cushion so Chunk N+1 always lands before Chunk N drains!
+        # FlashHead renders 24f in ~0.27s (SPEAK_TARGET_FRAMES=44). Live LTX-2.5 renders 48-64f in
+        # ~1.3-1.9s, so hold a full chunk+24 cushion so Chunk N+1 always lands before Chunk N drains!
         if self._active_chunk_frames > 32:
-            return max(SPEAK_TARGET_FRAMES, self._active_chunk_frames + 18)
+            return max(SPEAK_TARGET_FRAMES, self._active_chunk_frames + 24)
         return SPEAK_TARGET_FRAMES
 
-    def note_engine_chunk_frames(self, chunk_frames: int) -> None:
+    def _idle_target_frames(self) -> int:
+        # Continuous pure-T2V live worlds (Galaga, rainy Tokyo alley, etc.) generate fresh 48-64f
+        # chunks (~1.55-2.0s) continuously instead of replaying a cached idle clip: hold ~1 chunk
+        # ahead so playback never stalls without stacking 5+ seconds of stale silent frames ahead
+        # of an incoming speech turn!
+        if self._live_world_mode and self._active_chunk_frames >= 32:
+            return max(IDLE_TARGET_FRAMES, self._active_chunk_frames + 4)
+        return IDLE_TARGET_FRAMES
+
+    def _idle_low_water(self) -> int:
+        if self._live_world_mode and self._active_chunk_frames >= 32:
+            return max(IDLE_REFILL_LOW_WATER, self._active_chunk_frames - 14)
+        return IDLE_REFILL_LOW_WATER
+
+    def note_engine_chunk_frames(self, chunk_frames: int, *, live_world: bool | None = None) -> None:
         if 8 <= chunk_frames <= 96:
             self._active_chunk_frames = int(chunk_frames)
+            if self._active_chunk_frames <= 24 and live_world is None:
+                self._live_world_mode = False
+        if live_world is not None:
+            self._live_world_mode = bool(live_world)
+
+    def _snapshot_current_rgb(self) -> np.ndarray | None:
+        if self.has_live_rgb and self.last_rgb is not None:
+            return self.last_rgb.copy()
+        if self.last_jpeg:
+            try:
+                return _decode_jpeg_to_rgb(self.last_jpeg)
+            except Exception:
+                return None
+        return None
+
+    def begin_scene_transition(self, fade_ms: int = 320, *, live_world: bool | None = None) -> None:
+        """Arm a zero-freeze full-frame crossfade onto a new live scene/world. Keep playing
+        already-buffered frames while Chunk 0 of the new scene pulls in the background, then cut
+        and smoothstep-crossfade the instant the new scene's first frames arrive!"""
+        self._scene_gen += 1
+        if live_world is not None:
+            self._live_world_mode = bool(live_world)
+        self._trans_pending_cut = True
+        self._force_scene_pull = True
+        self._trans_dur = max(0.08, min(1.5, float(fade_ms) / 1000.0)) if fade_ms > 0 else 0.0
+        self._trans_waiting_new = False
+        self._pull_wake.set()
 
     def _standby_if_no_viewers(self) -> None:
         if self.has_active_viewers():
@@ -562,13 +617,16 @@ class GlitterMediaHub:
         self._pull_wake.set()
 
     def trim_idle_for_speech_onset(self):
-        """Wake pull loop immediately for speech chunk 0 WITHOUT popping any buffered idle frames.
-        Glitter already keeps the idle buffer tight via 2-frame (80 ms) slices and syncs FlashHead's
-        causal motion prefix to the exact last frame sent — strict FIFO guarantees zero teleports!"""
+        """Wake pull loop immediately for speech chunk 0. On FlashHead, keep strict FIFO because
+        Glitter syncs the motion prefix to the last sent frame; on live LTX-2.5 / live worlds,
+        keep smooth idle frames playing while Speech Chunk 0 renders (~1.8s), then drop any
+        remaining unplayed silent frames the instant Speech Chunk 0 arrives (zero freeze + zero lag!)."""
         self._speak_gen += 1
         self._speech_prefilling = False
         self.speaking_hint = True
         self.force_speech_pulls = max(self.force_speech_pulls, 2)
+        if self._active_chunk_frames >= 32:
+            self._drop_silent_on_next_speech = True
         self._pull_wake.set()
 
     def trim_idle_for_gesture(self):
@@ -590,6 +648,12 @@ class GlitterMediaHub:
         self.speaking_hint = False
         self._speech_prefilling = False
         self.force_speech_pulls = 0
+        self._drop_silent_on_next_speech = False
+        self._last_broadcast_was_speaking = False
+        self._used_idle_pingpong = False
+        self._idle_loop_frames.clear()
+        self._idle_ping_idx = 0
+        self._idle_ping_dir = -1
         self._pull_wake.set()
 
     def flush_media_queues(self):
@@ -607,6 +671,12 @@ class GlitterMediaHub:
         self.speaking_hint = False
         self._speech_prefilling = False
         self.force_speech_pulls = 0
+        self._drop_silent_on_next_speech = False
+        self._last_broadcast_was_speaking = False
+        self._used_idle_pingpong = False
+        self._idle_loop_frames.clear()
+        self._idle_ping_idx = 0
+        self._idle_ping_dir = -1
         self._pull_wake.set()
 
     def _has_overlay_media(self) -> bool:
@@ -933,7 +1003,7 @@ class GlitterMediaHub:
                 t0 = time.monotonic() - v_idx / VIDEO_FPS
 
             frame = self.frame_q.popleft() if self.frame_q else None
-            wake_thresh = self._speak_target_frames() if self.speaking_hint else IDLE_TARGET_FRAMES
+            wake_thresh = self._speak_target_frames() if self.speaking_hint else self._idle_target_frames()
             if len(self.frame_q) <= wake_thresh:
                 self._pull_wake.set()
 
@@ -950,18 +1020,72 @@ class GlitterMediaHub:
                 pkts48 = frame.pcm48_pkts
                 pcm44 = frame.pcm44
                 is_spk = frame.is_speaking
+                self._last_broadcast_was_speaking = is_spk
+                self._used_idle_pingpong = False
+                if not is_spk and frame.jpeg:
+                    self._idle_loop_frames.append(frame)
+                    if len(self._idle_loop_frames) > 48:
+                        self._idle_loop_frames.pop(0)
+                    self._idle_ping_idx = len(self._idle_loop_frames) - 1
+                    self._idle_ping_dir = -1
             else:
                 pkts48 = (zero48, zero48)
                 pcm44 = b""
                 is_spk = False
+                # While waiting for a cold LTX-2.5 Speech Chunk 0 (~1.8s) or an in-flight scene cut,
+                # smoothly ping-pong our recent cached idle frames at 0% GPU instead of freezing!
+                if (
+                    (self.speaking_hint or self._trans_pending_cut)
+                    and not self._last_broadcast_was_speaking
+                    and len(self._idle_loop_frames) >= 4
+                ):
+                    n_loop = len(self._idle_loop_frames)
+                    nxt = self._idle_ping_idx + self._idle_ping_dir
+                    if nxt < 0:
+                        nxt = 1
+                        self._idle_ping_dir = 1
+                    elif nxt >= n_loop:
+                        nxt = n_loop - 2
+                        self._idle_ping_dir = -1
+                    self._idle_ping_idx = max(0, min(n_loop - 1, nxt))
+                    pp = self._idle_loop_frames[self._idle_ping_idx]
+                    if pp.rgb is not None:
+                        self.last_rgb = pp.rgb
+                        self.has_live_rgb = True
+                    if pp.jpeg:
+                        self.last_jpeg = pp.jpeg
+                    self._used_idle_pingpong = True
+
+            now_tick = time.monotonic()
+            disp_rgb = self.last_rgb
+            disp_jpeg = self.last_jpeg
+            if self._trans_from_rgb is not None and not self._trans_waiting_new and disp_jpeg:
+                if self._trans_start <= 0.0:
+                    self._trans_start = now_tick
+                t_tr = (now_tick - self._trans_start) / max(0.01, self._trans_dur)
+                if t_tr >= 1.0:
+                    self._trans_from_rgb = None
+                    self._trans_start = 0.0
+                else:
+                    alpha_tr = t_tr * t_tr * (3.0 - 2.0 * t_tr)
+                    new_rgb = (
+                        disp_rgb
+                        if (self.has_live_rgb and disp_rgb is not None and frame is not None and frame.rgb is not None)
+                        else _decode_jpeg_to_rgb(disp_jpeg)
+                    )
+                    disp_rgb = (
+                        (1.0 - alpha_tr) * self._trans_from_rgb.astype(np.float32)
+                        + alpha_tr * new_rgb.astype(np.float32)
+                    ).clip(0, 255).astype(np.uint8)
+                    disp_jpeg = encode_jpeg_rgb(disp_rgb, quality=91, subsampling=0)
 
             out_rgb, out_jpeg, pcm44, pkts48, is_spk = self.compose_output_tick(
-                self.last_rgb,
-                self.last_jpeg,
+                disp_rgb,
+                disp_jpeg,
                 pcm44,
                 pkts48,
                 is_spk,
-                time.monotonic(),
+                now_tick,
                 advance_video=True,
                 need_rgb=bool(self.video_subscribers),
             )
@@ -1003,7 +1127,7 @@ class GlitterMediaHub:
         zero48 = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
 
         async def _finish_tail(
-            frames_rgb, p44, p48_all, first_n, n_frames, is_speaking, need_jpeg, need_webrtc, barge_gen, flush_gen
+            frames_rgb, p44, p48_all, first_n, n_frames, is_speaking, need_jpeg, need_webrtc, barge_gen, flush_gen, scene_gen
         ):
             try:
                 tail = await loop.run_in_executor(
@@ -1019,6 +1143,8 @@ class GlitterMediaHub:
                     need_webrtc,
                 )
                 if self._flush_gen != flush_gen:
+                    return
+                if not is_speaking and self._scene_gen != scene_gen:
                     return
                 if self._barge_gen != barge_gen:
                     for f in tail:
@@ -1055,8 +1181,10 @@ class GlitterMediaHub:
                         pass
                     continue
                 eff_q = len(self.frame_q) + self._pending_tail_frames
-                target_q = self._speak_target_frames() if self.speaking_hint else IDLE_TARGET_FRAMES
-                if self.force_speech_pulls > 0:
+                target_q = self._speak_target_frames() if self.speaking_hint else self._idle_target_frames()
+                if self._force_scene_pull:
+                    self._force_scene_pull = False
+                elif self.force_speech_pulls > 0:
                     self.force_speech_pulls -= 1
                 elif self._speech_prefilling and not self.speaking_hint and eff_q >= 17:
                     # Segment 1 Drama 3 prefill (~150 ms) is in flight: let existing idle frames
@@ -1067,7 +1195,7 @@ class GlitterMediaHub:
                     except asyncio.TimeoutError:
                         pass
                     continue
-                elif not self.speaking_hint and eff_q >= IDLE_REFILL_LOW_WATER:
+                elif not self.speaking_hint and eff_q >= self._idle_low_water():
                     # Idle hysteresis: don't hammer Glitter with idle pulls while cushion is healthy
                     self._pull_wake.clear()
                     try:
@@ -1082,10 +1210,16 @@ class GlitterMediaHub:
                     except asyncio.TimeoutError:
                         pass
                     continue
-                # Always report live buffer depth (including in-flight tail frames) so Glitter
-                # yields idle pulls politely AND gates FG LLM yields safely during speech.
+                # Always report live buffer depth (excluding soon-to-be-dropped silent idle frames
+                # during LTX speech onset) so Glitter gates adaptive steps & FG LLM yields safely!
                 speak_gen = self._speak_gen
-                buf_qs = f"?buffered_frames={eff_q}"
+                scene_gen = self._scene_gen
+                reported_buf_q = (
+                    sum(1 for f in self.frame_q if f.is_speaking)
+                    if self._drop_silent_on_next_speech
+                    else eff_q
+                )
+                buf_qs = f"?buffered_frames={reported_buf_q}"
                 async with self._http.get(f"{self.engine_url}/v1/live/next_chunk{buf_qs}") as resp:
                     if resp.status != 200:
                         await asyncio.sleep(0.10)
@@ -1103,6 +1237,33 @@ class GlitterMediaHub:
                 flush_gen = self._flush_gen
                 flags, rgb_len, pcm_len = struct.unpack_from("<III", blob, 4)
                 is_speaking = bool(flags & 1)
+                # Drop a stale silent chunk that was already in flight when a scene switch occurred
+                if not is_speaking and scene_gen != self._scene_gen:
+                    continue
+                if self._trans_pending_cut and scene_gen == self._scene_gen:
+                    self._trans_pending_cut = False
+                    self._force_scene_pull = False
+                    self._idle_loop_frames.clear()
+                    self._idle_ping_idx = 0
+                    self._idle_ping_dir = -1
+                    snap_rgb = self._snapshot_current_rgb() if self._trans_dur > 0.0 else None
+                    if snap_rgb is not None:
+                        self._trans_from_rgb = snap_rgb
+                        self._trans_waiting_new = False
+                        self._trans_start = 0.0
+                    if self.frame_q:
+                        self.frame_q = deque((f for f in self.frame_q if f.is_speaking), maxlen=self.frame_q.maxlen)
+                if is_speaking and self._drop_silent_on_next_speech:
+                    self._drop_silent_on_next_speech = False
+                    if self._used_idle_pingpong and self._trans_from_rgb is None:
+                        snap_rgb = self._snapshot_current_rgb()
+                        if snap_rgb is not None:
+                            self._trans_from_rgb = snap_rgb
+                            self._trans_dur = 0.12
+                            self._trans_waiting_new = False
+                            self._trans_start = 0.0
+                    if self.frame_q:
+                        self.frame_q = deque((f for f in self.frame_q if f.is_speaking), maxlen=self.frame_q.maxlen)
                 if is_speaking or self._speak_gen == speak_gen:
                     self.speaking_hint = is_speaking
                 off = 16
@@ -1164,6 +1325,7 @@ class GlitterMediaHub:
                                 need_webrtc,
                                 barge_gen,
                                 flush_gen,
+                                scene_gen,
                             )
                         )
             except asyncio.CancelledError:
@@ -1186,6 +1348,13 @@ class GlitterMediaHub:
                         self.telemetry["ws_viewers"] = len(self.ws_clients)
                         self.telemetry["video_active"] = self.has_active_viewers()
                         self.telemetry["pull_chunks_total"] = self.pull_chunks_total
+                        tel_cf = int(self.telemetry.get("chunk_frames") or 0)
+                        if tel_cf > 0 and tel_cf != self._active_chunk_frames:
+                            tel_lw = self.telemetry.get("live_world")
+                            self.note_engine_chunk_frames(
+                                tel_cf,
+                                live_world=(bool(tel_lw) if tel_lw is not None else None),
+                            )
                         if self.telemetry.get("state") == "speaking":
                             self.speaking_hint = True
                         msg = json.dumps({"type": "telemetry", **self.telemetry})
@@ -1617,16 +1786,22 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                     asyncio.create_task(_maybe_auto_forge(req.app, sw_ent))
                 elif target_path == "/v1/live/direct" and r.status == 200 and (b'"gesture"' in body or b'"mood"' in body):
                     hub.trim_idle_for_gesture()
-                elif target_path in ("/v1/scenes/compile", "/v1/live/scene", "/v1/live/video_engine") and r.status == 200:
+                elif target_path in ("/v1/scenes/compile", "/v1/live/scene", "/v1/live/world", "/v1/live/video_engine") and r.status == 200:
                     if hub._has_overlay_media():
                         hub.clear_overlay(fade_ms=250)
+                    live_world_flag: bool | None = None
                     try:
                         parsed_resp = json.loads(raw.decode("utf-8")) if raw else {}
+                        if "live_world" in parsed_resp:
+                            live_world_flag = bool(parsed_resp.get("live_world"))
+                        elif parsed_resp.get("active_video_engine") == "flashhead":
+                            live_world_flag = False
                         cf = int(parsed_resp.get("chunk_frames") or 0)
                         if cf > 0:
-                            hub.note_engine_chunk_frames(cf)
+                            hub.note_engine_chunk_frames(cf, live_world=live_world_flag)
                     except Exception:
                         pass
+                    hub.begin_scene_transition(fade_ms=320, live_world=live_world_flag)
                 elif is_speech_onset_post and r.status == 200:
                     prefill_marked = False
                     hub.trim_idle_for_speech_onset()
@@ -2043,6 +2218,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         ("/v1/live/video_engine", "/v1/live/video_engine"),
         ("/v1/live/forge_gesture", "/v1/live/forge_gesture"),
         ("/v1/live/scene", "/v1/live/scene"),
+        ("/v1/live/world", "/v1/live/world"),
         ("/v1/live/encode_prompt", "/v1/live/encode_prompt"),
         ("/v1/live/ltx_prompts", "/v1/live/ltx_prompts"),
         ("/v1/live/render_avatar_video", "/v1/live/render_avatar_video"),

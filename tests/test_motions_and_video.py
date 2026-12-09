@@ -415,17 +415,53 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertEqual(set(res["clips"].keys()), {"idle-warm", "wave"})
 
     async def test_gateway_media_hub_chunk_cushion_scales_for_ltx25(self):
-        from gateway.webrtc_gateway import GlitterMediaHub, SPEAK_TARGET_FRAMES
+        from gateway.webrtc_gateway import (
+            GlitterMediaHub,
+            IDLE_TARGET_FRAMES,
+            PreparedFrame,
+            SPEAK_TARGET_FRAMES,
+        )
+        import numpy as np
 
         hub = GlitterMediaHub("http://127.0.0.1:8791")
         self.assertGreaterEqual(hub.frame_q.maxlen or 0, 180)
         self.assertEqual(hub._speak_target_frames(), SPEAK_TARGET_FRAMES)
-        hub.note_engine_chunk_frames(56)
-        self.assertEqual(hub._speak_target_frames(), 74)
-        hub.note_engine_chunk_frames(64)
-        self.assertEqual(hub._speak_target_frames(), 82)
+        self.assertEqual(hub._idle_target_frames(), IDLE_TARGET_FRAMES)
+
+        hub.note_engine_chunk_frames(48, live_world=True)
+        self.assertEqual(hub._speak_target_frames(), 72)
+        self.assertEqual(hub._idle_target_frames(), 52)
+        self.assertEqual(hub._idle_low_water(), 34)
+
+        hub.note_engine_chunk_frames(64, live_world=True)
+        self.assertEqual(hub._speak_target_frames(), 88)
+        self.assertEqual(hub._idle_target_frames(), 68)
+        self.assertEqual(hub._idle_low_water(), 50)
+
+        # Scene transition arms deferred zero-freeze crossfade WITHOUT prematurely emptying frame_q!
+        z48 = np.zeros(960, dtype=np.int16)
+        hub.last_rgb = np.full((512, 512, 3), 120, dtype=np.uint8)
+        hub.has_live_rgb = True
+        for i in range(20):
+            hub.frame_q.append(PreparedFrame(None, b"jpg", b"", (z48, z48), is_speaking=(i < 3)))
+        hub.begin_scene_transition(fade_ms=320, live_world=False)
+        self.assertEqual(len(hub.frame_q), 20)
+        self.assertTrue(hub._trans_pending_cut)
+        self.assertTrue(hub._force_scene_pull)
+        self.assertAlmostEqual(hub._trans_dur, 0.32, places=3)
+
+        # LTX speech onset keeps smooth idle frames playing until Speech Chunk 0 arrives,
+        # arming deferred silent-frame drop so there is ZERO freeze AND ZERO onset lag!
+        hub.frame_q.clear()
+        for _ in range(40):
+            hub.frame_q.append(PreparedFrame(None, b"jpg", b"", (z48, z48), is_speaking=False))
+        hub.trim_idle_for_speech_onset()
+        self.assertEqual(len(hub.frame_q), 40)
+        self.assertTrue(hub._drop_silent_on_next_speech)
+
         hub.note_engine_chunk_frames(24)
         self.assertEqual(hub._speak_target_frames(), SPEAK_TARGET_FRAMES)
+        self.assertEqual(hub._idle_target_frames(), IDLE_TARGET_FRAMES)
 
 
 if __name__ == "__main__":
