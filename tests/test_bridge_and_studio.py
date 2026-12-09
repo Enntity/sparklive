@@ -475,6 +475,7 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
                 os.environ["SPARKLIVE_ASSETS_DIR"] = prev_assets
 
     def test_video_overlay_playback_and_idle_pull_pause(self):
+        import time
         import numpy as np
         from gateway.webrtc_gateway import (
             GlitterMediaHub,
