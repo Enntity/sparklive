@@ -1894,6 +1894,91 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
             resp.headers.setdefault("Access-Control-Allow-Origin", "*")
         return resp
 
+    def _strip_data_uri_b64(val: str) -> str:
+        s = str(val or "").strip()
+        if s.startswith("data:") and "," in s:
+            return s.split(",", 1)[1].strip()
+        return s
+
+    async def proxy_images(req: web.Request, default_dst: str):
+        """OpenAI-compatible /v1/images/generations & /v1/images/edits adapter for Glitter Qwen-Image.
+
+        Supports:
+          - Standard JSON text-to-image (/v1/images/generations)
+          - Inline JSON single/multi-reference edits (`image` / `images` data URIs or base64)
+          - Standard OpenAI multipart/form-data edits (`image` / `image[]` uploads)
+        """
+        assert hub._http is not None
+        ctype = (req.content_type or "").lower()
+        dst = default_dst
+        payload: dict = {}
+        if ctype.startswith("multipart/"):
+            reader = await req.multipart()
+            imgs_b64: list[str] = []
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                name = str(part.name or "").strip()
+                if name in ("image", "image[]", "images", "images[]"):
+                    raw = await part.read(decode=False)
+                    if raw:
+                        imgs_b64.append(base64.b64encode(raw).decode("ascii"))
+                else:
+                    val = (await part.text()).strip()
+                    if not val:
+                        continue
+                    if name in ("width", "height", "steps", "seed", "resolution"):
+                        try:
+                            payload[name] = int(val)
+                        except ValueError:
+                            pass
+                    else:
+                        payload[name] = val
+            if len(imgs_b64) == 1:
+                payload["image_b64"] = imgs_b64[0]
+            elif len(imgs_b64) > 1:
+                payload["images_b64"] = imgs_b64
+            dst = "/v1/images/edits" if imgs_b64 else "/v1/images/generations"
+        else:
+            raw_body = await req.read()
+            try:
+                payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            except Exception:
+                return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+            inline_imgs: list[str] = []
+            if isinstance(payload.get("images"), list):
+                inline_imgs.extend(_strip_data_uri_b64(x) for x in payload.pop("images") if str(x or "").strip())
+            if isinstance(payload.get("image"), str) and payload.get("image").strip():
+                inline_imgs.insert(0, _strip_data_uri_b64(payload.pop("image")))
+            if inline_imgs:
+                if len(inline_imgs) == 1 and not payload.get("images_b64"):
+                    payload["image_b64"] = inline_imgs[0]
+                else:
+                    existing = list(payload.get("images_b64") or [])
+                    payload["images_b64"] = inline_imgs + [_strip_data_uri_b64(x) for x in existing]
+                dst = "/v1/images/edits"
+            elif payload.get("image_b64") or payload.get("images_b64"):
+                if payload.get("image_b64"):
+                    payload["image_b64"] = _strip_data_uri_b64(payload["image_b64"])
+                if isinstance(payload.get("images_b64"), list):
+                    payload["images_b64"] = [_strip_data_uri_b64(x) for x in payload["images_b64"] if str(x or "").strip()]
+                dst = "/v1/images/edits"
+        try:
+            async with hub._http.post(
+                f"{engine_url}{dst}",
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=300.0),
+            ) as r:
+                raw = await r.read()
+                return web.Response(
+                    status=r.status,
+                    body=raw,
+                    content_type=r.content_type or "application/json",
+                )
+        except (ConnectionResetError, aiohttp.ClientConnectionResetError, asyncio.CancelledError):
+            return web.Response(status=499)
+
     app = web.Application(client_max_size=64 * 1024 * 1024, middlewares=[cors_middleware])
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
@@ -1945,8 +2030,6 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         ("/v1/chat/warm", "/v1/chat/warm"),
         ("/v1/chat/interrupt", "/v1/chat/interrupt"),
         ("/v1/chat/completions", "/v1/chat/completions"),
-        ("/v1/images/generations", "/v1/images/generations"),
-        ("/v1/images/edits", "/v1/images/edits"),
         ("/v1/videos/generations", "/v1/videos/generations"),
         ("/v1/presence/turn", "/v1/presence/turn"),
         ("/v1/audio/speech", "/v1/audio/speech"),
@@ -1962,6 +2045,8 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
     ]
     for src, dst in routes:
         app.router.add_post(src, lambda req, d=dst: proxy_post(req, d))
+    app.router.add_post("/v1/images/generations", lambda req: proxy_images(req, "/v1/images/generations"))
+    app.router.add_post("/v1/images/edits", lambda req: proxy_images(req, "/v1/images/edits"))
 
     # Serve embeddable zero-dep browser SDK (`/sdk/web/spark-live.js`)
     repo_root_path = Path(__file__).resolve().parent.parent
