@@ -430,13 +430,18 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
 
         hub.note_engine_chunk_frames(48, live_world=True)
         self.assertEqual(hub._speak_target_frames(), 72)
-        self.assertEqual(hub._idle_target_frames(), 52)
-        self.assertEqual(hub._idle_low_water(), 34)
+        self.assertEqual(hub._idle_target_frames(), 68)
+        self.assertEqual(hub._idle_low_water(), 52)
+
+        hub.note_engine_chunk_frames(56, live_world=False)
+        self.assertEqual(hub._speak_target_frames(), 80)
+        self.assertEqual(hub._idle_target_frames(), 76)
+        self.assertEqual(hub._idle_low_water(), 60)
 
         hub.note_engine_chunk_frames(64, live_world=True)
         self.assertEqual(hub._speak_target_frames(), 88)
-        self.assertEqual(hub._idle_target_frames(), 68)
-        self.assertEqual(hub._idle_low_water(), 50)
+        self.assertEqual(hub._idle_target_frames(), 84)
+        self.assertEqual(hub._idle_low_water(), 68)
 
         # Scene transition arms deferred zero-freeze crossfade WITHOUT prematurely emptying frame_q!
         z48 = np.zeros(960, dtype=np.int16)

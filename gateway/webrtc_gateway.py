@@ -401,6 +401,7 @@ class GlitterMediaHub:
         self._active_chunk_frames: int = CHUNK_FRAMES
         self._live_world_mode: bool = False
         self._scene_gen: int = 0
+        self._engine_scene_gen: int = 0
         self._trans_from_rgb: np.ndarray | None = None
         self._trans_waiting_new: bool = False
         self._trans_pending_cut: bool = False
@@ -487,17 +488,16 @@ class GlitterMediaHub:
         return SPEAK_TARGET_FRAMES
 
     def _idle_target_frames(self) -> int:
-        # Continuous pure-T2V live worlds (Galaga, rainy Tokyo alley, etc.) generate fresh 48-64f
-        # chunks (~1.55-2.0s) continuously instead of replaying a cached idle clip: hold ~1 chunk
-        # ahead so playback never stalls without stacking 5+ seconds of stale silent frames ahead
-        # of an incoming speech turn!
-        if self._live_world_mode and self._active_chunk_frames >= 32:
-            return max(IDLE_TARGET_FRAMES, self._active_chunk_frames + 4)
+        # Continuous live LTX-2.5 Dreams (both Dream(self) and pure-T2V worlds) generate fresh
+        # 56f (~2.24s) chunks in ~1.94s instead of replaying a static cached loop: hold a full
+        # chunk+20 cushion (~3.0s) so idle AND speech onset never drain frame_q dry!
+        if self._active_chunk_frames >= 32:
+            return max(IDLE_TARGET_FRAMES, self._active_chunk_frames + 20)
         return IDLE_TARGET_FRAMES
 
     def _idle_low_water(self) -> int:
-        if self._live_world_mode and self._active_chunk_frames >= 32:
-            return max(IDLE_REFILL_LOW_WATER, self._active_chunk_frames - 14)
+        if self._active_chunk_frames >= 32:
+            return max(IDLE_REFILL_LOW_WATER, self._active_chunk_frames + 4)
         return IDLE_REFILL_LOW_WATER
 
     def note_engine_chunk_frames(self, chunk_frames: int, *, live_world: bool | None = None) -> None:
@@ -1032,29 +1032,8 @@ class GlitterMediaHub:
                 pkts48 = (zero48, zero48)
                 pcm44 = b""
                 is_spk = False
-                # While waiting for a cold LTX-2.5 Speech Chunk 0 (~1.8s) or an in-flight scene cut,
-                # smoothly ping-pong our recent cached idle frames at 0% GPU instead of freezing!
-                if (
-                    (self.speaking_hint or self._trans_pending_cut)
-                    and not self._last_broadcast_was_speaking
-                    and len(self._idle_loop_frames) >= 4
-                ):
-                    n_loop = len(self._idle_loop_frames)
-                    nxt = self._idle_ping_idx + self._idle_ping_dir
-                    if nxt < 0:
-                        nxt = 1
-                        self._idle_ping_dir = 1
-                    elif nxt >= n_loop:
-                        nxt = n_loop - 2
-                        self._idle_ping_dir = -1
-                    self._idle_ping_idx = max(0, min(n_loop - 1, nxt))
-                    pp = self._idle_loop_frames[self._idle_ping_idx]
-                    if pp.rgb is not None:
-                        self.last_rgb = pp.rgb
-                        self.has_live_rgb = True
-                    if pp.jpeg:
-                        self.last_jpeg = pp.jpeg
-                    self._used_idle_pingpong = True
+                # Hold cleanly on the latest broadcast frame if the queue momentarily empties
+                # (never reverse/ping-pong frames backward like a rewinding tape).
 
             now_tick = time.monotonic()
             disp_rgb = self.last_rgb
@@ -1224,6 +1203,10 @@ class GlitterMediaHub:
                     if resp.status != 200:
                         await asyncio.sleep(0.10)
                         continue
+                    hdr_scene_gen = int(resp.headers.get("x-sparklive-scene-gen", "0") or 0)
+                    hdr_chunk_f = int(resp.headers.get("x-sparklive-chunk-frames", "0") or 0)
+                    hdr_live_world = resp.headers.get("x-sparklive-live-world", "")
+                    hdr_trans_ms = int(resp.headers.get("x-sparklive-transition-ms", "0") or 0)
                     blob = await resp.read()
                 self.pull_chunks_total += 1
                 if len(blob) < 16 or blob[:4] != b"SAL1":
@@ -1233,6 +1216,19 @@ class GlitterMediaHub:
                 if tail_task is not None:
                     await tail_task
                     tail_task = None
+                if hdr_scene_gen > 0:
+                    prev_eg = self._engine_scene_gen
+                    self._engine_scene_gen = hdr_scene_gen
+                    if hdr_chunk_f > 0:
+                        lw_opt = (hdr_live_world == "1") if hdr_live_world in ("0", "1") else None
+                        self.note_engine_chunk_frames(hdr_chunk_f, live_world=lw_opt)
+                    # Async background Dream/Perform switch: when Glitter advances scene_gen with a
+                    # non-zero transition_ms (crossfade cut), arm smoothstep crossfade right onto
+                    # this chunk's Frame 0! When transition_ms == 0 (pixel-continuous LTX->FH
+                    # tail9 gesture return), keep strict FIFO so zero gesture frames are dropped!
+                    if prev_eg > 0 and hdr_scene_gen != prev_eg and hdr_trans_ms > 0 and not self._trans_pending_cut:
+                        self._trans_pending_cut = True
+                        self._trans_dur = max(0.08, min(1.5, float(hdr_trans_ms) / 1000.0))
                 barge_gen = self._barge_gen
                 flush_gen = self._flush_gen
                 flags, rgb_len, pcm_len = struct.unpack_from("<III", blob, 4)
@@ -1255,15 +1251,18 @@ class GlitterMediaHub:
                         self.frame_q = deque((f for f in self.frame_q if f.is_speaking), maxlen=self.frame_q.maxlen)
                 if is_speaking and self._drop_silent_on_next_speech:
                     self._drop_silent_on_next_speech = False
-                    if self._used_idle_pingpong and self._trans_from_rgb is None:
+                    dropped_silent = 0
+                    if self.frame_q:
+                        before_len = len(self.frame_q)
+                        self.frame_q = deque((f for f in self.frame_q if f.is_speaking), maxlen=self.frame_q.maxlen)
+                        dropped_silent = before_len - len(self.frame_q)
+                    if (self._used_idle_pingpong or dropped_silent > 3) and self._trans_from_rgb is None:
                         snap_rgb = self._snapshot_current_rgb()
                         if snap_rgb is not None:
                             self._trans_from_rgb = snap_rgb
                             self._trans_dur = 0.12
                             self._trans_waiting_new = False
                             self._trans_start = 0.0
-                    if self.frame_q:
-                        self.frame_q = deque((f for f in self.frame_q if f.is_speaking), maxlen=self.frame_q.maxlen)
                 if is_speaking or self._speak_gen == speak_gen:
                     self.speaking_hint = is_speaking
                 off = 16
@@ -1786,7 +1785,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                     asyncio.create_task(_maybe_auto_forge(req.app, sw_ent))
                 elif target_path == "/v1/live/direct" and r.status == 200 and (b'"gesture"' in body or b'"mood"' in body):
                     hub.trim_idle_for_gesture()
-                elif target_path in ("/v1/scenes/compile", "/v1/live/scene", "/v1/live/world", "/v1/live/video_engine") and r.status == 200:
+                elif target_path in ("/v1/scenes/compile", "/v1/live/scene", "/v1/live/world", "/v1/live/dream", "/v1/live/wake", "/v1/live/video_engine") and r.status == 200:
                     if hub._has_overlay_media():
                         hub.clear_overlay(fade_ms=250)
                     live_world_flag: bool | None = None
@@ -2217,8 +2216,11 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         ("/v1/live/warm_voice_registers", "/v1/live/warm_voice_registers"),
         ("/v1/live/video_engine", "/v1/live/video_engine"),
         ("/v1/live/forge_gesture", "/v1/live/forge_gesture"),
+        ("/v1/live/perform", "/v1/live/perform"),
         ("/v1/live/scene", "/v1/live/scene"),
         ("/v1/live/world", "/v1/live/world"),
+        ("/v1/live/dream", "/v1/live/dream"),
+        ("/v1/live/wake", "/v1/live/wake"),
         ("/v1/live/encode_prompt", "/v1/live/encode_prompt"),
         ("/v1/live/ltx_prompts", "/v1/live/ltx_prompts"),
         ("/v1/live/render_avatar_video", "/v1/live/render_avatar_video"),
