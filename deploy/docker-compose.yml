@@ -20,6 +20,9 @@ services:
     volumes:
       - ${SPARKLIVE_PACKS_DIR:-./packs}:/packs:rw
       - ${SPARKLIVE_ASSETS_DIR:-./assets}:/assets:rw
+      # Same path as in the gateway: the engine reads each avatar's portrait and writes its motion clips
+      # here. Only the avatars: the rest of the state folder (saved keys) is the gateway's alone.
+      - ${SPARKLIVE_STATE_DIR:-./state}/avatars:/state/avatars:rw
     command:
       - glitter
       - serve-presence
@@ -42,6 +45,7 @@ services:
     depends_on:
       - glitter
     environment:
+      SPARKLIVE_STATE_DIR: /state
       SPARKLIVE_PACKS_DIR: /state/avatars
       SPARKLIVE_ASSETS_DIR: /assets
       SPARKLIVE_BANKS_DIR: /assets/banks
@@ -52,6 +56,13 @@ services:
       SPARKLIVE_BOT_MODEL: ${SPARKLIVE_BOT_MODEL:-default}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      SPARKLIVE_BOT_API_KEY: ${SPARKLIVE_BOT_API_KEY:-}
+      SPARKLIVE_ENNTITY_RUNTIME_CMD: ${SPARKLIVE_ENNTITY_RUNTIME_CMD:-}
+      ENNTITY_RUNTIME_TOKEN: ${ENNTITY_RUNTIME_TOKEN:-}
     volumes:
       - ${SPARKLIVE_STATE_DIR:-./state}:/state:rw
       - ${SPARKLIVE_PACKS_DIR:-./packs}:/packs:rw

@@ -234,6 +234,24 @@ def _wav_stats(wav_bytes: bytes) -> tuple[float, float]:
     return n / float(sr * max(1, ch)), db
 
 
+_STYLE_RE = re.compile(
+    r"\b(?:anime|manga|cartoon\w*|illustrat\w*|drawn|drawing|sketch\w*|paint\w*|watercolou?r|pixar|3d|cgi|"
+    r"render\w*|styli[sz]ed|comic\w*|pixel[- ]art|claymation|low[- ]poly|cel[- ]shaded)\b",
+    re.I,
+)
+
+
+def portrait_prompt(prompt: str, variation: str = "") -> str:
+    """The full image prompt for an avatar face: photorealistic unless the description names a style."""
+    look, light = ("Centered", "") if _STYLE_RE.search(prompt) else ("Photorealistic centered", "soft natural studio lighting, ")
+    var_clause = f" {variation.strip()}." if variation.strip() else ""
+    return (
+        f"{look} head-and-shoulders portrait of an adult looking naturally at camera, "
+        f"calm closed-mouth warm expression, {light}clean softly blurred background."
+        f"{var_clause} {prompt.strip()}"
+    )
+
+
 def generate_portrait(
     glitter_url: str,
     prompt: str,
@@ -264,12 +282,7 @@ def generate_portrait(
         loaded_id = int(lres.get("id", 0))
     eff_seed = int(seed) if int(seed or 0) > 0 else random.SystemRandom().randint(1, 2_147_483_646)
     try:
-        var_clause = f" {variation.strip()}." if variation.strip() else ""
-        full_prompt = (
-            "Photorealistic centered head-and-shoulders portrait of an adult looking naturally at camera, "
-            "calm closed-mouth warm expression, soft natural studio lighting, clean softly blurred background."
-            f"{var_clause} {prompt.strip()}"
-        )
+        full_prompt = portrait_prompt(prompt, variation)
         res = _http_json(
             f"{base}/v1/images/generations",
             {
@@ -315,12 +328,27 @@ def _write_safetensors(path: Path, tensors: dict[str, tuple[str, list[int], byte
     if pad:
         hdr_bytes += b" " * pad
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("wb") as f:
+    tmp = path.with_name(path.name + ".tmp")  # the engine may be reading the bank: swap it in whole
+    with tmp.open("wb") as f:
         f.write(struct.pack("<Q", len(hdr_bytes)))
         f.write(hdr_bytes)
         for chunk in chunks:
             f.write(chunk)
-    os.chmod(path, 0o644)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def _read_safetensors(path: Path) -> dict[str, tuple[str, list[int], bytes]]:
+    """The inverse of `_write_safetensors`."""
+    raw = path.read_bytes()
+    (hdr_len,) = struct.unpack("<Q", raw[:8])
+    header = json.loads(raw[8 : 8 + hdr_len])
+    data = raw[8 + hdr_len :]
+    return {
+        name: (t["dtype"], t["shape"], data[t["data_offsets"][0] : t["data_offsets"][1]])
+        for name, t in header.items()
+        if name != "__metadata__"
+    }
 
 
 def _center_crop_rgb512(image_bytes: bytes) -> bytes:
@@ -337,6 +365,31 @@ def _center_crop_rgb512(image_bytes: bytes) -> bytes:
     return im.tobytes()
 
 
+def _encode_anchor(glitter_url: str, rgb512: bytes) -> tuple[str, list[int], bytes]:
+    """One 512x512 RGB face -> the FlashHead anchor latent a bank stores, via Glitter `/v1/live/encode_anchor`."""
+    req = urllib.request.Request(
+        f"{glitter_url.rstrip('/')}/v1/live/encode_anchor",
+        data=rgb512,
+        headers={"Content-Type": "application/octet-stream", "Accept": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=60.0) as resp:
+        res = json.loads(resp.read().decode("utf-8"))
+    if not res.get("ok") or not res.get("latent_b64"):
+        raise RuntimeError(f"Glitter encode_anchor failed: {res}")
+    lat_bytes = base64.b64decode(res["latent_b64"])
+    expect_bytes = 128 * 5 * 16 * 16 * 2
+    if len(lat_bytes) != expect_bytes:
+        raise RuntimeError(f"Unexpected anchor latent size: got {len(lat_bytes)}, expected {expect_bytes}")
+    return str(res.get("dtype") or "BF16"), list(res.get("shape") or [128, 5, 16, 16]), lat_bytes
+
+
+# The moods an avatar has a filmed idle for. Each is a performance that starts and ends on the
+# portrait, so the bank names the portrait as every mood's face; a mood the bank does not name
+# is read as warm by the engine.
+IDLE_MOODS = ("curious", "think", "smug", "smile", "amped")
+
+
 def compile_minimal_bank_via_glitter(
     glitter_url: str,
     slug: str,
@@ -347,24 +400,8 @@ def compile_minimal_bank_via_glitter(
     voice_ref_file: str = "",
 ) -> tuple[Path, Path]:
     """Encode a still portrait into a FlashHead minimal WanderBank via Glitter `/v1/live/encode_anchor` (~4 ms)."""
-    base = glitter_url.rstrip("/")
     rgb512 = _center_crop_rgb512(home_png.read_bytes())
-    req = urllib.request.Request(
-        f"{base}/v1/live/encode_anchor",
-        data=rgb512,
-        headers={"Content-Type": "application/octet-stream", "Accept": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=60.0) as resp:
-        res = json.loads(resp.read().decode("utf-8"))
-    if not res.get("ok") or not res.get("latent_b64"):
-        raise RuntimeError(f"Glitter encode_anchor failed: {res}")
-    lat_bytes = base64.b64decode(res["latent_b64"])
-    shape = list(res.get("shape") or [128, 5, 16, 16])
-    dtype = str(res.get("dtype") or "BF16")
-    expect_bytes = 128 * 5 * 16 * 16 * 2
-    if len(lat_bytes) != expect_bytes:
-        raise RuntimeError(f"Unexpected anchor latent size: got {len(lat_bytes)}, expected {expect_bytes}")
+    dtype, shape, lat_bytes = _encode_anchor(glitter_url, rgb512)
 
     bank_path = banks_dir / f"{slug}_wander_bank.safetensors"
     _write_safetensors(
@@ -374,6 +411,7 @@ def compile_minimal_bank_via_glitter(
             "color.neutral": ("U8", [512, 512, 3], rgb512),
             "anchor.warm": (dtype, shape, lat_bytes),
             "color.warm": ("U8", [512, 512, 3], rgb512),
+            **{f"anchor.{mood}": (dtype, shape, lat_bytes) for mood in IDLE_MOODS},
         },
     )
     manifest_path = banks_dir / f"{slug}_wander_manifest.json"
@@ -388,8 +426,9 @@ def compile_minimal_bank_via_glitter(
         "crop": [0.0, 0.0, 1.0, 1.0],
         "vae": "LTX-Video-Causal",
         "voice_ref_file": voice_ref_file or f"{slug}_voice_ref.json",
-        "idle_mood_families": {"neutral": ["warm"]},
-        "anchors": ["neutral", "warm"],
+        # a mood with nothing of its own filmed yet rests on the warm clips
+        "idle_mood_families": {"neutral": ["warm"], **{mood: [mood, "warm"] for mood in IDLE_MOODS}},
+        "anchors": sorted(("neutral", "warm", *IDLE_MOODS)),
         "clips": [],
     }
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -445,6 +484,79 @@ def _engine_visible_path(host_path: Path, host_banks_dir: Path) -> str:
         return str(host_path)
 
 
+def _bank_files(banks_dir: Path, slug: str) -> tuple[Path, Path]:
+    return banks_dir / f"{slug}_wander_bank.safetensors", banks_dir / f"{slug}_wander_manifest.json"
+
+
+def bank_takes_clips(banks_dir: Path, slug: str) -> bool:
+    """Whether the studio built this avatar's bank, and so may add filmed clips to it. A hand-made
+    pack's bank is never written here: its clips were compiled with the pack."""
+    bank_path, manifest_path = _bank_files(banks_dir, slug)
+    try:
+        tier = json.loads(manifest_path.read_text(encoding="utf-8")).get("pack_tier")
+    except (OSError, ValueError):
+        return False
+    return tier in ("minimal", "core") and bank_path.is_file()
+
+
+def add_bank_clip(
+    banks_dir: Path, slug: str, spec: dict[str, Any], dtype: str, shape: list[int], latents: bytes
+) -> None:
+    """Put a filmed clip into a studio-built avatar's bank as latents, the form a hand-made pack
+    keeps its clips in. Idle, gesture and speech then come out of one decoder, so one hands off to
+    the next without a seam.
+
+    An avatar rests on its base idles, which stay near the portrait, so the engine may leave one
+    part-way for a gesture or a change of mood. Every other idle is an accent (`is_base_idle`
+    false), which the engine brings in now and then, and a mood's own as the mood arrives. An
+    accent is a performance, which the engine plays to its end, where it comes home."""
+    bank_path, manifest_path = _bank_files(banks_dir, slug)
+    tensors = _read_safetensors(bank_path)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    cid, one_shot = str(spec["id"]), bool(spec["one_shot"])
+    rest = not one_shot and bool(spec.get("is_base_idle"))
+    chunks = shape[1] // 5  # the engine plays whole chunks: five latents, 24 frames
+    clips = {c["id"]: c for c in manifest.get("clips") or []}
+    clips[cid] = {
+        "id": cid,
+        "mood": cid if one_shot else str(spec.get("mood") or "warm"),  # a gesture is asked for by its own name
+        "one_shot": one_shot,
+        "is_base_idle": rest,
+        "bookended": True,
+        "anchor_mood": "neutral",
+        **({} if one_shot or rest else {"playback_style": "performance"}),
+        "duration_secs": chunks * 24 / 25,
+        "num_frames_25fps": chunks * 24,
+        "num_latents": shape[1],
+        "num_chunks": chunks,
+    }
+    tensors = {name: t for name, t in tensors.items() if not name.startswith("clip.") or name[5:] in clips}
+    tensors[f"clip.{cid}"] = (dtype, shape, latents)
+
+    _write_safetensors(bank_path, tensors)
+    manifest.update(clips=list(clips.values()), pack_tier="core")
+    tmp = manifest_path.with_name(manifest_path.name + ".tmp")  # swapped in whole, like the bank
+    tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, manifest_path)
+
+
+def register_avatar_live(base: str, slug: str, banks_dir: Path, *, switch_to: bool) -> dict[str, Any] | None:
+    """Put a built avatar's face and voice on the running engine: at the end of a build, and again
+    whenever the engine has restarted and forgotten it. None when nothing is built for the slug."""
+    paths = {
+        key: _engine_visible_path(banks_dir / f"{slug}{suffix}", banks_dir) if (banks_dir / f"{slug}{suffix}").is_file() else ""
+        for key, suffix in (
+            ("voice_ref_path", "_voice_ref.json"),
+            ("bank_path", "_wander_bank.safetensors"),
+            ("manifest_path", "_wander_manifest.json"),
+        )
+    }
+    if not (paths["bank_path"] or paths["voice_ref_path"]):
+        return None
+    return _http_json(f"{base}/v1/live/register_entity", {"entity": slug, **paths, "switch_to": switch_to}, timeout=60.0)
+
+
 def _synth_drama3_with_codes(
     base_url: str, payload: dict[str, Any], *, timeout: float = 120.0
 ) -> tuple[bytes, list[list[int]] | None]:
@@ -469,6 +581,55 @@ def _synth_drama3_with_codes(
     return raw, None
 
 
+# Whose voice suits a face: the cue that asks Drama 3 for it (a direction, never spoken) and the
+# speaking pitch in Hz that confirms it. Left to itself Drama 3 gives a woman's voice most of the time.
+VOICE_KINDS: dict[str, tuple[str, float, float]] = {
+    "man": ("[deep male voice]", 0.0, 155.0),
+    "woman": ("[female voice]", 165.0, 1000.0),
+}
+
+
+def voice_kind_for_portrait(glitter_url: str, portrait: bytes) -> str:
+    """Ask the engine whose voice fits a portrait: a `VOICE_KINDS` key, or "" when it cannot tell."""
+    mime = "jpeg" if portrait[:2] == b"\xff\xd8" else "webp" if portrait[8:12] == b"WEBP" else "png"
+    try:
+        res = _http_json(
+            f"{glitter_url.rstrip('/')}/v1/systemone",
+            {
+                "state": "A portrait of a character who needs a speaking voice.",
+                "images": [f"data:image/{mime};base64,{base64.b64encode(portrait).decode('ascii')}"],
+                "questions": {
+                    "voice": {
+                        "type": "choice",
+                        "instructions": "Whose voice fits the character in the image?",
+                        "criteria": {
+                            "man": "a man's voice",
+                            "woman": "a woman's voice",
+                            "unclear": "cannot tell, or not a person",
+                        },
+                    }
+                },
+            },
+            timeout=30.0,
+        )
+        answer = res["answers"]["voice"]
+        return answer["choice"] if answer["choice"] in VOICE_KINDS and answer["confidence"] >= 0.8 else ""
+    except Exception:
+        return ""
+
+
+def _speaking_pitch_hz(base_url: str, wav_bytes: bytes) -> float:
+    """Median speaking pitch as the engine's listener measures it; 0 when it cannot."""
+    req = urllib.request.Request(
+        f"{base_url}/v1/audio/transcriptions", data=wav_bytes, headers={"Content-Type": "audio/wav"}, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30.0) as resp:
+            return float(json.loads(resp.read())["prosody"]["f0_median_hz"])
+    except Exception:
+        return 0.0
+
+
 def roll_voice_seed(
     glitter_url: str,
     out_wav: Path,
@@ -477,22 +638,34 @@ def roll_voice_seed(
     voice_hint: str = "__unconditioned__",
     seed: int = 0,
     temperature: float = 1.02,
+    kind: str = "",
 ) -> dict[str, Any]:
-    """Synthesize a brand-new 44.1 kHz voice seed WAV + exact Fish DAC codes via Glitter Drama 3."""
+    """Synthesize a brand-new 44.1 kHz voice seed WAV + exact Fish DAC codes via Glitter Drama 3.
+
+    `kind` (a `VOICE_KINDS` key) asks for a voice that suits the face, and rolls again when the pitch
+    of what came back says otherwise.
+    """
     base = glitter_url.rstrip("/")
+    cue, pitch_lo, pitch_hi = VOICE_KINDS.get(kind, ("", 0.0, 0.0))
     eff_seed = int(seed) if int(seed or 0) > 0 else random.SystemRandom().randint(1, 2_147_483_646)
-    wav_bytes, codes = _synth_drama3_with_codes(
-        base,
-        {
-            "input": seed_text,
-            "voice": voice_hint,
-            "temperature": temperature,
-            "top_p": 0.90,
-            "top_k": 30,
-            "seed": eff_seed,
-        },
-        timeout=120.0,
-    )
+    for attempt in range(4 if cue else 1):
+        if attempt:
+            eff_seed = random.SystemRandom().randint(1, 2_147_483_646)
+        wav_bytes, codes = _synth_drama3_with_codes(
+            base,
+            {
+                "input": f"{cue} {seed_text}".strip(),
+                "voice": voice_hint,
+                "temperature": temperature,
+                "top_p": 0.90,
+                "top_k": 30,
+                "seed": eff_seed,
+            },
+            timeout=120.0,
+        )
+        pitch = _speaking_pitch_hz(base, wav_bytes) if cue else 0.0
+        if not pitch or pitch_lo <= pitch <= pitch_hi:
+            break
     dur_s, rms_db = _wav_stats(wav_bytes)
     if dur_s < 1.5 or rms_db < -48.0:
         raise RuntimeError(f"Generated voice seed failed acoustic check (dur={dur_s:.2f}s, rms={rms_db:.1f}dB)")
@@ -653,6 +826,7 @@ def generate_local_motion_clips(
         ]
         clips_dir.mkdir(parents=True, exist_ok=True)
         generated_ltx: dict[str, str] = {}
+        forged: list[dict[str, Any]] = []
         for idx, spec in enumerate(selected_ltx):
             cid = spec["id"]
             if on_clip_event is not None:
@@ -666,7 +840,11 @@ def generate_local_motion_clips(
                         "total": len(selected_ltx),
                     }
                 )
-            res = mgr.forge_single_motion_sync(eff_slug, spec, engine="ltx25")
+            try:
+                res = mgr.forge_single_motion_sync(eff_slug, spec, engine="ltx25")
+            except Exception as exc:  # no take passed: the pack goes without this clip, the rest are still filmed
+                res = {"ok": False, "error": str(exc)}
+            forged.append(res)
             mp4_p = res.get("mp4_path") or ""
             if mp4_p and Path(mp4_p).is_file():
                 generated_ltx[cid] = str(mp4_p)
@@ -685,6 +863,7 @@ def generate_local_motion_clips(
                         "bytes": int(res.get("bytes") or 0),
                     }
                 )
+        mgr._show_new_bank(eff_slug, forged)
         return {"ok": True, "engine": "ltx25", "clips": generated_ltx}
 
     loaded_by_us = False
@@ -837,7 +1016,12 @@ def build_avatar_pack(
     if voice_wav_bytes:
         ref_wav.write_bytes(voice_wav_bytes)
     elif not ref_wav.is_file():
-        rolled = roll_voice_seed(glitter_url, ref_wav, seed_text=effective_ref_text)
+        rolled = roll_voice_seed(
+            glitter_url,
+            ref_wav,
+            seed_text=effective_ref_text,
+            kind=voice_kind_for_portrait(glitter_url, home_png.read_bytes()),
+        )
         effective_ref_text = str(rolled.get("text") or effective_ref_text)
         if isinstance(rolled.get("codes"), list) and len(rolled["codes"]) == 10:
             effective_codes = rolled["codes"]
@@ -882,6 +1066,8 @@ def build_avatar_pack(
                     base, slug, name.strip(), home_png, banks_dir, voice_ref_file=voice_ref_file.name
                 )
                 native_bank_ok = True
+                for old in (pack_dir / "clips").glob("*.mp4"):
+                    old.unlink()  # filmed for the bank this one replaces, which holds none of them
             except Exception as exc:
                 warnings.append(f"native encode_anchor fallback: {exc}")
 
@@ -918,27 +1104,20 @@ def build_avatar_pack(
         else:
             compiled = bank_file.is_file() and voice_ref_file.is_file()
 
+    # A voice with no face is not an avatar: never register or activate one on the live stage.
+    if compile_bank and register_live and not bank_file.is_file():
+        raise RuntimeError(
+            "The engine could not encode this face, so the avatar was not registered. "
+            + (warnings[0][:200] if warnings else "")
+        )
+
     # 6. Hot-register with running Glitter engine (zero restart!)
     registered_live = False
     activated_live = False
-    eng_bank = _engine_visible_path(bank_file, banks_dir) if bank_file.is_file() else ""
-    eng_man = _engine_visible_path(manifest_file, banks_dir) if manifest_file.is_file() else ""
-    eng_vref = _engine_visible_path(voice_ref_file, banks_dir) if voice_ref_file.is_file() else ""
-
-    if register_live and (eng_bank or eng_vref):
+    if register_live and (bank_file.is_file() or voice_ref_file.is_file()):
         _emit("register", "Registering avatar with Glitter live engine…", 36)
         try:
-            reg_res = _http_json(
-                f"{base}/v1/live/register_entity",
-                {
-                    "entity": slug,
-                    "voice_ref_path": eng_vref,
-                    "bank_path": eng_bank,
-                    "manifest_path": eng_man,
-                    "switch_to": False if mint_registers else activate,
-                },
-                timeout=60.0,
-            )
+            reg_res = register_avatar_live(base, slug, banks_dir, switch_to=False if mint_registers else activate) or {}
             registered_live = bool(reg_res.get("ok"))
             if not mint_registers and activate and registered_live:
                 activated_live = True
@@ -988,17 +1167,7 @@ def build_avatar_pack(
                     text=True,
                     timeout=300,
                 )
-            _http_json(
-                f"{base}/v1/live/register_entity",
-                {
-                    "entity": slug,
-                    "voice_ref_path": _engine_visible_path(voice_ref_file, banks_dir) if voice_ref_file.is_file() else "",
-                    "bank_path": eng_bank,
-                    "manifest_path": eng_man,
-                    "switch_to": activate,
-                },
-                timeout=60.0,
-            )
+            register_avatar_live(base, slug, banks_dir, switch_to=activate)
             _emit("warm", "Warming Drama 3 prefix cache & live video…", 92)
             try:
                 _http_json(f"{base}/v1/live/warm_voice_registers", {"entity": slug}, timeout=60.0)

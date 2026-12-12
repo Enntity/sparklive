@@ -549,7 +549,7 @@ class AgentWSAdapter(BotAdapter):
     External bots connect to `ws://<host>:8790/ws/agent` (optional `?token=...`) and speak:
       Bridge -> Bot:
         {"type": "user.speech_start"}
-        {"type": "user.turn", "turn_id": "...", "text": "...", "voice_feel": "...", "face_emotion": "...", "snapshot_b64": "..."}
+        {"type": "user.turn", "turn_id": "...", "text": "...", "social_hint": "...", "snapshot_b64": "...", "avatar": "..."}
       Bot -> Bridge:
         {"type": "assistant.text_delta", "turn_id": "...", "text": "...", "tone": "..."}
         {"type": "assistant.direct", "mood": "smile", "gesture": "nod"}
@@ -565,6 +565,7 @@ class AgentWSAdapter(BotAdapter):
         self._turn_queues: dict[str, asyncio.Queue[BotEvent]] = {}
         self._connected_evt = asyncio.Event()
         self.agent_info: dict[str, Any] = {}
+        self.avatar: str = ""  # the avatar on the call, told to the bot with each turn
 
     @property
     def connected(self) -> bool:
@@ -637,6 +638,7 @@ class AgentWSAdapter(BotAdapter):
                     "text": user_text,
                     "social_hint": system_hint,
                     "snapshot_b64": snapshot_b64 or "",
+                    "avatar": self.avatar,
                 }
             )
             while True:
@@ -657,6 +659,14 @@ class AgentWSAdapter(BotAdapter):
             self._turn_queues.pop(turn_id, None)
 
 
+def _configured_key(cfg: dict[str, Any], usual_env: str) -> str:
+    """The key a config asks for. One that names its key, even an empty one, is never given the
+    environment's: where it points may be a caller's choice, and that key is the box owner's."""
+    if "api_key" in cfg:
+        return str(cfg.get("api_key") or "")
+    return os.environ.get(str(cfg.get("api_key_env") or usual_env), "")
+
+
 def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http://127.0.0.1:8791", agent_ws: AgentWSAdapter | None = None) -> BotAdapter:
     kind = str(cfg.get("kind") or "local-glitter").strip().lower()
     sys_prompt = str(cfg.get("system_prompt") or DEFAULT_VOICE_SYSTEM_PROMPT)
@@ -669,7 +679,7 @@ def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http:/
             max_tokens=int(cfg.get("max_tokens", 256)),
         )
     if kind in ("openai", "openai-sse", "openai_sse", "hermes", "openclaw", "ollama", "vllm"):
-        api_key = str(cfg.get("api_key") or os.environ.get(str(cfg.get("api_key_env") or "OPENAI_API_KEY"), ""))
+        api_key = _configured_key(cfg, "OPENAI_API_KEY")
         return OpenAISSEAdapter(
             base_url=str(cfg.get("base_url") or "https://api.openai.com/v1"),
             model=str(cfg.get("model") or "gpt-4o-mini"),
@@ -679,7 +689,7 @@ def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http:/
             max_tokens=int(cfg.get("max_tokens", 256)),
         )
     if kind in ("anthropic", "claude", "claude-api", "claude_api"):
-        api_key = str(cfg.get("api_key") or os.environ.get(str(cfg.get("api_key_env") or "ANTHROPIC_API_KEY"), ""))
+        api_key = _configured_key(cfg, "ANTHROPIC_API_KEY")
         return AnthropicSSEAdapter(
             api_key=api_key,
             model=str(cfg.get("model") or "claude-sonnet-4-20250514"),
@@ -709,6 +719,16 @@ def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http:/
         )
     if kind in ("agent-ws", "agent_ws", "agent", "ws"):
         return agent_ws if agent_ws is not None else AgentWSAdapter()
+    if kind in ("enntity-runtime", "enntity_runtime", "enntity"):
+        from .enntity_runtime import TOKEN_ENV, EnntityRuntimeAdapter, runtime_command_from_env
+
+        return EnntityRuntimeAdapter(
+            command=runtime_command_from_env(),
+            url=str(cfg.get("runtime_url") or ""),
+            # the environment's token is for the local Runtime only, never an address a caller supplies
+            token=str(cfg.get("api_key") or ("" if cfg.get("runtime_url") else os.environ.get(TOKEN_ENV, ""))),
+            presentation=cfg.get("presentation") or None,
+        )
     if kind == "echo":
         return EchoAdapter()
     raise ValueError(f"Unsupported bot adapter kind: {kind}")

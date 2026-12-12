@@ -17,88 +17,154 @@ import asyncio
 import base64
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
 import random
 import re
-import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from typing import Any, AsyncIterator, Callable
 
+from .builder import IDLE_MOODS, add_bank_clip, bank_takes_clips, register_avatar_live
+
 
 # Canonical Standard Motion Catalog (plain-English 1-sentence prompts; aligned with Glitter
 # `kStandardMotions` in `src/avatar_server.cpp` and `tools/pack_ltx25.py`).
+# An idle is a short forward performance: it starts on the portrait, makes one small excursion (a
+# glance, a tilt, a passing smile) and comes back to the portrait, so one clip can follow another
+# there. A mood is an excursion from the same face, not a different still. Nothing plays backwards.
+PERFORMANCE_FRAMES = 120  # 4.8 s: a free performance, then a bridge back to the portrait
+PERFORMANCE_FREE_FRAMES = 73  # the performance itself, filmed with no end frame so it moves freely
+# A clip to rest on is longer, 7.7 s, so rest takes longer to come round again. It is still one free
+# pass and one bridge, the free pass a longer one: a bridge after passes chained together does not
+# come home.
+REST_FRAMES = 192
+REST_PASS_LATENTS = 14  # the free pass in the video model's latent frames: 105 frames, 4.2 s
+LANDING_FRAMES = 10  # the last frames of every clip, idle or gesture, ease onto the exact portrait
+# Naming a zoom, even to forbid one, makes the video model zoom: say only what the camera does.
+_CAMERA = " Static camera, same framing and lighting throughout."
+
+# Takes of one clip, judged by `clip_quality`. Motion and distance are in units of the portrait's
+# own contrast; the clips of a hand-made pack come home to about 0.08 and move at 0.012-0.022, and
+# an idle filmed here comes home to about 0.06 once it is on the portrait's tones.
+MAX_TAKES = 3
+REST_TAKES = 5  # about half of the longer takes stay quiet and come home
+HOME_RESIDUAL_OK = 0.15  # how far from the portrait an idle may be when its landing starts
+# A gesture is still settling then (0.25-0.35 lands well); one whose hands are still up is at 0.7.
+GESTURE_RESIDUAL_OK = 0.45
+MIN_MOTION = 0.008  # below this the clip is a held photograph
+# How far from the portrait a clip to rest on may go. Past this it is a move a viewer would know
+# again. The rest clips of hand-made packs reach 0.22-0.25 in five seconds.
+REST_REACH_OK = 0.30
+# The video model sometimes pushes its camera in, 6-7%, and pulls back as the clip comes home. The
+# clips of hand-made packs zoom under 3%, a lean towards the camera included, and takes filmed
+# here are either under 1.5% or pushed in. A clip to rest on is held closer than an accent.
+ZOOM_OK = 0.045
+REST_ZOOM_OK = 0.02
+
+
+# What an avatar rests on: quiet presence with no move a viewer would know again. The video model
+# performs whatever a direction names, so this one names only small things. Every rest clip is
+# filmed from it; they differ by their seed, which decides the motion far more than the words do.
+_REST = (
+    "A calm, attentive person listens quietly, eyes on the camera, with a faint closed-mouth smile. "
+    "Subtle natural micro-movements: quiet breathing, a quick blink, the slightest sway."
+)
+
+
+def _idle(
+    cid: str, title: str, mood: str, direction: str, aliases: list[str], *, rest: bool = False
+) -> dict[str, Any]:
+    return {
+        "id": cid,
+        "title": title,
+        "category": "idle",
+        "mood": mood,
+        "tier": "core",
+        "one_shot": False,
+        # An avatar rests on its base idles, a few quiet ones in shuffled order. Every other idle is
+        # an accent, a move a viewer would know again: it visits now and then, and a mood's own
+        # plays as the mood arrives.
+        "is_base_idle": rest,
+        "decoupled": True,
+        "aliases": aliases,
+        "prompt": direction + _CAMERA,
+    }
+
+
 STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
-    {
-        "id": "idle-warm",
-        "title": "Warm Presence Idle",
-        "category": "idle",
-        "mood": "warm",
-        "tier": "core",
-        "one_shot": False,
-        "is_base_idle": True,
-        "decoupled": False,
-        "prompt_key": "std_idle_warm",
-        "aliases": ["idle_warm", "idle_breathe", "idle-breathe", "warm", "warm_presence_a", "warm_presence_b"],
-        "prompt": "A relaxed natural breathing idle with soft blinks and warm eye contact.",
-    },
-    {
-        "id": "idle-curious",
-        "title": "Curious Idle",
-        "category": "idle",
-        "mood": "curious",
-        "tier": "core",
-        "one_shot": False,
-        "is_base_idle": False,
-        "decoupled": False,
-        "prompt_key": "std_idle_curious",
-        "aliases": ["idle_curious", "curious", "curious_a"],
-        "prompt": "An attentive curious expression with a gentle head tilt and soft natural blinks.",
-    },
-    {
-        "id": "idle-think",
-        "title": "Thoughtful Idle",
-        "category": "idle",
-        "mood": "think",
-        "tier": "core",
-        "one_shot": False,
-        "is_base_idle": False,
-        "decoupled": False,
-        "prompt_key": "std_idle_think",
-        "aliases": ["idle_think", "think", "think_a", "ponder"],
-        "prompt": "A brief thoughtful pause glancing slightly upward with relaxed natural motion.",
-    },
-    {
-        "id": "idle-smug",
-        "title": "Confident Idle",
-        "category": "idle",
-        "mood": "smug",
-        "tier": "extended",
-        "one_shot": False,
-        "is_base_idle": False,
-        "decoupled": False,
-        "prompt_key": "std_idle_smug",
-        "aliases": ["idle_smug", "smug", "smug_a"],
-        "prompt": "A relaxed confident half-smile with calm eye contact and subtle breathing.",
-    },
-    {
-        "id": "idle-fidget",
-        "title": "Natural Shift Idle",
-        "category": "idle",
-        "mood": "fidget",
-        "tier": "extended",
-        "one_shot": False,
-        "is_base_idle": False,
-        "decoupled": False,
-        "prompt_key": "std_idle_fidget",
-        "aliases": ["idle_fidget", "fidget", "fidget_shift"],
-        "prompt": "A subtle natural posture shift and relaxed glance before settling back comfortably.",
-    },
+    _idle("idle-warm", "Warm Presence", "warm", _REST, ["idle_warm", "warm", "warm_presence_a"], rest=True),
+    _idle("idle-warm-b", "Easy Presence", "warm", _REST, ["idle_warm_b", "warm_presence_b"], rest=True),
+    _idle("idle-warm-c", "Calm Presence", "warm", _REST, ["idle_warm_c", "warm_presence_c"], rest=True),
+    _idle("idle-warm-d", "Settled Presence", "warm", _REST, ["idle_warm_d", "warm_presence_d"], rest=True),
+    _idle(
+        "idle-breath",
+        "Deep Breath",
+        "warm",
+        "The person looks into the camera with soft, attentive eyes and a relaxed closed-mouth half-smile. "
+        "Slow natural breathing lifts the chest and shoulders, the head shifts a little, and they blink once.",
+        ["idle_breath", "idle_breathe", "idle-breathe"],
+    ),
+    _idle(
+        "idle-shrug",
+        "Easy Shrug",
+        "warm",
+        "The person looks at the camera with kind attentive eyes, glances briefly a little to one side and "
+        "warmly back, breathes gently at the shoulders, and blinks once.",
+        ["idle_shrug"],
+    ),
+    _idle(
+        "idle-fidget",
+        "Natural Shift",
+        "warm",
+        "The person shifts their weight slightly, eyes glancing briefly to the side and back to the camera, "
+        "then blinks.",
+        ["idle_fidget", "fidget", "fidget_shift"],
+    ),
+    _idle(
+        "idle-curious",
+        "Curious Idle",
+        "curious",
+        "The person tilts their head slightly with interest, eyebrows lifting a little, eyes bright and on "
+        "the camera as if listening closely, blinks, then straightens up again.",
+        ["idle_curious", "curious", "curious_a"],
+    ),
+    _idle(
+        "idle-think",
+        "Thoughtful Idle",
+        "think",
+        "The person glances up and to the side for a moment as if recalling an idea, brow slightly knit, "
+        "lips pressed lightly together, then blinks slowly and looks back at the camera.",
+        ["idle_think", "think", "think_a", "ponder"],
+    ),
+    _idle(
+        "idle-smug",
+        "Playful Idle",
+        "smug",
+        "The person gives a quick playful closed-mouth grin and a small amused shake of the head, then looks "
+        "back at the camera and blinks.",
+        ["idle_smug", "smug", "smug_a"],
+    ),
+    _idle(
+        "idle-smile",
+        "Smiling Idle",
+        "smile",
+        "The person smiles warmly for a moment, a gentle closed-mouth smile with soft eye crinkles, then the "
+        "smile fades, they relax and blink.",
+        ["idle_smile", "happy_idle"],
+    ),
+    _idle(
+        "idle-amped",
+        "Excited Idle",
+        "amped",
+        "The person's face lights up with a bright delighted smile, eyebrows lifting, with a small eager "
+        "shift forward, then they settle back and blink.",
+        ["idle_amped", "amped", "excited"],
+    ),
     {
         "id": "smile",
         "title": "Warm Smile",
@@ -338,12 +404,11 @@ def ensure_ltx_prompt(
     prompt_text_or_key: str,
     *,
     prompt_key_hint: str = "",
-    cache_dir: Path | None = None,
 ) -> str | None:
     """Resolve or hot-encode a prompt for Glitter's resident LTX-2.5.
 
-    Returns a prompt key guaranteed to exist in Glitter's `prompts_` map if resolvable,
-    or `None` when a custom free-text prompt needs an external text-encoder/LLooM backend.
+    Returns a prompt key that exists in Glitter's `prompts_` map, or `None` when the engine
+    has no text encoder for a free-text prompt.
     """
     base = glitter_url.rstrip("/")
     try:
@@ -359,59 +424,77 @@ def ensure_ltx_prompt(
     if not raw:
         return str(listing.get("active_prompt") or "") or None
 
-    # Optional on-demand Gemma-4 prompt encoder hook (configured via env for custom free-text prompts)
-    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-    key_name = prompt_key_hint or f"custom_{digest}"
-    if key_name in loaded:
-        return key_name
-
-    enc_cmd_tpl = os.environ.get("SPARKLIVE_PROMPT_ENCODER_CMD", "").strip()
-    tf_path = os.environ.get("SPARKLIVE_LTX25_TRANSFORMER", "").strip()
-    te_path = os.environ.get("SPARKLIVE_LTX25_TEXT_ENCODER", "").strip()
-    packer = os.environ.get("SPARKLIVE_LTX25_PACKER", "").strip()
-    if not (enc_cmd_tpl or (tf_path and te_path and packer and Path(packer).is_file())):
-        return None
-
-    cdir = (cache_dir or Path(tempfile.gettempdir()) / "sparklive-prompt-cache").resolve()
-    cdir.mkdir(parents=True, exist_ok=True)
-    out_glit = cdir / f"{key_name}.glit"
-    if not out_glit.is_file():
-        if enc_cmd_tpl:
-            cmd = [
-                part.format(name=key_name, text=raw, out=str(out_glit))
-                for part in enc_cmd_tpl.split()
-            ]
-        else:
-            cmd = [
-                os.environ.get("SPARKLIVE_PYTHON", "python3"),
-                packer,
-                "encode-one",
-                "--transformer",
-                tf_path,
-                "--text-encoder",
-                te_path,
-                "--name",
-                key_name,
-                "--text",
-                raw,
-                "--out",
-                str(out_glit),
-            ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
-        if proc.returncode != 0 or not out_glit.is_file():
-            return None
-
+    # Anything else the engine's own text encoder turns into a prompt, keyed by its text.
     try:
-        res = _http_json(
-            f"{base}/v1/live/ltx_prompts",
-            {"prompts_path": str(out_glit), "name": key_name},
-            timeout=30.0,
-        )
-        if res.get("ok"):
-            return key_name
+        return str(_http_json(f"{base}/v1/live/encode_prompt", {"prompt": raw}, timeout=60.0).get("name") or "") or None
     except Exception:
         return None
-    return None
+
+
+def _peak_zoom(gray: Any) -> float:
+    """The most a clip's picture grows or shrinks against its first frame, as a fraction: for each
+    frame, the least-squares scale and shift that carry the first frame onto it."""
+    import numpy as np
+
+    n = gray.shape[1] // 2
+    small = gray[:, : 2 * n, : 2 * n].reshape(len(gray), n, 2, n, 2).mean(axis=(2, 4))
+    for axis in (1, 2):  # a blur wider than the motion, so one linear step finds it
+        pad = np.pad(small, [(0, 0) if a != axis else (2, 2) for a in range(3)], mode="edge")
+        small = sum(
+            w * np.take(pad, range(k, k + n), axis=axis) for k, w in enumerate((1 / 16, 4 / 16, 6 / 16, 4 / 16, 1 / 16))
+        )
+    first = small[0]
+    gy, gx = np.gradient(first)
+    yy, xx = np.mgrid[0:n, 0:n] - (n - 1) / 2
+    inner = (slice(5, n - 5), slice(5, n - 5))
+    basis = np.stack([(gx * xx + gy * yy)[inner].ravel(), gx[inner].ravel(), gy[inner].ravel()], axis=1)
+    change = (small - first)[(slice(None), *inner)].reshape(len(small), -1).T
+    return float(np.abs(np.linalg.lstsq(basis, change, rcond=None)[0][0]).max())
+
+
+def clip_quality(mp4_path: Path) -> dict[str, Any] | None:
+    """How a filmed clip moves, how far its camera zooms, and how nearly it is back on its first
+    frame when its landing starts. None when the file cannot be read: a clip that cannot be judged
+    is kept."""
+    try:
+        import av
+        import numpy as np
+
+        with av.open(str(mp4_path)) as container:
+            gray = np.stack(
+                [
+                    frame.reformat(width=160, height=160, format="gray").to_ndarray().astype(np.float32)
+                    for frame in container.decode(video=0)
+                ]
+            )
+    except Exception:
+        return None
+    if len(gray) < 2:
+        return None
+    contrast = float(gray[0].std()) or 1.0
+    from_home = np.abs(gray - gray[0]).mean(axis=(1, 2)) / contrast
+    return {
+        "frames": len(gray),
+        "motion": float(np.abs(gray[1:] - gray[:-1]).mean() / contrast),
+        "reach": float(from_home.max()),
+        "zoom": _peak_zoom(gray),
+        "residual": float(from_home[max(0, len(gray) - 1 - LANDING_FRAMES)]),
+    }
+
+
+def clip_is_natural(quality: dict[str, Any] | None, *, one_shot: bool = False, rest: bool = False) -> bool:
+    """Whether a take comes home; for an idle, whether it moves at all (a gesture may be slight)
+    and holds its framing; and for a clip to rest on, whether it stays near the portrait."""
+    if quality is None:
+        return True
+    if one_shot:
+        return quality["residual"] <= GESTURE_RESIDUAL_OK
+    return (
+        quality["residual"] <= HOME_RESIDUAL_OK
+        and quality["motion"] >= MIN_MOTION
+        and quality["zoom"] <= (REST_ZOOM_OK if rest else ZOOM_OK)
+        and not (rest and quality["reach"] > REST_REACH_OK)
+    )
 
 
 @dataclass
@@ -433,6 +516,8 @@ class MotionForgeManager:
     )
     _tasks: dict[str, asyncio.Task[Any]] = field(default_factory=dict, init=False, repr=False)
     _clip_state: dict[str, dict[str, str]] = field(default_factory=dict, init=False, repr=False)
+    _filming: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _filmed: dict[tuple[str, str], tuple[float, dict[str, Any]]] = field(default_factory=dict, init=False, repr=False)
     _clip_meta: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict, init=False, repr=False)
 
     def _base(self) -> str:
@@ -488,6 +573,9 @@ class MotionForgeManager:
         try:
             glitter_inv = _http_json(f"{self._base()}/v1/live/motion_clips", timeout=8.0)
         except Exception:
+            glitter_inv = {}
+        # The engine lists the clips of whoever is on its stage: they count only when that is this avatar.
+        if glitter_inv.get("entity") != slug:
             glitter_inv = {}
 
         caps = health.get("capabilities") or {}
@@ -550,7 +638,7 @@ class MotionForgeManager:
                     "one_shot": spec["one_shot"],
                     "decoupled": spec["decoupled"],
                     "prompt": spec["prompt"],
-                    "prompt_key": spec["prompt_key"],
+                    "prompt_key": spec.get("prompt_key", ""),
                     "status": status,
                     "source": source,
                     "preview_url": f"/v1/studio/clip/{slug}/{cid}.mp4" if has_mp4 else None,
@@ -605,7 +693,20 @@ class MotionForgeManager:
             "missing_core_ids": missing_core,
         }
 
-    def forge_single_motion_sync(
+    def forge_single_motion_sync(self, slug: str, spec: dict[str, Any], **how: Any) -> dict[str, Any]:
+        """Film one clip, one at a time. The engine films one at a time anyway, and two filmings of a
+        clip (a page that gave up on a stream and asked again) would write the same files and the
+        same bank. A request that waited while its clip was filmed takes that filming."""
+        asked, key = time.monotonic(), (slug, canon_motion_id(str(spec.get("id") or "")))
+        with self._filming:
+            filmed = self._filmed.get(key)
+            if filmed and filmed[0] >= asked:
+                return filmed[1]
+            res = self._film(slug, spec, **how)
+            self._filmed[key] = (time.monotonic(), res)
+            return res
+
+    def _film(
         self,
         slug: str,
         spec: dict[str, Any],
@@ -637,12 +738,8 @@ class MotionForgeManager:
         use_ltx = (engine == "ltx25") or (engine == "auto" and bool(caps.get("motion_forge") or caps.get("ltx_video")))
 
         if use_ltx:
-            resolved_key = ensure_ltx_prompt(
-                self._base(),
-                prompt_text,
-                prompt_key_hint=prompt_key_hint,
-                cache_dir=self.packs_root / ".prompt_cache",
-            )
+            resolved_key = ensure_ltx_prompt(self._base(), prompt_text, prompt_key_hint=prompt_key_hint)
+            rest = not one_shot and bool(spec.get("is_base_idle"))  # a clip the avatar rests on
             payload: dict[str, Any] = {
                 "id": cid,
                 "gesture": cid,
@@ -651,9 +748,38 @@ class MotionForgeManager:
                 "one_shot": one_shot,
                 "decoupled_return": decoupled,
                 "bookend_home": True,
+                "tail_blend_frames": LANDING_FRAMES,
+                # The video model's renders differ in exposure; every frame is brought onto the
+                # portrait's tones, so the light does not change inside a clip or between clips.
+                "match_portrait_tone": True,
+                **(
+                    {}
+                    if one_shot
+                    else {
+                        "bookend_settle": False,
+                        "frames": REST_FRAMES,
+                        "gesture_frames": 8 * (REST_PASS_LATENTS - 1) + 1,
+                        "pass_latents": REST_PASS_LATENTS,
+                    }
+                    if rest
+                    else {
+                        "bookend_settle": False,
+                        "frames": PERFORMANCE_FRAMES,
+                        "gesture_frames": PERFORMANCE_FREE_FRAMES,
+                    }
+                ),
                 "seed": eff_seed,
+                "entity": slug,  # whose clip it is: the engine may have another avatar on stage
                 "enqueue": enqueue,
                 "export_mp4_path": _engine_visible_avatar_path(out_mp4, self.packs_root),
+                # A bank the studio built takes the clip as latents; an engine from before clips
+                # were compiled, or a hand-made pack, keeps it as filmed. So does a gesture that shares a
+                # mood's name: in a bank its name would take the mood's.
+                **(
+                    {"bank_latents": True}
+                    if bank_takes_clips(self.banks_dir, slug) and not (one_shot and cid in IDLE_MOODS)
+                    else {}
+                ),
             }
             if resolved_key:
                 payload["prompt"] = resolved_key
@@ -671,11 +797,54 @@ class MotionForgeManager:
             if os.environ.get("SPARKLIVE_ENGINE_AVATARS_DIR"):
                 payload["return_b64_mp4"] = True
 
-            res = _http_json(f"{self._base()}/v1/live/forge_gesture", payload, timeout=300.0)
-            if not out_mp4.is_file() and res.get("b64_mp4"):
-                out_mp4.write_bytes(base64.b64decode(res["b64_mp4"]))
+            def film(take_seed: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
+                out_mp4.unlink(missing_ok=True)
+                res = _http_json(
+                    f"{self._base()}/v1/live/forge_gesture", {**payload, "seed": take_seed}, timeout=300.0
+                )
+                if not out_mp4.is_file() and res.get("b64_mp4"):
+                    out_mp4.write_bytes(base64.b64decode(res["b64_mp4"]))
+                return res, clip_quality(out_mp4)
+
+            # A clip that does not come home, an idle that does not move or whose camera zooms, or
+            # a clip to rest on that makes a move of its own, is filmed again from another seed. If
+            # none passes, a bank goes without the clip. An engine that keeps clips as filmed holds
+            # its last take whatever the studio does, so there the best one is filmed once more.
+            faults = {9.0: "moved", 8.0: "stayed quiet", 7.0: "held its framing"}
+            takes: list[tuple[float, int]] = []
+            for take in range(REST_TAKES if rest else MAX_TAKES):
+                take_seed = eff_seed + take
+                res, quality = film(take_seed)
+                if clip_is_natural(quality, one_shot=one_shot, rest=rest):
+                    break
+                if quality["residual"] > (GESTURE_RESIDUAL_OK if one_shot else HOME_RESIDUAL_OK):
+                    takes.append((quality["residual"], take_seed))
+                elif quality["motion"] < MIN_MOTION:
+                    takes.append((9.0, take_seed))
+                else:
+                    takes.append((7.0 if quality["zoom"] > (REST_ZOOM_OK if rest else ZOOM_OK) else 8.0, take_seed))
+            else:
+                if res.get("latent_b64"):
+                    out_mp4.unlink(missing_ok=True)
+                    closest = min(takes)[0]
+                    raise RuntimeError(
+                        f"no take of '{spec.get('title') or cid}' "
+                        + faults.get(closest, f"came back to the portrait (closest {closest:.2f})")
+                    )
+                if min(takes)[1] != take_seed:
+                    res, quality = film(min(takes)[1])
             if out_mp4.is_file():
                 self._update_pack_manifest_clip(slug, {**spec, "id": cid}, out_mp4)
+            compiled = bool(res.get("latent_b64"))
+            if compiled:
+                add_bank_clip(
+                    self.banks_dir,
+                    slug,
+                    {**spec, "id": cid, "one_shot": one_shot, "mood": mood},
+                    str(res.get("latent_dtype") or "BF16"),
+                    list(res["latent_shape"]),
+                    base64.b64decode(res["latent_b64"]),
+                )
             meta = {
                 "ok": True,
                 "id": cid,
@@ -687,6 +856,8 @@ class MotionForgeManager:
                 "duration_s": res.get("duration_s"),
                 "frames": res.get("total_frames"),
                 "bookend_psnr_db": res.get("bookend_psnr_db"),
+                "quality": quality,
+                "compiled": compiled,
                 "disk_path": res.get("disk_path", ""),
                 "mp4_path": str(out_mp4) if out_mp4.is_file() else str(res.get("mp4_path") or ""),
                 "url": f"/v1/studio/clip/{slug}/{cid}.mp4" if out_mp4.is_file() else None,
@@ -751,6 +922,15 @@ class MotionForgeManager:
                     _http_json(f"{self._base()}/v1/sparkles/unload", {"id": loaded_id}, timeout=30.0)
                 except Exception:
                     pass
+
+    def _show_new_bank(self, slug: str, forged: list[dict[str, Any]]) -> None:
+        """Give the engine the avatar's bank again once a round of filming has put clips in it. Once
+        a round, not once a clip: taking a new bank restarts whatever the avatar is doing on stage."""
+        if any(clip.get("compiled") for clip in forged):
+            try:
+                register_avatar_live(self._base(), slug, self.banks_dir, switch_to=False)
+            except Exception:
+                pass  # the bank is on disk; the engine takes it the next time the avatar goes on stage
 
     def _select_specs(
         self,
@@ -898,6 +1078,7 @@ class MotionForgeManager:
                 except Exception as exc:
                     self._clip_state.setdefault(slug, {})[cid] = "missing"
                     errors.append({"id": cid, "error": str(exc)})
+            await loop.run_in_executor(None, self._show_new_bank, slug, forged)
             return {"ok": len(errors) == 0, "entity": slug, "forged": forged, "errors": errors}
 
         if background:
@@ -939,63 +1120,72 @@ class MotionForgeManager:
         )
         yield {"type": "start", "entity": slug, "total": len(specs), "clips": [s["id"] for s in specs]}
         done_urls: dict[str, str] = {}
-        for idx, spec in enumerate(specs):
-            cid = spec["id"]
-            self._clip_state.setdefault(slug, {})[cid] = "generating"
-            yield {
-                "type": "clip_start",
-                "id": cid,
-                "title": spec["title"],
-                "category": spec["category"],
-                "mood": spec["mood"],
-                "index": idx,
-                "total": len(specs),
-            }
-            t0 = time.monotonic()
-            try:
-                res = await loop.run_in_executor(
-                    None,
-                    lambda sp=spec: self.forge_single_motion_sync(
-                        slug,
-                        sp,
-                        seed=seed,
-                        engine=engine,
-                        wan_pack_path=wan_pack_path,
-                    ),
-                )
-                self._clip_state.setdefault(slug, {})[cid] = "ready"
-                if res.get("url"):
-                    done_urls[cid] = str(res["url"])
+        forged: list[dict[str, Any]] = []
+        shown = False
+        try:
+            for idx, spec in enumerate(specs):
+                cid = spec["id"]
+                self._clip_state.setdefault(slug, {})[cid] = "generating"
                 yield {
-                    "type": "clip_done",
+                    "type": "clip_start",
                     "id": cid,
                     "title": spec["title"],
                     "category": spec["category"],
                     "mood": spec["mood"],
                     "index": idx,
                     "total": len(specs),
-                    "ok": bool(res.get("ok")),
-                    "engine": res.get("engine"),
-                    "url": res.get("url"),
-                    "bytes": res.get("bytes", 0),
-                    "duration_s": res.get("duration_s"),
-                    "bookend_psnr_db": res.get("bookend_psnr_db"),
-                    "elapsed_s": round(time.monotonic() - t0, 2),
                 }
-            except Exception as exc:
-                self._clip_state.setdefault(slug, {})[cid] = "missing"
-                yield {
-                    "type": "clip_done",
-                    "id": cid,
-                    "title": spec["title"],
-                    "category": spec["category"],
-                    "mood": spec["mood"],
-                    "index": idx,
-                    "total": len(specs),
-                    "ok": False,
-                    "error": str(exc),
-                    "elapsed_s": round(time.monotonic() - t0, 2),
-                }
+                t0 = time.monotonic()
+                try:
+                    res = await loop.run_in_executor(
+                        None,
+                        lambda sp=spec: self.forge_single_motion_sync(
+                            slug,
+                            sp,
+                            seed=seed,
+                            engine=engine,
+                            wan_pack_path=wan_pack_path,
+                        ),
+                    )
+                    self._clip_state.setdefault(slug, {})[cid] = "ready"
+                    forged.append(res)
+                    if res.get("url"):
+                        done_urls[cid] = str(res["url"])
+                    yield {
+                        "type": "clip_done",
+                        "id": cid,
+                        "title": spec["title"],
+                        "category": spec["category"],
+                        "mood": spec["mood"],
+                        "index": idx,
+                        "total": len(specs),
+                        "ok": bool(res.get("ok")),
+                        "engine": res.get("engine"),
+                        "url": res.get("url"),
+                        "bytes": res.get("bytes", 0),
+                        "duration_s": res.get("duration_s"),
+                        "bookend_psnr_db": res.get("bookend_psnr_db"),
+                        "elapsed_s": round(time.monotonic() - t0, 2),
+                    }
+                except Exception as exc:
+                    self._clip_state.setdefault(slug, {})[cid] = "missing"
+                    yield {
+                        "type": "clip_done",
+                        "id": cid,
+                        "title": spec["title"],
+                        "category": spec["category"],
+                        "mood": spec["mood"],
+                        "index": idx,
+                        "total": len(specs),
+                        "ok": False,
+                        "error": str(exc),
+                        "elapsed_s": round(time.monotonic() - t0, 2),
+                    }
+            await loop.run_in_executor(None, self._show_new_bank, slug, forged)
+            shown = True
+        finally:
+            if not shown:  # the page stopped listening: what was filmed is still given to the engine
+                loop.run_in_executor(None, self._show_new_bank, slug, list(forged))
         yield {"type": "done", "ok": True, "entity": slug, "clips": done_urls}
 
     def close(self) -> None:
@@ -1218,12 +1408,7 @@ def compose_open_video_sync(
         return lres
 
     # Local Glitter LTX-2.5 path (hot-inject free-text prompt if encoder configured)
-    ltx_key = ensure_ltx_prompt(
-        base,
-        prompt,
-        prompt_key_hint=str(body.get("ltx_prompt") or ""),
-        cache_dir=(packs_root / ".prompt_cache") if packs_root else None,
-    )
+    ltx_key = ensure_ltx_prompt(base, prompt, prompt_key_hint=str(body.get("ltx_prompt") or ""))
     gv_body: dict[str, Any] = {
         "prompt": prompt,
         "duration": duration,

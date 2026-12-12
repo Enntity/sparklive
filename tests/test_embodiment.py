@@ -121,6 +121,29 @@ class EmbodimentTests(unittest.TestCase):
         self.assertIn("whispered/breathy", wh.tags)
         self.assertEqual(tr.samples, prev_samples)
 
+    def test_energy_follows_the_scorer_and_is_passed_on_when_it_moves(self):
+        from bridge.embodiment import ENERGY_QUESTION
+
+        d = EmbodimentDirector()
+        top = len(ENERGY_QUESTION["criteria"]) - 1
+        self.assertEqual(d.energy, 0.5)
+        # an even moment is no news
+        self.assertIsNone(d.observe_energy({"score": top / 2}))
+        # a lively one moves the level halfway there, and that is worth telling the engine
+        self.assertEqual(d.observe_energy({"score": top}), 0.75)
+        self.assertEqual(d.observe_energy({"score": top}), 0.875)
+        # a small drift is kept to ourselves until it adds up
+        self.assertIsNone(d.observe_energy({"score": top * 0.8}))
+        # a quiet stretch brings it down again
+        self.assertLess(d.observe_energy({"score": 0}), 0.5)
+        # no answer, no change
+        before = d.energy
+        self.assertIsNone(d.observe_energy(None))
+        self.assertIsNone(d.observe_energy({"choice": "warm"}))
+        self.assertEqual(d.energy, before)
+        d.reset()
+        self.assertEqual(d.energy, 0.5)
+
     def test_vision_mirror_cooldown_and_confidence_gate(self):
         d = EmbodimentDirector()
         # Low-confidence emotion rejected

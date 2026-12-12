@@ -16,7 +16,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-FLASHHEAD_ROOT = "/workspace/sparklive/eval/SoulX-FlashHead"
+FLASHHEAD_ROOT = os.environ.get("FLASHHEAD_ROOT", "/workspace/sparklive/eval/SoulX-FlashHead")
 SPARKDRAMA_CODEC_ROOT = "/workspace/sparklive/tools"
 
 
@@ -41,12 +41,14 @@ class LtxVaeDecoderWrapper(nn.Module):
         return out[:, :, -24:, :, :].clamp(-1.0, 1.0)
 
 
-class LtxVaeEncoder9Wrapper(nn.Module):
-    """Wraps SoulX-FlashHead CausalVideoAutoencoder encode([1, 3, 9, 512, 512]) -> [1, 128, 2, 16, 16].
+class LtxVaeEncoderWrapper(nn.Module):
+    """Wraps SoulX-FlashHead CausalVideoAutoencoder encode([1, 3, 8k+1, 512, 512]) -> [1, 128, k+1, 16, 16].
 
-    Matches official FlashHeadPipeline.generate(): re-encodes the trailing 9 color-corrected
+    9 frames: matches official FlashHeadPipeline.generate(): re-encodes the trailing 9 color-corrected
     RGB frames in [-1, 1] into exact causal motion latents [1-frame lat0, 8-frame lat1]
     so chunk N+1 starts with a genuine 1-frame causal latent (zero autoregressive blur drift!).
+    33 frames: one chunk of a filmed clip (9 frames of what came before, then its 24 frames), the
+    form an avatar bank stores and `ltx_vae_dec_fp16.plan` plays.
     """
 
     def __init__(self, vae_model, dtype: torch.dtype):
@@ -61,8 +63,8 @@ class LtxVaeEncoder9Wrapper(nn.Module):
             vae_model.mean_of_means.detach().to(dtype).view(1, -1, 1, 1, 1),
         )
 
-    def forward(self, rgb_9f: torch.Tensor) -> torch.Tensor:
-        dist = self.vae.encode(rgb_9f, return_dict=False)[0]
+    def forward(self, rgb: torch.Tensor) -> torch.Tensor:
+        dist = self.vae.encode(rgb, return_dict=False)[0]
         latents = dist.mode()
         return (latents - self.mean_of_means) / self.std_of_means
 
@@ -116,12 +118,20 @@ class FishDacDecoderWrapper(nn.Module):
         return self.decoder(z_q)
 
 
-def run_trtexec(onnx_path: Path, plan_path: Path, extra_args: list[str], precision_flag: str = "--fp16"):
+def run_trtexec(
+    onnx_path: Path,
+    plan_path: Path,
+    extra_args: list[str],
+    precision_flag: str = "--fp16",
+    workspace: str = "4096MiB",
+):
+    # trtexec 10.13 reads "4096MiB" as 4096 bytes. The small engines build with that; one that
+    # needs real room passes megabytes as "24576M".
     cmd = [
         "/opt/tensorrt/bin/trtexec",
         f"--onnx={onnx_path}",
         f"--saveEngine={plan_path}",
-        "--memPoolSize=workspace:4096MiB",
+        f"--memPoolSize=workspace:{workspace}",
         "--avgRuns=10",
     ]
     if precision_flag:
@@ -199,41 +209,46 @@ def export_ltx_vae(vae_dir: Path, out_dir: Path):
     run_trtexec(onnx_path, plan_path, [], "--fp16")
 
 
-def export_ltx_vae_enc9(vae_dir: Path, out_dir: Path):
+def export_ltx_vae_encoder(vae_dir: Path, out_dir: Path, frames: int, output_name: str):
     os.environ["FLASHHEAD_FP8"] = "0"
     os.environ["FLASHHEAD_COMPILE"] = "0"
     os.environ["FLASHHEAD_COMPILE_VAE"] = "0"
     sys.path.insert(0, FLASHHEAD_ROOT)
     from flash_head.ltx_video.ltx_vae import LtxVAE
 
-    print("[Export 2b] Exporting Causal LTX-VAE 9-frame Encoder ([1, 3, 9, 512, 512] -> [1, 128, 2, 16, 16])...", flush=True)
+    lat = (frames - 1) // 8 + 1
+    print(
+        f"[Export 2b] Exporting Causal LTX-VAE {frames}-frame Encoder "
+        f"([1, 3, {frames}, 512, 512] -> [1, 128, {lat}, 16, 16])...",
+        flush=True,
+    )
     vae_fp16 = LtxVAE(pretrained_model_type_or_path=str(vae_dir), dtype=torch.float16, device="cuda")
-    wrap = LtxVaeEncoder9Wrapper(vae_fp16.model, torch.float16).eval().cuda()
-    dummy = torch.randn(1, 3, 9, 512, 512, device="cuda", dtype=torch.float16).clamp(-1.0, 1.0)
+    wrap = LtxVaeEncoderWrapper(vae_fp16.model, torch.float16).eval().cuda()
+    dummy = torch.randn(1, 3, frames, 512, 512, device="cuda", dtype=torch.float16).clamp(-1.0, 1.0)
     with torch.no_grad():
         y = wrap(dummy)
         # Check parity against PyTorch LtxVAE.encode (BF16)
         vae_bf16 = LtxVAE(pretrained_model_type_or_path=str(vae_dir), dtype=torch.bfloat16, device="cuda")
         ref = vae_bf16.encode(dummy.to(torch.bfloat16)).unsqueeze(0).float()
         diff = (y.float() - ref).abs().mean().item()
-        print(f"  LTX-VAE enc9 eager: shape={tuple(y.shape)} mean_diff_vs_bf16={diff:.5f}", flush=True)
+        print(f"  LTX-VAE enc{frames} eager: shape={tuple(y.shape)} mean_diff_vs_bf16={diff:.5f}", flush=True)
         del vae_bf16
         torch.cuda.empty_cache()
 
-    onnx_path = out_dir / "ltx_vae_enc9_fp16.onnx"
-    plan_path = out_dir / "ltx_vae_enc9_fp16.plan"
+    onnx_path = out_dir / f"ltx_vae_enc{frames}_fp16.onnx"
+    plan_path = out_dir / f"ltx_vae_enc{frames}_fp16.plan"
     with torch.no_grad():
         torch.onnx.export(
             wrap,
             (dummy,),
             str(onnx_path),
-            input_names=["rgb_9f"],
-            output_names=["motion_latents"],
+            input_names=[f"rgb_{frames}f"],
+            output_names=[output_name],
             opset_version=18,
             do_constant_folding=True,
             dynamo=False,
         )
-    run_trtexec(onnx_path, plan_path, [], "--fp16")
+    run_trtexec(onnx_path, plan_path, [], "--fp16", workspace="4096MiB" if frames <= 9 else "24576M")
 
 
 def export_fish_dac(drama_dir: Path, out_dir: Path):
@@ -339,7 +354,7 @@ def main():
     ap.add_argument("--out-dir", default="/workspace/sparklive/trt_engines")
     ap.add_argument(
         "--only",
-        choices=["all", "wav2vec", "vae", "vae_enc9", "dac", "refs", "wav2vec_dac_refs"],
+        choices=["all", "wav2vec", "vae", "vae_enc9", "vae_enc33", "dac", "refs", "wav2vec_dac_refs"],
         default="all",
     )
     args = ap.parse_args()
@@ -351,7 +366,9 @@ def main():
     if args.only in ("all", "vae"):
         export_ltx_vae(Path(args.vae_dir), out_dir)
     if args.only in ("all", "vae_enc9"):
-        export_ltx_vae_enc9(Path(args.vae_dir), out_dir)
+        export_ltx_vae_encoder(Path(args.vae_dir), out_dir, 9, "motion_latents")
+    if args.only in ("all", "vae_enc33"):
+        export_ltx_vae_encoder(Path(args.vae_dir), out_dir, 33, "chunk_latents")
     if args.only in ("all", "dac", "wav2vec_dac_refs"):
         export_fish_dac(Path(args.drama_dir), out_dir)
     if args.only in ("all", "refs", "wav2vec_dac_refs"):

@@ -24,7 +24,7 @@ sys.path.insert(0, str(REPO_ROOT / "sdk" / "python"))
 from bridge.adapters import OpenAISSEAdapter
 from bridge.call_session import EnergyVAD, mount_bridge_routes, pcm16k_to_wav
 from studio.api import mount_studio_routes
-from studio.builder import validate_avatar_request, slugify_avatar
+from studio.builder import portrait_prompt, validate_avatar_request, slugify_avatar
 
 
 def make_sine_pcm16k(freq_hz: float, dur_s: float, amp: float = 0.25) -> bytes:
@@ -44,7 +44,22 @@ def make_tiny_png() -> bytes:
     )
 
 
+def _parse_sse(raw: str) -> list[dict]:
+    return [json.loads(line[5:].strip()) for line in raw.splitlines() if line.startswith("data:")]
+
+
 class VadAndStudioUnitTests(unittest.TestCase):
+    def test_portraits_are_photoreal_unless_a_style_is_asked_for(self):
+        plain = portrait_prompt("a calm woman, short dark bob")
+        self.assertTrue(plain.startswith("Photorealistic "))
+        self.assertTrue(plain.endswith("a calm woman, short dark bob"))
+        for styled in ("an anime girl with silver hair", "watercolor painting of an old sailor", "a 3D cartoon robot-like man"):
+            made = portrait_prompt(styled)
+            self.assertNotIn("Photorealistic", made)
+            self.assertIn("head-and-shoulders portrait of an adult", made)
+            self.assertTrue(made.endswith(styled))
+        self.assertIn("freckles.", portrait_prompt("a baker", variation="freckles"))
+
     def test_energy_vad_detects_speech_onset_and_utterance_end(self):
         vad = EnergyVAD(rms_threshold=300.0, onset_frames=3, hangover_frames=5, pre_roll_frames=2)
         ev1 = vad.push_pcm(make_silence_pcm16k(0.2))
@@ -69,8 +84,10 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         self.tmp_path = Path(self._tmp.name)
         self.spoken_calls: list[dict] = []
         self.direct_calls: list[dict] = []
+        self.scorer_questions: list[list[str]] = []
         self.registered_calls: list[dict] = []
         self.barge_count = 0
+        self.engine_cannot_encode_faces = False
 
         # Dedicated mock Glitter server started before gateway app is frozen
         mock_app = web.Application()
@@ -93,6 +110,8 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
             return web.json_response({"ok": True})
 
         async def mock_encode_anchor(req):
+            if self.engine_cannot_encode_faces:
+                return web.json_response({"ok": False}, status=404)
             raw = await req.read()
             if len(raw) != 512 * 512 * 3:
                 return web.json_response({"ok": False, "error": f"bad rgb size {len(raw)}"}, status=400)
@@ -117,6 +136,11 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
             body = await req.json()
             return web.json_response({"ok": True, "entity": body.get("entity"), "warmed": 7})
 
+        self.pitches: list[float] = []  # speaking pitch the engine reports, call by call (then 140 Hz)
+        self.speech_calls: list[dict] = []
+        self.portrait_voice = ""  # whose voice the engine says fits a portrait it is shown
+        self.portrait_looks = 0
+
         async def mock_stt(_req):
             return web.json_response(
                 {
@@ -125,7 +149,7 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
                     "prosody": {
                         "rms_db": -22.0,
                         "brightness_db": -5.5,
-                        "f0_median_hz": 140.0,
+                        "f0_median_hz": self.pitches.pop(0) if self.pitches else 140.0,
                         "f0_range_st": 8.5,
                         "f0_end_rise_st": 4.2,
                         "voicing_pct": 85.0,
@@ -137,6 +161,7 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
 
         async def mock_speech(req):
             body = await req.json()
+            self.speech_calls.append(body)
             wav_raw = pcm16k_to_wav(make_sine_pcm16k(180.0, 2.5, amp=0.15), 16000)
             if body.get("return_codes") or body.get("response_format") == "json":
                 codes = [[(cb * 10 + t) % 1024 for t in range(12)] for cb in range(10)]
@@ -151,8 +176,34 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
                 )
             return web.Response(body=wav_raw, content_type="audio/wav")
 
-        async def mock_systemone(_req):
-            return web.json_response({"answers": {"voiceTone": {"choice": "curious", "confidence": 0.78}}})
+        async def mock_systemone(req):
+            body = await req.json()
+            if "voice" in body["questions"]:
+                self.portrait_looks += 1
+                self.assertTrue(body["images"][0].startswith("data:image/png;base64,"))
+                return web.json_response(
+                    {"answers": {"voice": {"choice": self.portrait_voice or "unclear", "confidence": 0.99}}}
+                )
+            self.scorer_questions.append(sorted(body["questions"]))
+            if "people_count" in body["questions"]:  # a look through the camera: someone sitting quietly
+                return web.json_response(
+                    {
+                        "answers": {
+                            "people_count": {"choice": "one", "confidence": 0.9},
+                            "emotion": {"choice": "relaxed", "confidence": 0.9},
+                            "attention": {"choice": "engaged_here", "confidence": 0.9},
+                            "energy": {"type": "score", "score": 0.0, "confidence": 0.9},
+                        }
+                    }
+                )
+            return web.json_response(
+                {
+                    "answers": {
+                        "voiceTone": {"choice": "curious", "confidence": 0.78},
+                        "energy": {"type": "score", "score": 4.0, "confidence": 0.9},
+                    }
+                }
+            )
 
         async def mock_openai_sse(req):
             resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
@@ -225,6 +276,29 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         self.assertEqual(self.spoken_calls[1]["voice_register"], "curious")
         self.assertTrue(self.spoken_calls[0]["reset_conversation"])
         self.assertFalse(self.spoken_calls[0]["continue_conversation"])
+
+    async def test_a_lively_turn_tells_the_engine_so(self):
+        async with self.client.post("/v1/bridge/turn", json={"text": "We won! I can't believe it!"}) as r:
+            self.assertTrue((await r.json())["ok"])
+        for _ in range(50):
+            if any("energy" in c for c in self.direct_calls):
+                break
+            await asyncio.sleep(0.02)
+        # the scorer is asked how lively the moment is in the same call as the tone of voice
+        self.assertIn(["energy", "voiceTone"], self.scorer_questions)
+        self.assertEqual([c["energy"] for c in self.direct_calls if "energy" in c], [0.75])
+
+    async def test_a_quiet_person_on_camera_calms_the_avatar(self):
+        call_ws = await self.client.ws_connect("/ws/call")
+        await call_ws.receive_json()
+        await call_ws.send_json({"type": "camera.frame", "jpeg_b64": "aGVsbG8="})
+        for _ in range(50):
+            if self.direct_calls:
+                break
+            await asyncio.sleep(0.02)
+        await call_ws.close()
+        self.assertIn(["attention", "emotion", "energy", "people_count"], self.scorer_questions)
+        self.assertEqual(self.direct_calls, [{"energy": 0.25, "source": "sparkscore"}])
 
     async def test_bidirectional_agent_ws_roundtrip_and_barge_in(self):
         # Switch bridge to agent-ws
@@ -302,6 +376,30 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         self.assertEqual(len(listed["avatars"]), 1)
         self.assertEqual(listed["avatars"][0]["slug"], "nova")
 
+    async def test_rolled_voices_suit_the_face(self):
+        portrait = base64.b64encode(make_tiny_png()).decode("ascii")
+        self.portrait_voice = "man"
+        self.pitches = [230.0, 118.0, 121.0]  # the first roll comes out high
+        async with self.client.post(
+            "/v1/studio/roll-voices-stream", json={"count": 2, "style": "warm", "portrait_b64": portrait}
+        ) as r:
+            voices = [e for e in _parse_sse(await r.text()) if e.get("type") == "voice"]
+        self.assertEqual(len(voices), 2)
+        # the face is looked at once; every roll asks for a man's voice, and the high one is rolled again
+        self.assertEqual(self.portrait_looks, 1)
+        self.assertEqual(len(self.speech_calls), 3)
+        self.assertTrue(all(c["input"].startswith("[deep male voice] Hey there") for c in self.speech_calls))
+        self.assertEqual(len({c["seed"] for c in self.speech_calls}), 3)
+        # the cue directs the voice; it is not part of what was said
+        self.assertTrue(voices[0]["text"].startswith("Hey there"))
+
+        # a face the engine cannot place gets any voice, unchecked
+        self.portrait_voice, self.speech_calls, self.pitches = "", [], [300.0]
+        async with self.client.post("/v1/studio/roll-voice", json={"portrait_b64": portrait}) as r:
+            self.assertTrue((await r.json())["ok"])
+        self.assertEqual(len(self.speech_calls), 1)
+        self.assertTrue(self.speech_calls[0]["input"].startswith("Hey there"))
+
     async def test_studio_native_glitter_compile_and_6register_mint(self):
         # Full cold-start compile + 6-register minting with ZERO PyTorch or external repos!
         async with self.client.post("/v1/studio/roll-voice", json={"text": "Hey there, ready to build!"}) as r:
@@ -357,14 +455,6 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         self.assertGreaterEqual(len(self.registered_calls), 2)
 
     async def test_studio_sse_streams_portraits_voices_and_build(self):
-        def _parse_sse(raw: str) -> list[dict]:
-            evs = []
-            for frame in raw.split("\n\n"):
-                for line in frame.splitlines():
-                    if line.startswith("data:"):
-                        evs.append(json.loads(line[5:].strip()))
-            return evs
-
         # 1. Stream 3 portraits over SSE
         async with self.client.post(
             "/v1/studio/generate-portraits-stream",
@@ -412,6 +502,48 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         self.assertEqual(len(done_evs), 1)
         self.assertTrue(done_evs[0]["ok"])
         self.assertEqual(done_evs[0]["avatar"]["slug"], "sol")
+
+    async def test_a_build_the_engine_did_not_take_ends_in_an_error_not_a_call(self):
+        self.engine_cannot_encode_faces = True
+        async with self.client.post("/v1/studio/generate-portraits-stream", json={"prompt": "an adult", "count": 1}) as r:
+            portrait = next(e for e in _parse_sse(await r.text()) if e.get("type") == "portrait")
+        async with self.client.post("/v1/studio/roll-voices-stream", json={"count": 1, "style": "warm"}) as r:
+            voice = next(e for e in _parse_sse(await r.text()) if e.get("type") == "voice")
+        async with self.client.post(
+            "/v1/studio/build-stream",
+            json={"name": "Vale", "portrait_b64": portrait["image_b64"], "voice_wav_b64": voice["wav_b64"],
+                  "voice_ref_text": voice["text"], "voice_codes": voice["voice_codes"]},
+        ) as r:
+            events = _parse_sse(await r.text())
+        self.assertEqual([e for e in events if e.get("type") == "done"], [])
+        errors = [e for e in events if e.get("type") == "error"]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("face", errors[0]["error"])
+        self.assertFalse(any(c.get("switch_to") for c in self.registered_calls))
+
+    async def test_a_built_avatar_is_put_back_on_an_engine_that_restarted(self):
+        from studio.api import AVATAR_RESTORE_KEY
+
+        async with self.client.post("/v1/studio/generate-portraits-stream", json={"prompt": "an adult", "count": 1}) as r:
+            portrait = next(e for e in _parse_sse(await r.text()) if e.get("type") == "portrait")
+        async with self.client.post("/v1/studio/roll-voices-stream", json={"count": 1, "style": "warm"}) as r:
+            voice = next(e for e in _parse_sse(await r.text()) if e.get("type") == "voice")
+        async with self.client.post(
+            "/v1/studio/build-stream",
+            json={"name": "Vale", "portrait_b64": portrait["image_b64"], "voice_wav_b64": voice["wav_b64"],
+                  "voice_ref_text": voice["text"], "voice_codes": voice["voice_codes"]},
+        ) as r:
+            self.assertTrue([e for e in _parse_sse(await r.text()) if e.get("type") == "done"])
+        built = self.registered_calls[-1]
+        self.registered_calls.clear()  # the engine restarts and knows only its bundled avatars
+
+        restore = self.app[AVATAR_RESTORE_KEY]
+        res = await asyncio.get_running_loop().run_in_executor(None, restore, "vale")
+        self.assertTrue(res["ok"])
+        self.assertEqual(self.registered_calls, [{**built, "switch_to": True}])
+        # an avatar this studio never built is not ours to register
+        self.assertIsNone(await asyncio.get_running_loop().run_in_executor(None, restore, "stranger"))
+        self.assertEqual(len(self.registered_calls), 1)
 
     async def test_stdlib_attach_bridge_roundtrip(self):
         from bridge.attach import run_attach_loop

@@ -184,6 +184,22 @@ VISION_EMOTION_CRITERIA: dict[str, str] = {
     "surprised": "Startled, wide-eyed, or amazed",
 }
 
+# How lively the moment is, asked of the scorer with every turn and every look through the
+# camera. The engine rests the avatar for longer between accents when it is quiet and for less
+# when it is lively.
+ENERGY_QUESTION: dict[str, Any] = {
+    "type": "score",
+    "instructions": "How lively is this moment?",
+    "criteria": [
+        "Very quiet, tired, sad or withdrawn",
+        "Calm and low-key",
+        "Ordinary, even conversation",
+        "Lively, engaged or animated",
+        "Very excited, laughing or intense",
+    ],
+}
+ENERGY_WHEN_ALONE = 0.25  # nobody on camera: calm
+
 VISION_ATTENTION_CRITERIA: dict[str, str] = {
     "absent": "No person present",
     "engaged_here": "Facing toward the monitor or camera (including looking slightly below the lens at the screen)",
@@ -548,15 +564,30 @@ class EmbodimentDirector:
 
     def __init__(self) -> None:
         self.prosody = HumanProsodyTracker()
-        self.last_vision: dict[str, Any] | None = None
-        self._last_mirror_at: float = 0.0
-        self._last_mirror_mood: str = ""
+        self.reset()
 
     def reset(self) -> None:
         self.prosody.reset()
-        self.last_vision = None
-        self._last_mirror_at = 0.0
-        self._last_mirror_mood = ""
+        self.last_vision: dict[str, Any] | None = None
+        self._last_mirror_at: float = 0.0
+        self._last_mirror_mood: str = ""
+        self.energy: float = 0.5  # how lively the moment is, 0 to 1
+        self._engine_energy: float = 0.5  # what the engine was last told
+
+    def observe_energy(self, answer: dict[str, Any] | None, *, level: float | None = None) -> float | None:
+        """Take the scorer's answer to `ENERGY_QUESTION` (or a `level` known without asking): the
+        energy moves halfway to each reading. Returns it when it has moved enough for the engine
+        to be told."""
+        if level is None:
+            score = (answer or {}).get("score")
+            if not isinstance(score, (int, float)):
+                return None
+            level = float(score) / (len(ENERGY_QUESTION["criteria"]) - 1)
+        self.energy += 0.5 * (min(1.0, max(0.0, level)) - self.energy)
+        if abs(self.energy - self._engine_energy) < 0.1:
+            return None
+        self._engine_energy = self.energy
+        return self.energy
 
     def record_vision(self, percept: dict[str, Any], now_s: float | None = None) -> str | None:
         """Store latest vision percept and return an optional rate-limited FlashHead mirror mood."""
