@@ -116,9 +116,11 @@ class MindStoreUnitTests(unittest.TestCase):
         store = MindStore(self.dir)
         self.assertEqual(store.put("My_Bot", {"name": "A"})["slug"], "my_bot")
         self.assertIsNone(store.get("my-bot"))
-        for word in ("providers", "models", "keys", "test"):
+        for word in ("providers", "models"):
             with self.assertRaises(ValueError):
                 store.put(word, {"name": "x"})
+        for word in ("keys", "test"):
+            self.assertEqual(store.put(word, {"name": "x"})["slug"], word)
 
     def test_system_prompt_carries_name_and_persona_without_claiming_a_past(self):
         prompt = compose_system_prompt({"name": "Nova", "persona": "Warm, curious, quick to laugh."})
@@ -318,6 +320,22 @@ class MindHttpTests(AioHTTPTestCase):
         last = self.upstream_requests[-1]["messages"]
         self.assertIn("Your name is Orin.", last[0]["content"])
         self.assertNotIn("pineapple", json.dumps(last))
+
+    async def test_an_avatar_may_be_called_test_or_keys(self):
+        for slug in ("test", "keys"):
+            r = await self.client.put(f"/v1/mind/{slug}", json={"name": slug.title(), "brain": self._brain()})
+            saved = await r.json()
+            self.assertTrue(saved["ok"], saved)
+            got = await (await self.client.get(f"/v1/mind/{slug}")).json()
+            self.assertEqual(got["mind"]["name"], slug.title())
+            self.assertEqual((await self.client.delete(f"/v1/mind/{slug}")).status, 200)
+        # The routes of those names still do their own work.
+        r = await self.client.post("/v1/mind/test", json={"name": "Nova", "brain": self._brain()})
+        self.assertIn("first_token_ms", await r.json())
+        # A name whose GET is a route of its own is still refused, and says why.
+        r = await self.client.put("/v1/mind/models", json={"name": "Models", "brain": self._brain()})
+        self.assertEqual(r.status, 400)
+        self.assertIn("cannot be an avatar's name", (await r.json())["error"])
 
     async def test_editing_a_mind_takes_effect_on_the_next_turn(self):
         await self.client.put("/v1/mind/nova", json={"name": "Nova", "persona": "Warm.", "brain": self._brain()})
