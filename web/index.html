@@ -182,7 +182,18 @@ h2 { margin: 0 0 18px; font-size: 23px; font-weight: 500; letter-spacing: -.01em
   background: rgba(0,0,0,.26); border: 1px solid var(--line-2); text-align: left; font-size: 16px; }
 .modelrow .mn { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .modelrow .ms { color: var(--mute); font-size: 14.5px; white-space: nowrap; }
-.editor { padding: 2px 0 2px; }
+.pair { display: flex; gap: 8px; margin-top: 7px; }
+.pair input { margin-top: 0; }
+.mini { flex: none; padding: 0 16px; border-radius: 10px; border: 1px solid var(--line-2); font-size: 15px; color: var(--soft); }
+.mini:hover { background: rgba(255,255,255,.08); color: #fff; }
+.keyrow { display: flex; align-items: center; gap: 10px; padding: 11px 14px; margin: 0 0 14px; border-radius: 10px;
+  background: rgba(0,0,0,.26); border: 1px solid var(--line-2); font-size: 15px; color: var(--soft); }
+.keyrow span { flex: 1; }
+.link { font-size: 14px; color: var(--soft); text-decoration: underline; text-underline-offset: 3px; }
+.link:hover { color: #fff; }
+.field select[size] { padding: 6px; }
+.field select[size] option { padding: 7px 8px; border-radius: 6px; }
+.field .hint { display: block; margin-top: 7px; font-size: 13.5px; color: var(--mute); }
 .note { margin: 0 0 14px; font-size: 13.5px; line-height: 1.5; color: var(--mute); }
 .note code, .kv code { font: 12.5px var(--mono); color: var(--soft); word-break: break-all; }
 .go { width: 100%; height: 54px; border-radius: 12px; background: #fff; color: #0b0f19; font-size: 17px; font-weight: 500;
@@ -795,14 +806,14 @@ async function recordStop() {
 function mindForm(root, mind, { action, onSubmit, title = true }) {
   const m = structuredClone(mind);
   const b = m.brain;
-  let open = false, note = "", busy = false, key = "", rtKey = ""; // typed keys live here until saved, never in the mind
+  let note = "", busy = false, key = "", rtKey = ""; // typed keys live here until saved, never in the mind
+  let replacing = false, typing = false, filter = "";
   const q = (sel) => root.querySelector(sel);
   const sig = () => `${b.provider}|${b.base_url}|${b.model}`;
 
   function draw() {
     const p = provider(b.provider), t = S.tested[sig()], rt = S.runtime;
     const direct = b.mode !== "runtime";
-    const status = !direct ? "" : t?.busy ? "listening" : t?.ok ? `first word ${Math.round(t.first_token_ms)} ms` : t ? "no answer" : p.needs_key && !p.has_key ? "needs a key" : "";
     root.innerHTML = `
       ${title ? "<h2>Mind</h2>" : ""}
       <label class="field">Name<input class="f-name" maxlength="40" placeholder="Nova" value="${esc(m.name)}" /></label>
@@ -811,16 +822,15 @@ function mindForm(root, mind, { action, onSubmit, title = true }) {
       <div class="field" style="margin-bottom:0">Brain</div>
       <div class="seg"><button data-mode="direct" class="${direct ? "on" : ""}">Direct model</button><button data-mode="runtime" class="${direct ? "" : "on"}">Enntity Runtime</button></div>
       ${direct ? `
-        <button class="modelrow f-row" aria-expanded="${open}"><i class="dot ${t?.busy ? "busy" : t?.ok ? "ok" : t ? "bad" : p.needs_key && !p.has_key ? "warn" : ""}"></i>
-          <span class="mn">${esc(b.model || p.default_model || p.label)}</span><span class="ms">${esc(status)}</span></button>
-        ${open ? `<div class="editor">
-          <label class="field">Provider<select class="f-provider">${S.providers.map((x) => `<option value="${esc(x.id)}" ${x.id === b.provider ? "selected" : ""}>${esc(x.label)}</option>`).join("")}</select></label>
-          ${p.id === "custom" || p.id === "ollama" ? `<label class="field">Endpoint<input class="f-base" placeholder="${esc(p.base_url || "https://host/v1")}" value="${esc(b.base_url)}" /></label>` : ""}
-          ${p.id !== "local" ? `<label class="field">Model<input class="f-model" list="${root.id}-models" placeholder="${esc(p.default_model || "choose a fast one")}" value="${esc(b.model)}" /><datalist id="${root.id}-models"></datalist></label>` : ""}
-          ${p.key_env ? `<label class="field">API key<input class="f-key" type="password" autocomplete="off" value="${esc(key)}" placeholder="${p.has_key ? "Saved on this box. Paste to replace." : "Kept on this box, never shown again"}" /></label>` : ""}
-          <button class="ghost f-test" ${busy ? "disabled" : ""}>Hear the first word</button>
-          ${note || p.note ? `<p class="note">${esc(note || p.note)}</p>` : ""}
-        </div>` : ""}` : `
+        <label class="field">Provider<select class="f-provider">${S.providers.map((x) => `<option value="${esc(x.id)}" ${x.id === b.provider ? "selected" : ""}>${esc(x.label)}</option>`).join("")}</select></label>
+        ${p.id === "custom" || p.id === "ollama" ? `<label class="field">Endpoint<input class="f-base" placeholder="${esc(p.base_url || "https://host/v1")}" value="${esc(b.base_url)}" /></label>` : ""}
+        ${!p.key_env ? "" : p.has_key && !replacing
+          ? `<div class="keyrow"><i class="dot ok"></i><span>Key saved on this box</span><button class="link f-replace">Replace</button></div>`
+          : `<div class="field">API key<span class="pair"><input class="f-key" type="password" autocomplete="off" value="${esc(key)}"
+              placeholder="${p.needs_key ? "Paste your key. It stays on this box." : "Only if the endpoint asks for one"}" /><button class="mini f-savekey">Save</button></span></div>`}
+        ${p.id === "local" ? "" : modelField(p)}
+        <button class="ghost f-test" ${busy ? "disabled" : ""}><i class="dot ${t?.busy ? "busy" : t?.ok ? "ok" : t ? "bad" : ""}" style="display:inline-block;margin-right:8px"></i>Hear the first word</button>
+        ${note || p.note ? `<p class="note">${esc(note || p.note)}</p>` : ""}` : `
         <div class="modelrow"><i class="dot ${rt.connected ? "ok" : "warn"}"></i>
           <span class="mn">${rt.connected ? esc(rt.entity || rt.name || "Connected") : "Not connected yet"}</span><span class="ms">${esc(rt.connected ? rt.runtime || "runtime" : "")}</span></div>
         <label class="field">Runtime address<input class="f-rt" placeholder="ws:// or wss:// address of the runtime" value="${esc(b.runtime_url)}" /></label>
@@ -828,13 +838,13 @@ function mindForm(root, mind, { action, onSubmit, title = true }) {
         <p class="note">This avatar becomes the face and voice of an entity on an Enntity Runtime. Identity, memory and character stay with the runtime; SparkLive performs what it says and does. Leave the address empty to let a runtime or any agent attach from its side at <code>${esc(ORIGIN.replace(/^http/, "ws"))}/ws/agent</code>.</p>`}
       <button class="go f-go" ${busy ? "disabled" : ""}>${esc(action(m.name.trim()))}</button>
       <p class="err f-err"></p>`;
-    if (direct && open && p.id !== "local") loadModels();
+    if (direct) loadModels();
   }
   function read() {
     m.name = q(".f-name")?.value ?? m.name;
     m.persona = q(".f-persona")?.value ?? m.persona;
     if (q(".f-base")) b.base_url = q(".f-base").value.trim();
-    if (q(".f-model")) b.model = q(".f-model").value.trim();
+    if (q("input.f-model") || q(".f-model")?.value) b.model = q(".f-model").value.trim();
     if (q(".f-rt")) b.runtime_url = q(".f-rt").value.trim();
     if (q(".f-key")) key = q(".f-key").value.trim();
     if (q(".f-rtkey")) rtKey = q(".f-rtkey").value.trim();
@@ -856,20 +866,45 @@ function mindForm(root, mind, { action, onSubmit, title = true }) {
       if (q(".f-rtkey")) q(".f-rtkey").value = "";
     }
   }
-  async function loadModels() {
-    const p = provider(b.provider), at = `${p.id}|${b.base_url}|${p.has_key}`;
-    if (p.id === "custom" && !b.base_url) return;
-    S.models[at] ??= j(`/v1/mind/models?provider=${encodeURIComponent(p.id)}${b.base_url ? `&base_url=${encodeURIComponent(b.base_url)}` : ""}`)
-      .then((r) => r.models || []);
-    const models = await S.models[at];
-    const list = q("datalist");
-    if (!models.length) delete S.models[at]; // ask again next time: the key or address may have been wrong
-    if (!list || !models.length || at !== `${provider(b.provider).id}|${b.base_url}|${p.has_key}`) return;
-    list.innerHTML = models.map((id) => `<option value="${esc(id)}"></option>`).join("");
-    if (!b.model && !p.default_model) {
-      b.model = models.find((id) => /flash|mini|haiku|lite|fast|instant|nano|small/i.test(id)) || models[0];
-      if (q(".f-model") && !q(".f-model").value) q(".f-model").value = b.model;
-    }
+  // The models an endpoint lists, kept per provider, address and key state: {busy} | {models} | {error}.
+  const listKey = () => `${b.provider}|${b.base_url}|${provider(b.provider).has_key}`;
+  const shown = (models) => {
+    const f = filter.trim().toLowerCase();
+    const rows = f ? models.filter((id) => id.toLowerCase().includes(f)) : models;
+    return (b.model && !rows.includes(b.model) ? [b.model, ...rows] : rows)
+      .map((id) => `<option value="${esc(id)}" ${id === b.model ? "selected" : ""}>${esc(id)}</option>`).join("");
+  };
+  function modelField(p) {
+    const L = S.models[listKey()], n = L?.models?.length || 0;
+    const byHand = `<input class="f-model" placeholder="${esc(p.default_model || "the model's id")}" value="${esc(b.model)}" />`;
+    if (p.id === "custom" && !b.base_url) return `<div class="field">Model<span class="hint">Enter the endpoint to see its models.</span></div>`;
+    if (!L || L.busy) return `<div class="field">Model<span class="hint">Loading the models…</span></div>`;
+    if (!n && p.needs_key && !p.has_key) return `<div class="field">Model<span class="hint">Save your key to see the models.</span></div>`;
+    if (!n) return `<div class="field">Model${byHand}<span class="hint">${esc(L.error)} <button class="link f-retry">Try again</button></span></div>`;
+    if (typing) return `<div class="field">Model${byHand}<span class="hint"><button class="link f-typing">Choose from the list</button></span></div>`;
+    return `<div class="field">Model
+      ${n > 12 ? `<input class="f-filter" type="search" placeholder="Search ${n} models" value="${esc(filter)}" />` : ""}
+      <select class="f-model" ${n > 12 ? 'size="6"' : ""}>${shown(L.models)}</select>
+      <span class="hint"><button class="link f-typing">Type a model id instead</button></span></div>`;
+  }
+  function loadModels() {
+    const p = provider(b.provider), at = listKey();
+    if (p.id === "local" || (p.id === "custom" && !b.base_url) || S.models[at]) return;
+    S.models[at] = { busy: true };
+    j(`/v1/mind/models?provider=${encodeURIComponent(p.id)}${b.base_url ? `&base_url=${encodeURIComponent(b.base_url)}` : ""}`)
+      .catch((err) => ({ error: err.message }))
+      .then((r) => {
+        S.models[at] = r.models?.length ? { models: r.models } : { error: r.error || "That endpoint lists no models." };
+        if (at !== listKey() || !root.isConnected) return;
+        read();
+        const ids = S.models[at].models;
+        // A short list starts on a fast one: an avatar that waits to answer is not live. A long one is theirs to choose from.
+        if (ids && !b.model) {
+          b.model = ids.includes(p.default_model) ? p.default_model : ids.length > 12 ? ""
+            : ids.find((id) => /(^|[-/_.:])(flash|mini|haiku|lite|fast|instant|nano|small)($|[-/_.:\d])/i.test(id)) || ids[0];
+        }
+        draw();
+      });
   }
   async function test() {
     read();
@@ -879,7 +914,7 @@ function mindForm(root, mind, { action, onSubmit, title = true }) {
     draw();
     const r = await send("/v1/mind/test", { slug: "test", name: m.name || "Nova", persona: m.persona, brain: b, api_key: key || undefined });
     S.tested[at] = r;
-    note = r.ok ? `“${r.reply}”` : /\b40[13]\b/.test(r.error) ? "The endpoint did not accept that key."
+    note = r.ok ? `“${r.reply}” First word in ${Math.round(r.first_token_ms)} ms.` : /\b40[13]\b/.test(r.error) ? "The endpoint did not accept that key."
       : /\b404\b/.test(r.error) ? "That model or address was not found." : String(r.error || "No answer from that model.").slice(0, 180);
     busy = false;
     read(); draw();
@@ -890,22 +925,41 @@ function mindForm(root, mind, { action, onSubmit, title = true }) {
     if (!t) return;
     read();
     if (t.dataset.mode) { b.mode = t.dataset.mode; draw(); }
-    else if (t.classList.contains("f-row")) { open = !open; draw(); }
+    else if (t.classList.contains("f-savekey")) {
+      if (!key) { note = "Paste a key first."; draw(); return; }
+      try { await saveKeys(); replacing = false; note = ""; } catch (err) { note = err.message; }
+      draw();
+    }
+    else if (t.classList.contains("f-replace")) { replacing = true; draw(); q(".f-key").focus(); }
+    else if (t.classList.contains("f-typing")) { typing = !typing; draw(); }
+    else if (t.classList.contains("f-retry")) { delete S.models[listKey()]; draw(); }
     else if (t.classList.contains("f-test")) test();
     else if (t.classList.contains("f-go")) {
       busy = true;
       t.disabled = true;
-      try { await saveKeys(); await onSubmit(read()); }
+      try {
+        if (b.mode !== "runtime" && b.provider !== "local" && !b.model && !provider(b.provider).default_model) throw new Error("Choose a model.");
+        await saveKeys(); await onSubmit(read());
+      }
       catch (err) { busy = false; draw(); q(".f-err").textContent = err.message; }
       busy = false;
     }
   };
   root.onchange = (e) => {
-    if (e.target.classList.contains("f-provider")) { read(); b.provider = e.target.value; b.model = ""; b.base_url = ""; note = ""; draw(); }
-    else if (e.target.classList.contains("f-base")) { read(); loadModels(); }
+    if (e.target.classList.contains("f-provider")) {
+      read();
+      Object.assign(b, { provider: e.target.value, model: "", base_url: "" });
+      note = key = filter = ""; replacing = typing = false;
+      draw();
+    }
+    else if (e.target.classList.contains("f-base")) { read(); b.model = ""; draw(); }
   };
   root.oninput = (e) => {
     if (e.target.classList.contains("f-name")) q(".f-go").textContent = action(e.target.value.trim());
+    else if (e.target.classList.contains("f-filter")) { filter = e.target.value; q("select.f-model").innerHTML = shown(S.models[listKey()].models); }
+  };
+  root.onkeydown = (e) => {
+    if (e.key === "Enter" && e.target.classList.contains("f-key")) { e.preventDefault(); q(".f-savekey").click(); }
   };
   draw();
   return { read };
