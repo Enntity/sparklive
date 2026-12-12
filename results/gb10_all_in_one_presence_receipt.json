@@ -102,7 +102,7 @@
       "avg_gb10_duty_pct": 77.0,
       "concurrent_inkling_wall_ms": 8814.82,
       "concurrent_inkling_reply": "Hey there, hope your day\u2019s as bright as a grin!",
-      "entity_switch_to_pixel_ms": 1.12,
+      "entity_switch_to_c_ms": 1.12,
       "entity_switch_back_ms": 128.84
     }
   },

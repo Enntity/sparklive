@@ -1,0 +1,585 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- SparkLive cards in the Enntity arcade style (same page as Glitter's cards). Rendered by render_cards.py:
+     ?card=social (1280 x 640), ?card=banner (2172 x 724), or
+     ?card=banner&t=0..1 for the seamless animated README hero (banner.gif). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SparkLive cards</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=block" rel="stylesheet">
+<style>
+  :root {
+    --bg: #04050d; --ink: #f6f7ff; --dim: #95a0d8; --cyan: #3ee8ff; --blue: #2f6bff;
+    --pink: #ff4fd8; --violet: #a46bff; --yellow: #ffe23d; --orange: #ff7a1a; --green: #45f59a;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { background: var(--bg); }
+  body { width: var(--w); height: var(--h); overflow: hidden; position: relative; font-family: "Press Start 2P", monospace; color: var(--ink); line-height: 1.25; }
+  #bgfx { position: absolute; inset: 0; }
+  .frame { position: absolute; inset: 18px; border-radius: 30px; border: 5px solid transparent;
+    background: linear-gradient(var(--bg), var(--bg)) padding-box,
+                linear-gradient(var(--border-ang, 120deg), var(--pink), var(--yellow) 28%, var(--cyan) 62%, var(--violet) 86%, var(--pink)) border-box;
+    box-shadow: 0 0 28px rgba(255, 79, 216, 0.38), 0 0 44px rgba(62, 232, 255, 0.30), inset 0 0 46px rgba(164, 107, 255, 0.16); }
+  .frame-inner { position: absolute; inset: 0; border-radius: 26px; overflow: hidden; }
+  #stars { position: absolute; inset: 0; pointer-events: none; }
+  .brand { position: absolute; display: flex; align-items: center; gap: 14px; font-family: "Press Start 2P"; font-weight: 700; letter-spacing: 1px; }
+  .brand svg { display: block; }
+  .title-wrap { position: absolute; }
+  .title { position: relative; font-family: "Press Start 2P"; font-weight: 700; line-height: 1; white-space: nowrap; letter-spacing: 2px;
+    background-clip: text; -webkit-background-clip: text; color: transparent;
+    background-image: linear-gradient(105deg,
+      #ff4fd8 0%, #ff82e8 14%, #ffe23d 32%, #fff8cc 40%, #3ee8ff 54%, #9c6dff 74%, #ff4fd8 90%, #ffe23d 100%);
+    background-size: 240% 100%;
+    background-position: var(--sheen, 12%) 0%; }
+  .title-shadow { position: absolute; font-family: "Press Start 2P"; font-weight: 700; line-height: 1; white-space: nowrap; letter-spacing: 2px; color: #36126b; }
+  .title-glow { position: absolute; inset: 0; font-family: "Press Start 2P"; font-weight: 700; line-height: 1; white-space: nowrap; letter-spacing: 2px; color: transparent;
+    -webkit-text-stroke: 2px rgba(255, 255, 255, 0.18); pointer-events: none; }
+  .sub { position: absolute; display: flex; align-items: center; font-weight: 700; letter-spacing: 0.4px; white-space: nowrap; }
+  .sub .sep { display: inline-flex; align-items: center; justify-content: center; margin: 0 0.52em; filter: drop-shadow(0 0 6px rgba(255, 79, 216, 0.85)); }
+  .stats { position: absolute; display: flex; }
+  .stats.col { flex-direction: column; row-gap: var(--rowgap, 34px); }
+  .stats.col .stat { padding: 0 0 0 24px; border-left: 3px solid rgba(255, 79, 216, 0.72); }
+  .stat { padding: 0 var(--gap, 22px); border-left: 3px solid rgba(255, 79, 216, 0.72); }
+  .stat:first-child { padding-left: 0; border-left: 0; }
+  .stat .k { font-family: "Press Start 2P"; font-weight: 700; color: var(--violet); letter-spacing: 0; white-space: nowrap; }
+  .stat .v { font-family: "Press Start 2P"; font-weight: 700; color: var(--yellow); line-height: 1; white-space: nowrap;
+    text-shadow: 0 0 18px rgba(255, 226, 61, 0.58), 4px 4px 0 #6b3200; }
+  .stat .v small { font-size: 0.36em; color: var(--cyan); text-shadow: 0 0 10px rgba(62, 232, 255, 0.55); margin-left: 0.14em; }
+  .stat .n { color: var(--dim); white-space: nowrap; margin-top: 8px; }
+  .feats { position: absolute; display: grid; }
+  .feat { display: flex; align-items: center; gap: 15px; white-space: nowrap; }
+  .feat b { color: var(--cyan); font-weight: 700; }
+  .feat em { font-style: normal; color: var(--pink); font-weight: 700; }
+  .ico { flex: none; border: 3px solid var(--pink); border-radius: 7px; display: grid; place-items: center;
+    background: rgba(255, 79, 216, 0.09);
+    box-shadow: 0 0 12px rgba(255, 79, 216, 0.48), inset 0 0 8px rgba(62, 232, 255, 0.25); }
+  .ico svg { display: block; width: 64%; height: 64%; }
+  .gh { position: absolute; display: flex; align-items: center; gap: 12px; font-weight: 700; color: var(--violet); white-space: nowrap;
+    text-shadow: 0 0 14px rgba(164, 107, 255, 0.55); }
+  .foot { position: absolute; color: #8a94c4; white-space: nowrap; }
+  #viz { position: absolute; }
+  #glints { position: absolute; inset: 0; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="bgfx"></canvas>
+<div class="frame"><div class="frame-inner"><canvas id="stars"></canvas></div></div>
+<div class="brand" id="brand"></div>
+<div class="title-shadow" id="tshadow">SparkLive</div>
+<div class="title-wrap" id="title">
+  <div class="title" id="tface">SparkLive</div>
+  <div class="title-glow" aria-hidden="true">SparkLive</div>
+</div>
+<div class="sub" id="sub">
+  <span>Live AI Avatars</span>
+  <span class="sep"><svg width="16" height="16" viewBox="0 0 16 16"><path d="M8 0L9.8 6.2L16 8L9.8 9.8L8 16L6.2 9.8L0 8L6.2 6.2Z" fill="#ff4fd8"/><rect x="7" y="7" width="2" height="2" fill="#fff"/></svg></span>
+  <span>Voice + 25 fps Video</span>
+  <span class="sep"><svg width="16" height="16" viewBox="0 0 16 16"><path d="M8 0L9.8 6.2L16 8L9.8 9.8L8 16L6.2 9.8L0 8L6.2 6.2Z" fill="#ffe23d"/><rect x="7" y="7" width="2" height="2" fill="#fff"/></svg></span>
+  <span>One DGX Spark</span>
+</div>
+<div class="stats" id="stats">
+  <div class="stat"><div class="k">Live video</div><div class="v">25<small>fps</small></div><div class="n">lip-synced speech</div></div>
+  <div class="stat"><div class="k">Voice</div><div class="v">44.1<small>kHz</small></div><div class="n">expressive speech</div></div>
+  <div class="stat"><div class="k">New avatar</div><div class="v">~7<small>min</small></div><div class="n">photo to live call</div></div>
+</div>
+<div class="feats" id="feats">
+  <div class="feat">
+    <div class="ico" style="border-color:#ff4fd8">
+      <svg viewBox="0 0 16 16" shape-rendering="crispEdges">
+        <path d="M7 1h2v4h1v1h1v1h4v2h-4v1h-1v1H9v4H7v-4H6v-1H5V9H1V7h4V6h1V5h1V1z" fill="#ffe23d"/>
+        <rect x="7" y="7" width="2" height="2" fill="#ffffff"/>
+      </svg>
+    </div>
+    <span>Any <em>mind</em>: a local model, a cloud key, or <b>your own agent</b></span>
+  </div>
+  <div class="feat">
+    <div class="ico" style="border-color:#3ee8ff;box-shadow:0 0 12px rgba(62,232,255,0.48),inset 0 0 8px rgba(164,107,255,0.28)">
+      <svg viewBox="0 0 16 16" shape-rendering="crispEdges">
+        <rect x="1" y="2" width="14" height="11" fill="#3ee8ff"/>
+        <rect x="3" y="4" width="10" height="7" fill="#060816"/>
+        <rect x="6" y="5" width="4" height="3" fill="#ff4fd8"/>
+        <rect x="5" y="9" width="6" height="2" fill="#a46bff"/>
+        <rect x="6" y="14" width="4" height="1" fill="#3ee8ff"/>
+      </svg>
+    </div>
+    <span>Web studio: <b>Face · Voice · Mind · Meet</b></span>
+  </div>
+  <div class="feat">
+    <div class="ico" style="border-color:#a46bff;box-shadow:0 0 12px rgba(164,107,255,0.52),inset 0 0 8px rgba(69,245,154,0.22)">
+      <svg viewBox="0 0 16 16" shape-rendering="crispEdges">
+        <polygon points="9,1 3,9 7.5,9 6,15 13,7 8.5,7" fill="#45f59a"/>
+        <polygon points="8.5,3 5,8 8,8 7.3,12 11,8 8,8" fill="#ffe23d"/>
+      </svg>
+    </div>
+    <span><b>WebRTC</b> calls + web, Python and macOS clients</span>
+  </div>
+</div>
+<canvas id="viz"></canvas>
+<div class="gh" id="gh"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span>github.com/Enntity/sparklive</span></div>
+<div class="foot" id="foot">Apache-2.0 · NVIDIA DGX Spark (GB10) · engine: Glitter</div>
+<canvas id="glints"></canvas>
+<script>
+const P = new URLSearchParams(location.search);
+const CARD = P.get("card") || "social";
+const T = parseFloat(P.get("t") ?? "0.04"); // 0..1 seamless animation phase
+
+const L = {
+  social: {
+    w: 1280, h: 640,
+    brand: [58, 48, 19],
+    title: [58, 112, 62],
+    sub: [60, 212, 13.5],
+    stats: [60, 282, 11.5, 42, 10.5], statsCol: false, gap: 20,
+    feats: [60, 444, 12.2, 46, 30],
+    viz: [828, 36, 412, 504],
+    gh: [868, 570, 12, 22],
+    foot: null,
+  },
+  banner: {
+    w: 2172, h: 724,
+    brand: [82, 58, 25],
+    title: [80, 146, 96],
+    sub: [84, 290, 20],
+    stats: [1222, 76, 17, 56, 14.5], statsCol: true, rowgap: 38,
+    feats: [84, 378, 18.2, 66, 42],
+    viz: [1626, 46, 488, 540],
+    gh: [1484, 634, 19, 30],
+    foot: [84, 640, 16],
+  },
+}[CARD];
+
+document.body.style.setProperty("--w", `${L.w}px`);
+document.body.style.setProperty("--h", `${L.h}px`);
+document.body.style.setProperty("--border-ang", `${115 + Math.sin(T * Math.PI * 2) * 35}deg`);
+document.body.style.setProperty("--sheen", `${(8 + T * 100) % 100}%`);
+
+const at = (id, x, y) => Object.assign(document.getElementById(id).style, { left: `${x}px`, top: `${y}px` });
+
+// Enntity mark (matches SparkScore & SparkLing sibling cards).
+const brand = document.getElementById("brand");
+const bs = L.brand[2];
+brand.innerHTML = `<svg width="${bs * 1.2}" height="${bs * 1.2}" viewBox="0 0 48 48" fill="none" stroke="#fff" stroke-width="5">
+  <circle cx="24" cy="24" r="20"/><circle cx="24" cy="19" r="7"/><path d="M10.5 38.5c3-6.5 8-9.5 13.5-9.5s10.5 3 13.5 9.5"/></svg><span style="font-size:${bs}px">ENNTITY</span>`;
+at("brand", L.brand[0], L.brand[1]);
+
+const title = document.getElementById("title"), ts = document.getElementById("tshadow");
+title.style.fontSize = ts.style.fontSize = `${L.title[2]}px`;
+at("title", L.title[0], L.title[1]);
+at("tshadow", L.title[0] + L.title[2] * 0.055, L.title[1] + L.title[2] * 0.075);
+title.style.filter = "drop-shadow(0 0 22px rgba(255, 79, 216, 0.44)) drop-shadow(0 0 12px rgba(62, 232, 255, 0.36))";
+
+const subEl = document.getElementById("sub");
+subEl.style.fontSize = `${L.sub[2]}px`;
+subEl.querySelectorAll(".sep svg").forEach((s) => {
+  const sz = Math.round(L.sub[2] * 0.85);
+  s.setAttribute("width", sz);
+  s.setAttribute("height", sz);
+});
+at("sub", L.sub[0], L.sub[1]);
+
+const st = document.getElementById("stats");
+at("stats", L.stats[0], L.stats[1]);
+if (L.statsCol) { st.classList.add("col"); st.style.setProperty("--rowgap", `${L.rowgap}px`); }
+if (L.gap) st.style.setProperty("--gap", `${L.gap}px`);
+st.querySelectorAll(".k").forEach((e) => (e.style.fontSize = `${L.stats[2]}px`));
+st.querySelectorAll(".v").forEach((e) => { e.style.fontSize = `${L.stats[3]}px`; e.style.marginTop = `${L.stats[3] * 0.16}px`; });
+st.querySelectorAll(".n").forEach((e) => (e.style.fontSize = `${L.stats[4]}px`));
+
+const fe = document.getElementById("feats");
+at("feats", L.feats[0], L.feats[1]);
+fe.style.fontSize = `${L.feats[2]}px`;
+fe.style.rowGap = `${L.feats[3] - L.feats[4]}px`;
+fe.querySelectorAll(".ico").forEach((e) => { e.style.width = e.style.height = `${L.feats[4]}px`; });
+
+const gh = document.getElementById("gh");
+at("gh", L.gh[0], L.gh[1]);
+gh.style.fontSize = `${L.gh[2]}px`;
+gh.querySelector("svg").setAttribute("width", L.gh[3]);
+gh.querySelector("svg").setAttribute("height", L.gh[3]);
+
+const foot = document.getElementById("foot");
+if (L.foot) { at("foot", L.foot[0], L.foot[1]); foot.style.fontSize = `${L.foot[2]}px`; } else foot.remove();
+
+// Helper: crisp arcade 4-point sparkle burst
+function drawSparkleStar(ctx, x, y, r, color, alpha, rot = 0) {
+  if (alpha <= 0.02 || r <= 0.5) return;
+  ctx.save();
+  ctx.translate(x, y);
+  if (rot) ctx.rotate(rot);
+  ctx.globalAlpha = Math.min(1, alpha);
+
+  const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, r * 1.45);
+  grad.addColorStop(0, color);
+  grad.addColorStop(0.35, color + "88");
+  grad.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(0, 0, r * 1.45, 0, Math.PI * 2);
+  ctx.fill();
+
+  const w = Math.max(1.2, r * 0.22);
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(0, -r);
+  ctx.lineTo(w, -w);
+  ctx.lineTo(r, 0);
+  ctx.lineTo(w, w);
+  ctx.lineTo(0, r);
+  ctx.lineTo(-w, w);
+  ctx.lineTo(-r, 0);
+  ctx.lineTo(-w, -w);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = "#ffffff";
+  const c = Math.max(1.2, r * 0.24);
+  ctx.fillRect(-c, -c, c * 2, c * 2);
+  ctx.restore();
+}
+
+// 1. Cosmic background + twinkling iridescent glitter starfield
+const bgcv = document.getElementById("bgfx");
+bgcv.width = L.w; bgcv.height = L.h;
+const bg = bgcv.getContext("2d");
+bg.fillStyle = "#04050d";
+bg.fillRect(0, 0, L.w, L.h);
+
+const stcv = document.getElementById("stars");
+stcv.width = L.w - 36; stcv.height = L.h - 36;
+const sg = stcv.getContext("2d");
+
+const [vx, vy, vw, vh] = L.viz;
+const neb1 = sg.createRadialGradient(vx + vw * 0.5 - 18, vy + vh * 0.45 - 18, 12, vx + vw * 0.5 - 18, vy + vh * 0.45 - 18, vw * 0.92);
+neb1.addColorStop(0, "rgba(255, 79, 216, 0.18)");
+neb1.addColorStop(0.42, "rgba(62, 232, 255, 0.11)");
+neb1.addColorStop(0.76, "rgba(164, 107, 255, 0.05)");
+neb1.addColorStop(1, "rgba(4, 5, 13, 0)");
+sg.fillStyle = neb1;
+sg.fillRect(0, 0, stcv.width, stcv.height);
+
+const neb2 = sg.createRadialGradient(L.title[0] + 240, L.title[1] + 28, 10, L.title[0] + 240, L.title[1] + 28, 440);
+neb2.addColorStop(0, "rgba(255, 79, 216, 0.13)");
+neb2.addColorStop(0.55, "rgba(62, 232, 255, 0.06)");
+neb2.addColorStop(1, "rgba(4, 5, 13, 0)");
+sg.fillStyle = neb2;
+sg.fillRect(0, 0, stcv.width, stcv.height);
+
+// A sparkle star that lands on a line of text reads as a smudge on a letter, so those are skipped
+const textBoxes = ["brand", "sub", "stats", "feats", "gh", "foot"].map((i) => document.getElementById(i))
+  .filter(Boolean).map((e) => e.getBoundingClientRect());
+const onText = (x, y) => textBoxes.some((b) => x + 23 > b.left - 12 && x + 23 < b.right + 12 && y + 23 > b.top - 12 && y + 23 < b.bottom + 12);
+
+let seed = 42;
+const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+const palette = ["#ffe23d", "#3ee8ff", "#ff4fd8", "#a46bff", "#45f59a", "#ffffff"];
+const nStars = Math.floor((stcv.width * stcv.height) / 2900);
+for (let i = 0; i < nStars; i++) {
+  const x = rnd() * stcv.width;
+  const y = rnd() * stcv.height;
+  const r = rnd();
+  const phase = rnd() * Math.PI * 2;
+  const freq = rnd() > 0.62 ? 2 : 1;
+  const tw = 0.36 + 0.64 * Math.pow(0.5 + 0.5 * Math.sin(T * Math.PI * 2 * freq + phase), 2);
+  const col = r > 0.68 ? palette[Math.floor(rnd() * 5)] : "#ffffff";
+  if (r > 0.94) {
+    const size = 5 + rnd() * 7;
+    if (!onText(x, y)) drawSparkleStar(sg, x, y, size, col, tw * 0.92);
+  } else {
+    sg.globalAlpha = tw * (r > 0.7 ? 0.95 : 0.65);
+    sg.fillStyle = col;
+    const s = r > 0.86 ? 4 : r > 0.56 ? 3 : 2;
+    sg.fillRect(Math.round(x), Math.round(y), s, s);
+  }
+}
+sg.globalAlpha = 1;
+
+// Canvas text needs the pixel font, so the centerpiece waits for it
+document.fonts.load('700 12px "Press Start 2P"').then(() => {
+// 2. Centerpiece: a live call window (a face, its voice meter) with voice, ears, mind and video in orbit
+const vcv = document.getElementById("viz");
+Object.assign(vcv.style, { left: `${vx}px`, top: `${vy}px` });
+vcv.width = vw; vcv.height = vh;
+const ctx = vcv.getContext("2d");
+const TAU = Math.PI * 2;
+const big = CARD === "banner";
+const cx = vw * 0.50;
+const cy = vh * 0.45;
+const R = Math.min(vw, vh) * 0.285;
+
+// The call window: every motion below uses whole turns of T, so the README loop is seamless
+const sw = R * 1.62, sh = R * 1.96, rad = R * 0.17;
+const sx0 = cx - sw / 2, sy0 = cy - sh / 2 + Math.sin(T * TAU) * R * 0.025;
+const windowPath = () => { ctx.beginPath(); ctx.roundRect(sx0, sy0, sw, sh, rad); };
+
+// Pedestal rings under the window, and the tilted orbits around it
+const pedY = cy + R * 1.48;
+for (let k = 0; k < 3; k++) {
+  const rx = R * (0.48 + k * 0.34);
+  ctx.beginPath();
+  ctx.ellipse(cx, pedY, rx, rx * 0.24, 0, 0, TAU);
+  ctx.strokeStyle = k === 0 ? "rgba(62, 232, 255, 0.45)" : k === 1 ? "rgba(255, 79, 216, 0.30)" : "rgba(164, 107, 255, 0.18)";
+  ctx.lineWidth = k === 0 ? 1.8 : 1.1;
+  ctx.stroke();
+}
+for (let k = 0; k < 3; k++) {
+  const rr = R * (1.36 + k * 0.17);
+  ctx.beginPath();
+  ctx.ellipse(cx, cy, rr, rr * 0.36, -0.24 + k * 0.24, 0, TAU);
+  ctx.strokeStyle = k === 0 ? "rgba(62, 232, 255, 0.30)" : k === 1 ? "rgba(255, 79, 216, 0.24)" : "rgba(164, 107, 255, 0.18)";
+  ctx.lineWidth = k === 0 ? 1.6 : 1.1;
+  ctx.setLineDash(k === 1 ? [6, 6] : []);
+  ctx.stroke();
+}
+ctx.setLineDash([]);
+
+function proj(p) {
+  const sc = 4.4 / (4.4 - p[2] * 0.42);
+  return [cx + p[0] * R * sc, cy + p[1] * R * sc, p[2], sc];
+}
+
+// What a live avatar is made of, on two counter-tilted orbits (180 deg apart on each)
+const PARTS = [
+  { name: "voice", color: "#ffe23d", orbitR: 1.56, yTilt:  0.64, phase: 0.06 },
+  { name: "ears",  color: "#3ee8ff", orbitR: 1.56, yTilt:  0.64, phase: 0.56 },
+  { name: "mind",  color: "#45f59a", orbitR: 1.52, yTilt: -0.60, phase: 0.92 },
+  { name: "video", color: "#ff4fd8", orbitR: 1.52, yTilt: -0.60, phase: 0.42 },
+].map((p) => {
+  const th = (T + p.phase) * TAU;
+  const [sx, sy, sz, sc] = proj([Math.cos(th) * p.orbitR, Math.cos(th) * p.yTilt, Math.sin(th) * p.orbitR]);
+  return { ...p, sx, sy, sz, sc };
+});
+
+function drawPart(s) {
+  // The tether and its data packet stop at the window's edge
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, vw, vh);
+  ctx.roundRect(sx0, sy0, sw, sh, rad);
+  ctx.clip("evenodd");
+  const pulse = 0.58 + 0.42 * Math.sin(T * TAU * 2 + s.phase * 12);
+  const beam = ctx.createLinearGradient(cx, cy, s.sx, s.sy);
+  beam.addColorStop(0, "rgba(255, 255, 255, 0.58)");
+  beam.addColorStop(0.45, s.color + "aa");
+  beam.addColorStop(1, s.color + "ee");
+  ctx.strokeStyle = beam;
+  ctx.lineWidth = (s.sz > 0 ? 2.2 : 1.4) * s.sc;
+  ctx.globalAlpha = (s.sz > 0 ? 0.78 : 0.42) * pulse;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(s.sx, s.sy);
+  ctx.stroke();
+  const u = (T * 2 + s.phase) % 1;
+  ctx.globalAlpha = s.sz > 0 ? 0.96 : 0.50;
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(cx + (s.sx - cx) * u - 2.2, cy + (s.sy - cy) * u - 2.2, 4.4, 4.4);
+  ctx.restore();
+
+  ctx.save();
+  const gemR = (big ? 18 : 15) * s.sc;
+  drawSparkleStar(ctx, s.sx, s.sy, gemR, s.color, s.sz > 0 ? 1.0 : 0.72);
+  const fs = Math.round((big ? 11.5 : 9.2) * Math.min(1.08, Math.max(0.84, s.sc)));
+  ctx.font = `700 ${fs}px "Press Start 2P", monospace`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  const tw = ctx.measureText(s.name).width;
+  const padX = 7, padY = 4;
+  const ly = s.sy + gemR * 0.80;
+  ctx.globalAlpha = s.sz > 0 ? 0.95 : 0.74;
+  ctx.fillStyle = "#060816";
+  ctx.strokeStyle = s.color;
+  ctx.lineWidth = 1.7;
+  const rx = Math.max(4, Math.min(vw - tw - padX * 2 - 4, s.sx - tw / 2 - padX));
+  const rw = tw + padX * 2, rh = fs + padY * 2;
+  ctx.beginPath();
+  ctx.roundRect(rx, ly - padY, rw, rh, 4);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = "#f6f7ff";
+  ctx.fillText(s.name, rx + rw / 2, ly + 1);
+  ctx.restore();
+}
+
+function drawWindow() {
+  ctx.save();
+  ctx.shadowColor = "#3ee8ff";
+  ctx.shadowBlur = 26;
+  const glass = ctx.createLinearGradient(0, sy0, 0, sy0 + sh);
+  glass.addColorStop(0, "#0d1233");
+  glass.addColorStop(1, "#1d0b3a");
+  ctx.fillStyle = glass;
+  windowPath();
+  ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  windowPath();
+  ctx.clip();
+  const hx = cx, hy = sy0 + sh * 0.40, hr = sw * 0.225;
+  const halo = ctx.createRadialGradient(hx, hy, hr * 0.4, hx, hy, hr * 2.7);
+  halo.addColorStop(0, "rgba(255, 79, 216, 0.44)");
+  halo.addColorStop(0.5, "rgba(62, 232, 255, 0.16)");
+  halo.addColorStop(1, "rgba(4, 5, 13, 0)");
+  ctx.fillStyle = halo;
+  ctx.fillRect(sx0, sy0, sw, sh);
+
+  // Shoulders, neck, head
+  const cloth = ctx.createLinearGradient(0, sy0 + sh * 0.66, 0, sy0 + sh);
+  cloth.addColorStop(0, "#a46bff");
+  cloth.addColorStop(1, "#2f6bff");
+  ctx.fillStyle = cloth;
+  ctx.beginPath();
+  ctx.ellipse(hx, sy0 + sh * 1.03, sw * 0.43, sh * 0.35, 0, Math.PI, TAU);
+  ctx.fill();
+  ctx.fillStyle = "#ff9be9";
+  ctx.fillRect(hx - hr * 0.30, hy + hr * 0.70, hr * 0.60, hr * 0.62);
+  const skin = ctx.createLinearGradient(hx - hr, hy - hr, hx + hr, hy + hr);
+  skin.addColorStop(0, "#ffeefc");
+  skin.addColorStop(0.5, "#ffa6ec");
+  skin.addColorStop(1, "#ff4fd8");
+  ctx.fillStyle = skin;
+  ctx.beginPath();
+  ctx.arc(hx, hy, hr, 0, TAU);
+  ctx.fill();
+  ctx.lineWidth = big ? 3 : 2.4;
+  ctx.strokeStyle = "#ffffff";
+  ctx.stroke();
+
+  // Pixel eyes (one blink per loop) and a mouth that moves with the voice
+  const blink = T > 0.47 && T < 0.52 ? 0.2 : 1;
+  const es = Math.round(hr * 0.21);
+  ctx.fillStyle = "#1a0b3a";
+  for (const side of [-1, 1]) {
+    const eh = Math.max(2, Math.round(es * blink));
+    ctx.fillRect(Math.round(hx + side * hr * 0.38 - es / 2), Math.round(hy - hr * 0.10 - eh / 2), es, eh);
+  }
+  const talk = Math.abs(Math.sin(T * TAU * 3));
+  const mw = hr * 0.56, mh = hr * (0.11 + 0.20 * talk);
+  ctx.beginPath();
+  ctx.ellipse(hx, hy + hr * 0.34, mw / 2, mh * 1.5, 0, 0, Math.PI);
+  ctx.fill();
+
+  // Voice meter along the bottom of the window
+  ctx.fillStyle = "rgba(4, 5, 13, 0.60)";
+  ctx.fillRect(sx0, sy0 + sh * 0.80, sw, sh * 0.20);
+  const n = 17, bw = sw * 0.030, gap = sw * 0.019;
+  const x0 = cx - (n * bw + (n - 1) * gap) / 2, midY = sy0 + sh * 0.90;
+  const meter = ctx.createLinearGradient(x0, 0, x0 + n * (bw + gap), 0);
+  meter.addColorStop(0, "#3ee8ff");
+  meter.addColorStop(0.5, "#ffe23d");
+  meter.addColorStop(1, "#ff4fd8");
+  ctx.fillStyle = meter;
+  for (let i = 0; i < n; i++) {
+    const shape = 0.45 + 0.55 * Math.sin((Math.PI * (i + 0.5)) / n);
+    const amp = 0.16 + 0.84 * Math.pow(Math.abs(Math.sin(T * TAU * (1 + (i % 3)) + i * 1.3)), 1.4) * shape;
+    const h = Math.max(3, sh * 0.15 * amp);
+    ctx.fillRect(Math.round(x0 + i * (bw + gap)), Math.round(midY - h / 2), Math.max(2, Math.round(bw)), Math.round(h));
+  }
+
+  // Scanlines, then the LIVE badge
+  ctx.globalAlpha = 0.06;
+  ctx.fillStyle = "#ffffff";
+  for (let y = sy0; y < sy0 + sh; y += 4) ctx.fillRect(sx0, y, sw, 1);
+  ctx.globalAlpha = 1;
+  const fs = big ? 11 : 9;
+  ctx.font = `700 ${fs}px "Press Start 2P", monospace`;
+  ctx.textBaseline = "middle";
+  const by = sy0 + sw * 0.115;
+  ctx.fillStyle = "#ff4f6d";
+  ctx.shadowColor = "#ff4f6d";
+  ctx.shadowBlur = 10;
+  ctx.beginPath();
+  ctx.arc(sx0 + sw * 0.105, by, fs * (0.42 + 0.14 * Math.sin(T * TAU * 2)), 0, TAU);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = "#f6f7ff";
+  ctx.textAlign = "left";
+  ctx.fillText("LIVE", sx0 + sw * 0.105 + fs * 1.1, by + 1);
+  ctx.fillStyle = "#3ee8ff";
+  ctx.textAlign = "right";
+  ctx.fillText("25 FPS", sx0 + sw - sw * 0.075, by + 1);
+  ctx.restore();
+
+  ctx.save();
+  const edge = ctx.createLinearGradient(sx0, sy0, sx0 + sw, sy0 + sh);
+  edge.addColorStop(0, "#7cf3ff");
+  edge.addColorStop(0.5, "#fff6c2");
+  edge.addColorStop(1, "#ff8be8");
+  ctx.strokeStyle = edge;
+  ctx.lineWidth = big ? 4 : 3.2;
+  ctx.shadowColor = "#ff4fd8";
+  ctx.shadowBlur = 14;
+  windowPath();
+  ctx.stroke();
+  ctx.restore();
+}
+
+PARTS.filter((s) => s.sz < 0).sort((a, b) => a.sz - b.sz).forEach(drawPart);
+drawWindow();
+drawSparkleStar(ctx, sx0 + sw, sy0, R * 0.20, "#ffffff", 0.96);
+drawSparkleStar(ctx, sx0, sy0 + sh, R * 0.15, "#3ee8ff", 0.88);
+PARTS.filter((s) => s.sz >= 0).sort((a, b) => a.sz - b.sz).forEach(drawPart);
+
+// Pixel confetti drifting around the call window
+let gseed = 1337;
+const grnd = () => ((gseed = (gseed * 16807) % 2147483647) / 2147483647);
+for (let i = 0; i < 38; i++) {
+  const a0 = grnd() * Math.PI * 2;
+  const rad = R * (0.48 + grnd() * 1.18);
+  const a = a0 + T * Math.PI * 2 * (grnd() > 0.5 ? 1 : -1) * 0.25;
+  const px = cx + Math.cos(a) * rad;
+  const py = cy + Math.sin(a) * rad * 0.88 + Math.sin(T * Math.PI * 2 + i) * 5;
+  const tw = Math.pow(0.5 + 0.5 * Math.sin(T * Math.PI * 2 * 2 + i * 1.7), 3);
+  if (tw > 0.22) {
+    ctx.globalAlpha = tw;
+    ctx.fillStyle = palette[i % palette.length];
+    const sz = tw > 0.78 ? 4 : 2.5;
+    ctx.fillRect(Math.round(px), Math.round(py), sz, sz);
+  }
+}
+ctx.globalAlpha = 1;
+
+// 3. Foreground pixel sparkle glints on the title
+const gcv = document.getElementById("glints");
+gcv.width = L.w; gcv.height = L.h;
+const gg = gcv.getContext("2d");
+
+document.fonts.ready.then(() => {
+  const tb = document.getElementById("title").getBoundingClientRect();
+  const titleGlints = [
+    { x: tb.left - 10,                 y: tb.top + 8,              r: CARD === "banner" ? 28 : 21, col: "#ffe23d", ph: 0.00 },
+    { x: tb.left + tb.width * 0.33,    y: tb.top - 5,              r: CARD === "banner" ? 23 : 18, col: "#3ee8ff", ph: 0.25 },
+    { x: tb.left + tb.width * 0.74,    y: tb.top + tb.height - 6,  r: CARD === "banner" ? 22 : 17, col: "#ff4fd8", ph: 0.50 },
+    { x: tb.right + 12,                y: tb.top + 8,              r: CARD === "banner" ? 30 : 22, col: "#ffffff", ph: 0.75 },
+    { x: tb.left + tb.width * 0.14,    y: tb.bottom - 2,           r: CARD === "banner" ? 16 : 12, col: "#45f59a", ph: 0.40 },
+  ];
+  for (const s of titleGlints) {
+    const wave = 0.42 + 0.58 * Math.pow(0.5 + 0.5 * Math.sin((T + s.ph) * Math.PI * 2), 2);
+    drawSparkleStar(gg, s.x, s.y, s.r * wave, s.col, 0.58 + 0.42 * wave);
+  }
+
+  // Overlap & frame-bounds self-check
+  const ids = ["brand", "title", "sub", "stats", "feats", "viz", "gh", "foot"].filter((i) => document.getElementById(i));
+  const box = (i) => document.getElementById(i).getBoundingClientRect();
+  const inner = { left: 30, top: 30, right: L.w - 30, bottom: L.h - 30 };
+  const bad = [];
+  for (const i of ids) {
+    const r = box(i);
+    if (r.left < inner.left || r.top < inner.top || r.right > inner.right || r.bottom > inner.bottom) {
+      bad.push(`${i} outside frame (${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.right)},${Math.round(r.bottom)})`);
+    }
+  }
+  for (let a = 0; a < ids.length; a++) for (let b = a + 1; b < ids.length; b++) {
+    const p = box(ids[a]), q = box(ids[b]);
+    if (p.left < q.right - 2 && q.left < p.right - 2 && p.top < q.bottom - 2 && q.top < p.bottom - 2) {
+      bad.push(`${ids[a]} overlaps ${ids[b]}`);
+    }
+  }
+  document.body.dataset.problems = bad.join("; ");
+  document.body.dataset.ready = "1";
+});
+});
+</script>
+</body>
+</html>

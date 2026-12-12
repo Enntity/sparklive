@@ -1,19 +1,19 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Avatar Studio — Cold-Start Avatar Pack Guide
 
-SparkLive lets you build a brand-new live 25 fps voice + video avatar from scratch in three progressive tiers — starting in **~60 seconds** with zero cloud APIs.
+SparkLive builds a new live 25 fps voice + video avatar from a face and a voice, on the box, with no cloud service. In the browser studio a fresh build takes about 7 minutes on our test box, most of it the engine filming the avatar's idle and gesture clips.
 
 In the browser the studio is four steps in one room: **Face** (describe someone or drop a photo), **Voice** (pick, roll again, or record your own by reading a line aloud), **Mind** (the name, manner and brain this face is for; see `docs/CONNECTING_BOTS.md`), and **Meet**, which builds the avatar, films the core idle and gesture clips from the portrait when a motion model is loaded, and turns the page into the call. More clips can be made from the ✦ drawer during a call. Portraits are photorealistic unless the description names a style. The tiers below describe what is built and the command-line equivalents.
 
 ---
 
-## Tier 0 — Instant Start (~60 seconds, 100% local)
+## Tier 0 — Face and voice (100% local)
 
 Provide either your own assets or let Glitter generate them on-demand:
 
 1. **Portrait (`identity/home.png`)**:
    - Upload any clear, front-facing head-and-shoulders photo (PNG/JPG), **or**
-   - Enter a portrait description in **Avatar Studio (`/studio`)** to generate one locally via Glitter's on-demand `flux2-klein-4b` Sparkle.
+   - Enter a portrait description in **Avatar Studio (`/studio`)** to generate one locally with the engine's image model, loaded on demand (Qwen-Image-2.1-Turbo in our stack; a `flux2-klein-4b` pack works too).
 2. **Voice Seed (`voice/reference.wav`)**:
    - Upload a clean 5–15 second WAV clip + its transcript, **or**
    - Click **Roll New Voice Seed** to mint fresh synthetic 44.1 kHz voices locally via Drama 3 until you find one you like.
