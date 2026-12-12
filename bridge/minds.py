@@ -93,7 +93,17 @@ def _clean_url(value: Any, *, schemes: str = "https?", field: str = "base_url") 
     return url
 
 
-_MODEL_LIST_BYTES = 1 << 20  # as much of an endpoint's model list as is read
+_MODEL_LIST_BYTES = 8 << 20  # the most of an endpoint's model list that is read; the long ones run to a megabyte
+
+
+_NOT_CHAT = re.compile(r"embed|rerank|moderation|whisper|transcri|tts|dall-e|realtime", re.I)  # listed beside the chat models
+
+
+def _talks(row: dict[str, Any]) -> bool:
+    """A listed model that answers in words alone, where the list says what a model puts out."""
+    arch = row.get("architecture")
+    out = arch.get("output_modalities") if isinstance(arch, dict) else None
+    return out == ["text"] if isinstance(out, list) else True
 
 
 def _address(preset: dict[str, Any], base_url: str) -> str:
@@ -407,14 +417,25 @@ def mount_mind_routes(app: web.Application, *, bridge: Any, store: MindStore) ->
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as http:
                 async with http.get(url, headers=headers) as r:
-                    if r.status != 200:
-                        return web.json_response({"ok": False, "error": f"HTTP {r.status} from the endpoint", "models": []})
-                    data = json.loads(await r.content.read(_MODEL_LIST_BYTES))
+                    if r.status != 200:  # providers answer a missing or wrong key with 400, 401, 403 or 404
+                        if not key and (preset["needs_key"] or r.status in (401, 403)):
+                            why = "Add a key to see the models."
+                        elif key and r.status in (400, 401, 403):
+                            why = "The provider did not accept that key."
+                        else:
+                            why = f"HTTP {r.status} from the endpoint"
+                        return web.json_response({"ok": False, "error": why, "models": []})
+                    blob = bytearray()
+                    async for piece in r.content.iter_chunked(1 << 16):  # a list arrives in pieces
+                        blob += piece
+                        if len(blob) > _MODEL_LIST_BYTES:
+                            return web.json_response({"ok": False, "error": "That model list is too long to read.", "models": []})
+                    data = json.loads(bytes(blob))
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc) or exc.__class__.__name__, "models": []})
         rows = data.get("data") if isinstance(data, dict) else data
-        ids = [str(m.get("id") or m.get("name") or "") for m in (rows or []) if isinstance(m, dict)]
-        return web.json_response({"ok": True, "models": [i for i in ids if i]})
+        ids = [str(m.get("id") or m.get("name") or "") for m in (rows or []) if isinstance(m, dict) and _talks(m)]
+        return web.json_response({"ok": True, "models": [i for i in ids if i and not _NOT_CHAT.search(i)]})
 
     app.router.add_get("/v1/mind/providers", providers)
     app.router.add_get("/v1/mind/models", list_models)
