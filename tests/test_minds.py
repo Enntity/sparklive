@@ -197,6 +197,31 @@ class MindHttpTests(AioHTTPTestCase):
         mock.router.add_post("/v1/systemone", ok)
         mock.router.add_post("/v1/chat/completions", chat)
         mock.router.add_get("/v1/models", models)
+
+        async def big_models(req):
+            resp = web.StreamResponse(headers={"content-type": "application/json"})
+            await resp.prepare(req)
+            rows = [{"id": f"vendor/model-{i}", "description": "x" * 1500} for i in range(500)]
+            blob = json.dumps({"data": rows}).encode()
+            for at in range(0, len(blob), 8192):  # in pieces, the way a real list arrives
+                await resp.write(blob[at : at + 8192])
+                await asyncio.sleep(0)
+            return resp
+
+        async def locked_models(_req):
+            return web.json_response({"error": "bad key"}, status=401)
+
+        async def mixed_models(_req):
+            return web.json_response({"data": [
+                {"id": "vendor/chat-fast", "architecture": {"output_modalities": ["text"]}},
+                {"id": "vendor/paints", "architecture": {"output_modalities": ["image", "text"]}},
+                {"id": "vendor/chat-vision", "architecture": {"input_modalities": ["image", "text"], "output_modalities": ["text"]}},
+                {"id": "text-embedding-9"}, {"id": "tts-2"}, {"id": "whisper-4"},
+            ]})
+
+        mock.router.add_get("/mixed/v1/models", mixed_models)
+        mock.router.add_get("/big/v1/models", big_models)
+        mock.router.add_get("/locked/v1/models", locked_models)
         self.mock_server = TestServer(mock)
         await self.mock_server.start_server()
         self.mock_base = str(self.mock_server.make_url("")).rstrip("/")
@@ -334,6 +359,25 @@ class MindHttpTests(AioHTTPTestCase):
         r = await self.client.get("/v1/mind/models", params={"provider": "custom", "base_url": f"{self.mock_base}/v1"})
         body = await r.json()
         self.assertEqual(body["models"], ["fast-1", "fast-2"])
+
+    async def test_a_long_model_list_is_read_whole(self):
+        # A provider with hundreds of models answers in many pieces; every one of them is a choice.
+        r = await self.client.get("/v1/mind/models", params={"provider": "custom", "base_url": f"{self.mock_base}/big/v1"})
+        body = await r.json()
+        self.assertTrue(body["ok"], body)
+        self.assertEqual(len(body["models"]), 500)
+        self.assertEqual(body["models"][-1], "vendor/model-499")
+
+    async def test_only_models_that_can_hold_a_conversation_are_offered(self):
+        r = await self.client.get("/v1/mind/models", params={"provider": "custom", "base_url": f"{self.mock_base}/mixed/v1"})
+        self.assertEqual((await r.json())["models"], ["vendor/chat-fast", "vendor/chat-vision"])
+
+    async def test_a_refused_key_is_said_plainly(self):
+        r = await self.client.get("/v1/mind/models", params={"provider": "custom", "base_url": f"{self.mock_base}/locked/v1"})
+        body = await r.json()
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["models"], [])
+        self.assertIn("key", body["error"])
 
     async def test_providers_listing_shows_presets_and_key_state(self):
         body = await (await self.client.get("/v1/mind/providers")).json()
