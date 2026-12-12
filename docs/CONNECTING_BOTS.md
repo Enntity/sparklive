@@ -5,6 +5,17 @@ SparkLive's **Voice-Call Bridge** owns the hard real-time media loop (WebRTC AEC
 
 ---
 
+## 0. From the Studio: a Mind per Avatar
+
+The quickest route needs no command line. Open the studio, and in the **Mind** panel pick a brain for the avatar:
+
+- **Direct model**: This Spark, Anthropic, OpenAI, Google Gemini, Groq, OpenRouter, DeepSeek, Ollama, or any OpenAI-compatible endpoint. Paste a key once (it stays on the box) and press **Hear the first word** to see the model's time to first word; for a live call pick a small, fast model. The model is told the avatar's name and the manner you wrote, and nothing else: it does not remember earlier calls.
+- **Enntity Runtime**: see section 8.
+
+Each avatar keeps its own mind, and the bridge switches minds when you call a different avatar. Avatars with no saved mind use the bridge configuration described in the sections below. The same settings are available over HTTP at `/v1/mind/*` (see `docs/API.md`).
+
+---
+
 ## 1. Hermes, OpenClaw, Ollama, vLLM, LiteLLM, or OpenAI API (SSE)
 
 Any bot exposing an OpenAI-compatible `/v1/chat/completions` streaming endpoint works out of the box:
@@ -127,3 +138,19 @@ Tools exposed: `avatar_speak`, `avatar_direct`, `avatar_overlay`, `avatar_clear_
 ## 7. Direct Engine Compatibility (No Bridge)
 
 If you already run an external runtime (such as a custom ACP/presence runtime), leave the Voice-Call Bridge idle and continue driving `:8790` / `:8791` directly via `/v1/live/speak`, `/v1/live/direct`, `/v1/live/barge_in`, `/v1/audio/transcriptions`, `/v1/systemone`, and `/ws/stream?paired=1`.
+
+---
+
+## 8. Enntity Runtime (a Real Entity Behind the Avatar)
+
+With a direct model the avatar is a convincing voice and face with a name. With an [Enntity Runtime](https://github.com/Enntity) it is an entity: identity, memory and character come from the runtime, and SparkLive performs the speech and body language the runtime sends.
+
+SparkLive joins the runtime as a voice client over the runtime's own client protocol (ACP v1). It keeps no second history, persona or voice profile: each turn carries only what was just said, and the runtime's replies and avatar actions (mood, gesture) are played as they arrive. Barge-in cancels the turn at the runtime.
+
+Set the avatar's brain to **Enntity Runtime** in the Mind panel, then connect one of three ways:
+
+1. **Dial a runtime gateway**: enter its `ws://` or `wss://` address and an access token in the panel.
+2. **Run the runtime on this box**: start the gateway with `SPARKLIVE_ENNTITY_RUNTIME_CMD="enn acp"` (and `ENNTITY_RUNTIME_TOKEN` if it needs one). The command is read from the environment only; it cannot be set from the browser or the API.
+3. **Let it call in**: leave the address empty and the avatar waits for a runtime, or any agent, on `/ws/agent` (section 5).
+
+When SparkLive reaches out to the runtime (a `runtime_url`, or the local command) it tells it on connect which moods and ready gestures this avatar has. A runtime that calls in on `/ws/agent` is not told.

@@ -1,2172 +1,1324 @@
-<!doctype html>
+<!DOCTYPE html>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <html lang="en">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="dark" />
 <title>SparkLive</title>
 <style>
-  :root {
-    --bg: #07090f;
-    --bg-soft: #0d111a;
-    --surface: rgba(17, 22, 34, 0.78);
-    --surface-solid: #111622;
-    --surface-hover: rgba(25, 32, 49, 0.92);
-    --border: rgba(255, 255, 255, 0.08);
-    --border-strong: rgba(255, 255, 255, 0.16);
-    --text: #f3f6fc;
-    --muted: #8b96b0;
-    --dim: #5d6780;
-    --accent: #6366f1;
-    --accent-2: #38bdf8;
-    --emerald: #34d399;
-    --amber: #fbbf24;
-    --rose: #fb7185;
-    --radius: 20px;
-    --radius-sm: 12px;
-    --shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
-  }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { height: 100%; }
-  body {
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", sans-serif;
-    background: var(--bg);
-    color: var(--text);
-    -webkit-font-smoothing: antialiased;
-    overflow-x: hidden;
-  }
+:root {
+  --bg: #06080f; --ink: #f4f6fb; --soft: #c9cfdb; --mute: #8d95a8; --faint: #5d6578;
+  --cyan: #22d3ee; --violet: #8b70f6; --green: #34d399; --red: #f04452; --amber: #fbbf24;
+  --line: rgba(255,255,255,.12); --line-2: rgba(255,255,255,.22);
+  --ease: cubic-bezier(.2,.75,.15,1);
+  --font: "Inter", "SF Pro Display", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --fig: min(100vh, 118vw);
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--ink); font: 16px/1.45 var(--font); overflow: hidden;
+  -webkit-font-smoothing: antialiased; }
+button, input, textarea, select { font: inherit; color: inherit; }
+button { background: none; border: 0; padding: 0; cursor: pointer; }
+button:disabled { cursor: default; opacity: .45; }
+:focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
+[hidden] { display: none !important; }
+svg { display: block; }
 
-  /* Ambient layered background */
-  .bg-aura {
-    position: fixed; inset: 0; z-index: 0; pointer-events: none;
-    background:
-      radial-gradient(900px 600px at 50% -10%, rgba(99, 102, 241, 0.16), transparent 65%),
-      radial-gradient(700px 520px at 85% 95%, rgba(56, 189, 248, 0.09), transparent 60%),
-      radial-gradient(600px 500px at 10% 80%, rgba(52, 211, 153, 0.06), transparent 60%);
-    transition: opacity 0.6s ease;
-  }
-  .hidden { display: none !important; }
+/* ---- the room: one avatar, one light ---- */
+#stage { position: fixed; left: 50%; bottom: 0; width: var(--fig); height: var(--fig); pointer-events: none;
+  transform: translate(calc(-50% + var(--fx, 0vw)), var(--fy, 0vh)) scale(var(--fs, 1)); transform-origin: 50% 100%;
+  transition: transform 1s var(--ease); }
+.aura { position: absolute; inset: -8% -38% -6%; filter: blur(64px); opacity: var(--ao, .9); transition: opacity .9s ease; }
+.aura i { position: absolute; border-radius: 50%; }
+.aura .c { left: 10%; bottom: -8%; width: 50%; height: 68%;
+  background: radial-gradient(closest-side, rgba(34,211,238,.8), rgba(34,211,238,0)); }
+.aura .v { right: 10%; bottom: -4%; width: 50%; height: 72%;
+  background: radial-gradient(closest-side, rgba(139,112,246,.85), rgba(139,112,246,0)); }
+body.speaking .aura { animation: breathe 1.6s ease-in-out infinite; }
+@keyframes breathe { 50% { opacity: 1; transform: scale(1.04); } }
+#figure { position: absolute; inset: 0; opacity: 0; transition: opacity .8s ease;
+  -webkit-mask-image: radial-gradient(ellipse 47% 76% at 50% 63%, #000 54%, transparent 100%);
+  mask-image: radial-gradient(ellipse 47% 76% at 50% 63%, #000 54%, transparent 100%); }
+#figure.has { opacity: var(--fo, 1); }
+#figure img, #figure video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+#figure video { opacity: 0; transition: opacity .7s ease; }
+#figure video.on { opacity: 1; }
+#still.form { animation: form 1.5s var(--ease); }
+@keyframes form { from { filter: blur(26px) brightness(1.7); opacity: 0; transform: scale(1.05); } }
+#motes { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 
-  /* Shared buttons & controls */
-  button {
-    font: inherit; color: inherit; cursor: pointer; border: none; background: none;
-    transition: transform 0.14s ease, background 0.18s ease, border-color 0.18s ease, opacity 0.18s ease, box-shadow 0.18s ease;
-  }
-  button:disabled { opacity: 0.42; cursor: not-allowed; transform: none !important; }
-  .btn {
-    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-    padding: 11px 20px; border-radius: 999px; font-size: 14px; font-weight: 600;
-    letter-spacing: -0.01em; white-space: nowrap;
-  }
-  .btn-primary {
-    background: linear-gradient(135deg, #6366f1 0%, #3b82f6 60%, #0ea5e9 100%);
-    color: #fff; box-shadow: 0 10px 28px rgba(99, 102, 241, 0.32);
-  }
-  .btn-primary:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 14px 34px rgba(99, 102, 241, 0.44); }
-  .btn-ghost {
-    background: rgba(255, 255, 255, 0.05); border: 1px solid var(--border); color: var(--text);
-  }
-  .btn-ghost:hover:not(:disabled) { background: rgba(255, 255, 255, 0.1); border-color: var(--border-strong); }
-  .btn-danger {
-    background: rgba(251, 113, 133, 0.14); border: 1px solid rgba(251, 113, 133, 0.35); color: #fda4af;
-  }
-  .btn-danger:hover:not(:disabled) { background: rgba(251, 113, 133, 0.24); }
-  .btn-sm { padding: 8px 14px; font-size: 13px; }
+body[data-scene=home] { --fs: .5; --fo: 0; --ao: 0; }
+body[data-scene=face] { --fs: .56; --fy: -27vh; }
+body[data-scene=voice], body[data-scene=mind] { --fx: -15vw; }
+body[data-scene=build] { --fs: .7; --fy: -16vh; }
+body[data-scene=call].drawer { --fx: -13vw; }
 
-  input[type="text"], input[type="password"], textarea, select {
-    width: 100%; font: inherit; color: var(--text);
-    background: rgba(7, 10, 17, 0.72); border: 1px solid var(--border);
-    border-radius: 14px; padding: 13px 16px; font-size: 15px; outline: none;
-    transition: border-color 0.18s ease, box-shadow 0.18s ease;
-  }
-  input:focus, textarea:focus, select:focus {
-    border-color: rgba(99, 102, 241, 0.65);
-    box-shadow: 0 0 0 4px rgba(99, 102, 241, 0.14);
-  }
-  textarea { resize: vertical; min-height: 76px; line-height: 1.45; }
+/* ---- chrome ---- */
+header { position: fixed; inset: 0 0 auto 0; display: flex; justify-content: space-between; align-items: center;
+  padding: 26px 32px; z-index: 30; pointer-events: none; }
+header > * { pointer-events: auto; }
+.brand { display: flex; align-items: center; gap: 10px; font-size: 21px; font-weight: 600; letter-spacing: -.01em; }
+.brand svg { width: 36px; height: 36px; }
+.dots { display: flex; gap: 6px; }
+.dots button { width: 22px; height: 22px; display: grid; place-items: center; }
+.dots button::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: rgba(255,255,255,.22);
+  transition: background .3s, transform .3s; }
+.dots button.done::after { background: rgba(255,255,255,.6); }
+.dots button.on::after { background: #fff; transform: scale(1.2); }
+.icon { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; color: var(--soft);
+  transition: background .2s, color .2s; }
+.icon:hover { background: rgba(255,255,255,.1); color: #fff; }
+.icon svg { width: 22px; height: 22px; }
+.pill { display: flex; align-items: center; gap: 9px; padding: 8px 16px; border-radius: 22px; font-size: 15px;
+  background: rgba(28,32,44,.62); border: 1px solid var(--line); backdrop-filter: blur(20px); color: var(--soft); }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--faint); flex: none; }
+.dot.ok { background: var(--green); box-shadow: 0 0 10px rgba(52,211,153,.7); }
+.dot.warn { background: var(--amber); }
+.dot.bad { background: var(--red); }
+.dot.busy { background: var(--cyan); animation: blink 1s ease-in-out infinite; }
+@keyframes blink { 50% { opacity: .25; } }
 
-  .pill-dot {
-    width: 8px; height: 8px; border-radius: 50%; background: var(--dim); flex-shrink: 0;
-  }
-  .pill-dot.live { background: var(--emerald); box-shadow: 0 0 10px rgba(52, 211, 153, 0.8); }
-  .pill-dot.warn { background: var(--amber); box-shadow: 0 0 10px rgba(251, 191, 36, 0.7); }
-  .pill-dot.speaking { background: var(--accent-2); box-shadow: 0 0 12px rgba(56, 189, 248, 0.9); }
+.scene { position: fixed; inset: 0; opacity: 0; visibility: hidden; transition: opacity .5s ease, visibility 0s .5s; }
+body[data-scene=home] #home, body[data-scene=face] #face, body[data-scene=build] #build, body[data-scene=call] #call {
+  opacity: 1; visibility: visible; transition: opacity .7s ease .15s; }
+h1 { margin: 0; font-size: clamp(19px, 2vw, 25px); font-weight: 400; color: var(--soft); letter-spacing: -.005em; }
 
-  /* =====================================================================
-     VIEW 1: GUIDED 4-STEP COLD-START & AVATAR STUDIO WIZARD
-     ===================================================================== */
-  #wizardView {
-    position: relative; z-index: 1; min-height: 100vh;
-    display: flex; flex-direction: column; align-items: center;
-    padding: 24px 20px 44px;
-  }
-  .wiz-topbar {
-    width: 100%; max-width: 980px;
-    display: flex; align-items: center; justify-content: space-between; gap: 16px;
-    margin-bottom: 28px;
-  }
-  .brand-lockup {
-    display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: -0.02em;
-  }
-  .brand-orb {
-    width: 26px; height: 26px; border-radius: 9px;
-    background: linear-gradient(135deg, #6366f1, #38bdf8);
-    box-shadow: 0 4px 16px rgba(99, 102, 241, 0.5);
-  }
+/* ---- home ---- */
+#home { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 26px; padding: 90px 0 40px; }
+.homeglow { position: absolute; left: 50%; top: 56%; width: min(1040px, 92vw); height: 280px; transform: translateX(-50%);
+  border-radius: 50%; filter: blur(72px); opacity: .95; pointer-events: none;
+  background: linear-gradient(90deg, rgba(34,211,238,.7), rgba(96,130,246,.4) 50%, rgba(139,112,246,.75)); }
+.cards { position: relative; display: flex; align-items: center; gap: 26px; max-width: 100vw; overflow-x: auto;
+  padding: 30px 48px 40px; scrollbar-width: none; }
+.cards::-webkit-scrollbar { display: none; }
+.card { position: relative; flex: none; width: 200px; text-align: center; }
+.card.lead { width: 296px; }
+.card .face { display: block; width: 100%; color: var(--soft); font-size: 18px; }
+.card .ph { display: block; aspect-ratio: 15/16; border-radius: 26px; overflow: hidden; margin-bottom: 14px;
+  background: linear-gradient(160deg, rgba(255,255,255,.10), rgba(255,255,255,.03)); border: 1px solid var(--line-2);
+  box-shadow: 0 24px 60px rgba(0,0,0,.55); transition: transform .5s var(--ease), border-color .3s; }
+.card .ph img { width: 100%; height: 100%; object-fit: cover; }
+.card .face:hover .ph, .card .face:focus-visible .ph { transform: translateY(-6px) scale(1.02); border-color: rgba(255,255,255,.6); }
+.card .ph.new { display: grid; place-items: center; color: var(--soft); backdrop-filter: blur(20px); }
+.card .ph.new svg { width: 34px; height: 34px; }
+.card .live { position: absolute; top: 18px; right: 18px; }
+.card .edit { position: absolute; top: 12px; left: 12px; opacity: 0; background: rgba(10,12,20,.6); backdrop-filter: blur(10px);
+  transition: opacity .25s; }
+.card:hover .edit, .card .edit:focus-visible { opacity: 1; }
+.quiet { font-size: 15px; color: var(--mute); min-height: 22px; }
 
-  /* Sleek Stepper */
-  .stepper {
-    display: flex; align-items: center; gap: 6px;
-    background: rgba(17, 22, 34, 0.72); border: 1px solid var(--border);
-    padding: 5px; border-radius: 999px; backdrop-filter: blur(18px);
-  }
-  .step-pill {
-    display: flex; align-items: center; gap: 7px;
-    padding: 7px 14px; border-radius: 999px; font-size: 13px; font-weight: 500; color: var(--muted);
-  }
-  .step-pill .num {
-    width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center;
-    font-size: 11px; font-weight: 700; background: rgba(255, 255, 255, 0.08); color: var(--muted);
-  }
-  .step-pill.active { background: rgba(99, 102, 241, 0.2); color: var(--text); }
-  .step-pill.active .num { background: var(--accent); color: #fff; }
-  .step-pill.done { color: var(--emerald); }
-  .step-pill.done .num { background: rgba(52, 211, 153, 0.2); color: var(--emerald); }
+/* ---- face ---- */
+#face { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 18px; padding: 0 20px 5.5vh; }
+#face h1 { position: absolute; top: 13vh; }
+.thumbs { display: flex; gap: 14px; min-height: 66px; max-width: 92vw; overflow-x: auto; padding: 2px; scrollbar-width: none; }
+.thumb { flex: none; width: 62px; height: 62px; border-radius: 50%; overflow: hidden; padding: 0;
+  border: 2px solid transparent; box-shadow: 0 0 0 1px var(--line-2); background: rgba(255,255,255,.06); transition: border-color .25s; }
+.thumb img { width: 100%; height: 100%; object-fit: cover; border-radius: 50%; }
+.thumb.sel { border-color: #fff; box-shadow: 0 0 0 3px var(--bg) inset; }
+.thumb.wait { animation: blink 1.4s ease-in-out infinite; }
+.ask { display: flex; align-items: center; width: min(620px, 92vw); height: 62px; padding: 0 9px 0 26px; border-radius: 32px;
+  background: linear-gradient(90deg, rgba(255,255,255,.2), rgba(255,255,255,.09)); border: 1px solid var(--line-2);
+  backdrop-filter: blur(26px); box-shadow: 0 14px 50px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.16); }
+.ask input { flex: 1; min-width: 0; background: none; border: 0; outline: 0; font-size: 17px; }
+.ask input::placeholder { color: var(--mute); }
+.ask button { width: 44px; height: 44px; border-radius: 50%; background: rgba(255,255,255,.16); display: grid; place-items: center;
+  transition: background .2s, transform .2s; }
+.ask button:hover:not(:disabled) { background: rgba(255,255,255,.3); transform: scale(1.05); }
+.ask button svg { width: 20px; height: 20px; }
+.ask.busy button svg { animation: spin 1.6s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.link { color: var(--mute); font-size: 14.5px; text-decoration: none; }
+.link:hover { color: #fff; }
+.next { position: fixed; right: 5.5vw; bottom: 8vh; height: 50px; padding: 0 28px; border-radius: 26px; background: #fff;
+  color: #0b0f19; font-size: 17px; font-weight: 500; box-shadow: 0 10px 40px rgba(0,0,0,.4); transition: transform .2s, opacity .4s; }
+.next:hover:not(:disabled) { transform: scale(1.04); }
 
-  .wiz-card {
-    width: 100%; max-width: 920px;
-    background: var(--surface); border: 1px solid var(--border);
-    border-radius: 28px; padding: 36px 40px; backdrop-filter: blur(26px);
-    box-shadow: var(--shadow);
-  }
-  .wiz-head { text-align: center; max-width: 600px; margin: 0 auto 28px; }
-  .wiz-head h1 {
-    font-size: clamp(26px, 3.6vw, 36px); font-weight: 700; letter-spacing: -0.03em; line-height: 1.15;
-    margin-bottom: 10px;
-  }
-  .wiz-head p { color: var(--muted); font-size: 15px; line-height: 1.5; }
+/* ---- glass panel (voice, mind) and drawer ---- */
+.glass { background: linear-gradient(160deg, rgba(255,255,255,.14), rgba(255,255,255,.05) 60%); border: 1px solid var(--line-2);
+  backdrop-filter: blur(30px) saturate(1.3); box-shadow: 0 30px 80px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.14);
+  border-radius: 22px; }
+#panel { position: fixed; right: 4vw; top: 52%; width: min(400px, 92vw); max-height: calc(100vh - 140px); overflow-y: auto;
+  padding: 24px; transform: translate(30px, -50%); opacity: 0; visibility: hidden; z-index: 20;
+  transition: opacity .4s ease, transform .7s var(--ease), visibility 0s .4s; scrollbar-width: thin; }
+body[data-scene=voice] #panel, body[data-scene=mind] #panel { opacity: 1; visibility: visible; transform: translate(0, -50%);
+  transition: opacity .6s ease .2s, transform .8s var(--ease) .2s; }
+h2 { margin: 0 0 18px; font-size: 23px; font-weight: 500; letter-spacing: -.01em; }
+.voice { display: flex; align-items: center; gap: 14px; width: 100%; padding: 12px 14px; margin-bottom: 10px; border-radius: 14px;
+  background: rgba(0,0,0,.3); border: 1.5px solid transparent; text-align: left; font-size: 16.5px; transition: border-color .2s, background .2s; }
+.voice.sel { border-color: rgba(255,255,255,.92); background: rgba(0,0,0,.16); }
+.voice .pl { width: 40px; height: 40px; border-radius: 50%; background: rgba(255,255,255,.24); display: grid; place-items: center; flex: none; }
+.voice.sel .pl { background: #fff; color: #0b0f19; }
+.voice .pl svg { width: 16px; height: 16px; }
+.voice.wait { color: var(--mute); justify-content: center; min-height: 66px; animation: blink 1.6s ease-in-out infinite; }
+.wave { display: flex; align-items: center; gap: 2px; height: 28px; flex: none; }
+.wave i { width: 2px; border-radius: 1px; background: rgba(255,255,255,.4); }
+.wave i.on { background: #fff; }
+.row { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
+.chip { padding: 8px 14px; border-radius: 10px; background: rgba(255,255,255,.13); font-size: 15px; transition: background .2s; }
+.chip:hover:not(:disabled) { background: rgba(255,255,255,.24); }
+.chip.on { background: #fff; color: #0b0f19; }
+.styles { display: flex; justify-content: space-between; margin: 18px 0 20px; padding-top: 18px; border-top: 1px solid var(--line); }
+.styles button { display: flex; flex-direction: column; align-items: center; gap: 9px; font-size: 13.5px; color: var(--mute); }
+.styles button::before { content: ""; width: 11px; height: 11px; border-radius: 50%; background: rgba(255,255,255,.3); transition: background .2s; }
+.styles button.on { color: #fff; }
+.styles button.on::before { background: #fff; }
+.rec { padding: 16px; margin-bottom: 12px; border-radius: 14px; background: rgba(0,0,0,.3); font-size: 15px; color: var(--soft); }
+.rec q { display: block; margin: 8px 0 14px; color: #fff; font-size: 16.5px; quotes: none; }
 
-  .seg-wrap { display: flex; justify-content: center; margin-bottom: 24px; }
-  .seg {
-    display: inline-flex; padding: 4px; border-radius: 999px;
-    background: rgba(7, 10, 17, 0.75); border: 1px solid var(--border);
-  }
-  .seg button {
-    padding: 8px 18px; border-radius: 999px; font-size: 13px; font-weight: 600; color: var(--muted);
-  }
-  .seg button.active { background: rgba(255, 255, 255, 0.11); color: #fff; }
+.field { display: block; margin-bottom: 14px; font-size: 14.5px; color: var(--soft); }
+.field input, .field textarea, .field select { display: block; width: 100%; margin-top: 7px; padding: 10px 12px; border-radius: 10px;
+  background: rgba(0,0,0,.26); border: 1px solid var(--line-2); font-size: 16px; color: var(--ink); outline: 0; resize: none;
+  transition: border-color .2s; }
+.field input:focus, .field textarea:focus, .field select:focus { border-color: rgba(255,255,255,.7); }
+.field select { appearance: none; }
+.field ::placeholder { color: var(--faint); }
+.seg { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; padding: 3px; margin: 7px 0 14px; border-radius: 11px; background: rgba(255,255,255,.1); }
+.seg button { height: 38px; border-radius: 8px; font-size: 15.5px; color: var(--soft); transition: background .25s, color .25s; }
+.seg button.on { background: #fff; color: #0b0f19; font-weight: 500; }
+.modelrow { display: flex; align-items: center; gap: 10px; width: 100%; padding: 13px 14px; margin-bottom: 14px; border-radius: 10px;
+  background: rgba(0,0,0,.26); border: 1px solid var(--line-2); text-align: left; font-size: 16px; }
+.modelrow .mn { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.modelrow .ms { color: var(--mute); font-size: 14.5px; white-space: nowrap; }
+.editor { padding: 2px 0 2px; }
+.note { margin: 0 0 14px; font-size: 13.5px; line-height: 1.5; color: var(--mute); }
+.note code, .kv code { font: 12.5px var(--mono); color: var(--soft); word-break: break-all; }
+.go { width: 100%; height: 54px; border-radius: 12px; background: #fff; color: #0b0f19; font-size: 17px; font-weight: 500;
+  transition: transform .2s; }
+.go:hover:not(:disabled) { transform: scale(1.015); }
+.ghost { width: 100%; height: 42px; margin-bottom: 14px; border-radius: 10px; border: 1px solid var(--line-2); font-size: 15px; color: var(--soft); }
+.ghost:hover:not(:disabled) { background: rgba(255,255,255,.08); color: #fff; }
+.err { margin: 12px 0 0; font-size: 14px; color: #fda4af; min-height: 0; }
 
-  /* Step 1: Spotlight prompt + 3-up streaming gallery */
-  .prompt-bar {
-    display: flex; gap: 10px; align-items: center;
-    background: rgba(7, 10, 17, 0.78); border: 1px solid var(--border-strong);
-    border-radius: 18px; padding: 7px 7px 7px 18px;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
-  }
-  .prompt-bar input {
-    border: none; background: transparent; padding: 8px 4px; font-size: 15px; box-shadow: none !important;
-  }
-  .chip-row {
-    display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 14px;
-  }
-  .chip {
-    padding: 6px 13px; border-radius: 999px; font-size: 12.5px; font-weight: 500;
-    color: var(--muted); background: rgba(255, 255, 255, 0.04); border: 1px solid var(--border);
-  }
-  .chip:hover { color: var(--text); border-color: var(--border-strong); background: rgba(255, 255, 255, 0.08); }
-  .chip.active {
-    color: #fff; background: rgba(99, 102, 241, 0.22); border-color: rgba(99, 102, 241, 0.6);
-  }
+/* ---- build ---- */
+#build { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 14px; padding-bottom: 7vh; text-align: center; }
+#build h1 { color: #fff; font-size: clamp(22px, 2.6vw, 30px); }
+.bar { width: min(320px, 70vw); height: 2px; border-radius: 1px; background: rgba(255,255,255,.16); overflow: hidden; }
+.bar i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--cyan), var(--violet)); transition: width .8s ease; }
 
-  .portrait-grid {
-    display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px;
-    margin-top: 26px;
-  }
-  .portrait-card {
-    position: relative; aspect-ratio: 1 / 1; border-radius: 20px; overflow: hidden;
-    background: rgba(10, 14, 24, 0.9); border: 2px solid var(--border);
-    cursor: pointer; transition: transform 0.22s ease, border-color 0.2s ease, box-shadow 0.22s ease;
-  }
-  .portrait-card:hover { transform: translateY(-3px); border-color: rgba(255, 255, 255, 0.25); }
-  .portrait-card.selected {
-    border-color: var(--accent-2);
-    box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.22), 0 18px 40px rgba(0, 0, 0, 0.5);
-  }
-  .portrait-card img {
-    width: 100%; height: 100%; object-fit: cover; display: block;
-    animation: revealImg 0.45s cubic-bezier(0.2, 0.8, 0.2, 1);
-  }
-  @keyframes revealImg {
-    from { opacity: 0; transform: scale(1.04); filter: blur(6px); }
-    to { opacity: 1; transform: scale(1); filter: blur(0); }
-  }
-  .portrait-check {
-    position: absolute; top: 12px; right: 12px; width: 28px; height: 28px; border-radius: 50%;
-    background: var(--accent-2); color: #05111d; display: grid; place-items: center;
-    font-size: 14px; font-weight: 800; opacity: 0; transform: scale(0.7);
-    transition: opacity 0.18s ease, transform 0.18s ease;
-  }
-  .portrait-card.selected .portrait-check { opacity: 1; transform: scale(1); }
-  .portrait-tag {
-    position: absolute; left: 10px; bottom: 10px; padding: 4px 9px; border-radius: 999px;
-    background: rgba(7, 9, 15, 0.7); backdrop-filter: blur(8px);
-    font-size: 11px; color: rgba(255, 255, 255, 0.82);
-  }
+/* ---- call ---- */
+#caption { position: fixed; left: 50%; bottom: 19.5vh; transform: translateX(-50%); width: max-content; max-width: min(840px, 88vw);
+  padding: 7px 16px; border-radius: 10px; background: rgba(8,10,18,.55); backdrop-filter: blur(12px); text-align: center;
+  font-size: clamp(20px, 2.5vw, 31px); line-height: 1.3; opacity: 0; transition: opacity .35s ease, bottom .4s var(--ease);
+  pointer-events: none; z-index: 15; }
+#caption.on { opacity: 1; }
+#caption.you { font-size: clamp(16px, 1.7vw, 20px); color: var(--soft); }
+body.nocc #caption { display: none; }
+body.typing #caption { bottom: 28vh; }
+body[data-scene=voice] #caption { left: 35vw; max-width: 44vw; bottom: 14vh; }
+body[data-scene=call].drawer #caption { left: 37vw; max-width: 52vw; }
+#dock { position: absolute; left: 50%; bottom: 4.5vh; transform: translateX(-50%); display: flex; gap: 12px; padding: 10px;
+  border-radius: 40px; background: rgba(28,32,44,.62); border: 1px solid var(--line); backdrop-filter: blur(24px); }
+.db { width: 52px; height: 52px; border-radius: 50%; background: rgba(255,255,255,.13); display: grid; place-items: center;
+  transition: background .2s, transform .2s; }
+.db:hover { background: rgba(255,255,255,.24); transform: scale(1.05); }
+.db svg { width: 23px; height: 23px; }
+.db.on { background: #fff; color: #0b0f19; }
+.db.end { background: var(--red); }
+.db.end:hover { background: #ff5a67; }
+#say { position: absolute; left: 50%; bottom: calc(4.5vh + 88px); transform: translateX(-50%); width: min(520px, 88vw); height: 50px;
+  padding: 0 22px; border-radius: 26px; background: rgba(28,32,44,.7); border: 1px solid var(--line-2); backdrop-filter: blur(24px);
+  outline: 0; font-size: 16.5px; opacity: 0; visibility: hidden; }
+body.typing #say { opacity: 1; visibility: visible; }
+#tag { position: absolute; left: 34px; bottom: 30px; font-size: 17px; color: var(--mute); }
+#pip { position: absolute; right: 32px; bottom: 30px; width: 124px; aspect-ratio: 1; border-radius: 16px; overflow: hidden;
+  border: 1px solid var(--line-2); box-shadow: 0 16px 40px rgba(0,0,0,.5); transition: right .6s var(--ease); }
+#pip video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+body.drawer #pip { right: calc(min(400px, 94vw) + 48px); }
+#dock, #say { transition: left .9s var(--ease), opacity .3s; }
+body.drawer #dock, body.drawer #say { left: 37vw; }
 
-  /* Shimmering loading skeleton */
-  .skeleton {
-    position: relative; width: 100%; height: 100%;
-    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
-    background: linear-gradient(120deg, rgba(20, 26, 42, 0.9) 25%, rgba(40, 50, 78, 0.6) 50%, rgba(20, 26, 42, 0.9) 75%);
-    background-size: 240% 100%;
-    animation: shimmer 1.8s infinite linear;
-  }
-  @keyframes shimmer {
-    0% { background-position: 200% 0; }
-    100% { background-position: -200% 0; }
-  }
-  .spinner {
-    width: 24px; height: 24px; border-radius: 50%;
-    border: 2.5px solid rgba(255, 255, 255, 0.14); border-top-color: var(--accent-2);
-    animation: spin 0.85s linear infinite;
-  }
-  @keyframes spin { to { transform: rotate(360deg); } }
-  .skel-label { font-size: 12.5px; color: var(--muted); font-weight: 500; }
+#drawer { position: fixed; top: 88px; right: 24px; bottom: 24px; width: min(400px, 94vw); display: flex; flex-direction: column;
+  transform: translateX(calc(100% + 48px)); transition: transform .65s var(--ease); z-index: 25; }
+body.drawer #drawer { transform: none; }
+.tabs { display: flex; gap: 20px; padding: 20px 24px 0; border-bottom: 1px solid var(--line); }
+.tabs button { padding-bottom: 13px; font-size: 12.5px; letter-spacing: .09em; text-transform: uppercase; color: var(--mute);
+  border-bottom: 1.5px solid transparent; margin-bottom: -1px; }
+.tabs button.on { color: #fff; border-color: #fff; }
+.tabs .x { margin-left: auto; width: 26px; height: 26px; }
+.pane { flex: 1; overflow-y: auto; padding: 22px 24px 24px; scrollbar-width: thin; }
+.cap { margin: 0 0 12px; font-size: 12px; letter-spacing: .09em; text-transform: uppercase; color: var(--mute); }
+.pane .row { justify-content: flex-start; margin-bottom: 24px; }
+.clip { display: grid; grid-template-columns: 1fr auto auto auto; align-items: center; gap: 8px; padding: 9px 0;
+  border-bottom: 1px solid rgba(255,255,255,.07); font-size: 15px; }
+.clip small { font: 11.5px var(--mono); color: var(--mute); text-transform: uppercase; letter-spacing: .05em; }
+.clip small.ok { color: var(--green); }
+.clip small.busy { color: var(--cyan); }
+.clip .icon { width: 30px; height: 30px; }
+.clip .icon svg { width: 15px; height: 15px; }
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 10px 18px; margin: 0 0 24px; font-size: 14.5px; }
+.kv dt { color: var(--mute); }
+.kv dd { margin: 0; text-align: right; font: 13.5px var(--mono); color: var(--ink); overflow-wrap: anywhere; }
 
-  /* Drag & drop upload zone */
-  .dropzone {
-    border: 1.5px dashed var(--border-strong); border-radius: 22px;
-    padding: 44px 24px; text-align: center; cursor: pointer;
-    background: rgba(7, 10, 17, 0.45); transition: border-color 0.2s, background 0.2s;
-  }
-  .dropzone:hover, .dropzone.dragover {
-    border-color: var(--accent-2); background: rgba(56, 189, 248, 0.06);
-  }
-  .dropzone-preview {
-    width: 220px; height: 220px; margin: 0 auto 14px; border-radius: 20px; overflow: hidden;
-    border: 2px solid var(--accent-2); box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5);
-  }
-  .dropzone-preview img { width: 100%; height: 100%; object-fit: cover; display: block; }
+#toast { position: fixed; left: 50%; top: 92px; transform: translate(-50%, -12px); max-width: min(560px, 90vw); padding: 11px 18px;
+  border-radius: 12px; background: rgba(40,16,22,.86); border: 1px solid rgba(240,68,82,.5); backdrop-filter: blur(20px);
+  font-size: 15px; opacity: 0; visibility: hidden; transition: opacity .3s, transform .3s, visibility 0s .3s; z-index: 60; }
+#toast.on { opacity: 1; visibility: visible; transform: translate(-50%, 0); transition: opacity .3s, transform .3s; }
+#veil { position: fixed; inset: 0; display: none; place-items: center; background: rgba(34,211,238,.08);
+  border: 2px dashed rgba(255,255,255,.5); font-size: 22px; z-index: 50; pointer-events: none; }
+body.dragging #veil { display: grid; }
 
-  .wiz-footer {
-    display: flex; align-items: center; justify-content: space-between; gap: 16px;
-    margin-top: 28px; padding-top: 22px; border-top: 1px solid var(--border);
-  }
-  .selected-mini { display: flex; align-items: center; gap: 12px; font-size: 13.5px; color: var(--muted); }
-  .selected-mini img {
-    width: 40px; height: 40px; border-radius: 12px; object-fit: cover; border: 1px solid var(--border-strong);
-  }
-
-  /* Step 2: Voice cards with real waveform visualizer */
-  .avatar-identity-bar {
-    display: flex; align-items: center; gap: 16px;
-    max-width: 440px; margin: 0 auto 24px;
-    background: rgba(7, 10, 17, 0.65); border: 1px solid var(--border);
-    border-radius: 18px; padding: 10px 14px;
-  }
-  .avatar-identity-bar img {
-    width: 52px; height: 52px; border-radius: 14px; object-fit: cover; flex-shrink: 0;
-  }
-  .avatar-identity-bar input {
-    border: none; background: transparent; padding: 6px 4px; font-size: 17px; font-weight: 600;
-    box-shadow: none !important;
-  }
-
-  .voice-grid {
-    display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-top: 20px;
-  }
-  .voice-card {
-    background: rgba(10, 14, 24, 0.84); border: 1.5px solid var(--border);
-    border-radius: 18px; padding: 16px; display: flex; flex-direction: column; gap: 12px;
-    cursor: pointer; transition: border-color 0.18s, transform 0.18s, box-shadow 0.18s;
-  }
-  .voice-card:hover { transform: translateY(-2px); border-color: var(--border-strong); }
-  .voice-card.selected {
-    border-color: var(--accent-2); background: rgba(56, 189, 248, 0.08);
-    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.16);
-  }
-  .voice-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .voice-play {
-    width: 38px; height: 38px; border-radius: 50%; flex-shrink: 0;
-    background: rgba(99, 102, 241, 0.22); border: 1px solid rgba(99, 102, 241, 0.45);
-    display: grid; place-items: center; color: #fff; font-size: 13px;
-  }
-  .voice-play.playing { background: var(--accent-2); color: #05111d; border-color: var(--accent-2); }
-  .voice-meta { flex: 1; min-width: 0; }
-  .voice-title { font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .voice-sub { font-size: 11.5px; color: var(--muted); }
-  .wave-bars {
-    height: 36px; display: flex; align-items: center; gap: 3px; padding: 0 2px;
-  }
-  .wave-bar {
-    flex: 1; border-radius: 3px; background: rgba(148, 163, 184, 0.3);
-    transition: background 0.12s ease;
-  }
-  .wave-bar.played { background: var(--accent-2); }
-
-  /* Build live progress overlay */
-  .build-stage {
-    text-align: center; padding: 26px 16px;
-    display: flex; flex-direction: column; align-items: center; gap: 18px;
-  }
-  .build-avatar-ring {
-    position: relative; width: 136px; height: 136px; border-radius: 50%;
-    padding: 5px;
-    background: conic-gradient(var(--accent-2) calc(var(--pct, 10) * 1%), rgba(255, 255, 255, 0.08) 0);
-    box-shadow: 0 0 40px rgba(56, 189, 248, 0.24);
-  }
-  .build-avatar-ring img {
-    width: 100%; height: 100%; border-radius: 50%; object-fit: cover; display: block;
-    border: 3px solid var(--bg-soft);
-  }
-  .build-bar-track {
-    width: 100%; max-width: 420px; height: 6px; border-radius: 999px;
-    background: rgba(255, 255, 255, 0.08); overflow: hidden;
-  }
-  .build-bar-fill {
-    height: 100%; width: 8%; border-radius: 999px;
-    background: linear-gradient(90deg, var(--accent), var(--accent-2), var(--emerald));
-    transition: width 0.35s ease;
-  }
-  .build-step-text { font-size: 15px; font-weight: 500; color: var(--text); }
-  .build-log-pills {
-    display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; max-width: 520px;
-  }
-  .reg-chip {
-    padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
-    background: rgba(52, 211, 153, 0.14); color: var(--emerald); border: 1px solid rgba(52, 211, 153, 0.3);
-  }
-
-  /* Step 3: Motion & Gestures 3x2 cinematic gallery */
-  .motion-grid {
-    display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 20px;
-  }
-  .motion-card {
-    position: relative; border-radius: 18px; overflow: hidden;
-    background: rgba(10, 14, 24, 0.88); border: 1.5px solid var(--border);
-    display: flex; flex-direction: column; cursor: pointer;
-    transition: border-color 0.2s, transform 0.2s;
-  }
-  .motion-card.selected { border-color: rgba(99, 102, 241, 0.7); }
-  .motion-card.generating {
-    border-color: var(--accent-2);
-    box-shadow: 0 0 28px rgba(56, 189, 248, 0.22);
-  }
-  .motion-card.done { border-color: rgba(52, 211, 153, 0.6); }
-  .motion-media {
-    position: relative; aspect-ratio: 1 / 1; background: #0a0e18; overflow: hidden;
-    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
-  }
-  .motion-media img.ghost-still {
-    position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
-    opacity: 0.22; filter: blur(2px) saturate(0.8);
-  }
-  .motion-media video {
-    position: relative; z-index: 2; width: 100%; height: 100%; object-fit: cover; display: block;
-    animation: revealImg 0.5s ease;
-  }
-  .motion-overlay-state {
-    position: relative; z-index: 2; display: flex; flex-direction: column; align-items: center; gap: 8px;
-    text-align: center; padding: 12px;
-  }
-  .motion-foot {
-    padding: 11px 13px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    border-top: 1px solid var(--border);
-  }
-  .motion-name { font-size: 13px; font-weight: 600; }
-  .motion-badge {
-    font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.06em; font-weight: 700;
-    padding: 3px 8px; border-radius: 999px; background: rgba(255, 255, 255, 0.07); color: var(--muted);
-  }
-  .motion-card.done .motion-badge { background: rgba(52, 211, 153, 0.16); color: var(--emerald); }
-  .motion-card.generating .motion-badge { background: rgba(56, 189, 248, 0.18); color: var(--accent-2); }
-
-  /* Step 4: Connect Agent & Test */
-  .agent-grid {
-    display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 20px;
-  }
-  .agent-card {
-    text-align: left; padding: 16px; border-radius: 16px;
-    background: rgba(10, 14, 24, 0.8); border: 1.5px solid var(--border);
-    display: flex; flex-direction: column; gap: 5px;
-  }
-  .agent-card:hover:not(:disabled) { border-color: var(--border-strong); background: rgba(18, 24, 40, 0.9); }
-  .agent-card.active {
-    border-color: var(--accent-2); background: rgba(56, 189, 248, 0.09);
-    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.14);
-  }
-  .agent-card-title { font-size: 14px; font-weight: 650; display: flex; align-items: center; justify-content: space-between; }
-  .agent-card-desc { font-size: 12px; color: var(--muted); line-height: 1.4; }
-
-  .agent-config-box {
-    background: rgba(7, 10, 17, 0.72); border: 1px solid var(--border);
-    border-radius: 18px; padding: 18px 20px; margin-bottom: 18px;
-  }
-  .cmd-box {
-    display: flex; align-items: center; gap: 10px;
-    background: #05070c; border: 1px solid var(--border-strong);
-    border-radius: 12px; padding: 12px 14px; margin: 10px 0;
-  }
-  .cmd-box code {
-    flex: 1; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px;
-    color: #93c5fd; word-break: break-all; line-height: 1.45;
-  }
-  .live-test-row {
-    display: grid; grid-template-columns: 160px 1fr; gap: 18px; align-items: center;
-    background: rgba(10, 14, 24, 0.8); border: 1px solid var(--border);
-    border-radius: 20px; padding: 16px;
-  }
-  .mini-stage-box {
-    width: 160px; height: 160px; border-radius: 16px; overflow: hidden;
-    background: #05070c; border: 1px solid var(--border-strong); position: relative;
-  }
-  .mini-stage-box video, .mini-stage-box img {
-    width: 100%; height: 100%; object-fit: cover; display: block;
-  }
-  .test-reply-bubble {
-    margin-top: 10px; padding: 10px 14px; border-radius: 12px;
-    background: rgba(99, 102, 241, 0.12); border: 1px solid rgba(99, 102, 241, 0.25);
-    font-size: 13.5px; line-height: 1.45; color: #e2e8f0; min-height: 42px;
-  }
-  .notice-banner {
-    padding: 12px 16px; border-radius: 14px; font-size: 13px; line-height: 1.45;
-    background: rgba(251, 191, 36, 0.1); border: 1px solid rgba(251, 191, 36, 0.3); color: #fde68a;
-    margin-top: 14px;
-  }
-  .error-banner {
-    padding: 12px 16px; border-radius: 14px; font-size: 13px; line-height: 1.45;
-    background: rgba(251, 113, 133, 0.12); border: 1px solid rgba(251, 113, 133, 0.35); color: #fecdd3;
-    margin-top: 14px;
-  }
-
-  /* =====================================================================
-     VIEW 2: SERENE FACETIME-GRADE LIVE CALL STAGE
-     ===================================================================== */
-  #stageView {
-    position: relative; z-index: 1; height: 100vh; width: 100vw;
-    display: flex; flex-direction: column; justify-content: space-between;
-    padding: 20px 24px 24px; overflow: hidden;
-  }
-  .stage-top {
-    display: flex; align-items: center; justify-content: space-between; gap: 12px; z-index: 10;
-  }
-  .glass-pill {
-    display: inline-flex; align-items: center; gap: 9px;
-    padding: 8px 14px; border-radius: 999px; font-size: 13px; font-weight: 600;
-    background: rgba(17, 22, 34, 0.72); border: 1px solid var(--border);
-    backdrop-filter: blur(20px);
-  }
-  .glass-pill:hover { border-color: var(--border-strong); background: rgba(25, 32, 49, 0.85); }
-  .stage-top-right { display: flex; align-items: center; gap: 8px; }
-
-  .stage-center {
-    flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
-    gap: 18px; min-height: 0; position: relative;
-  }
-  .avatar-frame {
-    position: relative;
-    width: min(64vh, 520px, 90vw); aspect-ratio: 1 / 1;
-    border-radius: 34px; overflow: hidden; background: #090c14;
-    border: 1.5px solid rgba(255, 255, 255, 0.12);
-    box-shadow: 0 30px 90px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.04);
-    transition: box-shadow 0.35s ease, border-color 0.35s ease;
-  }
-  .avatar-frame.speaking {
-    border-color: rgba(56, 189, 248, 0.55);
-    box-shadow: 0 30px 90px rgba(0, 0, 0, 0.65), 0 0 60px rgba(56, 189, 248, 0.25);
-  }
-  .avatar-frame.listening {
-    border-color: rgba(52, 211, 153, 0.55);
-    box-shadow: 0 30px 90px rgba(0, 0, 0, 0.65), 0 0 54px rgba(52, 211, 153, 0.22);
-  }
-  .avatar-frame video { width: 100%; height: 100%; object-fit: cover; display: block; }
-  .self-cam-pip {
-    position: absolute; right: 14px; bottom: 14px; width: 108px; height: 82px;
-    border-radius: 14px; overflow: hidden; border: 1.5px solid rgba(255, 255, 255, 0.22);
-    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5); background: #000;
-  }
-  .self-cam-pip video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
-
-  .caption-float {
-    max-width: min(640px, 90vw); min-height: 28px; text-align: center;
-    padding: 8px 18px; border-radius: 999px;
-    background: rgba(13, 17, 26, 0.66); border: 1px solid var(--border);
-    backdrop-filter: blur(16px); font-size: 14px; color: #dbe4f5; line-height: 1.4;
-    transition: opacity 0.25s ease;
-  }
-  .caption-float.empty { opacity: 0; pointer-events: none; }
-
-  /* Floating bottom dock */
-  .stage-dock-wrap { display: flex; justify-content: center; z-index: 10; }
-  .stage-dock {
-    display: flex; align-items: center; gap: 10px;
-    padding: 10px 14px; border-radius: 999px;
-    background: rgba(15, 20, 32, 0.82); border: 1px solid var(--border-strong);
-    backdrop-filter: blur(24px); box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
-    max-width: 96vw;
-  }
-  .dock-btn {
-    width: 46px; height: 46px; border-radius: 50%; flex-shrink: 0;
-    display: grid; place-items: center; font-size: 18px;
-    background: rgba(255, 255, 255, 0.06); border: 1px solid var(--border);
-  }
-  .dock-btn:hover { background: rgba(255, 255, 255, 0.13); transform: translateY(-1px); }
-  .dock-btn.primary {
-    background: linear-gradient(135deg, #6366f1, #0ea5e9); border-color: transparent;
-    box-shadow: 0 8px 24px rgba(99, 102, 241, 0.4);
-  }
-  .dock-btn.live {
-    background: rgba(52, 211, 153, 0.2); border-color: var(--emerald); color: var(--emerald);
-    box-shadow: 0 0 22px rgba(52, 211, 153, 0.35);
-  }
-  .dock-btn.danger { background: rgba(251, 113, 133, 0.18); border-color: rgba(251, 113, 133, 0.45); color: #fda4af; }
-  .dock-input {
-    width: min(320px, 40vw); border-radius: 999px !important; padding: 10px 16px !important;
-    font-size: 14px !important; background: rgba(7, 10, 17, 0.82) !important;
-  }
-
-  /* Popover / Slide-over for Stats & Switcher */
-  .popover {
-    position: fixed; top: 68px; right: 24px; width: 280px; z-index: 30;
-    background: rgba(15, 20, 32, 0.94); border: 1px solid var(--border-strong);
-    border-radius: 18px; padding: 16px; backdrop-filter: blur(24px); box-shadow: var(--shadow);
-    font-size: 12.5px;
-  }
-  .stat-row { display: flex; justify-content: space-between; padding: 5px 0; border-bottom: 1px solid var(--border); }
-  .stat-row:last-child { border-bottom: none; }
-  .stat-k { color: var(--muted); }
-  .stat-v { font-weight: 600; font-family: ui-monospace, "SF Mono", Menlo, monospace; }
-
-  @media (max-width: 780px) {
-    .wiz-card { padding: 24px 18px; border-radius: 22px; }
-    .portrait-grid, .voice-grid, .motion-grid, .agent-grid { grid-template-columns: 1fr; }
-    .live-test-row { grid-template-columns: 1fr; justify-items: center; }
-    .stepper .step-label { display: none; }
-  }
+@media (max-width: 860px) {
+  header { padding: 18px 18px; }
+  body[data-scene=voice], body[data-scene=mind] { --fx: 0vw; --fs: .6; --fy: -44vh; }
+  body[data-scene=call].drawer { --fx: 0vw; }
+  body[data-scene=voice] #caption, body[data-scene=call].drawer #caption, body.drawer #dock, body.drawer #say { left: 50%; }
+  body[data-scene=voice] #caption, body[data-scene=call].drawer #caption { max-width: 88vw; }
+  body[data-scene=voice] #caption { bottom: 60vh; }
+  #panel { right: 4vw; left: 4vw; width: auto; top: auto; bottom: 3vh; max-height: 56vh; transform: translateY(30px); }
+  body[data-scene=voice] #panel, body[data-scene=mind] #panel { transform: none; }
+  #drawer { top: auto; right: 2vw; left: 2vw; width: auto; height: 62vh; bottom: 2vh; transform: translateY(calc(100% + 40px)); }
+  .card.lead { width: 230px; } .card { width: 160px; }
+  :root { --fig: min(80vh, 150vw); }
+  body[data-scene=call] { --fy: -13vh; }
+  #dock { gap: 8px; padding: 8px; } .db { width: 46px; height: 46px; } .db svg { width: 20px; height: 20px; }
+  #tag { display: none; } #pip { width: 86px; bottom: 16vh; }
+  .next { right: 50%; transform: translateX(50%); bottom: 1.5vh; height: 44px; }
+  #face { padding-bottom: 9vh; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}
 </style>
 </head>
-<body>
-<div class="bg-aura"></div>
+<body data-scene="home">
 
-<!-- =====================================================================
-     VIEW 1: GUIDED 4-STEP COLD-START & AVATAR STUDIO WIZARD
-     ===================================================================== -->
-<section id="wizardView" class="hidden">
-  <div class="wiz-topbar">
-    <div class="brand-lockup">
-      <div class="brand-orb"></div>
-      <span>SparkLive</span>
-    </div>
+<div id="stage" aria-hidden="true">
+  <div class="aura"><i class="c"></i><i class="v"></i></div>
+  <div id="figure"><img id="still" alt="" /><video id="clip" playsinline muted loop></video><video id="live" playsinline autoplay muted></video></div>
+</div>
+<canvas id="motes" aria-hidden="true"></canvas>
 
-    <div class="stepper" id="stepper">
-      <button class="step-pill active" data-step="1"><span class="num">1</span><span class="step-label">Face</span></button>
-      <button class="step-pill" data-step="2"><span class="num">2</span><span class="step-label">Voice</span></button>
-      <button class="step-pill" data-step="3"><span class="num">3</span><span class="step-label">Motion</span></button>
-      <button class="step-pill" data-step="4"><span class="num">4</span><span class="step-label">Agent</span></button>
-    </div>
-
-    <button id="btnBackToStage" class="btn btn-ghost btn-sm hidden">← Live Stage</button>
+<header>
+  <button class="brand" id="brand" title="All avatars">
+    <svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M18 3.5a14.5 14.5 0 1 1-7.6 26.9L4.6 32l1.7-5.6A14.5 14.5 0 0 1 18 3.5Z" />
+      <circle cx="18" cy="14.5" r="4.4" />
+      <path d="M9.9 26.4c1.4-3.7 4.4-5.6 8.1-5.6s6.7 1.9 8.1 5.6" />
+    </svg>
+    SparkLive
+  </button>
+  <div id="topRight">
+    <button class="icon" id="gear" title="Engine" aria-label="Engine"></button>
+    <nav class="dots" id="dots" aria-label="Steps" hidden>
+      <button data-step="face" aria-label="Face" title="Face"></button>
+      <button data-step="voice" aria-label="Voice" title="Voice"></button>
+      <button data-step="mind" aria-label="Mind" title="Mind"></button>
+      <button data-step="call" aria-label="Meet" title="Meet" disabled></button>
+    </nav>
+    <div class="pill" id="livePill" hidden><i class="dot busy" id="liveDot"></i><span id="liveText">Connecting</span></div>
   </div>
+</header>
 
-  <!-- STEP 1: FACE -->
-  <div class="wiz-card" id="step1">
-    <div class="wiz-head">
-      <h1>Who are we bringing to life?</h1>
-      <p>Describe your avatar and we'll generate 3 portraits live — or upload any photo you already love.</p>
-    </div>
-
-    <div class="seg-wrap">
-      <div class="seg">
-        <button id="tabFaceGen" class="active">Describe & Generate</button>
-        <button id="tabFaceUpload">Upload a Photo</button>
-      </div>
-    </div>
-
-    <div id="faceGenPane">
-      <div class="prompt-bar">
-        <input id="facePrompt" type="text" placeholder="e.g. Friendly architect in their 30s, warm eyes, dark knit sweater…" />
-        <button id="btnGen3" class="btn btn-primary">Generate 3</button>
-      </div>
-      <div class="chip-row" id="facePresets">
-        <button class="chip" data-prompt="Warm creative designer in her late 20s, expressive eyes, cozy dark sweater">Warm Creative</button>
-        <button class="chip" data-prompt="Friendly bearded software engineer in his 30s, relaxed confident smile, casual henley">Friendly Engineer</button>
-        <button class="chip" data-prompt="Sharp calm researcher in her 40s, subtle glasses, soft natural studio light">Calm Researcher</button>
-        <button class="chip" data-prompt="Approachable young musician with curly hair, warm studio rim lighting, subtle smile">Warm Musician</button>
-      </div>
-      <div id="faceGenError" class="error-banner hidden"></div>
-      <div class="portrait-grid" id="portraitGrid"></div>
-      <div id="genMoreWrap" class="hidden" style="text-align:center;margin-top:20px;">
-        <button id="btnGenMore" class="btn btn-ghost">✨ Generate 3 more</button>
-      </div>
-    </div>
-
-    <div id="faceUploadPane" class="hidden">
-      <div class="dropzone" id="photoDropzone">
-        <div id="uploadPreviewWrap" class="dropzone-preview hidden"><img id="uploadPreviewImg" alt="Uploaded portrait" /></div>
-        <div style="font-size:15px;font-weight:600;margin-bottom:6px;">Drop a portrait photo here, or click to browse</div>
-        <div style="font-size:13px;color:var(--muted);">PNG, JPG, or WebP · Centered head-and-shoulders works best</div>
-        <input id="photoFileInput" type="file" accept="image/*" class="hidden" />
-      </div>
-    </div>
-
-    <div class="wiz-footer">
-      <div class="selected-mini" id="step1SelectedInfo">
-        <span>Pick or upload a portrait to continue</span>
-      </div>
-      <button id="btnToStep2" class="btn btn-primary" disabled>Continue to Voice →</button>
-    </div>
-  </div>
-
-  <!-- STEP 2: VOICE & BUILD -->
-  <div class="wiz-card hidden" id="step2">
-    <div id="voicePickContent">
-      <div class="wiz-head">
-        <h1>Give them a voice & name</h1>
-        <p>Roll sets of 3 natural voices until one clicks — or record/upload a 5–15 second clip.</p>
-      </div>
-
-      <div class="avatar-identity-bar">
-        <img id="step2PortraitThumb" alt="Avatar" />
-        <div style="flex:1;">
-          <div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:0.06em;font-weight:700;">Avatar Name</div>
-          <input id="avatarNameInput" type="text" placeholder="e.g. Nova, Atlas, Aria…" value="Nova" />
-        </div>
-      </div>
-
-      <div class="seg-wrap">
-        <div class="seg">
-          <button id="tabVoiceRoll" class="active">Roll Voices</button>
-          <button id="tabVoiceCustom">Record / Upload</button>
-        </div>
-      </div>
-
-      <div id="voiceRollPane">
-        <div class="chip-row" id="voiceStyleChips">
-          <button class="chip active" data-style="warm">Warm & Friendly</button>
-          <button class="chip" data-style="bright">Bright & Upbeat</button>
-          <button class="chip" data-style="calm">Calm & Grounded</button>
-          <button class="chip" data-style="witty">Playful & Witty</button>
-          <button class="chip" data-style="thoughtful">Thoughtful</button>
-          <button class="chip" data-style="surprise">Surprise Me</button>
-        </div>
-        <div id="voiceError" class="error-banner hidden"></div>
-        <div class="voice-grid" id="voiceGrid"></div>
-        <div style="text-align:center;margin-top:20px;">
-          <button id="btnRollMoreVoices" class="btn btn-ghost">🎲 Roll 3 more voices</button>
-        </div>
-      </div>
-
-      <div id="voiceCustomPane" class="hidden">
-        <div class="dropzone" style="padding:30px 24px;">
-          <div style="display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin-bottom:16px;">
-            <button id="btnRecVoice" class="btn btn-primary">🎙 Start Recording (5–15 s)</button>
-            <button id="btnUploadWav" class="btn btn-ghost">Upload WAV File</button>
-            <input id="wavFileInput" type="file" accept="audio/wav,.wav" class="hidden" />
-          </div>
-          <div id="customVoiceStatus" style="font-size:13px;color:var(--muted);margin-bottom:12px;">
-            Speak naturally for ~8 seconds, then enter what you said below.
-          </div>
-          <input id="customVoiceTranscript" type="text" placeholder="Transcript of your sample audio…" style="max-width:520px;margin:0 auto;" />
-        </div>
-      </div>
-
-      <div class="wiz-footer">
-        <button id="btnBackTo1" class="btn btn-ghost">← Back to Face</button>
-        <button id="btnBringToLife" class="btn btn-primary" disabled>✨ Bring to Life →</button>
-      </div>
-    </div>
-
-    <!-- Live Build Progress View -->
-    <div id="buildProgressContent" class="build-stage hidden">
-      <div class="build-avatar-ring" id="buildRing" style="--pct:10;">
-        <img id="buildPortraitImg" alt="Building avatar" />
-      </div>
-      <div>
-        <h2 style="font-size:24px;letter-spacing:-0.02em;margin-bottom:6px;" id="buildTitle">Bringing Nova to life…</h2>
-        <div class="build-step-text" id="buildStepText">Encoding neural face anchor…</div>
-      </div>
-      <div class="build-bar-track"><div class="build-bar-fill" id="buildBarFill"></div></div>
-      <div class="build-log-pills" id="buildRegPills"></div>
-      <div id="buildError" class="error-banner hidden"></div>
-    </div>
-  </div>
-
-  <!-- STEP 3: OPTIONAL MOTION, IDLES & GESTURES -->
-  <div class="wiz-card hidden" id="step3">
-    <div class="wiz-head">
-      <div style="display:inline-flex;align-items:center;gap:8px;padding:5px 12px;border-radius:999px;background:rgba(52,211,153,0.14);color:var(--emerald);font-size:12px;font-weight:600;margin-bottom:14px;">
-        <span class="pill-dot live"></span>
-        <span id="step3LivePill">Avatar is live with real-time voice & lip-sync</span>
-      </div>
-      <h1>Idles, emotions & gestures</h1>
-      <p id="step3Subtitle">Auto-forge any missing standard idles and gestures locally via LTX-2.5 (~3–4s/clip), regenerate individual takes, preview live on stage, or create custom gestures.</p>
-    </div>
-
-    <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:12px;">
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button id="btnGenMissingMotion" class="btn btn-primary btn-sm">⚡ Generate Missing Standard Clips</button>
-        <button id="btnToggleCustomMotion" class="btn btn-ghost btn-sm">＋ Custom Gesture / Idle</button>
-      </div>
-      <span id="motionEngineBadge" class="motion-badge" style="padding:4px 10px;">Checking engine…</span>
-    </div>
-
-    <div id="customMotionDrawer" class="hidden" style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.1);border-radius:12px;padding:12px;margin-bottom:14px;">
-      <div style="display:grid;grid-template-columns:1fr 130px;gap:8px;margin-bottom:8px;">
-        <input id="customMotionName" class="input" placeholder="Motion name (e.g. heart-hands, coffee-sip)" />
-        <select id="customMotionCat" class="input">
-          <option value="gesture">Gesture</option>
-          <option value="idle">Idle</option>
-          <option value="emotion">Emotion</option>
-        </select>
-      </div>
-      <div style="display:flex;gap:8px;">
-        <input id="customMotionPrompt" class="input" style="flex:1;" placeholder="Simple plain-English prompt (e.g. Form a playful heart with both hands and smile)" />
-        <button id="btnForgeCustomMotion" class="btn btn-primary btn-sm">Forge Clip</button>
-      </div>
-    </div>
-
-    <div class="motion-grid" id="motionGrid"></div>
-    <div id="motionNotice" class="notice-banner hidden"></div>
-    <div id="motionError" class="error-banner hidden"></div>
-
-    <div class="wiz-footer">
-      <button id="btnSkipMotion" class="btn btn-ghost">Skip for now →</button>
-      <div style="display:flex;gap:10px;">
-        <button id="btnGenMotion" class="btn btn-primary">🎬 Generate Selected Clips</button>
-        <button id="btnMotionContinue" class="btn btn-primary hidden">Continue to Agent →</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- STEP 4: CONNECT AGENT & TEST LIVE -->
-  <div class="wiz-card hidden" id="step4">
-    <div class="wiz-head">
-      <h1>Connect your agent & test live</h1>
-      <p>Point SparkLive at Claude Code, Codex, Hermes, Ollama, or any LLM — then test a live spoken reply right here.</p>
-    </div>
-
-    <div class="agent-grid" id="agentGrid">
-      <button class="agent-card active" data-agent="claude">
-        <div class="agent-card-title">Claude Code <span class="pill-dot" id="dotClaude"></span></div>
-        <div class="agent-card-desc">Attach your Mac/laptop Claude Code with 1 command (zero pip install).</div>
-      </button>
-      <button class="agent-card" data-agent="codex">
-        <div class="agent-card-title">Codex CLI <span class="pill-dot" id="dotCodex"></span></div>
-        <div class="agent-card-desc">Attach your Mac/laptop Codex session with live barge-in.</div>
-      </button>
-      <button class="agent-card" data-agent="openai">
-        <div class="agent-card-title">Hermes / Ollama / OpenAI</div>
-        <div class="agent-card-desc">Any OpenAI-compatible <code>/v1/chat/completions</code> streaming endpoint.</div>
-      </button>
-      <button class="agent-card" data-agent="anthropic">
-        <div class="agent-card-title">Anthropic API</div>
-        <div class="agent-card-desc">Direct Claude Messages SSE with your Anthropic API key.</div>
-      </button>
-      <button class="agent-card" data-agent="local-glitter" id="cardLocalGlitter">
-        <div class="agent-card-title">Local Glitter LLM</div>
-        <div class="agent-card-desc">100% local on-box LLM (requires single-box Sparkle profile).</div>
-      </button>
-      <button class="agent-card" data-agent="agent-ws">
-        <div class="agent-card-title">Custom Bot SDK</div>
-        <div class="agent-card-desc">Connect any Python/WS daemon via <code>SparkLiveAgent</code>.</div>
-      </button>
-    </div>
-
-    <!-- Dynamic Agent Setup Instructions / Form -->
-    <div class="agent-config-box" id="agentConfigBox"></div>
-
-    <!-- Live Agent Test Box -->
-    <div class="live-test-row">
-      <div class="mini-stage-box">
-        <video id="wizardPreviewVideo" autoplay playsinline muted></video>
-        <img id="wizardPreviewStill" alt="Avatar preview" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;" />
-      </div>
-      <div>
-        <div style="font-size:13px;font-weight:600;margin-bottom:8px;color:var(--muted);">Test Live Spoken Reply</div>
-        <div style="display:flex;gap:8px;">
-          <input id="testPromptInput" type="text" value="Hey! Introduce yourself in one warm, short sentence." />
-          <button id="btnTestAgent" class="btn btn-primary btn-sm">▶ Test</button>
-        </div>
-        <div class="test-reply-bubble" id="testReplyBubble">Click <strong>Test</strong> to hear and watch your avatar respond live.</div>
-      </div>
-    </div>
-
-    <div class="wiz-footer">
-      <button id="btnBackTo3" class="btn btn-ghost">← Motion</button>
-      <button id="btnEnterCallStage" class="btn btn-primary">Enter Live Call Stage →</button>
-    </div>
-  </div>
+<section class="scene" id="home">
+  <div class="homeglow"></div>
+  <h1 id="homeTitle">Who are you calling?</h1>
+  <div class="cards" id="cards"></div>
+  <div class="quiet" id="homeNote"></div>
 </section>
 
-<!-- =====================================================================
-     VIEW 2: SERENE FACETIME-GRADE LIVE CALL STAGE
-     ===================================================================== -->
-<section id="stageView" class="hidden">
-  <div class="stage-top">
-    <div style="display:flex;align-items:center;gap:10px;">
-      <div class="brand-lockup" style="margin-right:4px;">
-        <div class="brand-orb"></div>
-        <span>SparkLive</span>
-      </div>
-      <select id="stageEntitySelect" class="glass-pill" style="width:auto;padding:8px 14px;font-size:13px;cursor:pointer;"></select>
-      <button id="btnOpenStudio" class="glass-pill">+ New Avatar</button>
-    </div>
+<section class="scene" id="face">
+  <h1>What do they look like?</h1>
+  <div class="thumbs" id="thumbs"></div>
+  <form class="ask" id="ask">
+    <input id="askInput" autocomplete="off" maxlength="400" aria-label="Describe a face"
+      placeholder="A calm woman in her late twenties, short dark bob, charcoal knit" />
+    <button type="submit" id="askGo" aria-label="Create faces" title="Create faces"></button>
+  </form>
+  <button class="link" id="photoLink">or drop a photo</button>
+  <input type="file" id="photoFile" accept="image/*" hidden />
+  <button class="next" id="faceNext" hidden>Continue</button>
+</section>
 
-    <div class="stage-top-right">
-      <button id="btnOpenAgentConfig" class="glass-pill">
-        <span class="pill-dot" id="stageAgentDot"></span>
-        <span id="stageAgentLabel">Connect Agent</span>
-      </button>
-      <button id="btnToggleStats" class="glass-pill">Stats</button>
-    </div>
-  </div>
+<aside class="glass" id="panel" aria-live="polite"></aside>
 
-  <div class="stage-center">
-    <div class="avatar-frame" id="avatarFrame">
-      <video id="stageVideo" autoplay playsinline></video>
-      <div class="self-cam-pip hidden" id="selfCamPip">
-        <video id="selfCamVideo" autoplay playsinline muted></video>
-      </div>
-    </div>
-    <div class="caption-float empty" id="stageCaption"></div>
-  </div>
+<section class="scene" id="build">
+  <h1 id="buildTitle"></h1>
+  <div class="quiet" id="buildLabel"></div>
+  <div class="bar"><i id="buildBar"></i></div>
+  <div class="err" id="buildErr"></div>
+  <button class="chip" id="buildBack" hidden>Back</button>
+  <button class="link" id="buildSkip" hidden>Meet now and finish the rest later</button>
+</section>
 
-  <div class="stage-dock-wrap">
-    <div class="stage-dock">
-      <button id="btnCallMic" class="dock-btn primary" title="Start Voice Call (WebRTC AEC Mic)">🎙</button>
-      <button id="btnCallCam" class="dock-btn" title="Share Camera">📷</button>
-      <button id="btnCallBarge" class="dock-btn danger" title="Interrupt Avatar">⏹</button>
-      <input id="stageChatInput" class="dock-input" type="text" placeholder="Type a message or speak…" />
-      <button id="btnStageSend" class="btn btn-primary btn-sm">Send</button>
-    </div>
-  </div>
-
-  <div id="statsPopover" class="popover hidden">
-    <div style="font-weight:700;margin-bottom:8px;font-size:13px;">Glitter Engine</div>
-    <div class="stat-row"><span class="stat-k">Device</span><span class="stat-v" id="stDevice">—</span></div>
-    <div class="stat-row"><span class="stat-k">State</span><span class="stat-v" id="stState">idle</span></div>
-    <div class="stat-row"><span class="stat-k">Avatar</span><span class="stat-v" id="stEntity">—</span></div>
-    <div class="stat-row"><span class="stat-k">Voice</span><span class="stat-v" id="stVoice">—</span></div>
-    <div class="stat-row"><span class="stat-k">Video</span><span class="stat-v" id="stVideo">—</span></div>
-    <div class="stat-row"><span class="stat-k">GPU Duty</span><span class="stat-v" id="stDuty">—</span></div>
-    <div class="stat-row"><span class="stat-k">Capabilities</span><span class="stat-v" id="stCaps">—</span></div>
+<section class="scene" id="call">
+  <div id="tag"></div>
+  <div id="pip" hidden><video id="selfCam" playsinline autoplay muted></video></div>
+  <input id="say" autocomplete="off" maxlength="2000" placeholder="Write to them" aria-label="Write a message" />
+  <div id="dock">
+    <button class="db" id="bMic" aria-label="Microphone" title="Microphone"></button>
+    <button class="db" id="bCam" aria-label="Camera" title="Let them see you"></button>
+    <button class="db on" id="bCc" aria-label="Captions" title="Captions"></button>
+    <button class="db" id="bKey" aria-label="Write a message" title="Write a message"></button>
+    <button class="db" id="bMore" aria-label="Expression, motion, mind" title="Expression, motion, mind"></button>
+    <button class="db end" id="bEnd" aria-label="End call" title="End call"></button>
   </div>
 </section>
+<div id="caption" aria-live="polite"></div>
+
+<aside class="glass" id="drawer">
+  <div class="tabs" id="tabs">
+    <button data-tab="express">Express</button>
+    <button data-tab="motion">Motion</button>
+    <button data-tab="mind">Mind</button>
+    <button data-tab="engine">Engine</button>
+    <button class="icon x" id="drawerX" aria-label="Close"></button>
+  </div>
+  <div class="pane" id="pane"></div>
+</aside>
+
+<div id="toast" role="alert"></div>
+<div id="veil">Drop a photo to use this face</div>
 
 <script type="module">
 import { SparkLiveClient } from "/sdk/web/spark-live.js";
 
 const ORIGIN = window.location.origin;
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+const cap = (s) => String(s || "").replace(/^./, (c) => c.toUpperCase());
+const svg = (d, fill) => `<svg viewBox="0 0 24 24" fill="${fill ? "currentColor" : "none"}" stroke="${fill ? "none" : "currentColor"}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+const I = {
+  gear: svg('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.8 1.2V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0-1.2-2.9H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/>'),
+  plus: svg('<path d="M12 5v14M5 12h14"/>'),
+  spark: svg('<path d="M12 2.5c.6 5 2.5 6.9 7.5 7.5-5 .6-6.9 2.5-7.5 7.5-.6-5-2.5-6.9-7.5-7.5 5-.6 6.9-2.5 7.5-7.5Z"/><path d="M19 16.5c.2 1.7.8 2.3 2.5 2.5-1.7.2-2.3.8-2.5 2.5-.2-1.7-.8-2.3-2.5-2.5 1.7-.2 2.3-.8 2.5-2.5Z"/>', true),
+  play: svg('<path d="M7 4.5v15l13-7.5Z"/>', true),
+  pause: svg('<path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z"/>', true),
+  mic: svg('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/>'),
+  micOff: svg('<path d="M9 9v2a3 3 0 0 0 4.7 2.5M15 10.5V6a3 3 0 0 0-5.7-1.3M5.5 11a6.5 6.5 0 0 0 10.3 5.3M18.5 11a6.5 6.5 0 0 1-.4 2.2M12 17.5V21M4 4l16 16"/>'),
+  cam: svg('<rect x="3" y="6.5" width="12.5" height="11" rx="2.5"/><path d="m15.5 10.5 5.5-3v9l-5.5-3"/>'),
+  cc: svg('<rect x="3" y="5.5" width="18" height="13" rx="3"/><path d="M10.5 10.2a2.2 2.2 0 1 0 0 3.6M17 10.2a2.2 2.2 0 1 0 0 3.6"/>'),
+  key: svg('<rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6.5 10h.01M10 10h.01M13.5 10h.01M17 10h.01M7.5 14h9"/>'),
+  end: svg('<path d="M3.5 14.5c-.7-1.3-.7-2.7.3-3.7 4.5-4.3 11.9-4.3 16.4 0 1 1 1 2.4.3 3.7l-.5.9c-.3.5-.9.7-1.4.5l-2.7-1c-.5-.2-.8-.7-.8-1.2v-1.5a9.5 9.5 0 0 0-6.2 0v1.5c0 .5-.3 1-.8 1.2l-2.7 1c-.5.2-1.1 0-1.4-.5Z"/>', true),
+  pencil: svg('<path d="M4 20h4L19.5 8.5a2.1 2.1 0 0 0-3-3L5 17v3ZM14.5 7.5l3 3"/>'),
+  redo: svg('<path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/>'),
+  x: svg('<path d="M6 6l12 12M18 6 6 18"/>'),
+};
+// The engine paints a head-and-shoulders portrait; this keeps it sitting in the dark room.
+const ROOM_LOOK = " Deep charcoal studio backdrop, soft rim light.";
+const STEPS = ["face", "voice", "mind", "call"];
 
-const state = {
-  health: null,
-  bridgeConfig: null,
-  step: 1,
-  maxReachedStep: 1,
-  // Step 1: Face
-  portraits: [],
-  selectedPortraitIdx: -1,
-  uploadedPortraitB64: "",
-  faceMode: "gen",
-  generatingPortraits: false,
-  // Step 2: Voice
-  voiceStyle: "warm",
-  voices: [],
-  selectedVoiceIdx: -1,
-  customVoiceB64: "",
-  customVoiceText: "",
-  voiceMode: "roll",
-  rollingVoices: false,
-  playingAudio: null,
-  playingCardId: null,
-  // Built avatar
-  builtAvatar: null,
-  // Step 3: Motion (hydrated live from `/v1/studio/motions/<slug>`)
-  motionSpecs: [
-    { id: "idle-warm", title: "Warm Presence Idle", category: "idle", mood: "warm", selected: true, status: "missing" },
-    { id: "idle-curious", title: "Curious Idle", category: "idle", mood: "curious", selected: true, status: "missing" },
-    { id: "idle-think", title: "Thoughtful Idle", category: "idle", mood: "think", selected: true, status: "missing" },
-    { id: "smile", title: "Warm Smile", category: "emotion", mood: "warm", selected: true, status: "missing" },
-    { id: "laugh", title: "Natural Laugh", category: "emotion", mood: "warm", selected: true, status: "missing" },
-    { id: "nod", title: "Listening Nod", category: "gesture", mood: "warm", selected: true, status: "missing" },
-    { id: "head-shake", title: "Gentle Head Shake", category: "gesture", mood: "warm", selected: true, status: "missing" },
-    { id: "wave", title: "Friendly Wave", category: "gesture", mood: "warm", selected: true, status: "missing" },
-    { id: "thumbs-up", title: "Thumbs Up", category: "gesture", mood: "warm", selected: true, status: "missing" },
-  ],
-  motionInventory: null,
-  motionGenerating: false,
-  // Step 4: Agent
-  selectedAgentCard: "claude",
-  // Live Call
-  client: null,
-  attachedVideoEl: null,
-  micActive: false,
-  camActive: false,
-  agentPollTimer: null,
+const S = {
+  scene: "home", health: null, avatars: [], styles: {}, minds: {}, providers: [], moods: [], runtime: {},
+  draft: null, edit: "", slug: "", client: null, mic: false, cam: false, tab: "express",
+  audio: null, tested: {}, models: {}, motion: null, forging: false, fps: 0, mood: "",
 };
 
-const $ = (id) => document.getElementById(id);
+const j = async (url, opts) => {
+  try {
+    const r = await fetch(url, opts);
+    const d = await r.json().catch(() => ({}));
+    return r.ok || d.error ? d : { ...d, ok: false, error: `HTTP ${r.status}` };
+  } catch (e) { return { ok: false, error: e.message || "network error" }; }
+};
+const send = (url, body, method = "POST") =>
+  j(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
-/* =====================================================================
-   SSE STREAM READER (works with POST requests)
-   ===================================================================== */
-async function readSSE(url, bodyObj, onEvent) {
+async function readSSE(url, body, onEvent, signal) {
   const resp = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-    body: JSON.stringify(bodyObj),
+    method: "POST", headers: { "Content-Type": "application/json", Accept: "text/event-stream" }, body: JSON.stringify(body), signal,
   });
-  if (!resp.ok) {
-    let errText = `HTTP ${resp.status}`;
-    try { const j = await resp.json(); errText = j.error || errText; } catch {}
-    throw new Error(errText);
-  }
+  if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).error || `HTTP ${resp.status}`);
   const reader = resp.body.getReader();
   const dec = new TextDecoder();
   let buf = "";
-  while (true) {
+  for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
     buf += dec.decode(value, { stream: true });
-    let idx;
-    while ((idx = buf.indexOf("\n\n")) !== -1) {
-      const frame = buf.slice(0, idx);
-      buf = buf.slice(idx + 2);
+    let cut;
+    while ((cut = buf.indexOf("\n\n")) !== -1) {
+      const frame = buf.slice(0, cut);
+      buf = buf.slice(cut + 2);
       for (const line of frame.split("\n")) {
-        if (line.startsWith("data:")) {
-          const raw = line.slice(5).trim();
-          if (!raw) continue;
-          let parsed;
-          try { parsed = JSON.parse(raw); } catch { continue; }
-          onEvent(parsed);
-        }
+        if (!line.startsWith("data:")) continue;
+        let ev;
+        try { ev = JSON.parse(line.slice(5)); } catch { continue; }
+        onEvent(ev);
       }
     }
   }
 }
 
-/* =====================================================================
-   HEALTH, ROUTING & STAGE CONNECTION
-   ===================================================================== */
-async function fetchHealth() {
-  try {
-    const r = await fetch("/health");
-    state.health = await r.json();
-  } catch { state.health = null; }
-  updateStatsPopover();
-  updateEntityDropdown();
-  return state.health;
+let toastTimer;
+function toast(msg) {
+  $("toast").textContent = String(msg || "Something went wrong.");
+  $("toast").classList.add("on");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $("toast").classList.remove("on"), 5200);
 }
 
-async function fetchBridgeConfig() {
-  try {
-    const r = await fetch("/v1/bridge/config");
-    const d = await r.json();
-    if (d.ok) state.bridgeConfig = d.config;
-  } catch {}
-  updateAgentBadges();
-  return state.bridgeConfig;
+/* ---------- data ---------- */
+const entities = () => S.health?.available_entities || [];
+const nameOf = (slug) => S.minds[slug]?.name || S.avatars.find((a) => a.slug === slug)?.name?.replace(/^./, (c) => c.toUpperCase()) || cap(slug);
+const portraitOf = (slug) => S.health?.portraits?.[slug]?.url || "";
+const provider = (id) => S.providers.find((p) => p.id === id) || S.providers[0] || { id: "local", label: "This Spark" };
+
+async function loadHealth() {
+  const h = await j("/health");
+  S.health = h && h.ok !== false ? h : null;
+  return S.health;
+}
+async function loadAll() {
+  const [, a, p] = await Promise.all([loadHealth(), j("/v1/studio/avatars"), j("/v1/mind/providers")]);
+  S.avatars = a.avatars || [];
+  S.styles = a.voice_styles || {};
+  S.providers = p.providers || [];
+  S.moods = p.moods || [];
+  S.runtime = p.runtime || {};
+  await Promise.all(entities().map(async (slug) => { S.minds[slug] = (await j(`/v1/mind/${encodeURIComponent(slug)}`)).mind || null; }));
+}
+function blankMind() {
+  const hasLocal = Boolean(S.health?.capabilities?.llm);
+  const keyed = S.providers.find((p) => p.needs_key && p.has_key);
+  return { name: "", persona: "", brain: { mode: "direct", provider: hasLocal ? "local" : keyed?.id || "anthropic", model: "", base_url: "", runtime_url: "" } };
 }
 
-function updateStatsPopover() {
-  const h = state.health;
-  if (!h) return;
-  $("stDevice").textContent = h.device || "GB10";
-  $("stState").textContent = h.state || "idle";
-  $("stEntity").textContent = h.entity || "—";
-  $("stVoice").textContent = h.voice_ms_per_frame ? `${Number(h.voice_ms_per_frame).toFixed(1)} ms/f` : "ready";
-  $("stVideo").textContent = h.chunk_ms ? `${Math.round(h.chunk_ms)} ms/ch` : "ready";
-  $("stDuty").textContent = h.gb10_duty_pct != null ? `${Number(h.gb10_duty_pct).toFixed(0)}%` : "—";
-  const caps = Object.entries(h.capabilities || {}).filter(([, v]) => v).map(([k]) => k).join(", ");
-  $("stCaps").textContent = caps || "—";
-}
-
-function updateEntityDropdown() {
-  const sel = $("stageEntitySelect");
-  const avail = (state.health?.available_entities || []);
-  const cur = state.health?.entity || "";
-  sel.innerHTML = "";
-  for (const ent of avail) {
-    const opt = document.createElement("option");
-    opt.value = ent;
-    opt.textContent = ent.charAt(0).toUpperCase() + ent.slice(1);
-    if (ent === cur) opt.selected = true;
-    sel.appendChild(opt);
+/* ---------- the room ---------- */
+function go(scene) {
+  S.scene = scene;
+  document.body.dataset.scene = scene;
+  const creating = Boolean(S.draft) && STEPS.includes(scene) && scene !== "call";
+  $("dots").hidden = !creating;
+  $("gear").hidden = scene !== "home";
+  $("livePill").hidden = scene !== "call";
+  if (creating) {
+    const at = STEPS.indexOf(scene);
+    S.draft.reached = Math.max(S.draft.reached, at);
+    $("dots").querySelectorAll("button").forEach((b, i) => {
+      b.classList.toggle("on", i === at);
+      b.classList.toggle("done", i < at);
+      b.disabled = i > S.draft.reached || i === 3;
+    });
   }
-  const hasAvatars = avail.length > 0;
-  $("btnBackToStage").classList.toggle("hidden", !hasAvatars);
+  if (scene !== "call") closeDrawer();
+  if (scene !== "voice") stopVoice();
+}
+function setStill(url, forming = false) {
+  const img = $("still");
+  $("figure").classList.toggle("has", Boolean(url));
+  if (!url) return;
+  if (img.getAttribute("src") !== url) img.src = url;
+  img.classList.remove("form");
+  if (forming) { void img.offsetWidth; img.classList.add("form"); }
 }
 
-function updateAgentBadges() {
-  const c = state.bridgeConfig;
-  const dot = $("stageAgentDot");
-  const lbl = $("stageAgentLabel");
-  const connectedWs = Boolean(c?.agent_ws_connected);
-  const adapterName = c?.active_adapter || c?.kind || "none";
-  const wsInfoName = c?.agent_ws_info?.name || "";
-
-  if (connectedWs) {
-    dot.className = "pill-dot live";
-    lbl.textContent = wsInfoName ? `${wsInfoName}` : "Agent Connected";
-  } else if (c?.kind && c.kind !== "agent-ws" && c.kind !== "local-glitter") {
-    dot.className = "pill-dot live";
-    lbl.textContent = c.model ? `${c.kind} · ${c.model}` : c.kind;
-  } else if (c?.kind === "local-glitter" && state.health?.capabilities?.llm) {
-    dot.className = "pill-dot live";
-    lbl.textContent = "Local Glitter LLM";
-  } else {
-    dot.className = "pill-dot warn";
-    lbl.textContent = "Connect Agent";
-  }
-
-  // Update Step 4 dots & live banner if visible
-  const isClaude = connectedWs && wsInfoName.toLowerCase().includes("claude");
-  const isCodex = connectedWs && wsInfoName.toLowerCase().includes("codex");
-  if ($("dotClaude")) $("dotClaude").className = isClaude ? "pill-dot live" : "pill-dot";
-  if ($("dotCodex")) $("dotCodex").className = isCodex ? "pill-dot live" : "pill-dot";
-  const liveStatus = $("attachLiveStatus");
-  if (liveStatus) {
-    if (connectedWs) {
-      liveStatus.innerHTML = `<span class="pill-dot live"></span> <strong>Connected!</strong> Live bridge attached as <code>${escapeHtml(wsInfoName || "external-agent")}</code> — hit Test below!`;
-      liveStatus.style.color = "var(--emerald)";
-    } else {
-      liveStatus.innerHTML = `<span class="pill-dot warn"></span> Waiting for your laptop to attach… run the command above in Terminal.`;
-      liveStatus.style.color = "var(--muted)";
+const motes = (() => {
+  const cv = $("motes"), ctx = cv.getContext("2d");
+  let pts = [], raf = 0, on = false, last = 0;
+  const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const spawn = () => ({ a: Math.random() * 6.283, r: 0.75 + Math.random() * 0.55, v: 0.002 + Math.random() * 0.005, s: 0.6 + Math.random() * 1.6, w: (Math.random() - 0.5) * 0.012 });
+  function frame(now) {
+    const dt = Math.min(6, (now - (last || now)) / 16.7) || 1; // paced by the clock, not the frame rate
+    last = now;
+    const w = (cv.width = cv.clientWidth * devicePixelRatio), h = (cv.height = cv.clientHeight * devicePixelRatio);
+    const box = $("stage").getBoundingClientRect();
+    const cx = (box.left + box.width / 2) * devicePixelRatio, cy = (box.top + box.height * 0.5) * devicePixelRatio;
+    const rx = box.width * 0.36 * devicePixelRatio, ry = box.height * 0.46 * devicePixelRatio;
+    ctx.clearRect(0, 0, w, h);
+    if (on && pts.length < 220) for (let i = 0; i < 5 * dt; i++) pts.push(spawn());
+    pts = pts.filter((p) => p.r > 0.12);
+    for (const p of pts) {
+      p.r -= p.v * dt * (on ? 1 : 2.4); p.a += p.w * dt;
+      const x = cx + Math.cos(p.a) * rx * p.r, y = cy + Math.sin(p.a) * ry * p.r;
+      ctx.fillStyle = `rgba(${Math.cos(p.a) < 0 ? "140,232,255" : "196,178,255"},${Math.min(1, (p.r - 0.12) * 1.5)})`;
+      ctx.beginPath(); ctx.arc(x, y, p.s * devicePixelRatio, 0, 6.283); ctx.fill();
     }
+    raf = pts.length || on ? requestAnimationFrame(frame) : (ctx.clearRect(0, 0, w, h), (last = 0));
   }
+  return {
+    start() { if (still) return; on = true; if (!raf) raf = requestAnimationFrame(frame); },
+    stop() { on = false; },
+  };
+})();
+
+/* ---------- home ---------- */
+function renderHome() {
+  const ents = entities();
+  const active = S.health?.entity;
+  const order = [...ents].sort((a, b) => (b === active) - (a === active));
+  $("homeTitle").textContent = S.health ? (ents.length ? "Who are you calling?" : "Give a mind a face.") : "Waking the engine";
+  $("homeNote").textContent = S.health ? "" : "SparkLive is waiting for Glitter to come up on this box.";
+  $("cards").innerHTML = order.map((slug, i) => `
+    <div class="card${i === 0 ? " lead" : ""}">
+      <button class="face" data-call="${esc(slug)}">
+        <span class="ph">${portraitOf(slug) ? `<img src="${esc(portraitOf(slug))}" alt="" />` : ""}</span>${esc(nameOf(slug))}
+      </button>
+      ${slug === active ? '<i class="dot ok live" title="On stage"></i>' : ""}
+      <button class="icon edit" data-edit="${esc(slug)}" aria-label="Edit ${esc(nameOf(slug))}" title="Mind">${I.pencil}</button>
+    </div>`).join("") + (S.health ? `
+    <div class="card"><button class="face" data-new="1"><span class="ph new">${I.plus}</span>New</button></div>` : "");
 }
-
-function escapeHtml(s) {
-  return String(s || "").replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
-}
-
-function showWizard(startStep = 1) {
-  $("stageView").classList.add("hidden");
-  $("wizardView").classList.remove("hidden");
-  goToStep(startStep);
-}
-
-async function showStage() {
-  stopVoicePlayback();
-  $("wizardView").classList.add("hidden");
-  $("stageView").classList.remove("hidden");
-  await fetchHealth();
-  await fetchBridgeConfig();
-  await ensureStageConnected($("stageVideo"));
-}
-
-function goToStep(n) {
-  state.step = n;
-  if (n > state.maxReachedStep) state.maxReachedStep = n;
-  [1, 2, 3, 4].forEach((i) => {
-    $(`step${i}`).classList.toggle("hidden", i !== n);
-  });
-  document.querySelectorAll(".step-pill").forEach((el) => {
-    const s = Number(el.dataset.step);
-    el.classList.toggle("active", s === n);
-    el.classList.toggle("done", s < n);
-  });
-
-  if (n === 2) {
-    $("step2PortraitThumb").src = getSelectedPortraitDataUrl();
-    $("voicePickContent").classList.remove("hidden");
-    $("buildProgressContent").classList.add("hidden");
-    if (state.voices.length === 0 && !state.rollingVoices) {
-      rollVoicesBatch(3);
-    }
-    updateBringToLifeBtn();
-  } else if (n === 3) {
-    const nm = state.builtAvatar?.name || $("avatarNameInput").value.trim() || "Your avatar";
-    $("step3LivePill").textContent = `${nm} is live with real-time voice & 6 expressive registers`;
-    renderMotionGrid();
-  } else if (n === 4) {
-    renderAgentConfigBox();
-    const still = getSelectedPortraitDataUrl();
-    if (still) $("wizardPreviewStill").src = still;
-    startWizardPreviewStream();
-  }
-}
-
-document.querySelectorAll(".step-pill").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const target = Number(btn.dataset.step);
-    if (target <= state.maxReachedStep || (target === 4 && (state.health?.available_entities || []).length > 0)) {
-      goToStep(target);
-    }
-  });
+$("cards").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  if (b.dataset.call) startCall(b.dataset.call);
+  else if (b.dataset.edit) openEdit(b.dataset.edit);
+  else if (b.dataset.new) startNew();
 });
-
-/* =====================================================================
-   STEP 1: FACE (STREAMING 3-UP PORTRAITS + UPLOAD)
-   ===================================================================== */
-function getSelectedPortraitDataUrl() {
-  if (state.faceMode === "upload" && state.uploadedPortraitB64) return state.uploadedPortraitB64;
-  if (state.selectedPortraitIdx >= 0 && state.portraits[state.selectedPortraitIdx]) {
-    return state.portraits[state.selectedPortraitIdx].dataUrl;
-  }
-  return state.uploadedPortraitB64 || "";
+async function goHome() {
+  S.draft = null; S.edit = "";
+  go("home");
+  setStill("");
+  await loadAll();
+  renderHome();
 }
+$("brand").addEventListener("click", () => (S.scene === "call" ? endCall() : goHome()));
 
-function updateStep1Footer() {
-  const url = getSelectedPortraitDataUrl();
-  $("btnToStep2").disabled = !url;
-  const info = $("step1SelectedInfo");
-  if (url) {
-    info.innerHTML = `<img src="${url}" alt="Selected" /><span>Portrait selected — looking great!</span>`;
-  } else {
-    info.innerHTML = `<span>Pick a generated portrait or upload a photo to continue</span>`;
-  }
+/* ---------- face ---------- */
+function startNew() {
+  S.draft = { portraits: [], pick: -1, voices: [], voice: -1, style: "warm", busyFace: false, busyVoice: false, reached: 0, mind: blankMind() };
+  S.edit = "";
+  setStill("");
+  renderThumbs();
+  go("face");
+  setTimeout(() => $("askInput").focus(), 400);
 }
-
-$("tabFaceGen").addEventListener("click", () => {
-  state.faceMode = "gen";
-  $("tabFaceGen").classList.add("active");
-  $("tabFaceUpload").classList.remove("active");
-  $("faceGenPane").classList.remove("hidden");
-  $("faceUploadPane").classList.add("hidden");
-  updateStep1Footer();
+function renderThumbs() {
+  const d = S.draft;
+  if (!d) return;
+  $("thumbs").innerHTML = d.portraits.map((p, i) => p
+    ? `<button class="thumb${i === d.pick ? " sel" : ""}" data-i="${i}" aria-label="Face ${i + 1}"><img src="${p}" alt="" /></button>`
+    : `<span class="thumb wait"></span>`).join("");
+  $("faceNext").hidden = d.pick < 0;
+  $("ask").classList.toggle("busy", d.busyFace);
+  $("askGo").disabled = d.busyFace;
+}
+function pickFace(i, forming = false) {
+  S.draft.pick = i;
+  setStill(S.draft.portraits[i], forming);
+  renderThumbs();
+}
+$("thumbs").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-i]");
+  if (b) pickFace(Number(b.dataset.i));
 });
-$("tabFaceUpload").addEventListener("click", () => {
-  state.faceMode = "upload";
-  $("tabFaceUpload").classList.add("active");
-  $("tabFaceGen").classList.remove("active");
-  $("faceUploadPane").classList.remove("hidden");
-  $("faceGenPane").classList.add("hidden");
-  updateStep1Footer();
-});
-
-$("facePresets").querySelectorAll(".chip").forEach((c) => {
-  c.addEventListener("click", () => {
-    $("facePrompt").value = c.dataset.prompt;
-    $("facePrompt").focus();
-  });
-});
-$("facePrompt").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !state.generatingPortraits) generatePortraitSet(false);
-});
-$("btnGen3").addEventListener("click", () => generatePortraitSet(false));
-$("btnGenMore").addEventListener("click", () => generatePortraitSet(true));
-
-async function generatePortraitSet(append) {
-  const prompt = $("facePrompt").value.trim();
-  if (!prompt) {
-    $("facePrompt").focus();
-    return;
-  }
-  if (state.generatingPortraits) return;
-  state.generatingPortraits = true;
-  $("faceGenError").classList.add("hidden");
-  $("btnGen3").disabled = true;
-  $("btnGenMore").disabled = true;
-
-  const grid = $("portraitGrid");
-  if (!append) {
-    state.portraits = [];
-    state.selectedPortraitIdx = -1;
-    grid.innerHTML = "";
-    updateStep1Footer();
-  }
-
-  const startIdx = state.portraits.length;
-  const count = 3;
-  const cardEls = [];
-  for (let i = 0; i < count; i++) {
-    const el = document.createElement("div");
-    el.className = "portrait-card";
-    el.innerHTML = `
-      <div class="skeleton">
-        <div class="spinner"></div>
-        <div class="skel-label">${i === 0 ? "Generating portrait…" : `Queued #${startIdx + i + 1}…`}</div>
-      </div>`;
-    grid.appendChild(el);
-    cardEls.push(el);
-  }
-
+$("ask").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const d = S.draft, prompt = $("askInput").value.trim();
+  if (!d || d.busyFace) return;
+  if (!prompt) return $("askInput").focus();
+  d.busyFace = true;
+  const base = d.portraits.length;
+  d.portraits.push(null, null, null);
+  renderThumbs();
+  motes.start();
+  let first = true;
   try {
-    await readSSE("/v1/studio/generate-portraits-stream", { prompt, count, size: "768x768" }, (ev) => {
+    await readSSE("/v1/studio/generate-portraits-stream", { prompt: prompt + ROOM_LOOK, count: 3, size: "768x768" }, (ev) => {
       if (ev.type === "portrait") {
-        const slot = ev.index;
-        const absIdx = startIdx + slot;
-        const dataUrl = `data:image/png;base64,${ev.image_b64}`;
-        state.portraits[absIdx] = { dataUrl, seed: ev.seed, elapsed_s: ev.elapsed_s };
-        const card = cardEls[slot];
-        if (card) {
-          card.dataset.idx = String(absIdx);
-          card.innerHTML = `
-            <img src="${dataUrl}" alt="Generated portrait ${absIdx + 1}" />
-            <div class="portrait-check">✓</div>
-            <div class="portrait-tag">${ev.elapsed_s}s</div>`;
-          card.addEventListener("click", () => selectPortrait(absIdx));
-        }
-        // Update next skeleton label to "Generating…"
-        if (cardEls[slot + 1]) {
-          const lbl = cardEls[slot + 1].querySelector(".skel-label");
-          if (lbl) lbl.textContent = "Generating portrait…";
-        }
-        // Auto-select the very first image if nothing selected yet
-        if (state.selectedPortraitIdx === -1) selectPortrait(absIdx);
-      } else if (ev.type === "error") {
-        $("faceGenError").textContent = ev.error;
-        $("faceGenError").classList.remove("hidden");
-        const card = cardEls[ev.index];
-        if (card) card.remove();
-      }
+        d.portraits[base + ev.index] = `data:image/png;base64,${ev.image_b64}`;
+        if (first) { first = false; pickFace(base + ev.index, true); } else renderThumbs();
+      } else if (ev.type === "error") toast(ev.error);
     });
-    if (state.portraits.length > 0) $("genMoreWrap").classList.remove("hidden");
-  } catch (err) {
-    $("faceGenError").textContent = err.message || "Portrait generation failed.";
-    $("faceGenError").classList.remove("hidden");
-    cardEls.forEach((c) => { if (!c.querySelector("img")) c.remove(); });
-  } finally {
-    state.generatingPortraits = false;
-    $("btnGen3").disabled = false;
-    $("btnGenMore").disabled = false;
-    updateStep1Footer();
-  }
-}
-
-function selectPortrait(absIdx) {
-  state.selectedPortraitIdx = absIdx;
-  const cards = $("portraitGrid").querySelectorAll(".portrait-card");
-  cards.forEach((c) => c.classList.toggle("selected", Number(c.dataset.idx) === absIdx));
-  updateStep1Footer();
-}
-
-// Photo drag/drop & browse
-const dropzone = $("photoDropzone");
-dropzone.addEventListener("click", () => $("photoFileInput").click());
-dropzone.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("dragover"); });
-dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
-dropzone.addEventListener("drop", (e) => {
-  e.preventDefault(); dropzone.classList.remove("dragover");
-  if (e.dataTransfer.files?.[0]) handleUploadedPhoto(e.dataTransfer.files[0]);
+  } catch (err) { toast(err.message); }
+  d.portraits = d.portraits.filter(Boolean);
+  d.pick = Math.min(d.pick, d.portraits.length - 1);
+  d.busyFace = false;
+  motes.stop();
+  renderThumbs();
 });
-$("photoFileInput").addEventListener("change", (e) => {
-  if (e.target.files?.[0]) handleUploadedPhoto(e.target.files[0]);
-});
-function handleUploadedPhoto(file) {
-  const reader = new FileReader();
-  reader.onload = () => {
-    state.uploadedPortraitB64 = String(reader.result || "");
-    $("uploadPreviewImg").src = state.uploadedPortraitB64;
-    $("uploadPreviewWrap").classList.remove("hidden");
-    updateStep1Footer();
-  };
-  reader.readAsDataURL(file);
-}
-$("btnToStep2").addEventListener("click", () => goToStep(2));
-
-/* =====================================================================
-   STEP 2: VOICE (STREAMING 3-UP WAVEFORM CARDS + IN-BROWSER MIC RECORD)
-   ===================================================================== */
-function getSelectedVoice() {
-  if (state.voiceMode === "custom" && state.customVoiceB64) {
-    return {
-      wavB64: state.customVoiceB64,
-      text: $("customVoiceTranscript").value.trim() || state.customVoiceText || "Hey there, nice to meet you.",
-      codes: null,
-    };
-  }
-  if (state.selectedVoiceIdx >= 0 && state.voices[state.selectedVoiceIdx]) {
-    return state.voices[state.selectedVoiceIdx];
-  }
-  return null;
-}
-
-function updateBringToLifeBtn() {
-  const nm = $("avatarNameInput").value.trim();
-  const hasVoice = Boolean(getSelectedVoice());
-  $("btnBringToLife").disabled = !(nm && hasVoice);
-}
-$("avatarNameInput").addEventListener("input", updateBringToLifeBtn);
-
-$("tabVoiceRoll").addEventListener("click", () => {
-  state.voiceMode = "roll";
-  $("tabVoiceRoll").classList.add("active");
-  $("tabVoiceCustom").classList.remove("active");
-  $("voiceRollPane").classList.remove("hidden");
-  $("voiceCustomPane").classList.add("hidden");
-  updateBringToLifeBtn();
-});
-$("tabVoiceCustom").addEventListener("click", () => {
-  state.voiceMode = "custom";
-  $("tabVoiceCustom").classList.add("active");
-  $("tabVoiceRoll").classList.remove("active");
-  $("voiceCustomPane").classList.remove("hidden");
-  $("voiceRollPane").classList.add("hidden");
-  updateBringToLifeBtn();
-});
-
-$("voiceStyleChips").querySelectorAll(".chip").forEach((chip) => {
-  chip.addEventListener("click", () => {
-    if (state.rollingVoices) return;
-    $("voiceStyleChips").querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
-    chip.classList.add("active");
-    state.voiceStyle = chip.dataset.style;
-    rollVoicesBatch(3, false);
-  });
-});
-$("btnRollMoreVoices").addEventListener("click", () => rollVoicesBatch(3, true));
-
-function extractWaveformPeaks(wavB64, numBars = 28) {
-  try {
-    const bin = atob(wavB64);
-    const view = new DataView(new ArrayBuffer(bin.length));
-    for (let i = 0; i < bin.length; i++) view.setUint8(i, bin.charCodeAt(i));
-    const offset = 44;
-    const totalSamples = Math.max(1, Math.floor((bin.length - offset) / 2));
-    const stride = Math.max(1, Math.floor(totalSamples / numBars));
-    const peaks = [];
-    for (let b = 0; b < numBars; b++) {
-      let maxVal = 0;
-      const start = offset + b * stride * 2;
-      const end = Math.min(bin.length - 2, start + stride * 2);
-      for (let p = start; p < end; p += 8) {
-        const s = Math.abs(view.getInt16(p, true)) / 32768;
-        if (s > maxVal) maxVal = s;
-      }
-      peaks.push(Math.max(0.14, Math.min(1, maxVal * 1.6)));
-    }
-    return peaks;
-  } catch {
-    return Array.from({ length: numBars }, (_, i) => 0.25 + 0.55 * Math.abs(Math.sin(i * 0.55)));
-  }
-}
-
-function stopVoicePlayback() {
-  if (state.playingAudio) {
-    state.playingAudio.pause();
-    state.playingAudio = null;
-  }
-  state.playingCardId = null;
-  document.querySelectorAll(".voice-play.playing").forEach((b) => {
-    b.classList.remove("playing");
-    b.textContent = "▶";
-  });
-  document.querySelectorAll(".wave-bar.played").forEach((b) => b.classList.remove("played"));
-}
-
-function toggleVoicePlay(idx, cardEl) {
-  const v = state.voices[idx];
-  if (!v) return;
-  const playBtn = cardEl.querySelector(".voice-play");
-  const bars = cardEl.querySelectorAll(".wave-bar");
-  if (state.playingCardId === idx && state.playingAudio) {
-    stopVoicePlayback();
-    return;
-  }
-  stopVoicePlayback();
-  const audio = new Audio(`data:audio/wav;base64,${v.wavB64}`);
-  state.playingAudio = audio;
-  state.playingCardId = idx;
-  playBtn.classList.add("playing");
-  playBtn.textContent = "❚❚";
-
-  const tick = () => {
-    if (state.playingAudio !== audio) return;
-    const frac = audio.duration ? audio.currentTime / audio.duration : 0;
-    const lit = Math.floor(frac * bars.length);
-    bars.forEach((b, i) => b.classList.toggle("played", i <= lit));
-    if (!audio.paused && !audio.ended) requestAnimationFrame(tick);
-  };
-  audio.addEventListener("ended", () => stopVoicePlayback());
-  audio.play().then(() => requestAnimationFrame(tick)).catch(() => stopVoicePlayback());
-}
-
-async function rollVoicesBatch(count = 3, append = false) {
-  if (state.rollingVoices) return;
-  state.rollingVoices = true;
-  stopVoicePlayback();
-  $("voiceError").classList.add("hidden");
-  $("btnRollMoreVoices").disabled = true;
-
-  const grid = $("voiceGrid");
-  if (!append) {
-    state.voices = [];
-    state.selectedVoiceIdx = -1;
-    grid.innerHTML = "";
-    updateBringToLifeBtn();
-  }
-
-  const startIdx = state.voices.length;
-  const cardEls = [];
-  for (let i = 0; i < count; i++) {
-    const el = document.createElement("div");
-    el.className = "voice-card";
-    el.innerHTML = `
-      <div style="display:flex;align-items:center;gap:10px;padding:12px 0;justify-content:center;">
-        <div class="spinner" style="width:18px;height:18px;"></div>
-        <span class="skel-label">${i === 0 ? "Synthesizing voice…" : `Queued voice #${startIdx + i + 1}…`}</span>
-      </div>`;
-    grid.appendChild(el);
-    cardEls.push(el);
-  }
-
-  try {
-    await readSSE("/v1/studio/roll-voices-stream", { count, style: state.voiceStyle }, (ev) => {
-      if (ev.type === "voice") {
-        const slot = ev.index;
-        const absIdx = startIdx + slot;
-        const voiceObj = {
-          wavB64: ev.wav_b64,
-          codes: ev.voice_codes || null,
-          text: ev.text,
-          duration_s: ev.duration_s,
-          label: `Voice #${absIdx + 1}`,
-          style: ev.style,
-        };
-        state.voices[absIdx] = voiceObj;
-        const peaks = extractWaveformPeaks(ev.wav_b64, 28);
-        const card = cardEls[slot];
-        if (card) {
-          card.dataset.idx = String(absIdx);
-          card.innerHTML = `
-            <div class="voice-card-top">
-              <button class="voice-play" title="Preview voice">▶</button>
-              <div class="voice-meta">
-                <div class="voice-title">${escapeHtml(ev.label || voiceObj.label)}</div>
-                <div class="voice-sub">${ev.duration_s}s · Drama 3 HD</div>
-              </div>
-              <div class="portrait-check" style="position:static;width:22px;height:22px;font-size:12px;">✓</div>
-            </div>
-            <div class="wave-bars">
-              ${peaks.map((p) => `<div class="wave-bar" style="height:${Math.round(p * 100)}%"></div>`).join("")}
-            </div>`;
-          card.querySelector(".voice-play").addEventListener("click", (e) => {
-            e.stopPropagation();
-            selectVoice(absIdx);
-            toggleVoicePlay(absIdx, card);
-          });
-          card.addEventListener("click", () => selectVoice(absIdx));
-        }
-        if (cardEls[slot + 1]) {
-          const lbl = cardEls[slot + 1].querySelector(".skel-label");
-          if (lbl) lbl.textContent = "Synthesizing voice…";
-        }
-        if (state.selectedVoiceIdx === -1) selectVoice(absIdx);
-      } else if (ev.type === "error") {
-        $("voiceError").textContent = ev.error;
-        $("voiceError").classList.remove("hidden");
-        if (cardEls[ev.index]) cardEls[ev.index].remove();
-      }
-    });
-  } catch (err) {
-    $("voiceError").textContent = err.message || "Voice synthesis failed.";
-    $("voiceError").classList.remove("hidden");
-    cardEls.forEach((c) => { if (!c.querySelector(".voice-play")) c.remove(); });
-  } finally {
-    state.rollingVoices = false;
-    $("btnRollMoreVoices").disabled = false;
-    updateBringToLifeBtn();
-  }
-}
-
-function selectVoice(absIdx) {
-  state.selectedVoiceIdx = absIdx;
-  $("voiceGrid").querySelectorAll(".voice-card").forEach((c) => {
-    const isSel = Number(c.dataset.idx) === absIdx;
-    c.classList.toggle("selected", isSel);
-    const chk = c.querySelector(".portrait-check");
-    if (chk) { chk.style.opacity = isSel ? "1" : "0"; chk.style.transform = isSel ? "scale(1)" : "scale(0.7)"; }
-  });
-  updateBringToLifeBtn();
-}
-
-// Custom WAV upload + browser mic recorder
-$("btnUploadWav").addEventListener("click", () => $("wavFileInput").click());
-$("wavFileInput").addEventListener("change", (e) => {
-  const f = e.target.files?.[0];
-  if (!f) return;
+function usePhoto(file) {
+  if (!S.draft || !file || !file.type.startsWith("image/")) return;
   const r = new FileReader();
-  r.onload = () => {
-    state.customVoiceB64 = String(r.result || "").split(",")[1] || "";
-    $("customVoiceStatus").textContent = `Loaded ${f.name} (${Math.round(f.size / 1024)} KB).`;
-    updateBringToLifeBtn();
+  r.onload = () => { S.draft.portraits.push(String(r.result)); pickFace(S.draft.portraits.length - 1, true); };
+  r.readAsDataURL(file);
+}
+$("photoLink").addEventListener("click", () => $("photoFile").click());
+$("photoFile").addEventListener("change", (e) => usePhoto(e.target.files?.[0]));
+window.addEventListener("dragover", (e) => { if (S.scene === "face") { e.preventDefault(); document.body.classList.add("dragging"); } });
+window.addEventListener("dragleave", (e) => { if (!e.relatedTarget) document.body.classList.remove("dragging"); });
+window.addEventListener("drop", (e) => {
+  document.body.classList.remove("dragging");
+  if (S.scene !== "face") return;
+  e.preventDefault();
+  usePhoto(e.dataTransfer.files?.[0]);
+});
+$("faceNext").addEventListener("click", () => showVoice());
+$("dots").addEventListener("click", (e) => {
+  const step = e.target.closest("button")?.dataset.step;
+  if (step === "face") go("face");
+  else if (step === "voice") showVoice();
+  else if (step === "mind") showMind();
+});
+
+/* ---------- voice ---------- */
+const spoken = (text) => String(text || "").replace(/\[[^\]]*\]\s*/g, "").trim();
+function peaks(wavB64, n = 26) {
+  try {
+    const bin = atob(wavB64), total = Math.floor((bin.length - 44) / 2), stride = Math.max(1, Math.floor(total / n));
+    const at = (k) => { const v = bin.charCodeAt(44 + k * 2) | (bin.charCodeAt(45 + k * 2) << 8); return Math.abs(v > 32767 ? v - 65536 : v) / 32768; };
+    return Array.from({ length: n }, (_, b) => {
+      let peak = 0;
+      for (let k = b * stride; k < (b + 1) * stride && k < total; k += 5) peak = Math.max(peak, at(k));
+      return Math.max(0.12, Math.min(1, peak * 1.7));
+    });
+  } catch { return Array.from({ length: n }, (_, k) => 0.25 + 0.5 * Math.abs(Math.sin(k * 0.6))); }
+}
+function showVoice() {
+  if (!S.draft || S.draft.pick < 0) return;
+  go("voice");
+  renderVoice();
+  if (!S.draft.voices.length && !S.draft.busyVoice) rollVoices();
+}
+function renderVoice() {
+  const d = S.draft;
+  if (!d || S.scene !== "voice") return;
+  const keys = Object.keys(S.styles).length ? Object.keys(S.styles) : ["warm"];
+  $("panel").innerHTML = `
+    <h2>Voice</h2>
+    <div id="voices">${d.voices.map((v, i) => v ? `
+      <button class="voice${i === d.voice ? " sel" : ""}" data-v="${i}">
+        <span class="pl">${S.audio?.i === i ? I.pause : I.play}</span>
+        <span class="wave">${v.peaks.map((p) => `<i style="height:${Math.round(p * 100)}%"></i>`).join("")}</span>
+        <span>${esc(v.label)}</span>
+      </button>` : `<div class="voice wait">Finding a voice</div>`).join("")}</div>
+    ${d.recording ? `<div class="rec">Read this aloud, then stop.<q>${esc(spoken(S.styles[d.style]?.text) || "Hey there, nice to meet you. Take your time and tell me what we are making today.")}</q>
+      <div class="row"><button class="chip on" id="recStop">Stop recording</button></div></div>` : `
+    <div class="row">
+      <button class="chip" id="roll" ${d.busyVoice ? "disabled" : ""}>Roll again</button>
+      <button class="chip" id="recGo" ${d.busyVoice ? "disabled" : ""}>Record your own</button>
+    </div>`}
+    <div class="styles">${keys.map((k) => `<button data-style="${esc(k)}" class="${k === d.style ? "on" : ""}">${esc(k)}</button>`).join("")}</div>
+    <button class="go" id="voiceNext" ${d.voice < 0 ? "disabled" : ""}>Continue</button>`;
+}
+async function rollVoices() {
+  const d = S.draft;
+  if (!d || d.busyVoice) return;
+  stopVoice();
+  d.busyVoice = true;
+  d.voices = d.voices.filter((v) => v?.own);
+  const base = d.voices.length;
+  d.voices.push(null, null, null);
+  d.voice = d.voices.findIndex((v) => v?.own);
+  renderVoice();
+  try {
+    await readSSE("/v1/studio/roll-voices-stream", { count: 3, style: d.style, portrait_b64: d.portraits[d.pick] }, (ev) => {
+      if (ev.type === "voice") {
+        d.voices[base + ev.index] = { wav: ev.wav_b64, codes: ev.voice_codes || null, text: ev.text, peaks: peaks(ev.wav_b64),
+          label: `${cap(d.style)} ${base + ev.index + 1 - d.voices.filter((v) => v?.own).length}` };
+        if (d.voice < 0) d.voice = base + ev.index;
+        renderVoice();
+      } else if (ev.type === "error") toast(ev.error);
+    });
+  } catch (err) { toast(err.message); }
+  d.voices = d.voices.filter(Boolean);
+  d.voice = Math.min(d.voice, d.voices.length - 1);
+  d.busyVoice = false;
+  renderVoice();
+}
+function stopVoice() {
+  if (!S.audio) return;
+  S.audio.el.pause();
+  S.audio = null;
+  document.body.classList.remove("speaking");
+  setCaption("");
+  renderVoice();
+}
+function playVoice(i) {
+  const v = S.draft?.voices[i];
+  if (!v) return;
+  const same = S.audio?.i === i;
+  stopVoice();
+  S.draft.voice = i;
+  if (same) return renderVoice();
+  const el = new Audio(`data:audio/wav;base64,${v.wav}`);
+  S.audio = { el, i };
+  renderVoice();
+  document.body.classList.add("speaking");
+  setCaption(spoken(v.text));
+  const tick = () => {
+    if (S.audio?.el !== el) return;
+    const bars = $("panel").querySelectorAll(`[data-v="${i}"] .wave i`);
+    const lit = el.duration ? (el.currentTime / el.duration) * bars.length : 0;
+    bars.forEach((b, k) => b.classList.toggle("on", k <= lit));
+    requestAnimationFrame(tick);
   };
-  r.readAsDataURL(f);
-});
-
-let recCtx = null, recStream = null, recChunks = [], recActive = false;
-$("btnRecVoice").addEventListener("click", async () => {
-  if (!recActive) {
-    try {
-      recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      recCtx = new AudioContext({ sampleRate: 16000 });
-      const src = recCtx.createMediaStreamSource(recStream);
-      const proc = recCtx.createScriptProcessor(4096, 1, 1);
-      recChunks = [];
-      proc.onaudioprocess = (ev) => {
-        if (recActive) recChunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
-      };
-      src.connect(proc);
-      proc.connect(recCtx.destination);
-      recActive = true;
-      $("btnRecVoice").textContent = "⏹ Stop Recording";
-      $("customVoiceStatus").textContent = "Recording… speak naturally for 6–12 seconds.";
-    } catch (err) {
-      $("customVoiceStatus").textContent = `Mic access unavailable: ${err.message}`;
-    }
-  } else {
-    recActive = false;
-    recStream?.getTracks().forEach((t) => t.stop());
-    const sr = recCtx?.sampleRate || 16000;
-    await recCtx?.close();
-    const total = recChunks.reduce((a, c) => a + c.length, 0);
-    const pcm = new Int16Array(total);
-    let off = 0;
-    for (const c of recChunks) {
-      for (let i = 0; i < c.length; i++) pcm[off++] = Math.max(-32768, Math.min(32767, Math.round(c[i] * 32767)));
-    }
-    const wavBytes = encodePcm16Wav(pcm, sr);
-    state.customVoiceB64 = bytesToBase64(wavBytes);
-    $("btnRecVoice").textContent = "🎙 Record Again";
-    $("customVoiceStatus").textContent = `Recorded ${(total / sr).toFixed(1)} s WAV! Add transcript below.`;
-    updateBringToLifeBtn();
-  }
-});
-
-function encodePcm16Wav(samples, sampleRate) {
-  const buf = new ArrayBuffer(44 + samples.length * 2);
-  const v = new DataView(buf);
-  const writeStr = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
-  writeStr(0, "RIFF"); v.setUint32(4, 36 + samples.length * 2, true);
-  writeStr(8, "WAVE"); writeStr(12, "fmt "); v.setUint32(16, 16, true);
-  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sampleRate, true);
-  v.setUint32(28, sampleRate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
-  writeStr(36, "data"); v.setUint32(40, samples.length * 2, true);
-  for (let i = 0; i < samples.length; i++) v.setInt16(44 + i * 2, samples[i], true);
-  return new Uint8Array(buf);
+  el.addEventListener("ended", stopVoice);
+  el.play().then(tick).catch(stopVoice);
 }
-function bytesToBase64(bytes) {
+
+let rec = null;
+function wavOf(chunks, rate) {
+  const n = chunks.reduce((a, c) => a + c.length, 0), buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+  const str = (o, s) => [...s].forEach((c, k) => v.setUint8(o + k, c.charCodeAt(0)));
+  str(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); str(8, "WAVEfmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true); v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true); str(36, "data"); v.setUint32(40, n * 2, true);
+  let o = 44;
+  for (const c of chunks) for (const x of c) { v.setInt16(o, Math.max(-32768, Math.min(32767, Math.round(x * 32767))), true); o += 2; }
   let bin = "";
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin);
+  const bytes = new Uint8Array(buf);
+  for (let k = 0; k < bytes.length; k += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(k, k + 0x8000));
+  return { b64: btoa(bin), seconds: n / rate };
 }
-
-$("btnBackTo1").addEventListener("click", () => goToStep(1));
-
-// Build Avatar with live SSE progress!
-$("btnBringToLife").addEventListener("click", async () => {
-  stopVoicePlayback();
-  const name = $("avatarNameInput").value.trim() || "Nova";
-  const portraitDataUrl = getSelectedPortraitDataUrl();
-  const voice = getSelectedVoice();
-  if (!portraitDataUrl || !voice) return;
-
-  $("voicePickContent").classList.add("hidden");
-  $("buildProgressContent").classList.remove("hidden");
-  $("buildPortraitImg").src = portraitDataUrl;
-  $("buildTitle").textContent = `Bringing ${name} to life…`;
-  $("buildStepText").textContent = "Encoding neural face anchor…";
-  $("buildBarFill").style.width = "10%";
-  $("buildRing").style.setProperty("--pct", "10");
-  $("buildRegPills").innerHTML = "";
-  $("buildError").classList.add("hidden");
-
+async function recordStart() {
+  const d = S.draft;
   try {
-    await readSSE(
-      "/v1/studio/build-stream",
-      {
-        name,
-        portrait_b64: portraitDataUrl,
-        voice_wav_b64: voice.wavB64,
-        voice_ref_text: voice.text,
-        voice_codes: voice.codes || undefined,
-        mint_registers: true,
-        generate_motion: false,
-        compile_bank: true,
-        register_live: true,
-        activate: true,
-      },
-      (ev) => {
-        if (ev.type === "progress") {
-          $("buildStepText").textContent = ev.label;
-          $("buildBarFill").style.width = `${ev.pct}%`;
-          $("buildRing").style.setProperty("--pct", String(ev.pct));
-          if (ev.stage === "mint" && ev.label.includes("'")) {
-            const m = ev.label.match(/'([^']+)'/);
-            if (m) {
-              const chip = document.createElement("span");
-              chip.className = "reg-chip";
-              chip.textContent = `✓ ${m[1]}`;
-              $("buildRegPills").appendChild(chip);
-            }
-          }
-        } else if (ev.type === "done" && ev.ok) {
-          state.builtAvatar = ev.avatar;
-        } else if (ev.type === "error") {
-          throw new Error(ev.error);
-        }
-      }
-    );
-    await fetchHealth();
-    setTimeout(() => goToStep(3), 450);
-  } catch (err) {
-    $("buildError").textContent = err.message || "Avatar build failed.";
-    $("buildError").classList.remove("hidden");
-    const retry = document.createElement("button");
-    retry.className = "btn btn-ghost btn-sm";
-    retry.textContent = "← Back";
-    retry.onclick = () => {
-      $("buildProgressContent").classList.add("hidden");
-      $("voicePickContent").classList.remove("hidden");
-    };
-    $("buildError").appendChild(document.createElement("br"));
-    $("buildError").appendChild(retry);
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error("the microphone needs https or localhost");
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const ctx = new AudioContext({ sampleRate: 16000 });
+    const node = ctx.createScriptProcessor(4096, 1, 1);
+    const chunks = [];
+    node.onaudioprocess = (ev) => chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+    ctx.createMediaStreamSource(stream).connect(node);
+    node.connect(ctx.destination);
+    rec = { stream, ctx, chunks };
+    stopVoice();
+    d.recording = true;
+    renderVoice();
+  } catch (err) { toast(`Could not record: ${err.message}`); }
+}
+async function recordStop() {
+  const d = S.draft;
+  if (!rec || !d) return;
+  rec.stream.getTracks().forEach((t) => t.stop());
+  const rate = rec.ctx.sampleRate;
+  await rec.ctx.close();
+  const { b64, seconds } = wavOf(rec.chunks, rate);
+  rec = null;
+  d.recording = false;
+  if (seconds < 4) toast("That was short. Read the whole line so the voice has enough to learn from.");
+  else {
+    d.voices = d.voices.filter((v) => !v?.own);
+    d.voices.unshift({ wav: b64, codes: null, own: true, label: "Your recording", peaks: peaks(b64),
+      text: spoken(S.styles[d.style]?.text) || "Hey there, nice to meet you. Take your time and tell me what we are making today." });
+    d.voice = 0;
   }
-});
-
-/* =====================================================================
-   STEP 3: MOTION, IDLES & GESTURES (LIVE LTX-2.5 FORGE + GALLERY)
-   ===================================================================== */
-async function refreshMotionInventory() {
-  const slug = state.builtAvatar?.slug || state.health?.entity;
-  if (!slug) return;
-  try {
-    const r = await fetch(`/v1/studio/motions/${encodeURIComponent(slug)}`);
-    const data = await r.json();
-    if (data && data.ok) {
-      state.motionInventory = data;
-      const all = [...(data.standard || []), ...(data.custom || [])];
-      const prevSel = new Map(state.motionSpecs.map((s) => [s.id, s.selected]));
-      state.motionSpecs = all.map((item) => ({
-        ...item,
-        selected: prevSel.has(item.id)
-          ? prevSel.get(item.id)
-          : (item.status !== "ready" && (item.tier === "core" || !item.tier)),
-      }));
-    }
-  } catch (_) {}
+  renderVoice();
 }
 
-async function renderMotionGrid() {
-  await refreshMotionInventory();
-  const grid = $("motionGrid");
-  const still = getSelectedPortraitDataUrl();
-  grid.innerHTML = "";
-  const slug = state.builtAvatar?.slug || state.health?.entity || "";
+/* ---------- mind ---------- */
+// One form, used while making an avatar (in the panel) and for one that exists (drawer or panel).
+function mindForm(root, mind, { action, onSubmit, title = true }) {
+  const m = structuredClone(mind);
+  const b = m.brain;
+  let open = false, note = "", busy = false, key = "", rtKey = ""; // typed keys live here until saved, never in the mind
+  const q = (sel) => root.querySelector(sel);
+  const sig = () => `${b.provider}|${b.base_url}|${b.model}`;
 
-  for (const spec of state.motionSpecs) {
-    const isReady = spec.status === "ready";
-    const card = document.createElement("div");
-    card.className = `motion-card${spec.selected ? " selected" : ""}${isReady ? " done" : ""}`;
-    card.dataset.clipId = spec.id;
-    const mediaInner = isReady && spec.preview_url
-      ? `<video src="${spec.preview_url}?t=${Date.now()}" autoplay loop muted playsinline></video>`
-      : `${still ? `<img class="ghost-still" src="${still}" alt="" />` : ""}
-         <div class="motion-overlay-state">
-           <div style="font-size:22px;opacity:0.85;">${spec.category === "idle" ? "🌬" : spec.category === "gesture" ? "👋" : "✨"}</div>
-           <div class="skel-label">${isReady ? "Ready (live bank)" : (spec.selected ? "Selected" : "Click to include")}</div>
-         </div>`;
-    card.innerHTML = `
-      <div class="motion-media">${mediaInner}</div>
-      <div class="motion-foot" style="gap:6px;">
-        <span class="motion-name" title="${escapeHtml(spec.prompt || "")}">${escapeHtml(spec.title)}</span>
-        <div style="display:flex;gap:4px;align-items:center;">
-          ${isReady ? `<button class="btn btn-ghost btn-sm btn-live-test" title="Play live on avatar" style="padding:2px 6px;font-size:11px;">▶</button>` : ""}
-          <button class="btn btn-ghost btn-sm btn-regen" title="Forge / Regenerate clip" style="padding:2px 6px;font-size:11px;">↻</button>
-          <span class="motion-badge">${escapeHtml(isReady ? "Ready" : spec.category)}</span>
-        </div>
-      </div>`;
-    card.addEventListener("click", (ev) => {
-      if (ev.target.closest("button") || state.motionGenerating) return;
-      spec.selected = !spec.selected;
-      card.classList.toggle("selected", spec.selected);
-      const lbl = card.querySelector(".skel-label");
-      if (lbl && !isReady) lbl.textContent = spec.selected ? "Selected" : "Click to include";
-    });
-    const regenBtn = card.querySelector(".btn-regen");
-    if (regenBtn) {
-      regenBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        runMotionStream({ entity: slug, clips: [spec.id], force: true });
-      });
+  function draw() {
+    const p = provider(b.provider), t = S.tested[sig()], rt = S.runtime;
+    const direct = b.mode !== "runtime";
+    const status = !direct ? "" : t?.busy ? "listening" : t?.ok ? `first word ${Math.round(t.first_token_ms)} ms` : t ? "no answer" : p.needs_key && !p.has_key ? "needs a key" : "";
+    root.innerHTML = `
+      ${title ? "<h2>Mind</h2>" : ""}
+      <label class="field">Name<input class="f-name" maxlength="40" placeholder="Nova" value="${esc(m.name)}" /></label>
+      ${direct ? `<label class="field">How do they come across?<textarea class="f-persona" rows="3" maxlength="4000"
+        placeholder="Warm, curious, quick to laugh. Speaks plainly.">${esc(m.persona)}</textarea></label>` : ""}
+      <div class="field" style="margin-bottom:0">Brain</div>
+      <div class="seg"><button data-mode="direct" class="${direct ? "on" : ""}">Direct model</button><button data-mode="runtime" class="${direct ? "" : "on"}">Enntity Runtime</button></div>
+      ${direct ? `
+        <button class="modelrow f-row" aria-expanded="${open}"><i class="dot ${t?.busy ? "busy" : t?.ok ? "ok" : t ? "bad" : p.needs_key && !p.has_key ? "warn" : ""}"></i>
+          <span class="mn">${esc(b.model || p.default_model || p.label)}</span><span class="ms">${esc(status)}</span></button>
+        ${open ? `<div class="editor">
+          <label class="field">Provider<select class="f-provider">${S.providers.map((x) => `<option value="${esc(x.id)}" ${x.id === b.provider ? "selected" : ""}>${esc(x.label)}</option>`).join("")}</select></label>
+          ${p.id === "custom" || p.id === "ollama" ? `<label class="field">Endpoint<input class="f-base" placeholder="${esc(p.base_url || "https://host/v1")}" value="${esc(b.base_url)}" /></label>` : ""}
+          ${p.id !== "local" ? `<label class="field">Model<input class="f-model" list="${root.id}-models" placeholder="${esc(p.default_model || "choose a fast one")}" value="${esc(b.model)}" /><datalist id="${root.id}-models"></datalist></label>` : ""}
+          ${p.key_env ? `<label class="field">API key<input class="f-key" type="password" autocomplete="off" value="${esc(key)}" placeholder="${p.has_key ? "Saved on this box. Paste to replace." : "Kept on this box, never shown again"}" /></label>` : ""}
+          <button class="ghost f-test" ${busy ? "disabled" : ""}>Hear the first word</button>
+          ${note || p.note ? `<p class="note">${esc(note || p.note)}</p>` : ""}
+        </div>` : ""}` : `
+        <div class="modelrow"><i class="dot ${rt.connected ? "ok" : "warn"}"></i>
+          <span class="mn">${rt.connected ? esc(rt.entity || rt.name || "Connected") : "Not connected yet"}</span><span class="ms">${esc(rt.connected ? rt.runtime || "runtime" : "")}</span></div>
+        <label class="field">Runtime address<input class="f-rt" placeholder="ws:// or wss:// address of the runtime" value="${esc(b.runtime_url)}" /></label>
+        <label class="field">Access token<input class="f-rtkey" type="password" autocomplete="off" value="${esc(rtKey)}" placeholder="${rt.has_token ? "Saved on this box. Paste to replace." : "From the runtime's owner"}" /></label>
+        <p class="note">This avatar becomes the face and voice of an entity on an Enntity Runtime. Identity, memory and character stay with the runtime; SparkLive performs what it says and does. Leave the address empty to let a runtime or any agent attach from its side at <code>${esc(ORIGIN.replace(/^http/, "ws"))}/ws/agent</code>.</p>`}
+      <button class="go f-go" ${busy ? "disabled" : ""}>${esc(action(m.name.trim()))}</button>
+      <p class="err f-err"></p>`;
+    if (direct && open && p.id !== "local") loadModels();
+  }
+  function read() {
+    m.name = q(".f-name")?.value ?? m.name;
+    m.persona = q(".f-persona")?.value ?? m.persona;
+    if (q(".f-base")) b.base_url = q(".f-base").value.trim();
+    if (q(".f-model")) b.model = q(".f-model").value.trim();
+    if (q(".f-rt")) b.runtime_url = q(".f-rt").value.trim();
+    if (q(".f-key")) key = q(".f-key").value.trim();
+    if (q(".f-rtkey")) rtKey = q(".f-rtkey").value.trim();
+    return m;
+  }
+  async function saveKeys() {
+    if (key && b.mode !== "runtime") {
+      const r = await send("/v1/mind/keys", { provider: b.provider, api_key: key, base_url: b.base_url });
+      if (!r.ok) throw new Error(r.error);
+      provider(b.provider).has_key = true;
+      key = "";
+      if (q(".f-key")) q(".f-key").value = "";
     }
-    const testBtn = card.querySelector(".btn-live-test");
-    if (testBtn) {
-      testBtn.addEventListener("click", async (ev) => {
-        ev.stopPropagation();
-        try {
-          await fetch("/v1/studio/motions/preview-live", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id: spec.id, category: spec.category, mood: spec.mood }),
-          });
-        } catch (_) {}
-      });
+    if (rtKey && b.mode === "runtime") {
+      const r = await send("/v1/mind/keys", { provider: "runtime", api_key: rtKey, base_url: b.runtime_url });
+      if (!r.ok) throw new Error(r.error);
+      S.runtime.has_token = true;
+      rtKey = "";
+      if (q(".f-rtkey")) q(".f-rtkey").value = "";
     }
-    grid.appendChild(card);
+  }
+  async function loadModels() {
+    const p = provider(b.provider), at = `${p.id}|${b.base_url}|${p.has_key}`;
+    if (p.id === "custom" && !b.base_url) return;
+    S.models[at] ??= j(`/v1/mind/models?provider=${encodeURIComponent(p.id)}${b.base_url ? `&base_url=${encodeURIComponent(b.base_url)}` : ""}`)
+      .then((r) => r.models || []);
+    const models = await S.models[at];
+    const list = q("datalist");
+    if (!models.length) delete S.models[at]; // ask again next time: the key or address may have been wrong
+    if (!list || !models.length || at !== `${provider(b.provider).id}|${b.base_url}|${p.has_key}`) return;
+    list.innerHTML = models.map((id) => `<option value="${esc(id)}"></option>`).join("");
+    if (!b.model && !p.default_model) {
+      b.model = models.find((id) => /flash|mini|haiku|lite|fast|instant|nano|small/i.test(id)) || models[0];
+      if (q(".f-model") && !q(".f-model").value) q(".f-model").value = b.model;
+    }
+  }
+  async function test() {
+    read();
+    const at = sig();
+    busy = true; note = "";
+    S.tested[at] = { busy: true };
+    draw();
+    const r = await send("/v1/mind/test", { slug: "test", name: m.name || "Nova", persona: m.persona, brain: b, api_key: key || undefined });
+    S.tested[at] = r;
+    note = r.ok ? `“${r.reply}”` : /\b40[13]\b/.test(r.error) ? "The endpoint did not accept that key."
+      : /\b404\b/.test(r.error) ? "That model or address was not found." : String(r.error || "No answer from that model.").slice(0, 180);
+    busy = false;
+    read(); draw();
   }
 
-  const caps = state.health?.capabilities || {};
-  const hasLtx = Boolean(caps.motion_forge || caps.ltx_video || state.motionInventory?.motion_forge);
-  const hasVideoGen = hasLtx || Boolean(caps.video_gen || state.motionInventory?.video_gen);
-  const badge = $("motionEngineBadge");
-  if (badge) {
-    badge.textContent = hasLtx
-      ? "⚡ LTX-2.5 Motion Forge · ~3–4s/clip"
-      : (hasVideoGen ? "Wan2.2 Motion Sparkle" : "No video generator loaded");
-  }
-  $("motionNotice").classList.toggle("hidden", hasVideoGen);
-  if (!hasVideoGen) {
-    $("motionNotice").innerHTML =
-      `<strong>Note:</strong> Neither resident <code>ltx25</code> nor <code>wan_motion</code> is loaded on this Spark profile yet. ` +
-      `You can skip straight to connecting your agent — your avatar already talks with live 25 fps FlashHead lip-sync!`;
-  }
-  const missingCount = (state.motionInventory?.missing_ids || []).length;
-  if ($("btnGenMissingMotion")) {
-    $("btnGenMissingMotion").textContent =
-      missingCount > 0 ? `⚡ Generate Missing (${missingCount})` : "✓ All Standard Clips Ready";
-  }
+  root.onclick = async (e) => {
+    const t = e.target.closest("button");
+    if (!t) return;
+    read();
+    if (t.dataset.mode) { b.mode = t.dataset.mode; draw(); }
+    else if (t.classList.contains("f-row")) { open = !open; draw(); }
+    else if (t.classList.contains("f-test")) test();
+    else if (t.classList.contains("f-go")) {
+      busy = true;
+      t.disabled = true;
+      try { await saveKeys(); await onSubmit(read()); }
+      catch (err) { busy = false; draw(); q(".f-err").textContent = err.message; }
+      busy = false;
+    }
+  };
+  root.onchange = (e) => {
+    if (e.target.classList.contains("f-provider")) { read(); b.provider = e.target.value; b.model = ""; b.base_url = ""; note = ""; draw(); }
+    else if (e.target.classList.contains("f-base")) { read(); loadModels(); }
+  };
+  root.oninput = (e) => {
+    if (e.target.classList.contains("f-name")) q(".f-go").textContent = action(e.target.value.trim());
+  };
+  draw();
+  return { read };
 }
-
-async function runMotionStream(payload) {
-  if (state.motionGenerating) return;
-  state.motionGenerating = true;
-  $("btnGenMotion").disabled = true;
-  if ($("btnGenMissingMotion")) $("btnGenMissingMotion").disabled = true;
-  if ($("btnForgeCustomMotion")) $("btnForgeCustomMotion").disabled = true;
-  $("motionError").classList.add("hidden");
-  let activeTimer = null;
-
-  try {
-    await readSSE("/v1/studio/motions/generate-stream", payload, (ev) => {
-      if (ev.type === "clip_start") {
-        if (activeTimer) clearInterval(activeTimer);
-        const card = $("motionGrid").querySelector(`[data-clip-id="${ev.id}"]`);
-        if (card) {
-          card.classList.add("generating");
-          const t0 = Date.now();
-          let box = card.querySelector(".motion-overlay-state");
-          if (!box) {
-            const media = card.querySelector(".motion-media");
-            media.innerHTML = `<div class="motion-overlay-state"></div>`;
-            box = card.querySelector(".motion-overlay-state");
-          }
-          box.innerHTML = `<div class="spinner"></div><div class="skel-label">Forging ${ev.index + 1}/${ev.total}… <span class="tm">0s</span></div>`;
-          const tmEl = box.querySelector(".tm");
-          activeTimer = setInterval(() => {
-            if (tmEl) tmEl.textContent = `${Math.round((Date.now() - t0) / 1000)}s`;
-          }, 500);
-        }
-      } else if (ev.type === "clip_done") {
-        if (activeTimer) { clearInterval(activeTimer); activeTimer = null; }
-        const card = $("motionGrid").querySelector(`[data-clip-id="${ev.id}"]`);
-        if (card && ev.ok && ev.url) {
-          card.classList.remove("generating");
-          card.classList.add("done");
-          const media = card.querySelector(".motion-media");
-          media.innerHTML = `<video src="${ev.url}?t=${Date.now()}" autoplay loop muted playsinline></video>`;
-          const badge = card.querySelector(".motion-badge");
-          if (badge) badge.textContent = ev.bookend_psnr_db ? `Ready` : "Ready";
-        } else if (card) {
-          card.classList.remove("generating");
-          const box = card.querySelector(".motion-overlay-state");
-          if (box) box.innerHTML = `<div class="skel-label" style="color:#fecdd3;">${escapeHtml(ev.error || "Skipped")}</div>`;
-        }
-      } else if (ev.type === "error") {
-        $("motionError").textContent = ev.error;
-        $("motionError").classList.remove("hidden");
-      } else if (ev.type === "done") {
-        $("btnMotionContinue").classList.remove("hidden");
-      }
-    });
-    await renderMotionGrid();
-  } catch (err) {
-    $("motionError").textContent = err.message || "Motion clip generation failed.";
-    $("motionError").classList.remove("hidden");
-  } finally {
-    if (activeTimer) clearInterval(activeTimer);
-    state.motionGenerating = false;
-    $("btnGenMotion").disabled = false;
-    if ($("btnGenMissingMotion")) $("btnGenMissingMotion").disabled = false;
-    if ($("btnForgeCustomMotion")) $("btnForgeCustomMotion").disabled = false;
-  }
+async function saveMind(slug, mind) {
+  const r = await send(`/v1/mind/${encodeURIComponent(slug)}`, { name: mind.name.trim(), persona: mind.persona, brain: mind.brain }, "PUT");
+  if (!r.ok) throw new Error(r.error || "Could not save.");
+  S.minds[slug] = r.mind;
+  return r.mind;
 }
-
-$("btnSkipMotion").addEventListener("click", () => goToStep(4));
-$("btnMotionContinue").addEventListener("click", () => goToStep(4));
-$("btnToggleCustomMotion").addEventListener("click", () => {
-  $("customMotionDrawer").classList.toggle("hidden");
-});
-$("btnForgeCustomMotion").addEventListener("click", async () => {
-  const slug = state.builtAvatar?.slug || state.health?.entity;
-  const name = ($("customMotionName").value || "").trim();
-  const prompt = ($("customMotionPrompt").value || "").trim();
-  const category = $("customMotionCat").value || "gesture";
-  if (!slug || !name || !prompt) return;
-  await runMotionStream({
-    entity: slug,
-    custom_clips: [{ id: name, title: name, category, prompt }],
-    force: true,
+function showMind() {
+  const d = S.draft;
+  if (!d || d.voice < 0) return;
+  go("mind");
+  mindForm($("panel"), d.mind, {
+    action: (name) => `Meet ${name || "them"}`,
+    onSubmit: async (mind) => { d.mind = mind; await meet(); },
   });
-  $("customMotionName").value = "";
-  $("customMotionPrompt").value = "";
-});
-$("btnGenMissingMotion").addEventListener("click", async () => {
-  const slug = state.builtAvatar?.slug || state.health?.entity;
-  if (!slug) return;
-  await runMotionStream({ entity: slug, tier: "all", only_missing: true });
-});
-$("btnGenMotion").addEventListener("click", async () => {
-  const slug = state.builtAvatar?.slug || state.health?.entity;
-  const chosen = state.motionSpecs.filter((s) => s.selected).map((s) => s.id);
-  if (!slug || chosen.length === 0) return;
-  await runMotionStream({ entity: slug, clips: chosen, force: true });
-});
-
-/* =====================================================================
-   STEP 4: GUIDED AGENT CONNECTION & LIVE TEST
-   ===================================================================== */
-$("agentGrid").querySelectorAll(".agent-card").forEach((card) => {
-  card.addEventListener("click", () => {
-    $("agentGrid").querySelectorAll(".agent-card").forEach((c) => c.classList.remove("active"));
-    card.classList.add("active");
-    state.selectedAgentCard = card.dataset.agent;
-    renderAgentConfigBox();
-  });
-});
-
-function copyText(text, btn) {
-  navigator.clipboard.writeText(text).then(() => {
-    const old = btn.textContent;
-    btn.textContent = "Copied!";
-    setTimeout(() => { btn.textContent = old; }, 1600);
+  setTimeout(() => $("panel").querySelector(".f-name")?.focus(), 500);
+}
+function openEdit(slug) {
+  S.draft = null; S.edit = slug;
+  setStill(portraitOf(slug));
+  go("mind");
+  mindForm($("panel"), S.minds[slug] || { ...blankMind(), name: nameOf(slug) }, {
+    action: (name) => `Save and call ${name || nameOf(slug)}`,
+    onSubmit: async (mind) => { await saveMind(slug, mind); await startCall(slug); },
   });
 }
-
-function renderAgentConfigBox() {
-  const box = $("agentConfigBox");
-  const kind = state.selectedAgentCard;
-  const entity = state.builtAvatar?.slug || state.health?.entity || "";
-
-  if (kind === "claude" || kind === "codex") {
-    const cmd = `python3 sparklive/bin/sparklive attach --url ${ORIGIN} ${kind}`;
-    fetch("/v1/bridge/config", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kind: "agent-ws", entity: entity || undefined }),
-    }).then(() => fetchBridgeConfig());
-
-    box.innerHTML = `
-      <div style="font-size:13.5px;font-weight:600;margin-bottom:4px;">Run this on your Mac / laptop (zero <code>pip install</code> needed):</div>
-      <div class="cmd-box">
-        <code id="attachCmdText">${escapeHtml(cmd)}</code>
-        <button id="btnCopyAttach" class="btn btn-ghost btn-sm">Copy</button>
-      </div>
-      <div id="attachLiveStatus" style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);margin-top:6px;"></div>`;
-    $("btnCopyAttach").addEventListener("click", () => copyText(cmd, $("btnCopyAttach")));
-    updateAgentBadges();
-  } else if (kind === "openai") {
-    box.innerHTML = `
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-        <div><label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">Base URL</label>
-          <input id="cfgOpenaiUrl" type="text" placeholder="http://127.0.0.1:11434/v1" value="${escapeHtml(state.bridgeConfig?.base_url || "")}" /></div>
-        <div><label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">Model</label>
-          <input id="cfgOpenaiModel" type="text" placeholder="gpt-4o-mini / qwen3 / hermes" value="${escapeHtml(state.bridgeConfig?.model || "")}" /></div>
-      </div>
-      <div style="display:flex;gap:10px;margin-top:10px;align-items:center;">
-        <input id="cfgOpenaiKey" type="password" placeholder="Optional API key (leave blank for local Ollama / Hermes / vLLM)" />
-        <button id="btnSaveOpenai" class="btn btn-primary btn-sm">Connect</button>
-      </div>
-      <div id="cfgSaveMsg" style="font-size:12.5px;color:var(--emerald);margin-top:8px;"></div>`;
-    $("btnSaveOpenai").addEventListener("click", async () => {
-      const r = await fetch("/v1/bridge/config", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          kind: "openai",
-          base_url: $("cfgOpenaiUrl").value.trim(),
-          model: $("cfgOpenaiModel").value.trim(),
-          api_key: $("cfgOpenaiKey").value.trim() || undefined,
-          entity: entity || undefined,
-        }),
-      });
-      const d = await r.json();
-      $("cfgSaveMsg").textContent = d.ok ? "Connected! Click Test below." : `Error: ${d.error}`;
-      await fetchBridgeConfig();
-    });
-  } else if (kind === "anthropic") {
-    box.innerHTML = `
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-        <div><label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">Model</label>
-          <input id="cfgAnthModel" type="text" value="claude-sonnet-4-20250514" /></div>
-        <div><label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">Anthropic API Key</label>
-          <input id="cfgAnthKey" type="password" placeholder="sk-ant-…" /></div>
-      </div>
-      <div style="display:flex;align-items:center;gap:12px;margin-top:12px;">
-        <button id="btnSaveAnth" class="btn btn-primary btn-sm">Connect</button>
-        <span id="cfgSaveMsg" style="font-size:12.5px;color:var(--emerald);"></span>
-      </div>`;
-    $("btnSaveAnth").addEventListener("click", async () => {
-      const r = await fetch("/v1/bridge/config", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          kind: "anthropic",
-          model: $("cfgAnthModel").value.trim(),
-          api_key: $("cfgAnthKey").value.trim(),
-          entity: entity || undefined,
-        }),
-      });
-      const d = await r.json();
-      $("cfgSaveMsg").textContent = d.ok ? "Connected! Click Test below." : `Error: ${d.error}`;
-      await fetchBridgeConfig();
-    });
-  } else if (kind === "local-glitter") {
-    const hasLlm = Boolean(state.health?.capabilities?.llm);
-    box.innerHTML = hasLlm
-      ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
-           <span style="font-size:13.5px;">Use the co-resident local LLM running directly inside Glitter on this Spark.</span>
-           <button id="btnSaveLocal" class="btn btn-primary btn-sm">Use Local LLM</button>
-         </div><div id="cfgSaveMsg" style="font-size:12.5px;color:var(--emerald);margin-top:8px;"></div>`
-      : `<div style="font-size:13px;color:var(--muted);">No local LLM Sparkle is loaded in this profile (<code>presence</code> mode). Pick Claude Code, Codex, or OpenAI/Ollama above, or launch Glitter with a local LLM pack.</div>`;
-    if (hasLlm) {
-      $("btnSaveLocal").addEventListener("click", async () => {
-        const r = await fetch("/v1/bridge/config", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ kind: "local-glitter", entity: entity || undefined }),
-        });
-        const d = await r.json();
-        $("cfgSaveMsg").textContent = d.ok ? "Local Glitter LLM active! Click Test below." : `Error: ${d.error}`;
-        await fetchBridgeConfig();
-      });
-    }
-  } else {
-    const wsUrl = ORIGIN.replace(/^http/, "ws") + "/ws/agent";
-    const snippet = `from sparklive import SparkLiveAgent\nagent = SparkLiveAgent("${wsUrl}", name="my-bot")`;
-    fetch("/v1/bridge/config", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kind: "agent-ws", entity: entity || undefined }),
-    }).then(() => fetchBridgeConfig());
-    box.innerHTML = `
-      <div style="font-size:13px;font-weight:600;margin-bottom:6px;">Connect any Python / WebSocket bot to <code>${escapeHtml(wsUrl)}</code>:</div>
-      <div class="cmd-box"><code style="white-space:pre;">${escapeHtml(snippet)}</code>
-        <button id="btnCopySdk" class="btn btn-ghost btn-sm">Copy</button></div>
-      <div id="attachLiveStatus" style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);margin-top:6px;"></div>`;
-    $("btnCopySdk").addEventListener("click", () => copyText(snippet, $("btnCopySdk")));
-    updateAgentBadges();
-  }
-}
-
-async function startWizardPreviewStream() {
-  try {
-    await ensureStageConnected($("wizardPreviewVideo"));
-    $("wizardPreviewVideo").muted = false;
-    $("wizardPreviewVideo").addEventListener("playing", () => {
-      $("wizardPreviewStill").style.opacity = "0";
-    }, { once: true });
-  } catch {}
-}
-
-$("btnTestAgent").addEventListener("click", async () => {
-  const txt = $("testPromptInput").value.trim();
-  if (!txt) return;
-  $("btnTestAgent").disabled = true;
-  $("testReplyBubble").textContent = "Thinking & speaking…";
-  $("wizardPreviewVideo").muted = false;
-  try {
-    const r = await fetch("/v1/bridge/turn", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: txt }),
-    });
-    const d = await r.json();
-    if (d.ok) {
-      $("testReplyBubble").textContent = d.reply_text || "(Spoken live)";
-    } else {
-      $("testReplyBubble").textContent = `Error: ${d.error}`;
-    }
-  } catch (err) {
-    $("testReplyBubble").textContent = `Error: ${err.message}`;
-  } finally {
-    $("btnTestAgent").disabled = false;
-  }
+$("panel").addEventListener("click", (e) => {
+  if (S.scene !== "voice") return;
+  const b = e.target.closest("button");
+  if (!b) return;
+  if (b.dataset.v) playVoice(Number(b.dataset.v));
+  else if (b.dataset.style) { S.draft.style = b.dataset.style; rollVoices(); }
+  else if (b.id === "roll") rollVoices();
+  else if (b.id === "recGo") recordStart();
+  else if (b.id === "recStop") recordStop();
+  else if (b.id === "voiceNext") showMind();
 });
 
-$("btnBackTo3").addEventListener("click", () => goToStep(3));
-$("btnEnterCallStage").addEventListener("click", () => showStage());
-$("btnBackToStage").addEventListener("click", () => showStage());
-
-/* =====================================================================
-   VIEW 2: LIVE FACETIME CALL STAGE
-   ===================================================================== */
-let captionTimer = null;
-function setCaption(text, autoFadeMs = 0) {
-  const el = $("stageCaption");
-  if (captionTimer) clearTimeout(captionTimer);
-  if (!text) {
-    el.classList.add("empty");
+/* ---------- bringing them to life ---------- */
+async function meet() {
+  const d = S.draft, name = d.mind.name.trim();
+  const slug = name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[-_]+|[-_]+$/g, "");
+  if (slug.length < 2) throw new Error("Give them a name first.");
+  if (entities().includes(slug) || S.avatars.some((a) => a.slug === slug && a.compiled)) throw new Error(`There is already an avatar called ${name}.`);
+  await saveMind(slug, d.mind); // validates the mind before the long part
+  const voice = d.voices[d.voice];
+  go("build");
+  $("buildTitle").textContent = `Bringing ${name} to life`;
+  $("buildLabel").textContent = "";
+  $("buildErr").textContent = "";
+  $("buildBack").hidden = true;
+  $("buildBar").style.width = "4%";
+  motes.start();
+  const caps = S.health?.capabilities || {}, moves = Boolean(caps.motion_forge || caps.ltx_video || caps.video_gen);
+  let built = null, failure = "";
+  try {
+    await readSSE("/v1/studio/build-stream", {
+      name, portrait_b64: d.portraits[d.pick], voice_wav_b64: voice.wav, voice_ref_text: voice.text, voice_codes: voice.codes || undefined,
+      mint_registers: true, generate_motion: false, compile_bank: true, register_live: true, activate: true,
+    }, (ev) => {
+      if (ev.type === "progress") { $("buildLabel").textContent = String(ev.label || "").replace(/…$/, ""); $("buildBar").style.width = `${ev.pct * (moves ? 0.6 : 1)}%`; }
+      else if (ev.type === "done" && ev.ok) built = ev.avatar;
+      else if (ev.type === "error") failure = ev.error;
+    });
+  } catch (err) { failure = err.message; }
+  motes.stop();
+  if (!built) {
+    await j(`/v1/mind/${encodeURIComponent(slug)}`, { method: "DELETE" });
+    $("buildLabel").textContent = "";
+    $("buildErr").textContent = failure || "The build stopped before it finished.";
+    $("buildBack").hidden = false;
     return;
   }
-  el.textContent = text;
-  el.classList.remove("empty");
-  if (autoFadeMs > 0) {
-    captionTimer = setTimeout(() => el.classList.add("empty"), autoFadeMs);
+  if (built.slug && built.slug !== slug) {
+    await saveMind(built.slug, d.mind);
+    await j(`/v1/mind/${encodeURIComponent(slug)}`, { method: "DELETE" });
   }
+  S.draft = null;
+  await loadAll();
+  if (moves) await learnToMove(built.slug || slug);
+  await startCall(built.slug || slug);
 }
+// The face is a still until the engine films it moving: idles first, then the core gestures.
+// Each finished clip plays in the room as it lands.
+let skipMoves = null;
+async function learnToMove(slug) {
+  const clip = $("clip");
+  skipMoves = new AbortController();
+  $("buildSkip").hidden = false;
+  $("buildLabel").textContent = "Filming how they move";
+  motes.start();
+  let failed = 0, why = "";
+  try {
+    await readSSE("/v1/studio/motions/generate-stream", { entity: slug, tier: "core", only_missing: true }, (ev) => {
+      if (ev.type === "clip_start") $("buildLabel").textContent = `${ev.title} · ${ev.index + 1} of ${ev.total}`;
+      else if (ev.type === "clip_done") {
+        $("buildBar").style.width = `${60 + (40 * (ev.index + 1)) / ev.total}%`;
+        if (!ev.ok) { failed += 1; why ||= ev.error || ""; }
+        if (ev.ok && ev.url) { clip.onplaying = () => clip.classList.add("on"); clip.src = `${ev.url}?t=${Date.now()}`; clip.play().catch(() => {}); }
+      } else if (ev.type === "error") toast(ev.error);
+    }, skipMoves.signal);
+  } catch (err) {
+    if (err.name === "AbortError") send("/v1/studio/motions/ensure", { entity: slug, tier: "core", background: true });
+    else toast(err.message);
+  }
+  motes.stop();
+  $("buildSkip").hidden = true;
+  if (failed) toast(`${failed} motion clip${failed > 1 ? "s" : ""} could not be filmed. ${why}`);
+}
+$("buildSkip").addEventListener("click", () => skipMoves?.abort());
+$("buildBack").addEventListener("click", () => showMind());
 
-function attachClientListeners(client) {
+/* ---------- the call ---------- */
+let capTimer;
+function setCaption(text, { you = false, fade = 0 } = {}) {
+  const el = $("caption");
+  clearTimeout(capTimer);
+  if (!text) return el.classList.remove("on");
+  // Keep the caption to what is being said now, not the whole reply.
+  const tail = text.length > 150 ? text.slice(text.lastIndexOf(" ", text.length - 130) + 1) : text;
+  el.textContent = tail;
+  el.classList.toggle("you", you);
+  el.classList.add("on");
+  if (fade) capTimer = setTimeout(() => el.classList.remove("on"), fade);
+}
+function setLive(kind, text) {
+  $("liveDot").className = `dot ${kind}`;
+  $("liveText").textContent = text;
+}
+function wire(client) {
+  let said = "";
   client.addEventListener("telemetry", (e) => {
     const t = e.detail || {};
-    $("avatarFrame").classList.toggle("speaking", t.state === "speaking");
+    document.body.classList.toggle("speaking", t.state === "speaking");
+    if (t.mood && t.mood !== (ENGINE_MOOD[S.mood] || S.mood)) { S.mood = studioMood(t.mood); drawTag(); if (S.tab === "express") renderDrawer(); }
+  });
+  client.addEventListener("state", (e) => {
+    const st = e.detail?.state;
+    if (st === "failed" || st === "disconnected") setLive("bad", "Connection lost");
   });
   client.addEventListener("event", (e) => {
     const ev = e.detail || {};
-    if (ev.type === "user.transcript" && ev.text) {
-      setCaption(`You: ${ev.text}`);
-    } else if (ev.type === "assistant.text_delta" && ev.text) {
-      const cur = $("stageCaption").textContent;
-      setCaption(cur.startsWith("You:") ? ev.text : cur + ev.text);
-    } else if (ev.type === "assistant.turn_end" && ev.text) {
-      setCaption(ev.text, 6000);
-    } else if (ev.type === "bridge.agent_connected" || ev.type === "bridge.agent_disconnected" || ev.type === "bridge.config") {
-      fetchBridgeConfig();
-    }
+    if (ev.type === "user.speech_start") setCaption("…", { you: true });
+    else if (ev.type === "user.transcript" && ev.text) { said = ""; setCaption(ev.text, { you: true }); }
+    else if (ev.type === "assistant.text_delta" && ev.text) { said += ev.text; setCaption(spoken(said)); }
+    else if (ev.type === "assistant.turn_end") { if (ev.text) setCaption(spoken(ev.text), { fade: 7000 }); said = ""; }
+    else if (ev.type === "call.error") toast(ev.error);
+    else if (ev.type === "bridge.agent_connected" || ev.type === "bridge.agent_disconnected") refreshRuntime();
   });
 }
-
-async function ensureStageConnected(videoEl) {
-  if (!state.client) {
-    state.client = new SparkLiveClient({ url: ORIGIN });
-    attachClientListeners(state.client);
-    state.attachedVideoEl = videoEl;
-    await state.client.connect(videoEl, { mic: false });
-  } else if (state.attachedVideoEl !== videoEl && state.client.mediaStream) {
-    state.attachedVideoEl = videoEl;
-    videoEl.srcObject = state.client.mediaStream;
-    videoEl.play().catch(() => {});
-  }
+async function refreshRuntime() {
+  S.runtime = (await j("/v1/mind/providers")).runtime || S.runtime;
+  if (document.body.classList.contains("drawer")) renderDrawer();
 }
-
-$("avatarFrame").addEventListener("click", () => {
-  const v = $("stageVideo");
-  if (v && v.muted) {
-    v.muted = false;
-    v.play().catch(() => {});
-    setCaption("Audio unmuted.", 1600);
-  }
-});
-
-$("btnCallMic").addEventListener("click", async () => {
-  if (!state.micActive) {
-    try {
-      if (state.client) await state.client.disconnect();
-      state.client = new SparkLiveClient({ url: ORIGIN });
-      attachClientListeners(state.client);
-      state.attachedVideoEl = $("stageVideo");
-      $("stageVideo").muted = false;
-      await state.client.connect($("stageVideo"), { mic: true });
-      state.micActive = true;
-      $("btnCallMic").className = "dock-btn live";
-      $("btnCallMic").title = "Mute & End Mic";
-      $("avatarFrame").classList.add("listening");
-      setCaption("Mic live with echo cancellation — just start talking!", 3500);
-    } catch (err) {
-      state.client = null;
-      state.attachedVideoEl = null;
-      setCaption(`Mic error: ${err.message}`, 5000);
-    }
-  } else {
-    state.micActive = false;
-    $("btnCallMic").className = "dock-btn primary";
-    $("btnCallMic").title = "Start Voice Call";
-    $("avatarFrame").classList.remove("listening");
-    if (state.client) await state.client.disconnect();
-    state.client = null;
-    state.attachedVideoEl = null;
-    await ensureStageConnected($("stageVideo"));
-    setCaption("Mic muted.", 2000);
-  }
-});
-
-$("btnCallCam").addEventListener("click", async () => {
-  if (!state.client) return;
-  if (!state.camActive) {
-    try {
-      await state.client.startCamera({ intervalMs: 1500, width: 320, height: 240 });
-      if (state.client.localCamStream) {
-        $("selfCamVideo").srcObject = state.client.localCamStream;
-        $("selfCamVideo").play().catch(() => {});
-      }
-      $("selfCamPip").classList.remove("hidden");
-      state.camActive = true;
-      $("btnCallCam").classList.add("live");
-    } catch (err) {
-      setCaption(`Camera unavailable: ${err.message}`, 4000);
-    }
-  } else {
-    await state.client.stopCamera();
-    $("selfCamVideo").srcObject = null;
-    $("selfCamPip").classList.add("hidden");
-    state.camActive = false;
-    $("btnCallCam").classList.remove("live");
-  }
-});
-
-$("btnCallBarge").addEventListener("click", () => {
-  state.client?.bargeIn();
-  fetch("/v1/live/barge_in", { method: "POST", body: "{}" }).catch(() => {});
-  setCaption("Interrupted.", 1500);
-});
-
-async function sendStageChat() {
-  const txt = $("stageChatInput").value.trim();
-  if (!txt) return;
-  $("stageChatInput").value = "";
-  setCaption(`You: ${txt}`);
-  $("stageVideo").muted = false;
+// The engine has its own words for some moods; the page keeps to the studio's.
+const ENGINE_MOOD = { thoughtful: "think", playful: "smug", excited: "amped", soft: "warm" };
+const studioMood = (m) => Object.keys(ENGINE_MOOD).find((k) => ENGINE_MOOD[k] === m && k !== "soft") || m;
+function drawTag() { $("tag").textContent = S.slug ? `${nameOf(S.slug)}${S.mood ? ` · ${S.mood}` : ""}` : ""; }
+function drawDock() {
+  $("bMic").innerHTML = S.mic ? I.mic : I.micOff;
+  $("bMic").classList.toggle("on", !S.mic);
+  $("bCam").classList.toggle("on", S.cam);
+  $("pip").hidden = !S.cam;
+}
+function countFrames(video) {
+  let n = 0, t0 = performance.now();
+  const step = (now) => {
+    if (S.scene !== "call" || !S.client) return;
+    n += 1;
+    if (now - t0 >= 1000) { S.fps = Math.round((n * 1000) / (now - t0)); n = 0; t0 = now; setLive("ok", `Live · ${S.fps} fps`); }
+    video.requestVideoFrameCallback(step);
+  };
+  if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(step);
+}
+async function startCall(slug) {
+  S.slug = slug; S.mood = ""; S.edit = ""; S.draft = null; S.motion = null; S.fps = 0;
+  const video = $("live");
+  video.classList.remove("on");
+  $("clip").classList.remove("on");
+  $("clip").removeAttribute("src");
+  setStill(portraitOf(slug));
+  go("call");
+  drawTag();
+  setLive("busy", "Connecting");
+  setCaption("");
+  const client = (S.client = new SparkLiveClient({ url: ORIGIN, entity: slug }));
+  wire(client);
+  const show = () => { video.classList.add("on"); setLive("ok", "Live"); countFrames(video); };
   try {
-    const r = await fetch("/v1/bridge/turn", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: txt }),
-    });
-    const d = await r.json();
-    if (d.ok && d.reply_text) setCaption(d.reply_text, 6000);
-    else if (!d.ok) setCaption(`Bot not connected: ${d.error}`, 5000);
+    await client.connect(video, { mic: true });
   } catch (err) {
-    setCaption(`Error: ${err.message}`, 5000);
+    if (S.client !== client) return;
+    try { await client.connect(video, { mic: false }); }
+    catch (err2) { setLive("bad", "Offline"); toast(`Could not reach the avatar: ${err2.message}`); }
   }
+  if (S.client !== client) return;
+  // Never show one avatar's face under another's name: the engine must really be on this one.
+  const on = (await j("/health").catch(() => ({}))).entity;
+  if (S.client !== client) return;
+  if (on && on !== slug) {
+    await endCall();
+    return toast(`This engine does not have ${nameOf(slug)} loaded, so the call was ended.`);
+  }
+  video.onplaying = show;
+  if (!video.paused && video.readyState > 2) show();
+  S.mic = Boolean(client.localMicStream);
+  S.cam = false;
+  drawDock();
+  video.muted = false;
+  video.play().catch(() => { video.muted = true; video.play().catch(() => {}); setCaption("Click anywhere to hear them", { you: true }); });
+  if (!S.mic) openSay();
 }
-$("btnStageSend").addEventListener("click", sendStageChat);
-$("stageChatInput").addEventListener("keydown", (e) => { if (e.key === "Enter") sendStageChat(); });
+async function endCall() {
+  const client = S.client;
+  S.client = null;
+  closeSay();
+  setCaption("");
+  document.body.classList.remove("speaking");
+  $("live").classList.remove("on");
+  await client?.disconnect().catch(() => {});
+  $("live").srcObject = null;
+  S.slug = "";
+  await goHome();
+}
+function openSay() { document.body.classList.add("typing"); $("bKey").classList.add("on"); $("say").focus(); }
+function closeSay() { document.body.classList.remove("typing"); $("bKey").classList.remove("on"); $("say").blur(); }
 
-$("stageEntitySelect").addEventListener("change", async (e) => {
-  const ent = e.target.value;
-  await fetch("/v1/live/switch", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ entity: ent, mood: "warm" }),
-  });
-  await fetchHealth();
+$("call").addEventListener("click", () => {
+  const v = $("live");
+  if (S.client && v.muted) { v.muted = false; v.play().catch(() => {}); setCaption(""); }
+});
+$("bMic").addEventListener("click", async () => {
+  const c = S.client;
+  if (!c) return;
+  const track = c.localMicStream?.getAudioTracks()[0];
+  if (track) { S.mic = !S.mic; track.enabled = S.mic; return drawDock(); }
+  if (!navigator.mediaDevices?.getUserMedia) return toast("The microphone needs https or localhost. You can still write to them.");
+  try {
+    await c.connect($("live"), { mic: true });
+    S.mic = Boolean(c.localMicStream);
+    $("live").muted = false;
+    if (S.mic) closeSay();
+  } catch (err) {
+    toast("The microphone is blocked for this page. You can still write to them.");
+    await c.connect($("live"), { mic: false }).catch(() => {});
+  }
+  drawDock();
+});
+$("bCam").addEventListener("click", async () => {
+  const c = S.client;
+  if (!c) return;
+  try {
+    if (S.cam) await c.stopCamera();
+    else {
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error("the camera needs https or localhost");
+      await c.startCamera({ intervalMs: 1500, width: 320, height: 240 });
+    }
+    S.cam = Boolean(c.localCamStream);
+    $("selfCam").srcObject = c.localCamStream || null;
+  } catch (err) { S.cam = false; toast(`Camera unavailable: ${err.message}`); }
+  drawDock();
+});
+$("bCc").addEventListener("click", () => $("bCc").classList.toggle("on", !document.body.classList.toggle("nocc")));
+$("bKey").addEventListener("click", () => (document.body.classList.contains("typing") ? closeSay() : openSay()));
+$("bEnd").addEventListener("click", endCall);
+$("say").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter") return;
+  const text = $("say").value.trim();
+  if (!text || !S.client) return;
+  $("say").value = "";
+  $("live").muted = false;
+  S.client.bargeIn().catch(() => {});
+  S.client.sendText(text, { attachCamera: S.cam });
+  setCaption(text, { you: true });
 });
 
-$("btnOpenStudio").addEventListener("click", () => showWizard(1));
-$("btnOpenAgentConfig").addEventListener("click", () => {
-  state.maxReachedStep = 4;
-  showWizard(4);
-});
-$("btnToggleStats").addEventListener("click", () => $("statsPopover").classList.toggle("hidden"));
+/* ---------- drawer: expression, motion, mind, engine ---------- */
+function openDrawer(tab) {
+  S.tab = tab || S.tab;
+  document.body.classList.add("drawer");
+  $("bMore").classList.add("on");
+  $("tabs").querySelectorAll("[data-tab]").forEach((b) => (b.hidden = S.scene !== "call" && b.dataset.tab !== "engine"));
+  renderDrawer();
+}
+function closeDrawer() { document.body.classList.remove("drawer"); $("bMore").classList.remove("on"); }
+$("bMore").addEventListener("click", () => (document.body.classList.contains("drawer") ? closeDrawer() : openDrawer()));
+$("gear").addEventListener("click", () => (document.body.classList.contains("drawer") ? closeDrawer() : openDrawer("engine")));
+$("drawerX").addEventListener("click", closeDrawer);
+$("tabs").addEventListener("click", (e) => { const t = e.target.closest("[data-tab]")?.dataset.tab; if (t) { S.tab = t; renderDrawer(); } });
 
-/* =====================================================================
-   BOOTSTRAPPING & AUTO COLD-START DETECTION
-   ===================================================================== */
-async function boot() {
-  await fetchHealth();
-  await fetchBridgeConfig();
-  const avail = state.health?.available_entities || [];
-  const hash = (window.location.hash || "").toLowerCase();
-  const isStudioPath = window.location.pathname.startsWith("/studio") || hash === "#studio";
-
-  if (avail.length === 0 || isStudioPath) {
-    showWizard(1);
-  } else if (hash === "#bot" || hash === "#agent") {
-    state.maxReachedStep = 4;
-    showWizard(4);
+async function loadMotion() {
+  const r = await j(`/v1/studio/motions/${encodeURIComponent(S.slug)}`);
+  S.motion = r.ok ? r : null;
+}
+const clips = () => [...(S.motion?.standard || []), ...(S.motion?.custom || [])];
+function renderDrawer() {
+  $("tabs").querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("on", b.dataset.tab === S.tab));
+  const pane = $("pane");
+  if (S.tab === "express") {
+    const ready = clips().filter((c) => c.status === "ready" && c.category !== "idle");
+    pane.innerHTML = `
+      <p class="cap">Mood</p>
+      <div class="row">${S.moods.map((m) => `<button class="chip${m === S.mood ? " on" : ""}" data-mood="${m}">${m}</button>`).join("")}</div>
+      <p class="cap">Gestures</p>
+      ${ready.length ? `<div class="row">${ready.map((c) => `<button class="chip" data-play="${esc(c.id)}">${esc(c.title)}</button>`).join("")}</div>`
+        : `<p class="note">${S.motion ? "No gestures yet. Make some under Motion." : "Loading"}</p>`}`;
+    if (!S.motion) loadMotion().then(() => S.tab === "express" && S.motion && renderDrawer());
+  } else if (S.tab === "motion") {
+    const caps = S.health?.capabilities || {}, can = Boolean(caps.motion_forge || caps.ltx_video || caps.video_gen || S.motion?.motion_forge || S.motion?.video_gen);
+    const missing = (S.motion?.missing_ids || []).length;
+    pane.innerHTML = `
+      <p class="cap">Clips</p>
+      ${clips().map((c) => `<div class="clip" data-clip="${esc(c.id)}"><span>${esc(c.title)}</span>
+        <small class="${c.status === "ready" ? "ok" : ""}">${esc(c.status === "ready" ? "ready" : c.category)}</small>
+        ${c.status === "ready" ? `<button class="icon" data-play="${esc(c.id)}" data-cat="${esc(c.category)}" data-mood="${esc(c.mood || "")}" aria-label="Play ${esc(c.title)}" title="Play on the avatar">${I.play}</button>` : "<span></span>"}
+        <button class="icon" data-forge="${esc(c.id)}" aria-label="Make ${esc(c.title)}" title="Make this clip" ${can && !S.forging ? "" : "disabled"}>${I.redo}</button></div>`).join("") || `<p class="note">${S.motion ? "No clips." : "Loading"}</p>`}
+      <div style="height:18px"></div>
+      ${can ? `<button class="ghost" id="forgeMissing" ${missing && !S.forging ? "" : "disabled"}>${missing ? `Make the ${missing} missing ${missing > 1 ? "clips" : "clip"}` : "All standard clips are ready"}</button>
+        <p class="cap">A new move</p>
+        <label class="field">Name<input id="mvName" maxlength="40" placeholder="salute" /></label>
+        <label class="field">What happens<textarea id="mvPrompt" rows="2" placeholder="Raises two fingers to the brow, quick grin, hand drops."></textarea></label>
+        <button class="ghost" id="forgeNew" ${S.forging ? "disabled" : ""}>Make it</button>`
+        : `<p class="note">No motion model is loaded on this box, so new clips cannot be made here. The avatar still speaks with live lip sync.</p>`}`;
+    if (!S.motion) loadMotion().then(() => S.tab === "motion" && S.motion && renderDrawer());
+  } else if (S.tab === "mind") {
+    const slug = S.slug;
+    mindForm(pane, S.minds[slug] || { ...blankMind(), name: nameOf(slug) }, {
+      title: false, action: () => "Save",
+      onSubmit: async (mind) => { await saveMind(slug, mind); drawTag(); pane.querySelector(".f-err").textContent = ""; pane.querySelector(".f-go").textContent = "Saved"; },
+    });
   } else {
-    await showStage();
+    const h = S.health || {}, rt = S.runtime || {}, mind = S.minds[S.slug]?.brain;
+    const rows = [
+      ["Engine", h.state || "offline"], ["Device", h.device || ""], ["On stage", h.entity || ""],
+      ["Picture", S.scene === "call" && S.fps ? `${S.fps} fps` : ""],
+      ["Voice", h.voice_ms_per_frame ? `${Number(h.voice_ms_per_frame).toFixed(1)} ms / frame` : ""],
+      ["Video", h.chunk_ms ? `${Math.round(h.chunk_ms)} ms / chunk` : ""],
+      ["GPU", h.gb10_duty_pct != null ? `${Number(h.gb10_duty_pct).toFixed(0)} %` : ""],
+      ["Viewers", String((h.webrtc_peers || 0) + (h.ws_viewers || 0))],
+      ["Brain", mind ? (mind.mode === "runtime" ? "Enntity Runtime" : `${provider(mind.provider).label} · ${mind.model}`) : S.scene === "call" ? "bridge default" : ""],
+      ["Runtime", rt.connected ? rt.entity || rt.name || "connected" : "not connected"],
+      ["Can do", Object.entries(h.capabilities || {}).filter(([, v]) => v).map(([k]) => k).join(" ")],
+    ].filter(([, v]) => v);
+    pane.innerHTML = `<p class="cap">Engine</p><dl class="kv">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
+      <p class="note">Other clients reach this avatar at <code>${esc(ORIGIN)}</code>.</p>`;
   }
-
-  // Gentle background polling for agent attach & engine telemetry
-  setInterval(fetchHealth, 4000);
-  setInterval(fetchBridgeConfig, 2500);
 }
+async function forge(payload) {
+  if (S.forging) return;
+  S.forging = true;
+  renderDrawer();
+  const mark = (id, text, cls) => { const el = $("pane").querySelector(`[data-clip="${CSS.escape(id)}"] small`); if (el) { el.textContent = text; el.className = cls; } };
+  try {
+    await readSSE("/v1/studio/motions/generate-stream", { entity: S.slug, ...payload }, (ev) => {
+      if (ev.type === "clip_start") mark(ev.id, `making ${ev.index + 1}/${ev.total}`, "busy");
+      else if (ev.type === "clip_done") mark(ev.id, ev.ok ? "ready" : "failed", ev.ok ? "ok" : "");
+      else if (ev.type === "error") toast(ev.error);
+    });
+  } catch (err) { toast(err.message); }
+  S.forging = false;
+  await loadMotion();
+  renderDrawer();
+}
+$("pane").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b || S.tab === "mind") return;
+  if (b.dataset.mood) { S.mood = b.dataset.mood; S.client?.direct({ mood: b.dataset.mood }); drawTag(); renderDrawer(); }
+  else if (b.dataset.play) {
+    const c = clips().find((x) => x.id === b.dataset.play) || {};
+    send("/v1/studio/motions/preview-live", { id: c.id, category: c.category, mood: c.mood }).then((r) => r.ok || toast(r.error));
+  } else if (b.dataset.forge) forge({ clips: [b.dataset.forge], force: true });
+  else if (b.id === "forgeMissing") forge({ tier: "all", only_missing: true });
+  else if (b.id === "forgeNew") {
+    const name = $("mvName").value.trim(), prompt = $("mvPrompt").value.trim();
+    if (!name || !prompt) return toast("Give the move a name and say what happens.");
+    forge({ custom_clips: [{ id: name, title: name, category: "gesture", prompt }], force: true });
+  }
+});
 
+/* ---------- keys, boot ---------- */
+window.addEventListener("keydown", (e) => {
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "");
+  if (e.key === "Escape") {
+    if (document.body.classList.contains("drawer")) closeDrawer();
+    else if (document.body.classList.contains("typing")) closeSay();
+    else if (S.scene === "mind" && S.draft) showVoice();
+    else if (S.scene === "voice") go("face");
+    else if (S.scene === "face" || (S.scene === "mind" && S.edit)) goHome();
+  } else if (S.scene === "call" && !typing && e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) openSay();
+});
+
+$("gear").innerHTML = I.gear;
+$("askGo").innerHTML = I.spark;
+$("bCam").innerHTML = I.cam; $("bCc").innerHTML = I.cc; $("bKey").innerHTML = I.key; $("bMore").innerHTML = I.spark; $("bEnd").innerHTML = I.end;
+$("drawerX").innerHTML = I.x;
+drawDock();
+
+async function boot() {
+  await loadAll();
+  renderHome();
+  const hash = window.location.hash.toLowerCase();
+  if (S.health && (!entities().length || hash === "#studio" || window.location.pathname.startsWith("/studio"))) startNew();
+  else if ((hash === "#bot" || hash === "#agent" || hash === "#mind") && S.health?.entity) openEdit(S.health.entity);
+  setInterval(async () => {
+    const before = JSON.stringify([entities(), S.health?.entity, Boolean(S.health)]);
+    await loadHealth();
+    if (S.scene === "home" && before !== JSON.stringify([entities(), S.health?.entity, Boolean(S.health)])) { await loadAll(); renderHome(); }
+    if (document.body.classList.contains("drawer") && S.tab === "engine") renderDrawer();
+  }, 4000);
+}
 boot();
 </script>
 </body>

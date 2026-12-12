@@ -1529,6 +1529,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
     voice_bridge_key = None
 
     motion_manager_key = None
+    avatar_restore_key: Any = "sparklive_avatar_restore"
 
     async def _maybe_auto_forge(app_ref: web.Application, slug_hint: str = "") -> None:
         if motion_manager_key is None or motion_manager_key not in app_ref:
@@ -1774,7 +1775,17 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                         pass
                     return sresp
                 raw = await r.read()
-                if target_path in ("/v1/live/switch", "/v1/live/entity", "/v1/live/register_entity") and r.status == 200:
+                status = r.status
+                if target_path in ("/v1/live/switch", "/v1/live/entity") and status != 200 and avatar_restore_key in req.app:
+                    # The engine restarted and knows only its bundled avatars: put a studio-built one back.
+                    try:
+                        wanted = str(json.loads(body.decode("utf-8")).get("entity") or "")
+                        restored = await asyncio.get_running_loop().run_in_executor(None, req.app[avatar_restore_key], wanted)
+                    except Exception:
+                        restored = None
+                    if restored and restored.get("ok"):
+                        raw, status = json.dumps(restored).encode("utf-8"), 200
+                if target_path in ("/v1/live/switch", "/v1/live/entity", "/v1/live/register_entity") and status == 200:
                     if target_path in ("/v1/live/switch", "/v1/live/entity"):
                         hub.flush_media_queues()
                     try:
@@ -1804,7 +1815,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                 elif is_speech_onset_post and r.status == 200:
                     prefill_marked = False
                     hub.trim_idle_for_speech_onset()
-                resp = web.Response(status=r.status, body=raw, content_type=r.content_type)
+                resp = web.Response(status=status, body=raw, content_type=r.content_type)
                 for k in (
                     "x-sparklive-ms-per-frame",
                     "x-sparklive-rt-factor",
@@ -2084,7 +2095,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                 status=204,
                 headers={
                     "Access-Control-Allow-Origin": "*",
-                    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+                    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
                     "Access-Control-Allow-Headers": "Content-Type, Authorization",
                 },
             )
@@ -2263,9 +2274,10 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
     if repo_root_str not in sys.path:
         sys.path.insert(0, repo_root_str)
     try:
-        from studio.api import MOTION_MANAGER_KEY, mount_studio_routes
+        from studio.api import AVATAR_RESTORE_KEY, MOTION_MANAGER_KEY, mount_studio_routes
 
         motion_manager_key = MOTION_MANAGER_KEY
+        avatar_restore_key = AVATAR_RESTORE_KEY
         mount_studio_routes(
             app,
             engine_url=engine_url,
@@ -2278,7 +2290,13 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         from bridge.call_session import VOICE_BRIDGE_KEY, mount_bridge_routes
 
         voice_bridge_key = VOICE_BRIDGE_KEY
-        mount_bridge_routes(app, engine_url=engine_url, hub=hub)
+        bridge = mount_bridge_routes(app, engine_url=engine_url, hub=hub)
+        from bridge.minds import MindStore, mount_mind_routes
+
+        state_dir = Path(os.environ.get("SPARKLIVE_STATE_DIR") or (repo_root_path / "state"))
+        mount_mind_routes(app, bridge=bridge, store=MindStore(state_dir))
+        if motion_manager_key is not None and motion_manager_key in app:
+            bridge.motions_for = app[motion_manager_key].inspect_entity_motions
     except Exception as exc:
         print(f"[gateway] bridge routes skipped: {exc}", flush=True)
 

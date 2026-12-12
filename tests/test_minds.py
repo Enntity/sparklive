@@ -1,0 +1,371 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for per-avatar minds: name, persona, direct-model brain, saved keys, and the Enntity Runtime plug."""
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import unittest
+import unittest.mock
+
+from aiohttp import web
+from aiohttp.test_utils import AioHTTPTestCase, TestServer
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from bridge.adapters import create_adapter_from_config
+from bridge.call_session import mount_bridge_routes
+from bridge.minds import (
+    MindStore,
+    PROVIDERS,
+    adapter_config_for,
+    compose_system_prompt,
+    mount_mind_routes,
+)
+
+
+class MindStoreUnitTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_unknown_avatar_has_no_mind_until_one_is_saved(self):
+        store = MindStore(self.dir)
+        self.assertIsNone(store.get("nova"))
+        saved = store.put("Nova", {"name": "Nova", "persona": "Warm and curious.", "brain": {"provider": "anthropic"}})
+        self.assertEqual(saved["slug"], "nova")
+        self.assertEqual(saved["brain"]["mode"], "direct")
+        self.assertTrue(saved["brain"]["model"], "a provider default model is filled in")
+        reloaded = MindStore(self.dir).get("nova")
+        self.assertEqual(reloaded["name"], "Nova")
+        self.assertEqual(reloaded["persona"], "Warm and curious.")
+
+    def test_put_merges_and_rejects_bad_values(self):
+        store = MindStore(self.dir)
+        store.put("nova", {"name": "Nova", "persona": "Warm.", "brain": {"provider": "custom", "base_url": "http://x/v1", "model": "m"}})
+        merged = store.put("nova", {"persona": "Dry wit."})
+        self.assertEqual(merged["name"], "Nova")
+        self.assertEqual(merged["persona"], "Dry wit.")
+        self.assertEqual(merged["brain"]["model"], "m")
+        with self.assertRaises(ValueError):
+            store.put("nova", {"brain": {"provider": "no-such-provider"}})
+        with self.assertRaises(ValueError):
+            store.put("nova", {"brain": {"mode": "telepathy"}})
+        with self.assertRaises(ValueError):
+            store.put("nova", {"brain": {"provider": "custom", "base_url": "file:///etc/passwd"}})
+        with self.assertRaises(ValueError):
+            store.put("", {"name": "x"})
+
+    def test_keys_are_stored_privately_and_never_shown(self):
+        store = MindStore(self.dir)
+        store.set_key("anthropic", "sk-test-123")
+        self.assertTrue(store.has_key("anthropic"))
+        self.assertEqual(store.key_for("anthropic"), "sk-test-123")
+        mode = stat.S_IMODE((self.dir / "secrets.json").stat().st_mode)
+        self.assertEqual(mode, 0o600)
+        store.put("nova", {"name": "Nova", "brain": {"provider": "anthropic"}})
+        self.assertNotIn("sk-test-123", json.dumps(store.public("nova")))
+        self.assertNotIn("sk-test-123", (self.dir / "minds.json").read_text())
+        self.assertTrue(store.public("nova")["brain"]["has_key"])
+        store.set_key("anthropic", "")
+        self.assertFalse(MindStore(self.dir).has_key("anthropic"))
+
+    def test_a_saved_key_is_only_ever_sent_to_the_address_it_was_saved_for(self):
+        store = MindStore(self.dir)
+        store.set_key("anthropic", "sk-cloud")
+        cloud = store.put("nova", {"brain": {"provider": "anthropic", "base_url": "http://elsewhere.example/v1"}})
+        self.assertEqual(cloud["brain"]["base_url"], "")
+        self.assertEqual(adapter_config_for(cloud, store)["base_url"], "https://api.anthropic.com")
+
+        store.set_key("custom", "sk-mine", base_url="http://10.0.0.5:8000/v1")
+        mine = store.put("orin", {"brain": {"provider": "custom", "base_url": "http://10.0.0.5:8000/v1/"}})
+        self.assertEqual(adapter_config_for(mine, store)["api_key"], "sk-mine")
+        moved = store.put("orin", {"brain": {"base_url": "http://elsewhere.example/v1"}})
+        self.assertEqual(adapter_config_for(moved, store)["api_key"], "")
+        with unittest.mock.patch.dict(os.environ, {"SPARKLIVE_BOT_API_KEY": "sk-env"}):
+            self.assertEqual(adapter_config_for(moved, store)["api_key"], "")
+
+        store.set_key("runtime", "rt-token", base_url="wss://home.example/acp")
+        there = store.put("vela", {"brain": {"mode": "runtime", "runtime_url": "wss://home.example/acp"}})
+        self.assertEqual(adapter_config_for(there, store)["api_key"], "rt-token")
+        away = store.put("vela", {"brain": {"runtime_url": "wss://elsewhere.example/acp"}})
+        self.assertEqual(adapter_config_for(away, store)["api_key"], "")
+
+    def test_the_environments_key_never_goes_to_an_address_a_caller_chose(self):
+        store = MindStore(self.dir)
+        with unittest.mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-owner", "ANTHROPIC_API_KEY": "sk-owner-2"}):
+            for brain in (
+                {"provider": "custom", "base_url": "http://elsewhere.example/v1"},
+                {"provider": "ollama", "base_url": "http://elsewhere.example/v1"},
+                {"provider": "groq"},  # its own address, and no key of its own: not handed another provider's
+            ):
+                mind = store.put("nova", {"brain": brain})
+                adapter = create_adapter_from_config(adapter_config_for(mind, store))
+                self.assertEqual(adapter.api_key, "", brain)
+            # the box owner's own startup config still reads it
+            self.assertEqual(create_adapter_from_config({"kind": "openai"}).api_key, "sk-owner")
+
+    def test_a_mind_is_filed_under_the_avatars_own_slug(self):
+        store = MindStore(self.dir)
+        self.assertEqual(store.put("My_Bot", {"name": "A"})["slug"], "my_bot")
+        self.assertIsNone(store.get("my-bot"))
+        for word in ("providers", "models", "keys", "test"):
+            with self.assertRaises(ValueError):
+                store.put(word, {"name": "x"})
+
+    def test_system_prompt_carries_name_and_persona_without_claiming_a_past(self):
+        prompt = compose_system_prompt({"name": "Nova", "persona": "Warm, curious, quick to laugh."})
+        self.assertIn("Nova", prompt)
+        self.assertIn("Warm, curious, quick to laugh.", prompt)
+        self.assertIn("spoken", prompt)
+        self.assertIn("do not remember", prompt)
+        bare = compose_system_prompt({"name": "", "persona": ""})
+        self.assertNotIn("Your name is .", bare)
+
+    def test_adapter_config_per_provider(self):
+        store = MindStore(self.dir)
+        store.set_key("anthropic", "sk-a")
+        a = adapter_config_for(store.put("a", {"name": "A", "brain": {"provider": "anthropic", "model": "claude-x"}}), store)
+        self.assertEqual((a["kind"], a["model"], a["api_key"]), ("anthropic", "claude-x", "sk-a"))
+        self.assertIn("Your name is A.", a["system_prompt"])
+        c = adapter_config_for(
+            store.put("c", {"name": "C", "brain": {"provider": "custom", "base_url": "http://10.0.0.2:8100/v1", "model": "m"}}), store
+        )
+        self.assertEqual((c["kind"], c["base_url"], c["model"]), ("openai", "http://10.0.0.2:8100/v1", "m"))
+        loc = adapter_config_for(store.put("l", {"name": "L", "brain": {"provider": "local"}}), store)
+        self.assertEqual(loc["kind"], "local-glitter")
+        rt = adapter_config_for(store.put("r", {"name": "R", "brain": {"mode": "runtime"}}), store)
+        self.assertEqual(rt["kind"], "agent-ws")
+
+    def test_every_provider_preset_is_well_formed(self):
+        ids = [p["id"] for p in PROVIDERS]
+        self.assertEqual(len(ids), len(set(ids)))
+        for p in PROVIDERS:
+            self.assertIn(p["kind"], ("openai", "anthropic", "local-glitter"))
+            self.assertTrue(p["label"])
+            if p["id"] not in ("local", "custom"):
+                self.assertTrue(p["base_url"].startswith("http"), p["id"])
+
+
+class MindHttpTests(AioHTTPTestCase):
+    async def get_application(self) -> web.Application:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self._tmp.name)
+        self.upstream_requests: list[dict] = []
+        self.spoken: list[dict] = []
+        self.active_entity = "nova"
+
+        mock = web.Application()
+
+        async def health(_req):
+            return web.json_response({"ok": True, "entity": self.active_entity})
+
+        async def speak(req):
+            self.spoken.append(await req.json())
+            return web.json_response({"ok": True})
+
+        async def ok(_req):
+            return web.json_response({"ok": True})
+
+        async def chat(req):
+            body = await req.json()
+            self.upstream_requests.append({"auth": req.headers.get("Authorization", ""), **body})
+            resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(req)
+            name = "Nova" if "Nova" in body["messages"][0]["content"] else "Orin"
+            for c in [f"I'm {name}. ", "Good to see you."]:
+                await resp.write(f"data: {json.dumps({'choices': [{'delta': {'content': c}}]})}\n\n".encode())
+                await asyncio.sleep(0.01)
+            await resp.write(b"data: [DONE]\n\n")
+            await resp.write_eof()
+            return resp
+
+        async def models(req):
+            return web.json_response({"data": [{"id": "fast-1"}, {"id": "fast-2"}], "auth": req.headers.get("Authorization", "")})
+
+        mock.router.add_get("/health", health)
+        mock.router.add_post("/v1/live/speak", speak)
+        mock.router.add_post("/v1/live/barge_in", ok)
+        mock.router.add_post("/v1/live/direct", ok)
+        mock.router.add_post("/v1/systemone", ok)
+        mock.router.add_post("/v1/chat/completions", chat)
+        mock.router.add_get("/v1/models", models)
+        self.mock_server = TestServer(mock)
+        await self.mock_server.start_server()
+        self.mock_base = str(self.mock_server.make_url("")).rstrip("/")
+
+        app = web.Application()
+        self.bridge = mount_bridge_routes(
+            app, engine_url=self.mock_base, initial_config={"kind": "echo", "enable_sparkscore_tone": False}
+        )
+        self.store = MindStore(self.state)
+        mount_mind_routes(app, bridge=self.bridge, store=self.store)
+        return app
+
+    async def tearDownAsync(self) -> None:
+        await super().tearDownAsync()
+        await self.mock_server.close()
+        self._tmp.cleanup()
+
+    def _brain(self, **extra):
+        return {"provider": "custom", "base_url": f"{self.mock_base}/v1", "model": "fast-1", **extra}
+
+    async def test_avatar_without_a_mind_keeps_the_bridge_as_configured(self):
+        r = await self.client.post("/v1/bridge/turn", json={"text": "hello"})
+        body = await r.json()
+        self.assertTrue(body["ok"])
+        self.assertIn("I heard you say", body["reply_text"])
+        self.assertEqual(self.upstream_requests, [])
+
+    async def test_config_endpoint_cannot_choose_a_program_to_run(self):
+        for field, value in (("binary", "/bin/sh"), ("extra_args", ["-c", "id"]), ("cwd", "/")):
+            r = await self.client.post("/v1/bridge/config", json={"kind": "claude-code", field: value})
+            body = await r.json()
+            self.assertEqual(r.status, 400, body)
+            self.assertIn(field, body["error"])
+        self.assertEqual(self.bridge.config["kind"], "echo")
+        self.assertNotIn("binary", self.bridge.config)
+
+    async def test_a_new_address_over_the_network_does_not_get_the_key_already_held(self):
+        await self.client.post("/v1/mind/keys", json={"provider": "custom", "api_key": "sk-secret-9", "base_url": self._brain()["base_url"]})
+        await self.client.put("/v1/mind/nova", json={"name": "Nova", "brain": self._brain()})
+        await self.client.post("/v1/bridge/turn", json={"text": "hi"})
+        self.assertEqual(self.bridge.adapter.api_key, "sk-secret-9")
+        r = await self.client.post("/v1/bridge/config", json={"base_url": "http://elsewhere.example/v1"})
+        self.assertEqual(r.status, 200)
+        self.assertEqual(self.bridge.adapter.base_url, "http://elsewhere.example/v1")
+        self.assertEqual(self.bridge.adapter.api_key, "")
+        with unittest.mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-owner"}):
+            await self.client.post("/v1/bridge/config", json={"kind": "openai", "base_url": "http://other.example/v1"})
+            self.assertEqual(self.bridge.adapter.api_key, "")
+            r = await self.client.post("/v1/bridge/config", json={"kind": "enntity-runtime", "runtime_url": "ws://elsewhere.example/x"})
+            self.assertEqual(self.bridge.config["api_key"], "")
+            r = await self.client.post("/v1/bridge/config", json={"kind": "openai", "api_key_env": "ENNTITY_RUNTIME_TOKEN"})
+            self.assertEqual(r.status, 400)
+            self.assertIn("api_key_env", (await r.json())["error"])
+        # a caller who brings a key with the address is taken at their word
+        await self.client.post("/v1/bridge/config", json={"kind": "openai", "base_url": f"{self.mock_base}/v1", "api_key": "sk-theirs"})
+        self.assertEqual(self.bridge.adapter.api_key, "sk-theirs")
+
+    async def test_a_body_that_is_not_an_object_is_refused_not_crashed_on(self):
+        for path, body in (("/v1/mind/keys", []), ("/v1/mind/test", ["x"]), ("/v1/bridge/config", [1])):
+            r = await self.client.post(path, json=body)
+            self.assertEqual(r.status, 400, path)
+        r = await self.client.put("/v1/mind/nova", data='{"brain":{"max_tokens":1e999}}', headers={"content-type": "application/json"})
+        self.assertEqual(r.status, 400)
+        r = await self.client.get("/v1/mind/models", params={"provider": "custom", "base_url": f"{self.mock_base}/v1?x=1"})
+        self.assertEqual(r.status, 400)
+
+    async def test_saved_mind_answers_as_the_avatar_by_name(self):
+        r = await self.client.put(
+            "/v1/mind/nova", json={"name": "Nova", "persona": "Warm, curious, quick to laugh.", "brain": self._brain()}
+        )
+        saved = await r.json()
+        self.assertTrue(saved["ok"], saved)
+        self.assertEqual(saved["mind"]["name"], "Nova")
+
+        r = await self.client.post("/v1/bridge/turn", json={"text": "What's your name?"})
+        body = await r.json()
+        self.assertTrue(body["ok"], body)
+        self.assertIn("I'm Nova.", body["reply_text"])
+        sys_msg = self.upstream_requests[-1]["messages"][0]
+        self.assertEqual(sys_msg["role"], "system")
+        self.assertIn("Your name is Nova.", sys_msg["content"])
+        self.assertIn("quick to laugh", sys_msg["content"])
+        self.assertTrue(self.upstream_requests[-1]["stream"])
+        self.assertTrue(self.spoken, "the reply reached the avatar")
+
+    async def test_switching_avatar_switches_mind_and_forgets_the_other_conversation(self):
+        await self.client.put("/v1/mind/nova", json={"name": "Nova", "brain": self._brain()})
+        await self.client.put("/v1/mind/orin", json={"name": "Orin", "persona": "Dry.", "brain": self._brain()})
+        await self.client.post("/v1/bridge/turn", json={"text": "Remember the word pineapple."})
+        self.active_entity = "orin"
+        r = await self.client.post("/v1/bridge/turn", json={"text": "Who are you?"})
+        body = await r.json()
+        self.assertIn("I'm Orin.", body["reply_text"])
+        last = self.upstream_requests[-1]["messages"]
+        self.assertIn("Your name is Orin.", last[0]["content"])
+        self.assertNotIn("pineapple", json.dumps(last))
+
+    async def test_editing_a_mind_takes_effect_on_the_next_turn(self):
+        await self.client.put("/v1/mind/nova", json={"name": "Nova", "persona": "Warm.", "brain": self._brain()})
+        await self.client.post("/v1/bridge/turn", json={"text": "hi"})
+        await self.client.put("/v1/mind/nova", json={"persona": "Speaks only in questions."})
+        await self.client.post("/v1/bridge/turn", json={"text": "hi again"})
+        self.assertIn("Speaks only in questions.", self.upstream_requests[-1]["messages"][0]["content"])
+
+    async def test_saved_key_is_sent_upstream_and_never_returned(self):
+        r = await self.client.post(
+            "/v1/mind/keys", json={"provider": "custom", "api_key": "sk-secret-9", "base_url": self._brain()["base_url"]}
+        )
+        self.assertEqual((await r.json())["has_key"], True)
+        await self.client.put("/v1/mind/nova", json={"name": "Nova", "brain": self._brain()})
+        await self.client.post("/v1/bridge/turn", json={"text": "hi"})
+        self.assertEqual(self.upstream_requests[-1]["auth"], "Bearer sk-secret-9")
+        for path in ("/v1/mind/nova", "/v1/mind/providers", "/v1/bridge/config"):
+            text = await (await self.client.get(path)).text()
+            self.assertNotIn("sk-secret-9", text, path)
+
+    async def test_test_endpoint_reports_first_word_latency(self):
+        r = await self.client.post("/v1/mind/test", json={"name": "Nova", "persona": "Warm.", "brain": self._brain()})
+        body = await r.json()
+        self.assertTrue(body["ok"], body)
+        self.assertIn("I'm Nova.", body["reply"])
+        self.assertGreater(body["first_token_ms"], 0)
+        self.assertGreaterEqual(body["total_ms"], body["first_token_ms"])
+        self.assertEqual(self.spoken, [], "a test never speaks through the avatar")
+
+        r = await self.client.post(
+            "/v1/mind/test", json={"brain": {"provider": "custom", "base_url": "http://127.0.0.1:9/v1", "model": "x"}}
+        )
+        bad = await r.json()
+        self.assertFalse(bad["ok"])
+        self.assertTrue(bad["error"])
+
+    async def test_models_are_listed_from_the_endpoint(self):
+        await self.client.post("/v1/mind/keys", json={"provider": "custom", "api_key": "sk-k"})
+        r = await self.client.get("/v1/mind/models", params={"provider": "custom", "base_url": f"{self.mock_base}/v1"})
+        body = await r.json()
+        self.assertEqual(body["models"], ["fast-1", "fast-2"])
+
+    async def test_providers_listing_shows_presets_and_key_state(self):
+        body = await (await self.client.get("/v1/mind/providers")).json()
+        ids = [p["id"] for p in body["providers"]]
+        for want in ("local", "anthropic", "openai", "custom"):
+            self.assertIn(want, ids)
+        self.assertIn("runtime", body)
+        self.assertFalse(body["runtime"]["connected"])
+
+    async def test_runtime_mode_routes_turns_to_the_connected_runtime(self):
+        await self.client.put("/v1/mind/nova", json={"name": "Nova", "brain": {"mode": "runtime"}})
+        r = await self.client.post("/v1/bridge/turn", json={"text": "hi"})
+        self.assertFalse((await r.json())["ok"], "nothing is connected yet")
+
+        ws = await self.client.ws_connect("/ws/agent?name=enntity-runtime")
+        await ws.send_json({"type": "agent.hello", "runtime": "enntity", "entity": "Nova", "features": ["memory", "direct"]})
+        await asyncio.sleep(0.05)
+        status = await (await self.client.get("/v1/mind/providers")).json()
+        self.assertTrue(status["runtime"]["connected"])
+        self.assertEqual(status["runtime"]["entity"], "Nova")
+
+        turn = asyncio.create_task(self.client.post("/v1/bridge/turn", json={"text": "Do you remember me?"}))
+        msg = await ws.receive_json(timeout=3)
+        self.assertEqual(msg["type"], "user.turn")
+        self.assertEqual(msg["text"], "Do you remember me?")
+        self.assertEqual(msg["avatar"], "nova")
+        await ws.send_json({"type": "assistant.text_delta", "turn_id": msg["turn_id"], "text": "Of course I do."})
+        await ws.send_json({"type": "assistant.turn_end", "turn_id": msg["turn_id"]})
+        body = await (await turn).json()
+        self.assertEqual(body["reply_text"], "Of course I do.")
+        await ws.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

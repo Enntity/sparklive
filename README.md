@@ -17,10 +17,12 @@ Give **any** personal AI bot — **Hermes, OpenClaw, Claude Code, Codex, Ollama,
 - **Real-Time Voice-Call Bridge & Embodiment Layer (`bridge/`)**:
   - Owns VAD, sub-30 ms barge-in, Parakeet prosody calibration, streaming sentence chunking, Drama 3 register steering, and optional camera smile-mirroring so *any* streaming text bot feels naturally alive.
   - Built-in adapters: **OpenAI-compatible SSE** (Hermes, OpenClaw, Ollama, vLLM, LiteLLM), **Anthropic Messages SSE**, **Claude Code (`stream-json`)**, **Codex (`exec --json`)**, **Bidirectional Agent WebSocket (`/ws/agent`)**, plus an optional ambient desk-presence **MCP server** (`bin/sparklive mcp`).
+- **A mind per avatar (`bridge/minds.py`, `/v1/mind/*`)**:
+  - Each avatar has a name, a short description of who they are, and a brain. **Direct model** makes one streaming call per turn to any OpenAI-compatible or Anthropic endpoint, cloud or local: the avatar knows its name and manner and holds a conversation, and that is all it is. **Enntity Runtime** hands the turn to a connected [Enntity Runtime](https://github.com/Enntity) entity, which brings its own identity, memory and body language; SparkLive gives it the face and voice.
 - **First-Run Avatar Studio (`studio/` & `/studio`)**:
   - Go from **zero assets to live 25 fps avatar in ~60 seconds**: upload any portrait + voice clip (or generate both locally via on-demand FLUX.2-klein-4B + Drama 3 voice rolling), auto-mint all 6 expressive voice registers from one seed clip, compile, and hot-register live with zero restarts.
 - **Client SDKs & Reference Apps**:
-  - **Web Stage & Studio UI (`web/index.html`)** — FaceTime-in-a-tab, zero install.
+  - **Web studio and call (`web/index.html`)** — make an avatar and call it from one page in the browser, no install.
   - **Embeddable Web SDK (`sdk/web/spark-live.js`)** — zero-dep `SparkLiveClient` + `<spark-live>` Web Component with TypeScript definitions.
   - **Python SDK (`sdk/python/sparklive/`)** — REST client + 10-line `@agent.on_turn` bidirectional bot connector.
   - **macOS SwiftUI Reference Client (`clients/mac-reference/`)** — lightweight floating PiP window with paired `0x03` 25 fps playback and `VoiceProcessingIO` hardware AEC.
@@ -51,10 +53,14 @@ Give **any** personal AI bot — **Hermes, OpenClaw, Claude Code, Codex, Ollama,
 python3 gateway/webrtc_gateway.py --glitter-url http://127.0.0.1:8791 --port 8790
 ```
 
-Open **`http://localhost:8790`** in your browser:
-- **Live Call tab**: start a bidirectional WebRTC call with mic AEC + optional camera perception.
-- **Avatar Studio tab (`/studio`)**: create and activate a brand-new avatar from 1 photo + 1 voice clip (or generate both locally).
-- **Connect Bot tab**: point the Voice-Call Bridge at Hermes, OpenClaw, Claude Code, Codex, Ollama, Anthropic, OpenAI, or `/ws/agent`.
+Open **`http://localhost:8790`** in your browser. On a new box it opens straight into giving your AI a face:
+
+1. **Face**: describe a face, or drop a photo. Portraits are photorealistic unless you name a style.
+2. **Voice**: pick one of three rolled voices, roll again in another style, or record your own.
+3. **Mind**: the mind this face is for. Give it a name and a manner, and pick the brain behind it: a model on this box, any cloud model with your key, or an Enntity Runtime. The panel shows how long that model takes to say its first word.
+4. **Meet**: the avatar is built, the engine films the core idle and gesture clips from the portrait (each plays as it lands), and the page becomes the call. Talk, or type. The ✦ button opens expression, motion clips, the mind and engine timings.
+
+After that the first screen is "Who are you calling?". The microphone and camera need `https` or `localhost` in the browser; on a plain LAN address you can still type.
 
 ### 2. Connect Your Bot
 

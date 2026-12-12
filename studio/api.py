@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import tempfile
 import time
 from typing import Any, Callable
@@ -26,7 +27,9 @@ from .builder import (
     list_studio_avatars,
     mint_expressive_voice_registers,
     roll_voice_seed,
+    register_avatar_live,
     slugify_avatar,
+    voice_kind_for_portrait,
 )
 from .motions import (
     STANDARD_MOTION_CATALOG,
@@ -40,6 +43,9 @@ MOTION_MANAGER_KEY: Any = (
     web.AppKey("sparklive_motion_manager", MotionForgeManager)
     if hasattr(web, "AppKey")
     else "sparklive_motion_manager"
+)
+AVATAR_RESTORE_KEY: Any = (
+    web.AppKey("sparklive_avatar_restore", Callable[[str], Any]) if hasattr(web, "AppKey") else "sparklive_avatar_restore"
 )
 
 
@@ -75,6 +81,15 @@ def mount_studio_routes(
         is_live_active=is_live_active,
     )
     app[MOTION_MANAGER_KEY] = motion_mgr
+
+    def restore_avatar(slug: str) -> dict[str, Any] | None:
+        """Re-register an avatar this studio built with an engine that no longer knows it (it restarted)."""
+        slug = slugify_avatar(slug)
+        if not (eff_banks / f"{slug}_wander_bank.safetensors").is_file():
+            return None
+        return register_avatar_live(engine_url.rstrip("/"), slug, eff_banks, switch_to=True)
+
+    app[AVATAR_RESTORE_KEY] = restore_avatar
 
     async def studio_ui(_req: web.Request) -> web.StreamResponse:
         studio_html = web_root / "studio.html"
@@ -207,6 +222,13 @@ def mount_studio_routes(
         await resp.write_eof()
         return resp
 
+    async def _voice_kind(body: dict[str, Any]) -> str:
+        """The kind of voice to roll: the caller's `kind`, else whatever suits the portrait it sent."""
+        if body.get("kind") or not body.get("portrait_b64"):
+            return str(body.get("kind") or "")
+        portrait = _decode_b64_payload(body["portrait_b64"])
+        return await asyncio.get_running_loop().run_in_executor(None, voice_kind_for_portrait, engine_url, portrait)
+
     async def api_roll_voice(req: web.Request) -> web.Response:
         try:
             body = await req.json()
@@ -217,6 +239,7 @@ def mount_studio_routes(
         seed_text = str(body.get("text") or (preset["text"] if preset else DEFAULT_VOICE_SEED_TEXT)).strip()
         temp = float(body.get("temperature") or (preset["temperature"] if preset else 1.02))
         seed = int(body.get("seed") or 0)
+        kind = await _voice_kind(body)
         loop = asyncio.get_running_loop()
         with tempfile.TemporaryDirectory(prefix="sparklive-voice-") as td:
             out_wav = Path(td) / "seed.wav"
@@ -224,7 +247,7 @@ def mount_studio_routes(
                 res = await loop.run_in_executor(
                     None,
                     lambda: roll_voice_seed(
-                        engine_url, out_wav, seed_text=seed_text, seed=seed, temperature=temp
+                        engine_url, out_wav, seed_text=seed_text, seed=seed, temperature=temp, kind=kind
                     ),
                 )
                 wav_b64 = base64.b64encode(out_wav.read_bytes()).decode("ascii")
@@ -254,6 +277,7 @@ def mount_studio_routes(
         custom_text = str(body.get("text") or "").strip()
         seed_text = custom_text or str(preset["text"])
         temp = float(body.get("temperature") or preset["temperature"])
+        kind = await _voice_kind(body)
 
         resp = web.StreamResponse(
             status=200,
@@ -281,7 +305,7 @@ def mount_studio_routes(
                     res = await loop.run_in_executor(
                         None,
                         lambda p=out_wav, sd=seed: roll_voice_seed(
-                            engine_url, p, seed_text=seed_text, seed=sd, temperature=temp
+                            engine_url, p, seed_text=seed_text, seed=sd, temperature=temp, kind=kind
                         ),
                     )
                     wav_b64 = base64.b64encode(out_wav.read_bytes()).decode("ascii")
@@ -458,7 +482,7 @@ def mount_studio_routes(
         if not clip_path.is_file():
             raw_cid = req.match_info.get("clip_id", "").strip()
             alt_path = eff_packs / f"{slug}-avatar" / "clips" / f"{raw_cid}.mp4"
-            if alt_path.is_file():
+            if re.fullmatch(r"[A-Za-z0-9_-]+", raw_cid) and alt_path.is_file():
                 clip_path = alt_path
             else:
                 return web.Response(status=404, text="clip not found")

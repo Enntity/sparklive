@@ -36,6 +36,8 @@ from .adapters import (
     create_adapter_from_config,
 )
 from .embodiment import (
+    ENERGY_QUESTION,
+    ENERGY_WHEN_ALONE,
     EmbodimentDirector,
     StreamingSentenceSplitter,
     VISION_ATTENTION_CRITERIA,
@@ -167,6 +169,7 @@ class VoiceCallBridge:
             self.config, engine_url=self.engine_url, agent_ws=self.agent_ws
         )
         self.embodiment = EmbodimentDirector()
+        self._energy_posts: set[asyncio.Task] = set()
         self.history: list[dict[str, str]] = []
         self.call_clients: set[web.WebSocketResponse] = set()
         self.vad = EnergyVAD()
@@ -178,6 +181,10 @@ class VoiceCallBridge:
         self._last_vision_scored_at: float = 0.0
         self._vision_in_flight: bool = False
         self._turn_lock = asyncio.Lock()
+        self.minds: Any = None  # bridge.minds.MindStore, set by mount_mind_routes
+        self.motions_for: Any = None  # slug -> motion inventory (studio), set by the gateway
+        self._mind_sig: tuple[Any, ...] | None = None
+        self._config_without_mind: dict[str, Any] | None = None
 
     async def _session(self) -> aiohttp.ClientSession:
         if self._http is None or self._http.closed:
@@ -203,18 +210,56 @@ class VoiceCallBridge:
 
     async def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         await self.barge_in(reason="config_change")
-        old_adapter = self.adapter
-        self.config.update({k: v for k, v in patch.items() if v is not None})
-        self.adapter = create_adapter_from_config(
-            self.config, engine_url=self.engine_url, agent_ws=self.agent_ws
-        )
-        if old_adapter is not self.agent_ws and old_adapter is not self.adapter:
-            await old_adapter.close()
+        clean = {k: v for k, v in patch.items() if v is not None}
+        if ("base_url" in clean or "runtime_url" in clean) and "api_key" not in clean:
+            clean["api_key"] = ""  # a key goes where it was given for: a new address brings its own or has none
+        if self._config_without_mind is not None:
+            self._config_without_mind.update(clean)
+        await self._use_config(clean)
         if patch.get("clear_history"):
             self.history.clear()
             self.embodiment.reset()
         await self.broadcast({"type": "bridge.config", "config": self.public_config()})
         return self.public_config()
+
+    async def _use_config(self, patch: dict[str, Any]) -> None:
+        old_adapter = self.adapter
+        self.config.update(patch)
+        self.adapter = create_adapter_from_config(
+            self.config, engine_url=self.engine_url, agent_ws=self.agent_ws
+        )
+        if old_adapter is not self.agent_ws and old_adapter is not self.adapter:
+            await old_adapter.close()
+
+    async def _sync_mind(self, entity: str) -> None:
+        """Think as the avatar on the call. An avatar with no saved mind leaves the bridge as configured."""
+        if self.minds is None:
+            return
+        self.agent_ws.avatar = entity
+        mind = self.minds.get(entity)
+        sig = (entity, mind and mind.get("updated_at"), self.minds.keys_version)
+        if sig == self._mind_sig:
+            return
+        if self._mind_sig is not None and self._mind_sig[0] != entity:
+            self.history.clear()
+            self.embodiment.reset()
+        self._mind_sig = sig
+        if mind is not None:
+            from .minds import adapter_config_for
+
+            if self._config_without_mind is None:
+                self._config_without_mind = dict(self.config)
+            motions = None
+            if self.motions_for and (mind.get("brain") or {}).get("mode") == "runtime":
+                try:  # a Runtime is told which gestures exist; without the list it still gets the moods
+                    motions = await asyncio.get_running_loop().run_in_executor(None, self.motions_for, entity)
+                except Exception:
+                    motions = None
+            await self._use_config(adapter_config_for(mind, self.minds, motions))
+        elif self._config_without_mind is not None:
+            self.config = {}
+            restored, self._config_without_mind = self._config_without_mind, None
+            await self._use_config(restored)
 
     async def broadcast(self, payload: dict[str, Any]) -> None:
         dead: list[web.WebSocketResponse] = []
@@ -316,6 +361,7 @@ class VoiceCallBridge:
                         "instructions": "Where is attention?",
                         "criteria": VISION_ATTENTION_CRITERIA,
                     },
+                    "energy": ENERGY_QUESTION,
                 },
                 "remember": False,
             }
@@ -340,6 +386,9 @@ class VoiceCallBridge:
             }
             mirror_mood = self.embodiment.record_vision(percept)
             await self.broadcast({"type": "vision.percept", "percept": percept})
+            self._tell_engine_energy(
+                self.embodiment.observe_energy(ans.get("energy"), level=None if present else ENERGY_WHEN_ALONE)
+            )
             # Subtle non-sticky listening smile mirror when avatar is idle
             speaking = bool(getattr(self.hub, "speaking_hint", False)) if self.hub else False
             if mirror_mood and not speaking and not (self._turn_task and not self._turn_task.done()):
@@ -353,6 +402,26 @@ class VoiceCallBridge:
             pass
         finally:
             self._vision_in_flight = False
+
+    def _tell_engine_energy(self, energy: float | None) -> None:
+        """Posted on its own: what the reading came with (a turn's voice tone) does not wait on it."""
+        if energy is None:
+            return
+
+        async def post() -> None:
+            try:
+                http = await self._session()
+                await http.post(
+                    f"{self.engine_url}/v1/live/direct",
+                    json={"energy": round(energy, 3), "source": "sparkscore"},
+                    timeout=aiohttp.ClientTimeout(total=1.5),
+                )
+            except Exception:
+                pass  # the next reading that moves is sent again
+
+        task = asyncio.create_task(post())
+        self._energy_posts.add(task)
+        task.add_done_callback(self._energy_posts.discard)
 
     async def _ask_sparkscore_voice_tone(self, user_text: str, delivery_hint: str) -> str:
         if not self.config.get("enable_sparkscore_tone", True):
@@ -373,7 +442,8 @@ class VoiceCallBridge:
                         "type": "choice",
                         "instructions": "Best natural vocal delivery tone for the spoken reply? Match the social/emotional warmth or curiosity; use neutral only for flat commands.",
                         "criteria": VOICE_TONE_CRITERIA,
-                    }
+                    },
+                    "energy": ENERGY_QUESTION,
                 },
                 "remember": False,
             }
@@ -383,6 +453,7 @@ class VoiceCallBridge:
                 if r.status != 200:
                     return ""
                 data = await r.json()
+            self._tell_engine_energy(self.embodiment.observe_energy((data.get("answers") or {}).get("energy")))
             vt = (data.get("answers") or {}).get("voiceTone") or {}
             choice = str(vt.get("choice") or "")
             conf = float(vt.get("confidence") or 0.0)
@@ -458,6 +529,7 @@ class VoiceCallBridge:
             # Opportunistic SparkScore voiceTone in parallel with bot startup
             tone_task = asyncio.create_task(self._ask_sparkscore_voice_tone(user_text, delivery_hint))
             entity = await self._resolve_entity()
+            await self._sync_mind(entity)
 
             snap_b64 = None
             if attach_camera and self._latest_cam_b64 and (time.time() - self._latest_cam_at) <= 15.0:
@@ -624,6 +696,15 @@ def mount_bridge_routes(
             patch = await req.json()
         except Exception:
             return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+        if not isinstance(patch, dict):
+            return web.json_response({"ok": False, "error": "config must be an object"}, status=400)
+        # Which program a CLI adapter runs, and which of the box's environment variables is its key,
+        # are the box owner's choice (startup config), never a caller's.
+        local_only = sorted(k for k in ("binary", "cwd", "extra_args", "api_key_env") if k in patch)
+        if local_only:
+            return web.json_response(
+                {"ok": False, "error": f"{', '.join(local_only)} cannot be set over the network"}, status=400
+            )
         try:
             updated = await bridge.update_config(patch)
             return web.json_response({"ok": True, "config": updated})
