@@ -65,7 +65,7 @@ _NO_PAST = (
 )
 
 
-_ROUTE_WORDS = frozenset({"providers", "models", "keys", "test"})  # /v1/mind/<these> are not avatars
+_ROUTE_WORDS = frozenset({"providers", "models"})  # GET /v1/mind/<these> is a list, so no avatar can be read there
 
 
 def slugify(value: str) -> str:
@@ -443,7 +443,6 @@ def mount_mind_routes(app: web.Application, *, bridge: Any, store: MindStore) ->
     app.router.add_post("/v1/mind/test", test_mind)
     app.router.add_get("/v1/mind/{slug}", get_mind)
     app.router.add_put("/v1/mind/{slug}", put_mind)
-    app.router.add_post("/v1/mind/{slug}", put_mind)
     app.router.add_delete("/v1/mind/{slug}", delete_mind)
     return store
 

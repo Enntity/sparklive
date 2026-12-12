@@ -45,7 +45,7 @@ A mind belongs to one avatar slug. The Voice-Call Bridge uses the mind of whiche
 - `GET /v1/mind/models?provider=<id>&base_url=<url>` — Model ids from that endpoint's own list.
 - `POST /v1/mind/keys` `{provider, api_key, base_url?}` — Save a provider key (`provider: "runtime"` saves an Enntity Runtime token). A cloud provider's key is only ever sent to that provider's own address; a `custom` key only to the `base_url` it was saved with. A key in the gateway's environment is used the same way and no other.
 - `POST /v1/mind/test` `{name, persona, brain, api_key?}` — One short streamed turn straight to the model: `{ok, reply, first_token_ms, total_ms}`. Does not touch the avatar.
-- `GET | PUT | DELETE /v1/mind/{slug}` (`POST` saves too) — Read, save or remove a mind: `{name, persona, brain: {mode: "direct" | "runtime", provider, model, base_url, temperature, max_tokens, runtime_url}}`.
+- `GET | PUT | DELETE /v1/mind/{slug}` — Read, save or remove a mind (any avatar name except `providers` and `models`, which are the lists above): `{name, persona, brain: {mode: "direct" | "runtime", provider, model, base_url, temperature, max_tokens, runtime_url}}`.
 
 ## Avatar Studio
 - `GET /studio` — Browser Avatar Studio UI.
