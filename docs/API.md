@@ -7,7 +7,7 @@ Gateway default port: **`:8790`** (proxies engine endpoints to Glitter on **`:87
 - `GET /health` — Combined engine + gateway status (`entity`, `available_entities`, `capabilities`, `webrtc_peers`, `ws_viewers`, `overlay`, `portraits`).
 - `GET /v1/live/entities` — Loaded avatars and active entity.
 - `GET /v1/models` — Loaded Glitter Sparkle models.
-- `GET /v1/sparkles` — Inspect loaded Sparkles; `POST /v1/sparkles/load` & `POST /v1/sparkles/unload` for on-demand Sparkles (`flux2`, `wan_motion`).
+- `GET /v1/sparkles` — Inspect loaded Sparkles; `POST /v1/sparkles/load` & `POST /v1/sparkles/unload` for on-demand Sparkles (`ltx25`, `qwen_image`, `flux2`, `wan_motion`).
 
 ## Real-Time Media Streams
 - `POST /offer` — Bidirectional WebRTC SDP offer/answer (downlink H.264 video + Opus audio; optional uplink Opus mic automatically resampled to 16 kHz PCM into the Voice-Call Bridge with native browser AEC).
@@ -50,7 +50,7 @@ A mind belongs to one avatar slug. The Voice-Call Bridge uses the mind of whiche
 ## Avatar Studio
 - `GET /studio` — Browser Avatar Studio UI.
 - `GET /v1/studio/avatars` — List local studio & compiled avatars.
-- `POST /v1/studio/generate-portrait` — On-demand FLUX.2 portrait generation.
+- `POST /v1/studio/generate-portrait` — On-demand portrait generation with the engine's image model.
 - `POST /v1/studio/roll-voice` — Drama 3 synthetic voice seed generation. Send `portrait_b64` (or `kind`: `man` / `woman`) for a voice that suits the face.
 - `POST /v1/studio/build` — Build, compile, mint 6 voice registers, and hot-register a new avatar.
 - `POST /v1/studio/mint-voices` — Mint 6 expressive registers for an existing avatar.
