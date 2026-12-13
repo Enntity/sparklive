@@ -574,11 +574,12 @@ class VoiceCallBridge:
             splitter = StreamingSentenceSplitter()
             full_reply_parts: list[str] = []
             seg_idx = 0
+            said: SpeechSegmentPlan | None = None  # the segment before this one: the reply keeps its tone
             knee_tone = ""
             explicit_tone = ""
 
             async def _speak_segment(seg_text: str, *, tone_override: str = "") -> None:
-                nonlocal seg_idx, knee_tone
+                nonlocal seg_idx, knee_tone, said
                 if cancel_ev.is_set() or not seg_text.strip():
                     return
                 if seg_idx == 0 and not knee_tone:
@@ -591,8 +592,9 @@ class VoiceCallBridge:
                     explicit_tone=tone_override,
                     knee_tone=knee_tone,
                     mirror_register=mirror_reg,
-                    is_followup=(seg_idx > 0),
+                    previous=said,
                 )
+                said = plan
                 if not plan.text:
                     return
                 payload = plan.to_speak_payload(entity, queue=(seg_idx > 0))

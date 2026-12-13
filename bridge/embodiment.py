@@ -4,6 +4,8 @@
 Gives ANY external bot (Hermes, Claude Code, Codex, OpenClaw, Ollama, or custom agents)
 natural conversational delivery without requiring a separate private cognitive runtime:
   - Live token-to-clause streaming splitter with fresh-KV `[whispering]` chunk isolation
+  - One tone for a reply: a cue the bot writes (`[whispering]`, `[excited]`) holds from sentence to
+    sentence until it writes another or `[normal]`
   - Expressive Drama 3 voice-register steering (warm/curious/playful/excited/soft/thoughtful)
     using official Drama 3 sampling (`temp=1.00-1.05, top_p=0.90-0.91, top_k=30, tower=1.00/0.90`)
   - Self-calibrating human vocal prosody EMA tracker (consumes Parakeet's zero-latency CPU prosody)
@@ -102,6 +104,18 @@ REGISTER_PROFILES: dict[str, dict[str, Any]] = {
     },
 }
 
+# A whisper is spoken on the main voice: an engine with no reference for a register falls back to
+# it. Measured on a studio-built avatar, one whispered sentence a take: whispered in 12 of 16 on the
+# main voice, 5 of 16 on the soft mood's voice and 1 of 16 on the thoughtful one, whose references
+# pull it back to speech. It has a name of its own because the engine joins queued sentences that
+# share a register into one pass: a whisper joined to speech comes out spoken, or the speech whispered.
+REGISTER_PROFILES["whisper"] = {
+    **REGISTER_PROFILES["warm"],
+    "voice_register": "whisper",
+    "cue": "[whispering]",
+    "followup_cue": "[whispering]",
+}
+
 TONE_TO_DIRECTIVE: dict[str, dict[str, str]] = {
     "warm": {"voice_register": "warm", "cue": "", "followup_cue": ""},
     "smile": {"voice_register": "warm", "cue": "[warm]", "followup_cue": ""},
@@ -114,7 +128,7 @@ TONE_TO_DIRECTIVE: dict[str, dict[str, str]] = {
     "excited": {"voice_register": "excited", "cue": "[excited]", "followup_cue": "[excited]"},
     "surprised": {"voice_register": "excited", "cue": "[surprised]", "followup_cue": "[excited]"},
     "soft": {"voice_register": "soft", "cue": "[softly]", "followup_cue": "[softly]"},
-    "whisper": {"voice_register": "soft", "cue": "[whispering]", "followup_cue": "[whispering]"},
+    "whisper": {"voice_register": "whisper", "cue": "[whispering]", "followup_cue": "[whispering]"},
     "frown": {"voice_register": "soft", "cue": "[sighs] [softly]", "followup_cue": "[softly]"},
     "thoughtful": {"voice_register": "thoughtful", "cue": "[thoughtful]", "followup_cue": "[thoughtful]"},
     "think": {"voice_register": "thoughtful", "cue": "[thoughtful]", "followup_cue": "[thoughtful]"},
@@ -125,8 +139,19 @@ _INLINE_CUE_RE = re.compile(
     r"\[([^\]]{1,40})\]|<((?:whisper|whispers|whispering|faster|slower|soft|laugh|chuckle|sigh)[^>]*)>",
     re.I,
 )
-_WHISPER_SPLIT_RE = re.compile(r"(?=\[(?:whisper|whispers|whispering)\b|<whisper\b)", re.I)
-_WHISPER_TAG_RE = re.compile(r"\[(?:whisper|whispers|whispering)\b|<whisper\b", re.I)
+# After cleaning, a whisper begins with `[whispering]` and a tone ends with `[normal]`. Each starts a
+# piece of its own: a whisper comes out unvoiced only at the start of a fresh chunk.
+_TONE_SPLIT_RE = re.compile(r"(?=\[(?:whispering|normal)\])", re.I)
+_NORMAL_CUE_RE = re.compile(r"\[normal\]\s*", re.I)
+# Cues for something that happens once, a sound or a movement. Every other cue is a tone of voice,
+# and holds.
+_MOMENT_CUE_RE = re.compile(
+    r"\b(?:laugh|chuckl|giggl|snicker|snort|sigh|gasp|groan|breath(?:es?)?\b|exhal|inhal|cough|sniff|sobs?\b|"
+    r"yawn|gulp|hums?\b|clears|pause|beat\b|wav(?:e|ing)|nod|shak|tilt|wink|blink|shrug|fidget|glar|scowl|"
+    r"wide-eyed|look|glanc|star(?:es?|ing)\b|roll|thumb|lean|points?\b|clap|smiles\b|grins\b|smirks\b)",
+    re.I,
+)
+_CUE_WORDS_RE = re.compile(r"[a-z][a-z' -]{1,30}", re.I)  # a direction, not a footnote or a number
 _MARKDOWN_STRIP_RE = re.compile(r"```[\s\S]*?```|`([^`]+)`|\*\*([^*]+)\*\*|\*([^*]+)\*|\[([^\]]+)\]\([^)]+\)")
 _EMOJI_RE = re.compile(r"[\U00010000-\U0010ffff]")
 _ABBREV_END_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|Jr|Sr|St|vs|etc|e\.g|i\.e)\.$", re.I)
@@ -231,9 +256,10 @@ def clean_speakable_text(text: str) -> str:
 
     out = _MARKDOWN_STRIP_RE.sub(_repl, text)
     out = _EMOJI_RE.sub("", out)
-    # Normalize Drama 3 whisper variants to `[whispering]` for crisp unvoiced onset
-    out = re.sub(r"\[(?:whispers|whisper)\]", "[whispering]", out, flags=re.I)
-    out = re.sub(r"<whisper>(.*?)</whisper>", r"[whispering] \1", out, flags=re.I | re.S)
+    # Normalize Drama 3 whisper variants to `[whispering]` for crisp unvoiced onset, and the ways to
+    # end a tone to `[normal]`
+    out = re.sub(r"\[(?:whispers|whisper)\]|<whisper>", " [whispering] ", out, flags=re.I)
+    out = re.sub(r"</whisper>|\[(?:normal voice|normally)\]", " [normal] ", out, flags=re.I)
     out = re.sub(r"\s+", " ", out).strip()
     return out
 
@@ -243,6 +269,7 @@ class StreamingSentenceSplitter:
 
     def __init__(self, first_min_chars: int = 24, max_chars: int = 220) -> None:
         self._buf = ""
+        self._ended = ""  # a `[normal]` written with nothing to say after it: it goes with the next piece
         self._emitted = 0
         self.first_min_chars = first_min_chars
         self.max_chars = max_chars
@@ -257,11 +284,15 @@ class StreamingSentenceSplitter:
         return self._drain(final=True)
 
     def _emit_whisper_isolated(self, raw_seg: str) -> list[str]:
-        cleaned = clean_speakable_text(raw_seg)
-        if not cleaned:
-            return []
-        parts = [p.strip() for p in _WHISPER_SPLIT_RE.split(cleaned) if p and p.strip()]
-        return parts
+        out: list[str] = []
+        for part in _TONE_SPLIT_RE.split(clean_speakable_text(raw_seg)):
+            part = self._ended + part.strip()
+            self._ended = ""
+            if re.search(r"\w", _NORMAL_CUE_RE.sub("", part)):
+                out.append(part)
+            elif _NORMAL_CUE_RE.match(part):
+                self._ended = "[normal] "
+        return out
 
     def _drain(self, *, final: bool) -> list[str]:
         out: list[str] = []
@@ -319,6 +350,9 @@ class SpeechSegmentPlan:
     tower_top_p: float
     cfg_gamma: float
     source: str
+    # The tone the reply is in after this segment: its voice register, and the cue to write again on
+    # the next sentence ("" for none). Hand the plan to the next `plan_segment` as `previous`.
+    holds: tuple[str, str] | None = None
     reset_conversation: bool = True
     continue_conversation: bool = False
 
@@ -340,12 +374,11 @@ class SpeechSegmentPlan:
         }
 
 
-def _classify_inline_cue(text: str) -> str | None:
-    m = _INLINE_CUE_RE.search(text)
-    if not m:
-        return None
-    cue = (m.group(1) or m.group(2) or "").strip().lower()
-    if any(k in cue for k in ("whisper", "soft", "sigh", "gentle", "sad", "quiet", "tender")):
+def _register_of_cue(cue: str) -> str | None:
+    """The voice register a written cue asks for, if it names one."""
+    if "whisper" in cue:
+        return "whisper"
+    if any(k in cue for k in ("soft", "sigh", "gentle", "sad", "quiet", "tender")):
         return "soft"
     if any(k in cue for k in ("laugh", "chuckle", "giggle", "playful", "teas", "sarcas", "wry", "amused")):
         return "playful"
@@ -358,6 +391,25 @@ def _classify_inline_cue(text: str) -> str | None:
     if any(k in cue for k in ("warm", "smile", "friendly")):
         return "warm"
     return None
+
+
+def _written_tone(text: str) -> tuple[str, str | None, str]:
+    """The cues a bot wrote into a segment: the tone of voice that holds from here (the last one, as
+    written, or ""), the register its first sound asks for (`[laughs]` is playful), and the segment
+    without its tones: what there is to say. A tone is a cue that names one of our registers, or any
+    wording that opens the segment (`[sternly] ...`); brackets further in may be a footnote."""
+    tone, sound, opening, to_say = "", None, 0, text
+    for m in _INLINE_CUE_RE.finditer(text):
+        cue = (m.group(1) or m.group(2) or "").strip().lower()
+        opens = not text[opening : m.start()].strip()
+        if opens:
+            opening = m.end()
+        if _MOMENT_CUE_RE.search(cue):
+            sound = sound or _register_of_cue(cue)
+        elif _register_of_cue(cue) or (opens and _CUE_WORDS_RE.fullmatch(cue)):
+            tone = m.group(0)
+            to_say = to_say.replace(tone, "", 1)
+    return tone, sound, to_say
 
 
 def infer_segment_register(text: str) -> tuple[str, str] | None:
@@ -690,14 +742,23 @@ class EmbodimentDirector:
         explicit_tone: str = "",
         knee_tone: str = "",
         mirror_register: str | None = None,
-        is_followup: bool = False,
+        previous: SpeechSegmentPlan | None = None,
     ) -> SpeechSegmentPlan:
+        """How to say one segment of a reply. `previous` is the plan of the segment before it in the
+        same reply. A reply keeps one tone: the voice it began in, and any cue its bot wrote, hold
+        from sentence to sentence until the bot writes another cue or `[normal]`. Giving each
+        sentence a tone of its own made the voice lurch, and dropped a whisper after one sentence."""
         cleaned = clean_speakable_text(text)
-        if not cleaned:
-            p = REGISTER_PROFILES["warm"]
+        held = previous.holds if previous else None
+        if _NORMAL_CUE_RE.match(cleaned):  # back to the main voice, with no cue
+            held = ("warm", "")
+        cleaned = _NORMAL_CUE_RE.sub("", cleaned).strip()
+
+        def plan(register: str, source: str, *, cue: str = "", holds: str = "") -> SpeechSegmentPlan:
+            p = REGISTER_PROFILES[register]
             return SpeechSegmentPlan(
-                text="",
-                voice_register="warm",
+                text=f"{cue} {cleaned}".strip(),
+                voice_register=register,
                 mood=p["mood"],
                 temperature=p["temperature"],
                 top_p=p["top_p"],
@@ -705,97 +766,55 @@ class EmbodimentDirector:
                 tower_temperature=p["tower_temperature"],
                 tower_top_p=p["tower_top_p"],
                 cfg_gamma=p["cfg_gamma"],
-                source="empty",
+                source=source,
+                holds=(register, holds),
             )
 
-        # 1. Explicit inline tag written directly by the bot (`[whispering]`, `[laughs]`, etc.)
-        inline_reg = _classify_inline_cue(cleaned)
-        if inline_reg:
-            p = REGISTER_PROFILES[inline_reg]
-            return SpeechSegmentPlan(
-                text=cleaned,
-                voice_register=inline_reg,
-                mood=p["mood"],
-                temperature=p["temperature"],
-                top_p=p["top_p"],
-                top_k=p["top_k"],
-                tower_temperature=p["tower_temperature"],
-                tower_top_p=p["tower_top_p"],
-                cfg_gamma=p["cfg_gamma"],
-                source="inline-cue",
-            )
+        tone, sound, to_say = _written_tone(cleaned)
+        if not re.search(r"\w", to_say):  # nothing to say; a tone written alone still holds
+            cleaned, held = "", (_register_of_cue(tone.lower()) or (held or ("warm",))[0], tone) if tone else held
+            nothing = plan("warm", "empty")
+            nothing.holds = held
+            return nothing
 
-        # 2. Explicit tone passed by caller (`avatar_speak(tone=...)` or WS `assistant.direct`)
-        exp_key = explicit_tone.strip().lower()
-        if exp_key and exp_key in TONE_TO_DIRECTIVE:
-            d = TONE_TO_DIRECTIVE[exp_key]
-            p = REGISTER_PROFILES[d["voice_register"]]
-            cue = d["followup_cue"] if is_followup else d["cue"]
-            return SpeechSegmentPlan(
-                text=f"{cue} {cleaned}".strip() if cue else cleaned,
-                voice_register=d["voice_register"],
-                mood=p["mood"],
-                temperature=p["temperature"],
-                top_p=p["top_p"],
-                top_k=p["top_k"],
-                tower_temperature=p["tower_temperature"],
-                tower_top_p=p["tower_top_p"],
-                cfg_gamma=p["cfg_gamma"],
-                source="explicit-tone",
-            )
+        # What the wording of the segment and the person's own tone suggest: the bot's own clause
+        # (exclamations, questions, warmth, banter), then the SparkScore knee-jerk tone (the user's
+        # words, voice and face), then the soft mirror of how they sound, else warm.
+        def unprompted() -> tuple[str, str, str]:
+            prag = infer_segment_register(cleaned)
+            knee_key = knee_tone.strip().lower()
+            knee_dir = TONE_TO_DIRECTIVE.get(knee_key) if knee_key and knee_key != "neutral" else None
+            if prag and (knee_dir is None or prag[0] in ("soft", "playful", "excited")):
+                return prag[0], prag[1], REGISTER_PROFILES[prag[0]]["cue"]
+            if knee_dir:
+                return knee_dir["voice_register"], "sparkscore-tone", knee_dir["cue"]
+            reg = mirror_register if mirror_register in REGISTER_PROFILES else "warm"
+            if reg == "warm":
+                return reg, "default-warm", ""
+            return reg, f"mirror-{reg}", REGISTER_PROFILES[reg]["cue"]
 
-        # 3. Subconscious pragmatic prosody on the bot's own clause (exclamations, questions, warmth, banter)
-        prag = infer_segment_register(cleaned)
-        knee_key = knee_tone.strip().lower()
-        knee_dir = TONE_TO_DIRECTIVE.get(knee_key) if knee_key and knee_key != "neutral" else None
+        # 1. A tone the bot writes here (`[whispering]`, `[excited]`): it holds from now on. One that
+        #    names no register of ours is spoken in the voice the reply is in (after a whisper, the
+        #    main voice under its own name).
+        if tone:
+            voice = held[0].replace("whisper", "warm") if held else unprompted()[0]
+            return plan(_register_of_cue(tone.lower()) or voice, "inline-cue", holds=tone)
 
-        if prag and (is_followup or knee_dir is None or prag[0] in ("soft", "playful", "excited")):
-            reg, reason = prag
-            p = REGISTER_PROFILES[reg]
-            cue = p["followup_cue"] if is_followup else p["cue"]
-            return SpeechSegmentPlan(
-                text=f"{cue} {cleaned}".strip() if cue else cleaned,
-                voice_register=reg,
-                mood=p["mood"],
-                temperature=p["temperature"],
-                top_p=p["top_p"],
-                top_k=p["top_k"],
-                tower_temperature=p["tower_temperature"],
-                tower_top_p=p["tower_top_p"],
-                cfg_gamma=p["cfg_gamma"],
-                source=reason,
-            )
+        # 2. The tone it wrote earlier in this reply
+        if held and held[1]:
+            return plan(held[0], "held-cue", cue=held[1], holds=held[1])
 
-        # 4. SparkScore knee-jerk tone (from user's words + voice prosody + face)
-        if knee_dir:
-            p = REGISTER_PROFILES[knee_dir["voice_register"]]
-            cue = knee_dir["followup_cue"] if is_followup else knee_dir["cue"]
-            return SpeechSegmentPlan(
-                text=f"{cue} {cleaned}".strip() if cue else cleaned,
-                voice_register=knee_dir["voice_register"],
-                mood=p["mood"],
-                temperature=p["temperature"],
-                top_p=p["top_p"],
-                top_k=p["top_k"],
-                tower_temperature=p["tower_temperature"],
-                tower_top_p=p["tower_top_p"],
-                cfg_gamma=p["cfg_gamma"],
-                source="sparkscore-tone",
-            )
+        # 3. Explicit tone passed by caller (`avatar_speak(tone=...)` or WS `assistant.direct`)
+        d = TONE_TO_DIRECTIVE.get(explicit_tone.strip().lower())
+        if d:
+            return plan(d["voice_register"], "explicit-tone", cue=d["followup_cue"] if previous else d["cue"])
 
-        # 5. Soft human emotional mirror baseline, else warm default
-        reg = mirror_register if mirror_register in REGISTER_PROFILES else "warm"
-        p = REGISTER_PROFILES[reg]
-        cue = p["cue"] if reg != "warm" else ""
-        return SpeechSegmentPlan(
-            text=f"{cue} {cleaned}".strip() if cue else cleaned,
-            voice_register=reg,
-            mood=p["mood"],
-            temperature=p["temperature"],
-            top_p=p["top_p"],
-            top_k=p["top_k"],
-            tower_temperature=p["tower_temperature"],
-            tower_top_p=p["tower_top_p"],
-            cfg_gamma=p["cfg_gamma"],
-            source=f"mirror-{reg}" if reg != "warm" else "default-warm",
-        )
+        # 4. The voice the reply began in
+        if held:
+            return plan(held[0], "held-register")
+
+        # 5. A reply that begins with a sound (`[laughs]`, `[sighs]`), then what its wording suggests
+        if sound:
+            return plan(sound, "inline-cue")
+        register, source, cue = unprompted()
+        return plan(register, source, cue=cue)

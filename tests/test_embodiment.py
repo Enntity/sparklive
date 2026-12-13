@@ -31,7 +31,7 @@ class EmbodimentTests(unittest.TestCase):
         d = EmbodimentDirector()
         # 1. Explicit inline tag wins
         p1 = d.plan_segment("[whispering] Hey, are you awake?", explicit_tone="excited", knee_tone="playful")
-        self.assertEqual(p1.voice_register, "soft")
+        self.assertEqual(p1.voice_register, "whisper")
         self.assertEqual(p1.source, "inline-cue")
 
         # 2. Explicit tone beats knee_tone
@@ -53,6 +53,90 @@ class EmbodimentTests(unittest.TestCase):
         p5 = d.plan_segment("Yeah, sounds good.", mirror_register="playful")
         self.assertEqual(p5.voice_register, "playful")
         self.assertEqual(p5.source, "mirror-playful")
+
+    def _reply(self, *sentences: str, **how):
+        """Plan a reply sentence by sentence, the way a call does: each plan is handed to the next."""
+        director, plans = EmbodimentDirector(), []
+        for sentence in sentences:
+            plans.append(director.plan_segment(sentence, previous=plans[-1] if plans else None, **how))
+        return plans
+
+    def test_a_tone_the_mind_writes_holds_until_it_writes_another(self):
+        # It used to reach only the sentence it was written in: she whispered one sentence and spoke
+        # the next out loud.
+        a, b, c, d = self._reply(
+            "[whispering] Okay, come closer.", "It's about the party on Friday.", "Nobody else knows yet!", "[normal] Anyway, how was your day?"
+        )
+        self.assertEqual([p.text for p in (a, b, c)], [
+            "[whispering] Okay, come closer.", "[whispering] It's about the party on Friday.", "[whispering] Nobody else knows yet!",
+        ])
+        self.assertEqual(len({p.voice_register for p in (a, b, c)}), 1)
+        # [normal] ends it, and is a direction, not a word to say
+        self.assertEqual((d.text, d.voice_register), ("Anyway, how was your day?", "warm"))
+        # another tone replaces the one before it
+        _, _, after = self._reply("[whispering] Come here.", "[excited] We got the house!", "They said yes this morning.")
+        self.assertEqual((after.text, after.voice_register), ("[excited] They said yes this morning.", "excited"))
+        # a tone the mind made up is carried just the same, in the voice the reply is in
+        _, after = self._reply("[sternly] I told you twice.", "Do not make me say it again.")
+        self.assertEqual(after.text, "[sternly] Do not make me say it again.")
+        _, stern = self._reply("[whispering] Shh.", "[sternly] I mean it.")
+        self.assertEqual(stern.voice_register, "warm")
+        # a footnote or a number in brackets is no tone
+        _, after = self._reply("It is in the second report [2], as they wrote it [sic].", "You can read it there.")
+        self.assertEqual(after.text, "You can read it there.")
+        # a tone written with nothing to say is not spoken, and holds for what comes next
+        alone, after = self._reply("[whispering]", "Are you still awake?")
+        self.assertEqual((alone.text, after.text), ("", "[whispering] Are you still awake?"))
+
+    def test_a_whisper_is_spoken_in_the_main_voice_and_never_joined_to_speech(self):
+        # Measured on a built avatar: whispered in 12 of 16 takes on the main voice, 5 of 16 on the
+        # soft mood's voice, which pulls it back to speech. "whisper" is a register no avatar has a
+        # reference for, so the engine speaks it on the main voice; and as the engine joins queued
+        # sentences that share a register into one pass, the name keeps a whisper and speech apart.
+        from bridge.embodiment import REGISTER_PROFILES, VOICE_REGISTERS
+
+        before, whispered, after = self._reply("Sure, I can tell you.", "[whispering] It is a secret, though.", "[normal] So keep it quiet.")
+        self.assertEqual([p.voice_register for p in (before, whispered, after)], ["warm", "whisper", "warm"])
+        self.assertNotIn("whisper", VOICE_REGISTERS)  # nothing is minted for it
+        warm, whisper = REGISTER_PROFILES["warm"], REGISTER_PROFILES["whisper"]
+        self.assertEqual(*({k: p[k] for k in ("temperature", "top_p", "top_k", "tower_temperature", "mood")} for p in (warm, whisper)))
+        first, then = self._reply("Come closer.", "I have a secret.", explicit_tone="whisper")
+        self.assertEqual((first.voice_register, then.voice_register), ("whisper", "whisper"))
+        self.assertTrue(first.text.startswith("[whispering]") and then.text.startswith("[whispering]"))
+
+    def test_a_sound_or_a_movement_happens_once(self):
+        # a laugh is not laughed again on every sentence after it, nor a wave waved again
+        first, then = self._reply("[laughs] That is so like you.", "I can't believe you did it.")
+        self.assertEqual((then.text, then.voice_register), ("I can't believe you did it.", first.voice_register))
+        _, then = self._reply("[waves] Hey, you made it.", "Come on in.")
+        self.assertEqual(then.text, "Come on in.")
+        # and neither ends a tone that is held
+        _, then, after = self._reply("[whispering] Listen.", "[sighs] I know it is late.", "But this matters.")
+        self.assertEqual(then.text, "[whispering] [sighs] I know it is late.")
+        self.assertEqual(after.text, "[whispering] But this matters.")
+
+    def test_a_reply_nobody_directed_keeps_one_voice(self):
+        # Each sentence used to be given a tone of its own from its wording: a greeting excited, a
+        # question curious, the rest warm, each on another voice reference and at another loudness.
+        plans = self._reply("Oh, hey! I was just thinking about you.", "How did the interview go this morning?", "Honestly, I hope it went well.")
+        self.assertEqual([p.voice_register for p in plans], ["excited"] * 3)
+        self.assertTrue(plans[0].text.startswith("[excited]"))  # the opening is still read as it was
+        self.assertEqual([p.text for p in plans[1:]], ["How did the interview go this morning?", "Honestly, I hope it went well."])
+        # the caller's tone goes on as before: its cue on every sentence
+        first, then = self._reply("Come and look at this.", "It is right over here.", explicit_tone="curious")
+        self.assertEqual((first.text, then.text), ("[curious] Come and look at this.", "[curious] It is right over here."))
+        # a tone the mind writes itself outranks it, for as long as it holds
+        _, then = self._reply("[whispering] Not so loud.", "They are asleep.", explicit_tone="excited")
+        self.assertEqual(then.text, "[whispering] They are asleep.")
+
+    def test_the_splitter_starts_a_new_piece_where_a_tone_ends(self):
+        sp = StreamingSentenceSplitter(first_min_chars=18)
+        out = sp.push("Now <whisper>keep it quiet.</whisper> And then we all sang along. ") + sp.flush()
+        self.assertEqual(out, ["Now", "[whispering] keep it quiet.", "[normal] And then we all sang along."])
+        # an end written on its own goes with what comes next, and is dropped when nothing does
+        sp = StreamingSentenceSplitter(first_min_chars=18)
+        out = sp.push("[whispering] They are all asleep [normal]. So, what is the plan for today? ") + sp.flush()
+        self.assertEqual(out, ["[whispering] They are all asleep", "[normal] So, what is the plan for today?"])
 
     def test_prosody_tracker_calibrates_after_3_turns_and_suppresses_normal_speech_noise(self):
         tr = HumanProsodyTracker()

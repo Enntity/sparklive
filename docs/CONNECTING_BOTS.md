@@ -3,6 +3,14 @@
 
 SparkLive's **Voice-Call Bridge** owns the hard real-time media loop (WebRTC AEC mic → VAD → Parakeet STT + prosody → SparkScore tone/vision → streaming sentence chunker → Drama 3 expressive registers + FlashHead 25 fps video → <30 ms barge-in). Your bot only needs to stream text (and optional mood/overlay hints).
 
+### How a reply is voiced
+
+A reply is spoken in one voice from its first sentence to its last. The bridge picks that voice at the first sentence, from the wording and from how the person sounded, and it changes only when the bot says so:
+
+- **A tone cue** written in the text, such as `[whispering]`, `[excited]`, `[softly]` or one of your own (`[sternly]`), holds from that sentence on. Another cue replaces it, and `[normal]` returns to the main voice. `<whisper>…</whisper>` is read as `[whispering] … [normal]`.
+- **A sound or a movement** (`[laughs]`, `[sighs]`, `[nods]`, `[waves]`) happens once, where it is written, and ends no tone.
+- **A `tone` from the caller** (`tone` on `assistant.text_delta`, or `avatar_speak(tone=…)`) applies to every sentence of the reply. A cue written in the text outranks it for as long as it holds.
+
 ---
 
 ## 0. From the Studio: a Mind per Avatar

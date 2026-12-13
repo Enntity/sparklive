@@ -273,9 +273,11 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         self.assertTrue(data["ok"])
         self.assertEqual(data["segments"], 2)
         self.assertEqual(len(self.spoken_calls), 2)
-        # First segment is punchy exclamation -> excited; second segment is question -> curious!
+        # The first segment is a punchy exclamation: excited. The question after it is spoken in the
+        # same voice, with no cue of its own: a reply keeps the voice it began in.
         self.assertEqual(self.spoken_calls[0]["voice_register"], "excited")
-        self.assertEqual(self.spoken_calls[1]["voice_register"], "curious")
+        self.assertEqual(self.spoken_calls[1]["voice_register"], "excited")
+        self.assertNotIn("[", self.spoken_calls[1]["text"])
         self.assertTrue(self.spoken_calls[0]["reset_conversation"])
         self.assertFalse(self.spoken_calls[0]["continue_conversation"])
 
