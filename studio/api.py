@@ -248,6 +248,7 @@ def mount_studio_routes(
         style_key = str(body.get("style") or "").strip().lower()
         preset = VOICE_STYLE_PRESETS.get(style_key)
         seed_text = str(body.get("text") or (preset["text"] if preset else DEFAULT_VOICE_SEED_TEXT)).strip()
+        cue = preset["cue"] if preset and not body.get("text") else ""  # a style directs its own text, nobody else's
         temp = float(body.get("temperature") or (preset["temperature"] if preset else 1.02))
         seed = int(body.get("seed") or 0)
         kind = await _voice_kind(body)
@@ -258,7 +259,7 @@ def mount_studio_routes(
                 res = await loop.run_in_executor(
                     None,
                     lambda: roll_voice_seed(
-                        engine_url, out_wav, seed_text=seed_text, seed=seed, temperature=temp, kind=kind
+                        engine_url, out_wav, seed_text=seed_text, cue=cue, seed=seed, temperature=temp, kind=kind
                     ),
                 )
                 wav_b64 = base64.b64encode(out_wav.read_bytes()).decode("ascii")
@@ -287,6 +288,7 @@ def mount_studio_routes(
         preset = VOICE_STYLE_PRESETS.get(style_key, VOICE_STYLE_PRESETS["warm"])
         custom_text = str(body.get("text") or "").strip()
         seed_text = custom_text or str(preset["text"])
+        cue = "" if custom_text else preset["cue"]
         temp = float(body.get("temperature") or preset["temperature"])
         kind = await _voice_kind(body)
 
@@ -316,7 +318,7 @@ def mount_studio_routes(
                     res = await loop.run_in_executor(
                         None,
                         lambda p=out_wav, sd=seed: roll_voice_seed(
-                            engine_url, p, seed_text=seed_text, seed=sd, temperature=temp, kind=kind
+                            engine_url, p, seed_text=seed_text, cue=cue, seed=sd, temperature=temp, kind=kind
                         ),
                     )
                     wav_b64 = base64.b64encode(out_wav.read_bytes()).decode("ascii")
@@ -471,7 +473,11 @@ def mount_studio_routes(
         seed_wav = pack_dir / "voice" / "reference.wav"
         if not seed_wav.is_file():
             return web.json_response({"ok": False, "error": f"seed voice not found for '{slug}'"}, status=404)
-        seed_text = str(body.get("ref_text") or DEFAULT_VOICE_SEED_TEXT)
+        try:  # what the seed says is on record in its pack; the default text is only what new voices say
+            said = json.loads((pack_dir / "manifest.json").read_text(encoding="utf-8"))["voice"]["refText"]
+        except (OSError, ValueError, KeyError, TypeError):
+            said = ""
+        seed_text = str(body.get("ref_text") or said or DEFAULT_VOICE_SEED_TEXT)
         loop = asyncio.get_running_loop()
         try:
             res = await loop.run_in_executor(
