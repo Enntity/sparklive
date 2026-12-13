@@ -51,7 +51,7 @@ PROFILES = {
 }
 
 # The avatar a new install starts with, so there is someone to call before you build your own.
-STARTER_AVATAR = "hf:Enntity/SparkLive-Starter-Mira@8e21265a37ef631a344d983774acd2bbf27a6dbc"
+STARTER_AVATAR = "hf:Enntity/SparkLive-Starter-Mira@b94d20e629113eb6207022d67b7503e77a826557"
 
 
 def _req(url: str, payload: dict | None = None, timeout: float = 60.0) -> dict:
