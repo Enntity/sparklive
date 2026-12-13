@@ -30,7 +30,7 @@ SparkLive is working software that has not had a tagged release yet. Read this f
 
 - **Hardware**: one NVIDIA DGX Spark (GB10, 128 GB unified memory), with Docker and the NVIDIA container runtime. The default profile holds about 43 GiB of GPU memory at rest and 61 GiB at its peak while an avatar is being built; the [profiles](#profiles) table has the others, including one sized for a 64 GB box.
 - **Models install as packs, each under its own license.** `./bin/sparklive install` fetches every model a profile needs from Hugging Face, checks each file against its checksum, and adds a starter avatar. See [Models and licenses](#models-and-licenses) for what each allows: the video pack and the portrait pack are for research use only.
-- **No access control.** The gateway and the engine have no authentication and listen on every network interface. Anyone who can reach ports `8790` and `8791` can call your avatars, make and change them, and spend the API keys you saved. Keep the box on a network you trust, or put your own authenticated proxy in front.
+- **No access control.** The gateway and the engine have no authentication and listen on every network interface. Anyone who can reach ports `8790`, `8443` and `8791` can call your avatars, make and change them, and spend the API keys you saved. Keep the box on a network you trust, or put your own authenticated proxy in front.
 - **Keys** you save in the studio are stored on the box in the state folder, in a file only its owner can read. They are never sent back to the browser.
 
 ## Quick start
@@ -42,7 +42,8 @@ git clone https://github.com/Enntity/sparklive.git && cd sparklive
 docker build -f deploy/Dockerfile.glitter -t sparklive-glitter:sm121 deploy
 docker build -f deploy/Dockerfile.gateway -t sparklive-gateway:latest .
 
-# 2. Settings. Model packs, assets and state go in folders under deploy/ unless you set the three directories
+# 2. Settings. Nothing needs editing: model packs, assets and state go in folders under deploy/,
+#    and the page is also served over HTTPS on port 8443
 cp deploy/.env.example deploy/.env
 
 # 3. Fetch the model packs (about 76 GB for the default profile) and Mira, the starter avatar
@@ -54,14 +55,25 @@ cp deploy/.env.example deploy/.env
 ./bin/sparklive status
 ```
 
-Open **`http://localhost:8790`**. The first screen is "Who are you calling?", with Mira, the starter avatar, already there: give her a mind in the Mind panel (a provider, your key, a model) and call. Making your own avatar is four steps:
+`up` prints where to go next. On the Spark itself open **`http://localhost:8790`**; from another computer open **`https://<your-spark>:8443`** (see [Talking from another computer](#talking-from-another-computer)).
+
+The first screen is "Who are you calling?", with Mira, the starter avatar, already there. On the default profile the box runs no language model, so she is marked "Needs a mind": click her, choose a provider, paste your key, pick a model, and the same button saves it and starts the call. The `single-box` profile needs no key. Making your own avatar is four steps:
 
 1. **Face**: describe a face, or drop a photo. Portraits are photorealistic unless you name a style.
 2. **Voice**: pick one of three voices rolled to suit the face, roll again in another style, or record your own.
 3. **Mind**: a name, a manner, and the brain behind it. The panel shows how long the model takes to say its first word.
 4. **Meet**: the avatar is built, the engine films its idle and gesture clips from the portrait (each plays as it lands), and the page becomes the call. Talk, or type.
 
-A fresh build takes about 7 minutes on our test box, most of it filming. The microphone and camera need `https` or `localhost` in the browser; on a plain LAN address you can still type.
+A fresh build takes about 7 minutes on our test box, most of it filming.
+
+### Talking from another computer
+
+Browsers give a page the microphone and camera only over `https` or on `localhost`. A Spark usually has no screen of its own, so there are two ways to talk from your laptop. Without either you can still type to an avatar, and the page says so.
+
+- **HTTPS, on by default.** With `SPARKLIVE_HTTPS_PORT=8443` in `deploy/.env` (the example file sets it), the gateway also serves `https://<your-spark>:8443`, with a certificate it makes itself the first time it starts. The certificate is self-signed, so the browser shows a warning once: choose to continue. To use a certificate of your own, put `cert.pem` and `key.pem` in the state folder's `tls/` and restart the gateway; to have a new one made (the name of the box changed, or it ran out after two years), delete both. Leave the setting empty to turn HTTPS off.
+- **An SSH tunnel.** Run `ssh -N -L 8790:localhost:8790 you@<your-spark>` on the laptop and open `http://localhost:8790` there. The page travels through the tunnel; video and audio still go straight to the Spark, so the laptop must be able to reach it on the network.
+
+Port `8790` stays plain HTTP for the box itself, native apps and the command line.
 
 ### Profiles
 

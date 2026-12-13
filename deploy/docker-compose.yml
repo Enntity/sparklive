@@ -66,6 +66,7 @@ services:
       SPARKLIVE_BANKS_DIR: /assets/banks
       SPARKLIVE_FLUX2_PACK: /packs/flux2-klein-4b.sparkle
       SPARKLIVE_WAN_PACK: /packs/wan22-ti2v-5b.sparkle
+      SPARKLIVE_HTTPS_PORT: ${SPARKLIVE_HTTPS_PORT:-}
       SPARKLIVE_BOT_KIND: ${SPARKLIVE_BOT_KIND:-local-glitter}
       SPARKLIVE_BOT_URL: ${SPARKLIVE_BOT_URL:-}
       SPARKLIVE_BOT_MODEL: ${SPARKLIVE_BOT_MODEL:-default}

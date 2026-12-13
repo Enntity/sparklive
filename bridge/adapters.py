@@ -732,10 +732,13 @@ def _configured_key(cfg: dict[str, Any], usual_env: str) -> str:
     return os.environ.get(str(cfg.get("api_key_env") or usual_env), "")
 
 
+LOCAL_KINDS = ("local", "local-glitter", "local_glitter", "glitter")  # the language model on this box
+
+
 def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http://127.0.0.1:8791", agent_ws: AgentWSAdapter | None = None) -> BotAdapter:
     kind = str(cfg.get("kind") or "local-glitter").strip().lower()
     sys_prompt = str(cfg.get("system_prompt") or DEFAULT_VOICE_SYSTEM_PROMPT)
-    if kind in ("local", "local-glitter", "local_glitter", "glitter"):
+    if kind in LOCAL_KINDS:
         return OpenAISSEAdapter(
             base_url=engine_url,
             model=str(cfg.get("model") or "default"),

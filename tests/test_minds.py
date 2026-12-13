@@ -75,7 +75,8 @@ class MindStoreUnitTests(unittest.TestCase):
         self.assertNotIn("sk-test-123", (self.dir / "minds.json").read_text())
         self.assertTrue(store.public("nova")["brain"]["has_key"])
         store.set_key("anthropic", "")
-        self.assertFalse(MindStore(self.dir).has_key("anthropic"))
+        with unittest.mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}):  # whatever this machine exports
+            self.assertFalse(MindStore(self.dir).has_key("anthropic"))
 
     def test_a_saved_key_is_only_ever_sent_to_the_address_it_was_saved_for(self):
         store = MindStore(self.dir)
@@ -168,7 +169,8 @@ class MindHttpTests(AioHTTPTestCase):
         mock = web.Application()
 
         async def health(_req):
-            return web.json_response({"ok": True, "entity": self.active_entity})
+            caps = {"llm": not self.engine_has_no_language_model}
+            return web.json_response({"ok": True, "entity": self.active_entity, "capabilities": caps})
 
         async def speak(req):
             self.spoken.append(await req.json())
@@ -253,6 +255,30 @@ class MindHttpTests(AioHTTPTestCase):
         self.assertTrue(body["ok"])
         self.assertIn("I heard you say", body["reply_text"])
         self.assertEqual(self.upstream_requests, [])
+
+    async def test_the_page_is_told_what_an_avatar_still_needs_before_a_call(self):
+        """So a first call opens on what to set up, not on an avatar that cannot answer."""
+
+        async def needs(slug: str) -> str:
+            return (await (await self.client.get(f"/v1/mind/{slug}")).json())["needs"]
+
+        self.engine_has_no_language_model = True
+        self.assertEqual(await needs("mira"), "")  # no mind of her own, and another bot answers for the whole bridge
+        await self.client.post("/v1/bridge/config", json={"kind": "local-glitter"})
+        self.assertEqual(await needs("mira"), "mind")  # a new install on the default profile
+        self.engine_has_no_language_model = False
+        self.assertEqual(await needs("mira"), "")  # ... unless the box runs a model
+        self.engine_has_no_language_model = True
+
+        await self.client.put("/v1/mind/mira", json={"name": "Mira", "brain": {"provider": "local"}})
+        self.assertEqual(await needs("mira"), "mind")  # "This Spark" on a box that runs no model
+        await self.client.put("/v1/mind/mira", json={"name": "Mira", "brain": {"provider": "anthropic"}})
+        with unittest.mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}):  # whatever this machine exports
+            self.assertEqual(await needs("mira"), "key")
+        await self.client.post("/v1/mind/keys", json={"provider": "anthropic", "api_key": "sk-test"})
+        self.assertEqual(await needs("mira"), "")
+        await self.client.put("/v1/mind/mira", json={"name": "Mira", "brain": {"mode": "runtime"}})
+        self.assertEqual(await needs("mira"), "")  # a Runtime brings its own mind
 
     async def test_a_box_with_no_language_model_says_what_to_do(self):
         """A new install's first message: the starter avatar has no mind and the box runs no model of its own."""

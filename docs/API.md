@@ -56,4 +56,6 @@ A mind belongs to one avatar slug. The Voice-Call Bridge uses the mind of whiche
 - `POST /v1/studio/mint-voices` — Mint 6 expressive registers for an existing avatar.
 
 ## Browser Note (LAN Mic & Camera)
-Browsers allow `getUserMedia` (mic/camera) on `http://localhost` or over **HTTPS**. On a LAN, expose `:8790` via `tailscale serve 8790` or a local reverse proxy with TLS (or use `clients/mac-reference` directly over LAN HTTP/WS).
+Browsers allow `getUserMedia` (mic/camera) on `http://localhost` or over **HTTPS**. Set `SPARKLIVE_HTTPS_PORT` (the example settings use `8443`) and the gateway also serves HTTPS there, with a self-signed certificate kept in the state folder's `tls/`, or your own `cert.pem` and `key.pem` put in that folder. `GET /health` reports the port as `https_port` (`0` when off). An SSH tunnel to `:8790`, `tailscale serve 8790` or your own TLS proxy work too; `clients/mac-reference` needs none of them.
+
+A page served from another site may place calls and read, but may not change minds, keys or avatars: the gateway answers `403` to a browser's cross-site `POST`, `PUT` or `DELETE` under `/v1/mind/` and `/v1/studio/`. Apps that are not browsers are not affected.

@@ -22,7 +22,7 @@ import base64
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import fractions
 import hashlib
 import mimetypes
@@ -32,6 +32,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import ssl
 import struct
 import sys
 import time
@@ -1523,6 +1524,73 @@ def _load_entity_portrait(repo_root: Path, entity: str) -> tuple[bytes, str, str
     return raw, ctype, sha256
 
 
+HTTPS_KEY = web.AppKey("sparklive_https", dict) if hasattr(web, "AppKey") else "sparklive_https"
+
+
+def https_context(tls_dir: Path) -> ssl.SSLContext:
+    """The certificate the HTTPS port serves: `cert.pem` and `key.pem` in the state folder's `tls/`.
+
+    Put your own pair there to use it. With none, a self-signed pair is made: a browser asks once before
+    it trusts one, and then gives the page the microphone, which it never does over plain http from
+    another computer."""
+    cert, key = tls_dir / "cert.pem", tls_dir / "key.pem"
+    if cert.exists() != key.exists():  # half of somebody's pair: never write over it
+        raise FileNotFoundError(f"{tls_dir} holds only one of cert.pem and key.pem; put both there, or neither")
+    if not cert.exists():
+        import ipaddress
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        host = socket.gethostname() or "sparklive"
+        private = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(x509.oid.NameOID.COMMON_NAME, host[:64])])
+        names = [x509.DNSName(host), x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+        now = datetime.now(timezone.utc)
+        made = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(private.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(days=1))
+            .not_valid_after(now + timedelta(days=825))
+            .add_extension(x509.SubjectAlternativeName(names), critical=False)
+            .sign(private, hashes.SHA256())
+        )
+        tls_dir.mkdir(parents=True, exist_ok=True)
+        pem = serialization.Encoding.PEM
+        with os.fdopen(os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+            f.write(private.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        cert.write_bytes(made.public_bytes(pem))
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    return ctx
+
+
+async def serve(app: web.Application, host: str, port: int, https_port: int, tls_dir: Path) -> None:
+    """Serve the gateway on its plain port and, when asked, on an HTTPS port as well.
+
+    The plain port stays as it was for this box, native apps and the command line. If HTTPS cannot be
+    offered the gateway still starts: calls work, and only the microphone from another computer is lost."""
+    runner = web.AppRunner(app, handle_signals=True)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, host, port).start()
+        print(f"[gateway] http://{host}:{port}", flush=True)
+        if https_port:
+            try:
+                await web.TCPSite(runner, host, https_port, ssl_context=https_context(tls_dir)).start()
+                app[HTTPS_KEY]["port"] = https_port
+                print(f"[gateway] https://{host}:{https_port} (certificate in {tls_dir})", flush=True)
+            except Exception as exc:
+                print(f"[gateway] no HTTPS on port {https_port}: {exc}", flush=True)
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+
+
 def create_app(engine_url: str, web_root: Path) -> web.Application:
     hub = GlitterMediaHub(engine_url)
     engine_url = engine_url.rstrip("/")
@@ -2082,6 +2150,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                 data["overlay"] = hub.overlay_status()
                 data["pull_chunks_total"] = hub.pull_chunks_total
                 data["webrtc_enabled"] = ENABLE_WEBRTC
+                data["https_port"] = req.app[HTTPS_KEY]["port"]  # where a page on plain http can find the microphone
                 active_ent = _sanitize_entity_slug(req.query.get("entity") or str(data.get("entity") or "default"))
                 portraits_map = {}
                 for cand_ent in list(data.get("available_entities") or []) + [active_ent]:
@@ -2113,6 +2182,14 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
 
     @web.middleware
     async def cors_middleware(req: web.Request, handler):
+        # Minds, keys and avatars are changed by this box's own page, never by a page from another site
+        # that a browser on this network happens to have open. Apps that are not browsers send no such header.
+        if (
+            req.headers.get("Sec-Fetch-Site") == "cross-site"
+            and req.method not in ("GET", "HEAD")
+            and req.path.startswith(("/v1/mind/", "/v1/studio/"))
+        ):
+            return web.json_response({"ok": False, "error": "Only this box's own page may change it."}, status=403)
         if req.method == "OPTIONS":
             return web.Response(
                 status=204,
@@ -2213,6 +2290,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
             return web.Response(status=499)
 
     app = web.Application(client_max_size=64 * 1024 * 1024, middlewares=[cors_middleware])
+    app[HTTPS_KEY] = {"port": 0}  # set by serve() once the HTTPS port is up
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     app.router.add_get("/", index)
@@ -2340,8 +2418,18 @@ def main():
     ap.add_argument("--web-root", default=default_web_root)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8790)
+    ap.add_argument(
+        "--https-port",
+        type=lambda port: int(port) if port.strip().isdigit() else 0,  # "off", or left empty: no HTTPS
+        default=os.environ.get("SPARKLIVE_HTTPS_PORT") or "0",
+        help="Also serve HTTPS here, so browsers on other computers allow the microphone (0: off)",
+    )
     args = ap.parse_args()
-    web.run_app(create_app(args.engine_url, Path(args.web_root)), host=args.host, port=args.port)
+    tls_dir = Path(os.environ.get("SPARKLIVE_STATE_DIR") or (Path(__file__).resolve().parent.parent / "state")) / "tls"
+    try:
+        asyncio.run(serve(create_app(args.engine_url, Path(args.web_root)), args.host, args.port, args.https_port, tls_dir))
+    except (web.GracefulExit, KeyboardInterrupt):
+        pass
 
 
 if __name__ == "__main__":

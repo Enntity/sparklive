@@ -73,6 +73,28 @@ class SparkLiveCli(unittest.TestCase):
             self.assertIn("SPARKLIVE_PACKS_DIR", no_folder.stderr)
             self.assertNotIn("Traceback", no_folder.stderr)
 
+    def test_install_and_up_say_what_comes_next(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = Path(tmp) / "docker"  # stands in for docker: nothing is fetched or started
+            docker.write_text("#!/bin/sh\nexit 0\n")
+            docker.chmod(0o755)
+            env = {"SPARKLIVE_PACKS_DIR": f"{tmp}/packs", "SPARKLIVE_STATE_DIR": f"{tmp}/state", "SPARKLIVE_PORT": "",
+                   "SPARKLIVE_BOT_KIND": "",
+                   "SPARKLIVE_ASSETS_DIR": f"{tmp}/assets", "PATH": f"{tmp}:{os.environ['PATH']}"}  # fmt: skip
+            self.assertIn("./bin/sparklive up", sparklive("install", env=env).stdout)
+            self.assertIn("./bin/sparklive up --profile compact", sparklive("install", "--profile", "compact", env=env).stdout)
+
+            up = sparklive("up", env={**env, "SPARKLIVE_HTTPS_PORT": "8443"}).stdout
+            self.assertIn("http://localhost:8790", up)
+            self.assertRegex(up, r"https://\S+:8443")  # where the microphone works from another computer
+            self.assertIn("needs a mind", up)  # the default profile runs no language model
+            self.assertNotIn("needs a mind", sparklive("up", "--profile", "single-box", env=env).stdout)
+            self.assertNotIn("needs a mind", sparklive("up", "--bot-kind", "claude-code", env=env).stdout)  # it has one
+
+            plain = sparklive("up", env={**env, "SPARKLIVE_HTTPS_PORT": ""}).stdout
+            self.assertNotIn("https://", plain)
+            self.assertIn("SPARKLIVE_HTTPS_PORT=8443", plain)  # how to get the microphone from another computer
+
     def test_a_folder_setting_left_empty_means_the_default_as_it_does_to_compose(self):
         loader = importlib.machinery.SourceFileLoader("sparklive_cli", str(REPO_ROOT / "bin" / "sparklive"))
         cli = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))

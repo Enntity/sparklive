@@ -199,6 +199,22 @@ class VoiceCallBridge:
             await self._http.close()
             self._http = None
 
+    def kind_without_mind(self) -> str:
+        """The bot that answers for an avatar with no mind of its own."""
+        return str((self._config_without_mind or self.config).get("kind") or "local-glitter").strip().lower()
+
+    async def has_local_model(self) -> bool:
+        """Whether the engine on this box runs a language model."""
+        health = getattr(self.hub, "telemetry", None) or {}
+        if "capabilities" not in health:
+            try:
+                http = await self._session()
+                async with http.get(f"{self.engine_url}/health", timeout=aiohttp.ClientTimeout(total=2.0)) as r:
+                    health = await r.json()
+            except Exception:
+                return False
+        return bool((health.get("capabilities") or {}).get("llm"))
+
     def public_config(self) -> dict[str, Any]:
         safe = {k: v for k, v in self.config.items() if k != "api_key"}
         safe["has_api_key"] = bool(self.config.get("api_key"))
