@@ -2171,7 +2171,8 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                     data["portrait_sha256"] = portraits_map[active_ent]["sha256"]
                 return web.json_response(data)
         except Exception:
-            return web.json_response({"ok": False, "state": "booting"}, status=503)
+            # the gateway is up before the engine: `sparklive up` reads the HTTPS port from this answer
+            return web.json_response({"ok": False, "state": "booting", "https_port": req.app[HTTPS_KEY]["port"]}, status=503)
 
     async def proxy_get(req: web.Request, target_path: str):
         qs = f"?{req.query_string}" if req.query_string else ""

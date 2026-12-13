@@ -12,6 +12,8 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
+import urllib.error
 import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -211,27 +213,67 @@ def cmd_install(args: argparse.Namespace) -> int:
     return 0
 
 
+def _address() -> str:
+    """What another computer can reach this box by: its address on the network. Its bare name often
+    resolves nowhere but on the box itself, so that is only the fallback."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("192.0.2.1", 9))  # sends nothing: asks only which of the box's addresses would be used
+            return probe.getsockname()[0]
+    except OSError:
+        return socket.gethostname()
+
+
+def _https_port_open(port: str, wait_s: float = 6.0) -> int | None:
+    """The HTTPS port the gateway really opened (0: none), or None when it has not answered yet.
+    The port in the settings is only what was asked for: another program may already hold it."""
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2.0) as r:
+                body = r.read()
+        except urllib.error.HTTPError as err:  # 503 while the engine loads its models: the gateway itself is up
+            body = err.read()
+        except OSError:
+            body = b""
+        try:
+            return int(json.loads(body)["https_port"])
+        except (ValueError, KeyError, TypeError):
+            if time.monotonic() > deadline:
+                return None
+            time.sleep(0.5)
+
+
 def _after_up(profile: str, bot_kind: str) -> str:
     """What to open, and what a first call still needs."""
-    port, https_port = _setting("SPARKLIVE_PORT", "8790"), _setting("SPARKLIVE_HTTPS_PORT", "")
-    host = socket.gethostname()
+    port, asked = _setting("SPARKLIVE_PORT", "8790"), _setting("SPARKLIVE_HTTPS_PORT", "")
+    asked = asked if asked.isdigit() and int(asked) else ""
+    opened = _https_port_open(port) if asked else 0
+    host, pad = _address(), " " * 25
     lines = [
         "",
         "SparkLive is starting. The engine takes a moment to load its models: ./bin/sparklive status",
         "",
         f"  On this box            http://localhost:{port}",
     ]
-    if https_port:
+    if opened or (asked and opened is None):
         lines += [
-            f"  From another computer  https://{host}:{https_port}",
-            "                         Its certificate is self-signed, so the browser asks once before it opens the",
-            "                         page. Browsers allow the microphone only over https or on localhost.",
+            f"  From another computer  https://{host}:{opened or asked}",
+            f"{pad}Its certificate is self-signed, so the browser asks once before it opens the",
+            f"{pad}page. Browsers allow the microphone only over https or on localhost.",
         ]
+        if opened is None:
+            lines += [f"{pad}The gateway has not answered yet, so that port is not confirmed: ./bin/sparklive status"]
     else:
-        lines += [
-            f"  From another computer  http://{host}:{port}  (typing only: browsers allow the microphone only over",
-            "                         https or on localhost. Set SPARKLIVE_HTTPS_PORT=8443 in deploy/.env for https.)",
-        ]
+        lines += [f"  From another computer  http://{host}:{port}  (typing only: browsers allow the microphone only over"]
+        if asked:
+            lines += [
+                f"{pad}https or on localhost.)",
+                f"{pad}HTTPS could not start on port {asked}; most likely another program uses it. Set another",
+                f"{pad}SPARKLIVE_HTTPS_PORT in deploy/.env and run this again. The reason: docker logs sparklive-gateway",
+            ]
+        else:
+            lines += [f"{pad}https or on localhost. Set SPARKLIVE_HTTPS_PORT=8443 in deploy/.env for https.)"]
     if bot_kind not in ("local", "local-glitter", "local_glitter", "glitter"):
         lines += ["", f"Avatars are answered by the {bot_kind} bot set for this stack until you give them a mind of their own."]
     elif "qwen4" in PROFILES[profile]["sparkles"]:  # a language model on the box
