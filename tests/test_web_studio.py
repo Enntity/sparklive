@@ -100,6 +100,33 @@ class FirstRun(unittest.TestCase):
         self.assertIn("is not attached yet. Run the command above", form)  # and not called before it is there
         self.assertIn("Agent not attached", PAGE)
 
+    def test_a_clip_played_or_made_by_hand_says_what_is_happening(self):
+        motion = PAGE[PAGE.index("async function loadMotion("):PAGE.index("/* ---------- keys, boot ---------- */")]
+        # play: by name, waiting for the engine to show it; the button pulses, then is lit while it plays
+        self.assertIn('send("/v1/studio/motions/preview-live", { id, wait: true })', motion)
+        self.assertIn('b.classList.toggle("busy", state === "asking"); b.classList.toggle("on", state === "playing");', motion)
+        self.assertIn("plays when ${nameOf(S.slug)} stops speaking.", motion)
+        # making: which clip, which take and why it is filmed again, and how long it has been
+        self.assertIn('else if (ev.type === "clip_take") Object.assign(S.forge, { take: ev.take, of: ev.of, missed: ev.missed });', motion)
+        self.assertIn("`take ${f.take} of up to ${f.of}`", motion)
+        self.assertIn("`The last take never ${f.missed}, so it is filmed again.`", motion)
+        self.assertIn("const clock = setInterval(drawForge, 1000);", motion)
+        self.assertIn("a move that is new gets its row now", motion)
+        # the end: ready, and shown on the avatar; or why not, with the words of the move kept to try again
+        self.assertIn("could not be made`", motion)
+        self.assertIn("S.move.name.trim() === asked.title && S.move.prompt.trim() === asked.prompt) S.move = { name:", motion)
+        # a clip the studio films by itself after the call does not lock the buttons, a stream lost on
+        # the way is not called a failed clip, and one avatar's result is not shown under another
+        self.assertIn('const making = () => Boolean(S.forge) || clips().some((c) => c.status === "generating");', motion)
+        self.assertIn("if (heard) lost = true; else failed.push(", motion)
+        self.assertIn("if (S.slug !== slug) {", motion)
+        self.assertIn("if (S.slug === slug) S.motion = r.ok ? r : null;", motion)
+        self.assertIn('S.scene === "call") play(made[0].id);', motion)
+        self.assertIn('value="${esc(S.move.name)}"', motion)
+        # a making this page did not start is shown too, and watched to its end
+        self.assertIn("else if (busy && !S.forge) watchMaking();", motion)
+        self.assertIn(".making { position: sticky;", PAGE)  # the line stays in view wherever the list is scrolled
+
     def test_a_long_model_list_is_searched_not_scrolled(self):
         form = PAGE[PAGE.index("function mindForm("):PAGE.index("async function saveMind(")]
         self.assertIn('data-model="${esc(id)}"', form)  # each match is a row to click

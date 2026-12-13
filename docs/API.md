@@ -54,6 +54,9 @@ A mind belongs to one avatar slug. The Voice-Call Bridge uses the mind of whiche
 - `POST /v1/studio/roll-voice` — Drama 3 synthetic voice seed generation. Send `portrait_b64` (or `kind`: `man` / `woman`) for a voice that suits the face.
 - `POST /v1/studio/build` — Build, compile, mint 6 voice registers, and hot-register a new avatar.
 - `POST /v1/studio/mint-voices` — Mint 6 expressive registers for an existing avatar.
+- `GET /v1/studio/motions/{slug}` — An avatar's clips, each with its `status`: `ready`, `missing`, `queued` or `generating`.
+- `POST /v1/studio/motions/generate-stream` — Film clips (`clips`, `custom_clips`, or a `tier` with `only_missing`), with progress over SSE: `start`, then for each clip `clip_start`, a `clip_take` for every take (its number `take`, how many there may be `of`, and what the take before it never did, `missed`) and `clip_done` (`ok`, or `error` saying why no take was kept), then `done`.
+- `POST /v1/studio/motions/preview-live` — Play a clip by `id` on the avatar on stage, whatever its kind. With `wait: true` the answer says whether it started (`playing`), or that it waits for the avatar to stop speaking (`waiting: "speaking"`); a clip that never starts is `ok: false`.
 
 ## Browser Note (LAN Mic & Camera)
 Browsers allow `getUserMedia` (mic/camera) on `http://localhost` or over **HTTPS**. Set `SPARKLIVE_HTTPS_PORT` (the example settings use `8443`) and the gateway also serves HTTPS there, with a self-signed certificate kept in the state folder's `tls/`, or your own `cert.pem` and `key.pem` put in that folder. `GET /health` reports the port as `https_port` (`0` when off). An SSH tunnel to `:8790`, `tailscale serve 8790` or your own TLS proxy work too; `clients/mac-reference` needs none of them.

@@ -67,6 +67,9 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.forged_clips: dict[str, dict] = {}
         self.glitter_requests: list[tuple[str, dict]] = []
         self.engine_compiles = True  # the engine has the encoder that turns a filmed clip into bank latents
+        self.stage: dict = {}  # what the engine says of its stage in /health, beyond the fixed part
+        self.on_direct = None  # what a direction does to the stage
+        self.during_forge = None  # something to do while a clip is being filmed
 
         mock_glitter = web.Application()
 
@@ -85,6 +88,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
                         "motion_forge": True,
                         "scene_compile": True,
                     },
+                    **self.stage,
                 }
             )
 
@@ -137,6 +141,8 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             body = await req.json()
             self.glitter_requests.append(("/v1/live/forge_gesture", body))
             cid = canon_motion_id(body.get("id") or body.get("gesture") or "")
+            if self.during_forge:
+                await self.during_forge()
             mp4_out = body.get("export_mp4_path")
             if mp4_out:
                 p = Path(mp4_out)
@@ -177,6 +183,8 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         async def mock_direct(req):
             body = await req.json()
             self.glitter_requests.append(("/v1/live/direct", body))
+            if self.on_direct:
+                self.on_direct(body)
             return web.json_response({"ok": True})
 
         async def mock_render_avatar(req):
@@ -623,6 +631,178 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             self.assertEqual(r.status, 200)
         direct_calls = [b for p, b in self.glitter_requests if p == "/v1/live/direct"]
         self.assertEqual(direct_calls[-1]["gesture"], "wave")
+
+    def _directions(self) -> list[dict]:
+        return [b for p, b in self.glitter_requests if p == "/v1/live/direct"]
+
+    async def _play(self, **body) -> dict:
+        async with self.client.post("/v1/studio/motions/preview-live", json=body) as r:
+            self.assertEqual(r.status, 200)
+            return await r.json()
+
+    async def test_play_plays_the_clip_that_was_asked_for_whatever_its_kind(self):
+        # A clip to rest on is played by name like a gesture. It used to set the avatar's mood to the
+        # clip's mood instead: nothing to see for a warm clip, and a mood changed for good for the rest.
+        await self._play(id="idle-shrug", category="idle", mood="warm")
+        await self._play(id="idle-think", category="idle", mood="think")
+        self.assertEqual([d.get("gesture") for d in self._directions()], ["idle-shrug", "idle-think"])
+        self.assertFalse(any("mood" in d for d in self._directions()))
+        # a mood alone is still a mood
+        await self._play(category="idle", mood="think")
+        self.assertEqual(self._directions()[-1].get("mood"), "think")
+        self.assertNotIn("gesture", self._directions()[-1])
+
+    async def test_play_says_whether_the_clip_started(self):
+        from unittest import mock
+
+        import studio.api as api
+
+        # an engine that does not say what is on its stage: the answer is the one it always was
+        res = await self._play(id="wave", category="gesture", wait=True)
+        self.assertTrue(res["ok"])
+        self.assertNotIn("playing", res)
+
+        # the engine shows the clip: under the name asked for, or its own name for a clip it filmed
+        self.stage.update(active_clip="idle-warm", state="idle")
+        self.on_direct = lambda body: self.stage.update(active_clip=body["gesture"])
+        res = await self._play(id="wave", category="gesture", wait=True)
+        self.assertEqual((res["ok"], res["playing"]), (True, True))
+        self.on_direct = lambda body: self.stage.update(active_clip="forged_" + body["gesture"])
+        self.assertTrue((await self._play(id="smile", category="emotion", wait=True))["playing"])
+
+        with mock.patch.object(api, "PLAY_ASK_EVERY", 0.05), mock.patch.object(api, "PLAY_WAIT", 0.6):
+            # The engine drops, without a word, a repeat of the clip it has just played. Play asks
+            # again until the engine takes it.
+            self.stage.update(active_clip="idle-warm")
+            asks: list[dict] = []
+            self.on_direct = lambda body: (asks.append(body), len(asks) >= 3 and self.stage.update(active_clip="nod"))
+            res = await self._play(id="nod", category="gesture", wait=True)
+            self.assertTrue(res["playing"])
+            self.assertEqual(len(asks), 3)
+
+            # while the avatar speaks the clip waits its turn: said at once, and not asked for twice
+            self.stage.update(active_clip="speech_live", state="speaking")
+            asks.clear()
+            self.on_direct = asks.append
+            res = await self._play(id="nod", category="gesture", wait=True)
+            self.assertEqual((res["ok"], res.get("playing"), res["waiting"]), (True, None, "speaking"))
+            self.assertEqual(len(asks), 1)
+
+            # a clip the engine never plays is not reported as played
+            self.stage.update(active_clip="idle-warm", state="idle")
+            res = await self._play(id="nod", category="gesture", wait=True)
+            self.assertFalse(res["ok"])
+            self.assertIn("Nod did not start", res["error"])
+
+    async def test_play_of_a_clip_still_on_stage_waits_for_that_showing_to_end(self):
+        # The engine leaves out a clip that is on its stage. Seeing it there is no proof the press
+        # played it: the clip is asked for when the showing before it is over.
+        self.stage.update(active_clip="nod", state="idle")
+        on_stage_when_asked: list[str] = []
+        self.on_direct = lambda body: (on_stage_when_asked.append(self.stage["active_clip"]), self.stage.update(active_clip="nod"))
+        asyncio.get_running_loop().call_later(0.3, lambda: self.stage.update(active_clip="idle-warm"))
+        res = await self._play(id="nod", category="gesture", wait=True)
+        self.assertTrue(res["playing"])
+        self.assertEqual(on_stage_when_asked, ["idle-warm"])
+
+    async def _stream(self, **body) -> list[dict]:
+        async with self.client.post("/v1/studio/motions/generate-stream", json={"entity": "nova", **body}) as r:
+            self.assertEqual(r.status, 200)
+            text = await r.text()
+        return [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: ")]
+
+    async def test_the_stream_says_which_take_is_being_filmed_and_why_it_films_again(self):
+        from unittest import mock
+
+        import studio.motions as motions
+
+        move = {"id": "salute", "title": "Salute", "category": "gesture", "prompt": "Two fingers to the brow."}
+        verdicts = iter([0.60, 0.50, 0.10])  # a gesture has to come home: twice it does not
+        judge = lambda _path: {"frames": 120, "reach": 0.2, "zoom": 0.01, "motion": 0.015, "residual": next(verdicts)}
+        with mock.patch.object(motions, "clip_quality", judge):
+            events = await self._stream(custom_clips=[move], force=True)
+        takes = [(e["take"], e["of"], e["missed"]) for e in events if e["type"] == "clip_take"]
+        self.assertEqual(takes, [(1, 3, ""), (2, 3, "came back to the portrait"), (3, 3, "came back to the portrait")])
+        self.assertTrue(all(e["id"] == "salute" for e in events if e["type"] == "clip_take"))
+        types = [e["type"] for e in events]
+        self.assertLess(types.index("clip_start"), types.index("clip_take"))
+        self.assertTrue([e for e in events if e["type"] == "clip_done"][0]["ok"])
+
+        # no take worth keeping, for a bank that takes only clips that come home: the stream says so, and why
+        await self._build_nova_bank()
+        never_home = lambda _path: {"frames": 120, "reach": 0.2, "zoom": 0.01, "residual": 0.6, "motion": 0.015}
+        with mock.patch.object(motions, "clip_quality", never_home):
+            events = await self._stream(custom_clips=[{**move, "id": "bow", "title": "Bow"}], force=True)
+        done = [e for e in events if e["type"] == "clip_done"][0]
+        self.assertFalse(done["ok"])
+        self.assertIn("no take of 'Bow' came back to the portrait", done["error"])
+        self.assertEqual(events[-1]["type"], "done")
+
+    async def test_a_stream_dropped_while_a_clip_is_filmed_leaves_nothing_half_done(self):
+        # The page is closed, or the request is cancelled, in the middle of a take. The filming goes on:
+        # when it ends the clip is ready, not "being made" for ever, and the engine is given the bank.
+        from studio.api import MOTION_MANAGER_KEY
+
+        await self._build_nova_bank()
+        filming, go_on = asyncio.Event(), asyncio.Event()
+
+        filmed: list[int] = []
+
+        async def hold():  # the second clip is held while it is filmed; the first is in the bank by then
+            filmed.append(1)
+            if len(filmed) == 2:
+                filming.set()
+                await go_on.wait()
+
+        manager = self.app[MOTION_MANAGER_KEY]
+        # dropped before a clip is filmed at all: nothing is left looking as if it were being made
+        stream = manager.stream_generate_motions("nova", clip_ids=["wave"], force=True)
+        async for ev in stream:
+            if ev["type"] == "clip_start":
+                break
+        await stream.aclose()
+        self.assertNotEqual(manager._clip_state.get("nova", {}).get("wave"), "generating")
+
+        self.during_forge = hold
+        stream = manager.stream_generate_motions("nova", clip_ids=["nod", "wave"], force=True)
+        async for ev in stream:
+            if ev["type"] == "clip_take" and ev["id"] == "wave":
+                break
+        await filming.wait()
+        await stream.aclose()
+        shown = len(self.registered)
+
+        async def wave() -> dict:
+            async with self.client.get("/v1/studio/motions/nova") as r:
+                return next(c for c in (await r.json())["standard"] if c["id"] == "wave")
+
+        self.assertEqual((await wave())["status"], "generating")
+        self.assertEqual(len(self.registered), shown)  # not given a bank that is still being written
+        go_on.set()
+        for _ in range(100):
+            if (await wave())["status"] != "generating" and len(self.registered) > shown:
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual((await wave())["status"], "ready")
+        self.assertEqual(len(self.registered), shown + 1)
+
+    async def test_a_new_move_is_listed_as_being_made_while_it_is_filmed(self):
+        # a page opened, or opened again, while a new move is filmed shows it being made
+        seen: list[dict] = []
+
+        async def look():
+            async with self.client.get("/v1/studio/motions/nova") as r:
+                seen.append(await r.json())
+
+        self.during_forge = look
+        await self._stream(
+            custom_clips=[{"id": "salute", "title": "Salute", "category": "gesture", "prompt": "Two fingers to the brow."}],
+            force=True,
+        )
+        self.assertEqual([(c["id"], c["status"]) for c in seen[0]["custom"]], [("salute", "generating")])
+        async with self.client.get("/v1/studio/motions/nova") as r:
+            after = await r.json()
+        self.assertEqual([(c["id"], c["status"]) for c in after["custom"]], [("salute", "ready")])
 
     async def test_studio_sse_streams_custom_and_regen_clips(self):
         async with self.client.post(

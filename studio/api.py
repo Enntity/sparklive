@@ -46,6 +46,12 @@ MOTION_MANAGER_KEY: Any = (
     if hasattr(web, "AppKey")
     else "sparklive_motion_manager"
 )
+# A clip asked for by hand is watched until it shows on the engine's stage. The engine drops, without a
+# word, a repeat of the gesture it last took within its own guard time (8 s), so the clip is asked for
+# again until the engine takes it.
+PLAY_WAIT = 10.0
+PLAY_ASK_EVERY = 2.0
+
 AVATAR_RESTORE_KEY: Any = (
     web.AppKey("sparklive_avatar_restore", Callable[[str], Any]) if hasattr(web, "AppKey") else "sparklive_avatar_restore"
 )
@@ -540,29 +546,58 @@ def mount_studio_routes(
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
     async def api_preview_motion_live(req: web.Request) -> web.Response:
-        """Play any forged idle/emotion/gesture live on the active avatar stage."""
+        """Play a clip on the avatar on stage: by name, whatever its kind. With `wait`, the answer says
+        whether it started (`playing`), or that it waits for the avatar to stop speaking (`waiting`).
+        A `mood` without an id sets the mood."""
         try:
             body = await req.json()
         except Exception:
             return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
         cid = canon_motion_id(str(body.get("id") or body.get("gesture") or ""))
-        cat = str(body.get("category") or "gesture").strip().lower()
         mood = str(body.get("mood") or "").strip().lower()
         if not cid and not mood:
             return web.json_response({"ok": False, "error": "id or mood is required"}, status=400)
-        direct_body: dict[str, Any] = {"source": "avatar-studio"}
-        if cat == "idle":
-            direct_body["mood"] = mood or cid.removeprefix("idle-") or "warm"
-        else:
-            direct_body["gesture"] = cid
+        direct_body: dict[str, Any] = {"source": "avatar-studio", **({"gesture": cid} if cid else {"mood": mood})}
         loop = asyncio.get_running_loop()
-        try:
-            from .motions import _http_json as _m_http_json
+        base = engine_url.rstrip("/")
+        from .motions import _http_json as _m_http_json
 
-            res = await loop.run_in_executor(
-                None, lambda: _m_http_json(f"{engine_url.rstrip('/')}/v1/live/direct", direct_body, timeout=15.0)
-            )
-            return web.json_response({"ok": True, "directed": direct_body, "engine": res})
+        def ask() -> Any:
+            return loop.run_in_executor(None, lambda: _m_http_json(f"{base}/v1/live/direct", direct_body, timeout=15.0))
+
+        def stage() -> Any:
+            return loop.run_in_executor(None, lambda: _m_http_json(f"{base}/health", timeout=5.0))
+
+        def showing(now: dict[str, Any]) -> bool:
+            return canon_motion_id(str(now.get("active_clip") or "")) in (cid, f"forged-{cid}")
+
+        try:
+            watch = bool(cid and body.get("wait"))
+            started = time.monotonic()
+            # the engine leaves out a clip that is on its stage already: ask when that showing is over
+            while watch and showing(await stage()) and time.monotonic() - started < PLAY_WAIT:
+                await asyncio.sleep(min(0.25, PLAY_ASK_EVERY))
+            out: dict[str, Any] = {"ok": True, "directed": direct_body, "engine": await ask()}
+            started = asked = time.monotonic()
+            while watch:
+                now_on = await stage()
+                if now_on.get("active_clip") is None:  # an engine that does not say what is on its stage
+                    break
+                if showing(now_on):
+                    out["playing"] = True
+                    break
+                if now_on.get("state") == "speaking":  # the engine holds the clip until the speech is over
+                    out["waiting"] = "speaking"
+                    break
+                now = time.monotonic()
+                if now - started > PLAY_WAIT:
+                    out = {"ok": False, "error": f"{cid.replace('-', ' ').title()} did not start."}
+                    break
+                if now - asked >= PLAY_ASK_EVERY:
+                    asked = now
+                    await ask()
+                await asyncio.sleep(min(0.25, PLAY_ASK_EVERY))
+            return web.json_response(out)
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
