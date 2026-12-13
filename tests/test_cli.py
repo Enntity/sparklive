@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the `sparklive` command: what `install` and `up` hand to Docker."""
 
+import http.server
 import importlib.machinery
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import unittest.mock
 
@@ -79,21 +82,59 @@ class SparkLiveCli(unittest.TestCase):
             docker.write_text("#!/bin/sh\nexit 0\n")
             docker.chmod(0o755)
             env = {"SPARKLIVE_PACKS_DIR": f"{tmp}/packs", "SPARKLIVE_STATE_DIR": f"{tmp}/state", "SPARKLIVE_PORT": "",
-                   "SPARKLIVE_BOT_KIND": "",
+                   "SPARKLIVE_BOT_KIND": "", "SPARKLIVE_HTTPS_PORT": "",
                    "SPARKLIVE_ASSETS_DIR": f"{tmp}/assets", "PATH": f"{tmp}:{os.environ['PATH']}"}  # fmt: skip
             self.assertIn("./bin/sparklive up", sparklive("install", env=env).stdout)
             self.assertIn("./bin/sparklive up --profile compact", sparklive("install", "--profile", "compact", env=env).stdout)
 
-            up = sparklive("up", env={**env, "SPARKLIVE_HTTPS_PORT": "8443"}).stdout
-            self.assertIn("http://localhost:8790", up)
-            self.assertRegex(up, r"https://\S+:8443")  # where the microphone works from another computer
-            self.assertIn("needs a mind", up)  # the default profile runs no language model
+            plain = sparklive("up", env={**env, "SPARKLIVE_HTTPS_PORT": ""}).stdout
+            self.assertIn("http://localhost:8790", plain)
+            self.assertNotIn("https://", plain)
+            self.assertIn("SPARKLIVE_HTTPS_PORT=8443", plain)  # how to get the microphone from another computer
+            self.assertIn("needs a mind", plain)  # the default profile runs no language model
             self.assertNotIn("needs a mind", sparklive("up", "--profile", "single-box", env=env).stdout)
             self.assertNotIn("needs a mind", sparklive("up", "--bot-kind", "claude-code", env=env).stdout)  # it has one
 
-            plain = sparklive("up", env={**env, "SPARKLIVE_HTTPS_PORT": ""}).stdout
-            self.assertNotIn("https://", plain)
-            self.assertIn("SPARKLIVE_HTTPS_PORT=8443", plain)  # how to get the microphone from another computer
+    def test_up_gives_the_https_address_the_gateway_really_opened(self):
+        """Not the one in the settings: another program may hold that port, and then there is none."""
+        answers = {"ok": False, "state": "booting", "https_port": 8443}  # the engine is still loading its models
+
+        class Gateway(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps(answers).encode()
+                self.send_response(503)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        gateway = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
+        threading.Thread(target=gateway.serve_forever, daemon=True).start()
+        self.addCleanup(gateway.server_close)
+        self.addCleanup(gateway.shutdown)
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = Path(tmp) / "docker"
+            docker.write_text("#!/bin/sh\nexit 0\n")
+            docker.chmod(0o755)
+            env = {"SPARKLIVE_HTTPS_PORT": "8443", "SPARKLIVE_PORT": str(gateway.server_address[1]),
+                   "PATH": f"{tmp}:{os.environ['PATH']}"}  # fmt: skip
+            up = sparklive("up", env=env).stdout
+            # an address another computer can use: a bare name often resolves nowhere but on the box itself
+            self.assertRegex(up, r"From another computer\s+https://\S+:8443")
+            self.assertNotIn("has not answered", up)
+
+            answers["https_port"] = 0
+            up = sparklive("up", env=env).stdout
+            self.assertNotIn("https://", up)
+            self.assertIn("HTTPS could not start on port 8443", up)
+
+            gateway.shutdown()  # a gateway that has not answered yet: say what is set, and that it is not confirmed
+            gateway.server_close()
+            up = sparklive("up", env=env).stdout
+            self.assertRegex(up, r"https://\S+:8443")
+            self.assertIn("has not answered yet", up)
 
     def test_a_folder_setting_left_empty_means_the_default_as_it_does_to_compose(self):
         loader = importlib.machinery.SourceFileLoader("sparklive_cli", str(REPO_ROOT / "bin" / "sparklive"))

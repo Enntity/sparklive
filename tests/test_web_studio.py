@@ -77,6 +77,23 @@ class FirstRun(unittest.TestCase):
         self.assertLess(load.index('j("/v1/studio/avatars")'), load.index("loadHealth()"))
         self.assertNotIn("Promise.all([loadHealth()", load)
 
+    def test_a_mind_confirms_itself_with_no_button_to_press(self):
+        form = PAGE[PAGE.index("function mindForm("):PAGE.index("async function saveMind(")]
+        self.assertIn("if (direct) { loadModels(); check(); }", form)  # asked for one word as soon as it can answer
+        self.assertIn("Checking that it answers", form)
+        self.assertIn('e.inputType === "insertFromPaste") keepKey()', form)  # a pasted key is kept: nothing to click
+        self.assertNotIn("f-savekey", form)
+        self.assertNotIn("Hear the first word", form)
+        self.assertIn("This mind is not answering yet.", form)  # and a mind that failed its check is not called
+        self.assertLess(form.index("await checking;"), form.index("This mind is not answering yet."))  # nor one still being checked
+        self.assertIn('if (root.querySelector("button:active")) return void setTimeout(draw, 40);', form)  # a redraw never eats a click
+
+    def test_a_long_model_list_is_searched_not_scrolled(self):
+        form = PAGE[PAGE.index("function mindForm("):PAGE.index("async function saveMind(")]
+        self.assertIn('data-model="${esc(id)}"', form)  # each match is a row to click
+        self.assertIn("words.every((w) => id.toLowerCase().includes(w))", form)  # "gemini flash" finds google/gemini-…-flash
+        self.assertNotIn("<select class=\"f-model\"", form)
+
     def test_a_page_without_the_microphone_says_where_to_talk(self):
         self.assertIn("S.health?.https_port", PAGE)
         self.assertIn("browsers allow the microphone only over https", PAGE)

@@ -1577,15 +1577,15 @@ async def serve(app: web.Application, host: str, port: int, https_port: int, tls
     runner = web.AppRunner(app, handle_signals=True)
     await runner.setup()
     try:
-        await web.TCPSite(runner, host, port).start()
-        print(f"[gateway] http://{host}:{port}", flush=True)
-        if https_port:
+        if https_port:  # first: once the plain port answers, /health already says whether HTTPS opened
             try:
                 await web.TCPSite(runner, host, https_port, ssl_context=https_context(tls_dir)).start()
                 app[HTTPS_KEY]["port"] = https_port
                 print(f"[gateway] https://{host}:{https_port} (certificate in {tls_dir})", flush=True)
             except Exception as exc:
                 print(f"[gateway] no HTTPS on port {https_port}: {exc}", flush=True)
+        await web.TCPSite(runner, host, port).start()
+        print(f"[gateway] http://{host}:{port}", flush=True)
         await asyncio.Event().wait()
     finally:
         await runner.cleanup()
@@ -2171,7 +2171,8 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                     data["portrait_sha256"] = portraits_map[active_ent]["sha256"]
                 return web.json_response(data)
         except Exception:
-            return web.json_response({"ok": False, "state": "booting"}, status=503)
+            # the gateway is up before the engine: `sparklive up` reads the HTTPS port from this answer
+            return web.json_response({"ok": False, "state": "booting", "https_port": req.app[HTTPS_KEY]["port"]}, status=503)
 
     async def proxy_get(req: web.Request, target_path: str):
         qs = f"?{req.query_string}" if req.query_string else ""

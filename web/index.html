@@ -195,6 +195,14 @@ h2 { margin: 0 0 18px; font-size: 23px; font-weight: 500; letter-spacing: -.01em
 .field select[size] { padding: 6px; }
 .field select[size] option { padding: 7px 8px; border-radius: 6px; }
 .field .hint { display: block; margin-top: 7px; font-size: 13.5px; color: var(--mute); }
+.field .hint:empty { display: none; }
+.picks { display: grid; gap: 2px; margin-top: 7px; }
+.pick { padding: 9px 12px; border-radius: 8px; text-align: left; font: 13.5px var(--mono); color: var(--soft);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pick:hover, .pick.on { background: rgba(255,255,255,.1); color: #fff; }
+.check { display: flex; align-items: flex-start; gap: 10px; margin: 0 0 14px; font-size: 14px; line-height: 1.45; color: var(--soft); }
+.check:empty { display: none; }
+.check .dot { margin-top: 6px; }
 .note { margin: 0 0 14px; font-size: 13.5px; line-height: 1.5; color: var(--mute); }
 .note code, .kv code { font: 12.5px var(--mono); color: var(--soft); word-break: break-all; }
 .go { width: 100%; height: 54px; border-radius: 12px; background: #fff; color: #0b0f19; font-size: 17px; font-weight: 500;
@@ -827,12 +835,16 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
   const m = structuredClone(mind);
   const b = m.brain;
   let note = "", busy = false, key = "", rtKey = ""; // typed keys live here until saved, never in the mind
-  let replacing = false, typing = false, filter = "";
+  let replacing = false, typing = false, picking = false, savingKey = false, filter = "";
   const q = (sel) => root.querySelector(sel);
   const sig = () => `${b.provider}|${b.base_url}|${b.model}`;
+  const form = (root.form = {}); // the panel is reused: an answer that arrives late must not paint the next form
 
   function draw() {
-    const p = provider(b.provider), t = S.tested[sig()], rt = S.runtime;
+    if (root.form !== form) return;
+    // Leaving a field redraws the form. Under a button that is being pressed that would swallow its click.
+    if (root.querySelector("button:active")) return void setTimeout(draw, 40);
+    const p = provider(b.provider), rt = S.runtime;
     const direct = b.mode !== "runtime";
     root.innerHTML = `
       ${title ? "<h2>Mind</h2>" : ""}
@@ -847,10 +859,10 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
         ${p.id === "custom" || p.id === "ollama" ? `<label class="field">Endpoint<input class="f-base" placeholder="${esc(p.base_url || "https://host/v1")}" value="${esc(b.base_url)}" /></label>` : ""}
         ${!p.key_env ? "" : p.has_key && !replacing
           ? `<div class="keyrow"><i class="dot ok"></i><span>Key saved on this box</span><button class="link f-replace">Replace</button></div>`
-          : `<div class="field">API key<span class="pair"><input class="f-key" type="password" autocomplete="off" value="${esc(key)}"
-              placeholder="${p.needs_key ? "Paste your key. It stays on this box." : "Only if the endpoint asks for one"}" /><button class="mini f-savekey">Save</button></span></div>`}
+          : `<label class="field">API key<input class="f-key" type="password" autocomplete="off" value="${esc(key)}"
+              placeholder="${p.needs_key ? "Paste your key. It stays on this box." : "Only if the endpoint asks for one"}" /></label>`}
         ${p.id === "local" ? "" : modelField(p)}
-        <button class="ghost f-test" ${busy ? "disabled" : ""}><i class="dot ${t?.busy ? "busy" : t?.ok ? "ok" : t ? "bad" : ""}" style="display:inline-block;margin-right:8px"></i>Hear the first word</button>
+        <div class="check f-check">${checkLine()}</div>
         ${note || p.note ? `<p class="note">${esc(note || p.note)}</p>` : ""}` : `
         <div class="modelrow"><i class="dot ${rt.connected ? "ok" : "warn"}"></i>
           <span class="mn">${rt.connected ? esc(rt.entity || rt.name || "Connected") : "Not connected yet"}</span><span class="ms">${esc(rt.connected ? rt.runtime || "runtime" : "")}</span></div>
@@ -859,7 +871,7 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
         <p class="note">This avatar becomes the face and voice of an entity on an Enntity Runtime. Identity, memory and character stay with the runtime; SparkLive performs what it says and does. Leave the address empty to let a runtime or any agent attach from its side at <code>${esc(ORIGIN.replace(/^http/, "ws"))}/ws/agent</code>.</p>`}
       <button class="go f-go" ${busy ? "disabled" : ""}>${esc(action(m.name.trim()))}</button>
       <p class="err f-err"></p>`;
-    if (direct) loadModels();
+    if (direct) { loadModels(); check(); }
   }
   function read() {
     m.name = q(".f-name")?.value ?? m.name;
@@ -873,9 +885,11 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
   }
   async function saveKeys() {
     if (key && b.mode !== "runtime") {
-      const r = await send("/v1/mind/keys", { provider: b.provider, api_key: key, base_url: b.base_url });
+      const whose = b.provider; // the provider may be changed while the key is on its way
+      const r = await send("/v1/mind/keys", { provider: whose, api_key: key, base_url: b.base_url });
       if (!r.ok) throw new Error(r.error);
-      provider(b.provider).has_key = true;
+      provider(whose).has_key = true;
+      for (const was of Object.keys(S.tested)) if (was.startsWith(`${whose}|`)) delete S.tested[was]; // checked with the old key
       key = "";
       if (q(".f-key")) q(".f-key").value = "";
     }
@@ -889,23 +903,31 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
   }
   // The models an endpoint lists, kept per provider, address and key state: {busy} | {models} | {error}.
   const listKey = () => `${b.provider}|${b.base_url}|${provider(b.provider).has_key}`;
-  const shown = (models) => {
-    const f = filter.trim().toLowerCase();
-    const rows = f ? models.filter((id) => id.toLowerCase().includes(f)) : models;
-    return (b.model && !rows.includes(b.model) ? [b.model, ...rows] : rows)
-      .map((id) => `<option value="${esc(id)}" ${id === b.model ? "selected" : ""}>${esc(id)}</option>`).join("");
+  // A long list opens on the quick models: an avatar that waits to answer is not live. Any other is a search away.
+  const QUICK = /(^|[-/_.:])(flash|mini|haiku|lite|fast|instant|nano|small)($|[-/_.:\d])/i;
+  const picks = (models) => {
+    const words = filter.toLowerCase().split(/\s+/).filter(Boolean);
+    // Unsearched, a long list shows the quick models of the makers most people know, without the special variants (":batch").
+    const known = (id) => (/^(google|anthropic|openai)\//.test(id) ? 0 : 1);
+    const quick = !words.length && models.length > 8 ? models.filter((id) => QUICK.test(id) && !id.includes(":")).sort((x, y) => known(x) - known(y)) : [];
+    const rows = words.length ? models.filter((id) => words.every((w) => id.toLowerCase().includes(w))) : quick.length ? quick : models;
+    return rows.slice(0, 8).map((id) => `<button class="pick ${id === b.model ? "on" : ""}" data-model="${esc(id)}">${esc(id)}</button>`).join("")
+      + `<span class="hint">${!rows.length ? "No model matches that." : rows.length > 8 ? `${rows.length - 8} more. ${words.length ? "Keep typing to narrow them." : "Search for any of them."}`
+        : quick.length ? "These are the quick ones. Search for any other." : ""}</span>`;
   };
   function modelField(p) {
     const L = S.models[listKey()], n = L?.models?.length || 0;
     const byHand = `<input class="f-model" placeholder="${esc(p.default_model || "the model's id")}" value="${esc(b.model)}" />`;
     if (p.id === "custom" && !b.base_url) return `<div class="field">Model<span class="hint">Enter the endpoint to see its models.</span></div>`;
     if (!L || L.busy) return `<div class="field">Model<span class="hint">Loading the models…</span></div>`;
-    if (!n && p.needs_key && !p.has_key) return `<div class="field">Model<span class="hint">Save your key to see the models.</span></div>`;
+    if (!n && p.needs_key && !p.has_key) return `<div class="field">Model<span class="hint">Paste your key to see the models.</span></div>`;
     if (!n) return `<div class="field">Model${byHand}<span class="hint">${esc(L.error)} <button class="link f-retry">Try again</button></span></div>`;
     if (typing) return `<div class="field">Model${byHand}<span class="hint"><button class="link f-typing">Choose from the list</button></span></div>`;
+    if (b.model && !picking) return `<div class="field" style="margin-bottom:0">Model</div>
+      <button class="modelrow f-pick" style="margin-top:7px"><span class="mn">${esc(b.model)}</span><span class="ms">Change</span></button>`;
     return `<div class="field">Model
-      ${n > 12 ? `<input class="f-filter" type="search" placeholder="Search ${n} models" value="${esc(filter)}" />` : ""}
-      <select class="f-model" ${n > 12 ? 'size="6"' : ""}>${shown(L.models)}</select>
+      ${n > 8 ? `<input class="f-filter" type="search" placeholder="Search ${n} models" value="${esc(filter)}" />` : ""}
+      <div class="picks">${picks(L.models)}</div>
       <span class="hint"><button class="link f-typing">Type a model id instead</button></span></div>`;
   }
   function loadModels() {
@@ -927,18 +949,42 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
         draw();
       });
   }
+  // A mind confirms itself: as soon as there is a provider, a key and a model, it is asked for one word.
+  const ready = () => {
+    const p = provider(b.provider);
+    if (b.mode === "runtime") return false;
+    if (p.id === "local") return Boolean(S.health?.capabilities?.llm);
+    const L = S.models[listKey()]; // a provider's usual model counts once its list has settled: one check, not two
+    return (!p.needs_key || p.has_key) && Boolean(b.model || (L && !L.busy && p.default_model)) && (p.id !== "custom" || Boolean(b.base_url));
+  };
+  const reason = (r) => /\b40[13]\b/.test(r.error) ? "The endpoint did not accept that key." : /\b404\b/.test(r.error) ? "That model or address was not found."
+    : String(r.error || "No answer from that model.").slice(0, 180);
+  function checkLine() {
+    const t = S.tested[sig()];
+    if (!ready() || !t) return "";
+    if (t.busy) return `<i class="dot busy"></i><span>Checking that it answers…</span>`;
+    if (!t.ok) return `<i class="dot bad"></i><span>${esc(reason(t))} <button class="link f-test">Try again</button></span>`;
+    return `<i class="dot ok"></i><span>Answers in ${Math.round(t.first_token_ms)} ms: “${esc(String(t.reply || "").slice(0, 90))}”</span>`;
+  }
   async function test() {
     read();
-    const at = sig();
-    busy = true; note = "";
-    S.tested[at] = { busy: true };
+    const at = sig(), mine = (S.tested[at] = { busy: true });
+    // only this line is redrawn: someone may be typing above it
+    const show = () => { if (root.form === form && at === sig() && q(".f-check")) q(".f-check").innerHTML = checkLine(); };
+    show();
+    const answer = await send("/v1/mind/test", { slug: "test", name: m.name || "Nova", persona: m.persona, brain: b }).catch((err) => ({ ok: false, error: err.message }));
+    if (S.tested[at] === mine) S.tested[at] = answer; // unless the key changed or it was asked again meanwhile
+    show();
+  }
+  let checking = Promise.resolve(); // the check in flight, so that a call can wait for its answer
+  function check() { if (ready() && !S.tested[sig()]) checking = test(); }
+  async function keepKey() {
+    read();
+    if (!key || savingKey) return;
+    savingKey = true;
+    try { await saveKeys(); replacing = false; note = ""; } catch (err) { note = err.message; }
+    savingKey = false;
     draw();
-    const r = await send("/v1/mind/test", { slug: "test", name: m.name || "Nova", persona: m.persona, brain: b, api_key: key || undefined });
-    S.tested[at] = r;
-    note = r.ok ? `“${r.reply}” First word in ${Math.round(r.first_token_ms)} ms.` : /\b40[13]\b/.test(r.error) ? "The endpoint did not accept that key."
-      : /\b404\b/.test(r.error) ? "That model or address was not found." : String(r.error || "No answer from that model.").slice(0, 180);
-    busy = false;
-    read(); draw();
   }
 
   root.onclick = async (e) => {
@@ -946,15 +992,12 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
     if (!t) return;
     read();
     if (t.dataset.mode) { b.mode = t.dataset.mode; draw(); }
-    else if (t.classList.contains("f-savekey")) {
-      if (!key) { note = "Paste a key first."; draw(); return; }
-      try { await saveKeys(); replacing = false; note = ""; } catch (err) { note = err.message; }
-      draw();
-    }
+    else if (t.dataset.model) { b.model = t.dataset.model; picking = false; filter = ""; draw(); }
+    else if (t.classList.contains("f-pick")) { picking = true; draw(); q(".f-filter")?.focus(); }
     else if (t.classList.contains("f-replace")) { replacing = true; draw(); q(".f-key").focus(); }
     else if (t.classList.contains("f-typing")) { typing = !typing; draw(); }
     else if (t.classList.contains("f-retry")) { delete S.models[listKey()]; draw(); }
-    else if (t.classList.contains("f-test")) test();
+    else if (t.classList.contains("f-test")) { delete S.tested[sig()]; check(); }
     else if (t.classList.contains("f-go")) {
       busy = true;
       t.disabled = true;
@@ -963,7 +1006,12 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
         if (b.mode !== "runtime" && b.provider === "local" && S.health && !S.health.capabilities?.llm) throw new Error("This box runs no language model. Choose another provider.");
         if (b.mode !== "runtime" && p.needs_key && !p.has_key && !key) throw new Error("Paste your key: without one they cannot answer.");
         if (b.mode !== "runtime" && b.provider !== "local" && !b.model && !p.default_model) throw new Error("Choose a model.");
-        await saveKeys(); await onSubmit(read());
+        await saveKeys();
+        check(); // a key or a model typed a moment ago has not been tried yet
+        await checking;
+        const tried = S.tested[sig()];
+        if (b.mode !== "runtime" && tried && !tried.ok) throw new Error(`This mind is not answering yet. ${reason(tried)}`);
+        await onSubmit(read());
       }
       catch (err) { busy = false; draw(); q(".f-err").textContent = err.message; }
       busy = false;
@@ -973,17 +1021,22 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
     if (e.target.classList.contains("f-provider")) {
       read();
       Object.assign(b, { provider: e.target.value, model: "", base_url: "" });
-      note = key = filter = ""; replacing = typing = false;
+      note = key = filter = ""; replacing = typing = picking = false;
       draw();
     }
     else if (e.target.classList.contains("f-base")) { read(); b.model = ""; draw(); }
+    else if (e.target.classList.contains("f-key")) keepKey();
+    else if (e.target.matches("input.f-model")) { read(); check(); } // a model id typed by hand: check it once it is whole
   };
   root.oninput = (e) => {
     if (e.target.classList.contains("f-name")) q(".f-go").textContent = action(e.target.value.trim());
-    else if (e.target.classList.contains("f-filter")) { filter = e.target.value; q("select.f-model").innerHTML = shown(S.models[listKey()].models); }
+    else if (e.target.classList.contains("f-filter")) { filter = e.target.value; q(".picks").innerHTML = picks(S.models[listKey()].models); }
+    else if (e.target.classList.contains("f-key") && e.inputType === "insertFromPaste") keepKey(); // pasted is whole: no button to press
   };
   root.onkeydown = (e) => {
-    if (e.key === "Enter" && e.target.classList.contains("f-key")) { e.preventDefault(); q(".f-savekey").click(); }
+    if (e.key !== "Enter") return;
+    if (e.target.classList.contains("f-key")) { e.preventDefault(); keepKey(); }
+    else if (e.target.classList.contains("f-filter")) { e.preventDefault(); q(".picks .pick")?.click(); }
   };
   draw();
   return { read };
