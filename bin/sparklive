@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import urllib.request
@@ -17,26 +18,36 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from studio.builder import DEFAULT_VOICE_SEED_TEXT, build_avatar_pack, mint_expressive_voice_registers, slugify_avatar
 
+# What each profile loads. `on_demand` packs build avatars: they load when asked for and unload afterwards.
 PROFILES = {
-    "single-box": {
-        "bundle": "single_box_bundle.json",
-        "est_gpu_gib": "~58-64 GiB (NVIDIA GB10 128 GB)",
-        "sparkles": ["drama3", "flashhead", "parakeet", "sparkscore", "sparkqwen", "qwen3-embedding"],
-        "description": "All-in-one single-Spark stack: natural Drama 3 voice, 25 fps video, STT+prosody, SparkScore, and local LLM.",
-    },
     "presence": {
-        "bundle": "presence_only_bundle.json",
-        "est_gpu_gib": "~38 GiB",
+        "fits": "a 128 GB Spark (43 GiB at rest, 61 GiB building an avatar)",
         "sparkles": ["drama3", "flashhead", "parakeet", "sparkscore"],
-        "description": "Real-time voice, 25 fps video, STT+prosody, and SparkScore for connecting external bots (Hermes, Claude, Codex, OpenClaw).",
+        "on_demand": ["ltx25", "qwen-image"],
+        "description": "Voice, 25 fps video, ears and the scorer, with avatar building. The mind is a model elsewhere.",
+    },
+    "compact": {
+        "fits": "a 64 GB box (26 GiB at rest, 43 GiB building an avatar)",
+        "sparkles": ["drama3", "flashhead", "parakeet"],
+        "on_demand": ["ltx25", "qwen-image"],
+        "description": "Voice, 25 fps video and ears, with avatar building. No scorer. The mind is a model elsewhere.",
+    },
+    "single-box": {
+        "fits": "a 128 GB Spark (72 GiB at rest, 97 GiB building an avatar)",
+        "sparkles": ["drama3", "flashhead", "parakeet", "sparkscore", "qwen4", "qwen3-embedding"],
+        "on_demand": ["ltx25", "qwen-image"],
+        "description": "Everything in presence, plus Qwen4-35B-A3B as the mind on the box and an embedding model.",
     },
     "avatar-only": {
-        "bundle": "avatar_only_bundle.json",
-        "est_gpu_gib": "~19-24 GiB",
+        "fits": "a 64 GB box (25 GiB)",
         "sparkles": ["drama3", "flashhead"],
-        "description": "Minimal voice + 25 fps neural video engine only.",
+        "on_demand": [],
+        "description": "Voice and 25 fps video only, for avatars you bring yourself.",
     },
 }
+
+# The avatar a new install starts with, so there is someone to call before you build your own.
+STARTER_AVATAR = "hf:Enntity/SparkLive-Starter-Mira@b83ba8e54afa058fad862564f33353d577fd6b2d"
 
 
 def _req(url: str, payload: dict | None = None, timeout: float = 60.0) -> dict:
@@ -49,10 +60,43 @@ def _req(url: str, payload: dict | None = None, timeout: float = 60.0) -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
+def _bundle(profile: str) -> str:
+    """The bundle `glitter install` writes for a profile, and the file `up` serves."""
+    return f"sparklive-{profile}"
+
+
+def _compose(*args: str) -> list[str]:
+    return ["docker", "compose", "-f", str(REPO_ROOT / "deploy" / "docker-compose.yml"), *args]
+
+
+def _setting(name: str, default: str) -> str:
+    """A stack setting as Docker Compose will read it: the environment first, then deploy/.env; empty is unset."""
+    if name in os.environ:
+        return os.environ[name] or default
+    env_file = REPO_ROOT / "deploy" / ".env"
+    for line in env_file.read_text().splitlines() if env_file.is_file() else []:
+        key, sep, value = line.partition("=")
+        if sep and key.strip() == name:
+            return value.strip().strip("\"'") or default
+    return default
+
+
+def _stack_dir(name: str, default: str) -> Path:
+    """One of the stack's three folders. Compose reads a relative path against deploy/."""
+    return (REPO_ROOT / "deploy" / Path(_setting(name, default)).expanduser()).resolve()
+
+
+def _needs_docker() -> None:
+    if not shutil.which("docker"):
+        sys.exit("Docker was not found. `sparklive install` and `sparklive up` run the stack with Docker Compose.")
+
+
 def cmd_profiles(_args: argparse.Namespace) -> int:
     for name, info in PROFILES.items():
-        print(f"{name:12s}  bundle={info['bundle']}  gpu={info['est_gpu_gib']}")
+        print(f"{name:12s}  bundle={_bundle(name)}.json  fits {info['fits']}")
         print(f"              sparkles={', '.join(info['sparkles'])}")
+        if info["on_demand"]:
+            print(f"              on demand={', '.join(info['on_demand'])}")
         print(f"              {info['description']}")
     return 0
 
@@ -136,10 +180,38 @@ def cmd_register(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_install(args: argparse.Namespace) -> int:
+    """Fetch the profile's model packs, then the starter avatar, with the engine image's own installer."""
+    run = ("run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}")
+    cmds = [_compose(*run, "install", _bundle(args.profile))]
+    if not args.no_starter:
+        cmds.append(_compose(*run, "install-avatar", STARTER_AVATAR))
+    if args.dry_run:
+        print("\n".join(" ".join(cmd) for cmd in cmds))
+        return 0
+    _needs_docker()
+    # Docker would make a missing folder as root, and the installer runs as you.
+    for setting, default, inside in (
+        ("SPARKLIVE_PACKS_DIR", "./packs", ""),
+        ("SPARKLIVE_STATE_DIR", "./state", "avatars"),
+        ("SPARKLIVE_ASSETS_DIR", "./assets", ""),
+    ):
+        folder = _stack_dir(setting, default) / inside
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as err:
+            sys.exit(f"Cannot make {folder}: {err.strerror}. Set {setting} in deploy/.env to a folder you can write to.")
+    for cmd in cmds:
+        code = subprocess.call(cmd)
+        if code:
+            return code
+    return 0
+
+
 def cmd_up(args: argparse.Namespace) -> int:
-    prof = PROFILES[args.profile]
+    bundle = f"{_bundle(args.profile)}.json"
     env = os.environ.copy()
-    env["SPARKLIVE_BUNDLE"] = prof["bundle"]
+    env["SPARKLIVE_BUNDLE"] = bundle
     env["SPARKLIVE_ENTITY"] = args.entity
     if args.bot_kind:
         env["SPARKLIVE_BOT_KIND"] = args.bot_kind
@@ -147,11 +219,11 @@ def cmd_up(args: argparse.Namespace) -> int:
         env["SPARKLIVE_BOT_URL"] = args.bot_url
     if args.bot_model:
         env["SPARKLIVE_BOT_MODEL"] = args.bot_model
-    compose_file = REPO_ROOT / "deploy" / "docker-compose.yml"
-    cmd = ["docker", "compose", "-f", str(compose_file), "up", "-d"]
+    cmd = _compose("up", "-d")
     if args.dry_run:
-        print(f"SPARKLIVE_BUNDLE={prof['bundle']} SPARKLIVE_ENTITY={args.entity} " + " ".join(cmd))
+        print(f"SPARKLIVE_BUNDLE={bundle} SPARKLIVE_ENTITY={args.entity} " + " ".join(cmd))
         return 0
+    _needs_docker()
     return subprocess.call(cmd, env=env)
 
 
@@ -244,6 +316,12 @@ def main() -> int:
     p_reg.add_argument("--activate", action="store_true")
     p_reg.add_argument("--url", default="http://127.0.0.1:8790")
     p_reg.set_defaults(func=cmd_register)
+
+    p_in = sub.add_parser("install", help="Fetch a profile's model packs (checked against their checksums)")
+    p_in.add_argument("--profile", choices=list(PROFILES.keys()), default="presence")
+    p_in.add_argument("--no-starter", action="store_true", help="Leave out the starter avatar")
+    p_in.add_argument("--dry-run", action="store_true")
+    p_in.set_defaults(func=cmd_install)
 
     p_up = sub.add_parser("up", help="Launch SparkLive docker compose profile")
     p_up.add_argument("--profile", choices=list(PROFILES.keys()), default="presence")

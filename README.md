@@ -26,10 +26,10 @@ SparkLive gives any AI a face and a voice you can call from a browser. Make an a
 
 ## Before you start
 
-SparkLive is working software that is still rough to install. Read this first.
+SparkLive is working software that has not had a tagged release yet. Read this first.
 
-- **Hardware**: one NVIDIA DGX Spark (GB10, 128 GB unified memory), with Docker and the NVIDIA container runtime. Our studio test box holds about 60 GiB of GPU memory at rest (voice, video, ears, scorer and the LTX prompt encoder). LTX-2.5 and Qwen-Image are loaded on top of that while an avatar is being built.
-- **Models are not included.** No weights are published with this repository and there is no one-command installer yet. You build each model pack from its upstream weights: `tools/make_sparkle_packs.py` and `tools/export_trt_engines.py` here cover voice and video, and Glitter's `tools/pack_*.py` cover the others. Each model carries its own license; check them before you use or redistribute a pack.
+- **Hardware**: one NVIDIA DGX Spark (GB10, 128 GB unified memory), with Docker and the NVIDIA container runtime. The default profile holds about 43 GiB of GPU memory at rest and 61 GiB at its peak while an avatar is being built; the [profiles](#profiles) table has the others, including one sized for a 64 GB box.
+- **Models install as packs, each under its own license.** `./bin/sparklive install` fetches every model a profile needs from Hugging Face, checks each file against its checksum, and adds a starter avatar. See [Models and licenses](#models-and-licenses) for what each allows: the video pack and the portrait pack are for research use only.
 - **No access control.** The gateway and the engine have no authentication and listen on every network interface. Anyone who can reach ports `8790` and `8791` can call your avatars, make and change them, and spend the API keys you saved. Keep the box on a network you trust, or put your own authenticated proxy in front.
 - **Keys** you save in the studio are stored on the box in the state folder, in a file only its owner can read. They are never sent back to the browser.
 
@@ -42,25 +42,59 @@ git clone https://github.com/Enntity/sparklive.git && cd sparklive
 docker build -f deploy/Dockerfile.glitter -t sparklive-glitter:sm121 deploy
 docker build -f deploy/Dockerfile.gateway -t sparklive-gateway:latest .
 
-# 2. Tell the stack where your model packs, assets and state live
-cp deploy/.env.example deploy/.env    # then set the three directories
+# 2. Settings. Model packs, assets and state go in folders under deploy/ unless you set the three directories
+cp deploy/.env.example deploy/.env
 
-# 3. Start the engine and the gateway
-./bin/sparklive profiles              # what each profile loads, and how much memory it needs
-./bin/sparklive up --profile presence
+# 3. Fetch the model packs (about 76 GB for the default profile) and Mira, the starter avatar
+./bin/sparklive install
+
+# 4. Start the engine and the gateway
+./bin/sparklive profiles              # what each profile loads and what it fits on
+./bin/sparklive up
 ./bin/sparklive status
 ```
 
-Open **`http://localhost:8790`**. On a box with no avatars the page opens straight into making one:
+Open **`http://localhost:8790`**. The first screen is "Who are you calling?", with Mira, the starter avatar, already there: give her a mind in the Mind panel (a provider, your key, a model) and call. Making your own avatar is four steps:
 
 1. **Face**: describe a face, or drop a photo. Portraits are photorealistic unless you name a style.
 2. **Voice**: pick one of three voices rolled to suit the face, roll again in another style, or record your own.
 3. **Mind**: a name, a manner, and the brain behind it. The panel shows how long the model takes to say its first word.
 4. **Meet**: the avatar is built, the engine films its idle and gesture clips from the portrait (each plays as it lands), and the page becomes the call. Talk, or type.
 
-A fresh build takes about 7 minutes on our test box, most of it filming. After that the first screen is "Who are you calling?". The microphone and camera need `https` or `localhost` in the browser; on a plain LAN address you can still type.
+A fresh build takes about 7 minutes on our test box, most of it filming. The microphone and camera need `https` or `localhost` in the browser; on a plain LAN address you can still type.
 
-Profiles are `single-box` (everything, including a local language model), `presence` (voice, video, ears and scorer, for a mind that lives elsewhere) and `avatar-only` (voice and video). Building avatars in the studio also needs the LTX-2.5, LTX prompt encoder and Qwen-Image packs in the bundle, and the clip encoder from `tools/export_trt_engines.py --only vae_enc33`.
+### Profiles
+
+`install` and `up` take `--profile`. Every profile except `avatar-only` includes avatar building: the motion and portrait models are installed too, load when the studio asks for them, and unload afterwards.
+
+| Profile | What runs on the box | Mind | Download | GPU memory, at rest / building an avatar |
+|---|---|---|---|---|
+| `presence` (default) | Voice, video, ears, scorer | A cloud model, your own agent, or an Enntity Runtime | 76 GB | 43 / 61 GiB |
+| `compact` | Voice, video, ears | The same, off the box | 59 GB | 26 / 43 GiB |
+| `single-box` | Everything in `presence`, plus Qwen4-35B-A3B and an embedding model | On the box ("This Spark" in the Mind panel), or any of the others | 123 GB | 72 / 97 GiB |
+| `avatar-only` | Voice and video, for avatars you bring yourself | Yours, over the API | 21 GB | 25 GiB (builds no avatars) |
+
+Measured on a 128 GB DGX Spark. `single-box` needs one; it also reaches 97 GiB for a minute as it loads. `compact` and `avatar-only` are sized for a 64 GB box, but we have only run them on a Spark, and the packs' TensorRT engines are built for the Spark's GB10 with TensorRT 10.13: another GPU needs them rebuilt.
+
+Changing profile later is `install --profile <name>` again: packs already on disk are checked, not fetched twice. `--no-starter` leaves Mira out.
+
+## Models and licenses
+
+SparkLive's code is Apache-2.0. The models are not ours, and each pack carries its upstream license, which `install` prints and saves beside the files.
+
+| Pack | Model | License | In short |
+|---|---|---|---|
+| `drama3-nvfp4` (voice) | Fish Audio Drama 3 | Fish Audio Community License 1.0 | Free for research and non-commercial use. Commercial use only while annual revenue is under USD 500,000. No hosted text-to-speech service. Do not imitate a real person's voice without their consent. |
+| `flashhead-nvfp4` (video) | SoulX-FlashHead 1.3B Lite | Apache-2.0, except the video decoder and encoders: LTX Video 0.9 RAIL-M | **Research use only.** The decoder and encoders come from Lightricks' LTX-Video 0.9, which allows academic and research purposes only. Ask Lightricks before any commercial use. |
+| `parakeet-0.6b` (ears) | NVIDIA Parakeet unified English 0.6B | NVIDIA Open Model License | Commercial use allowed. |
+| `sparkscore-d3` (scorer) | vLLM Semantic Router d3-ultra | Apache-2.0 | Commercial use allowed. |
+| `ltx25-22b-nvfp4` (avatar motion) | Lightricks LTX-2.5, with a Gemma-4-12B prompt encoder | LTX-2.x Community License; Gemma under Apache-2.0 | Free for research, and for commercial use while annual revenue is under USD 10,000,000. Above that, a paid license from Lightricks. |
+| `qwen-image-2.1-turbo-nvfp4` (portraits) | Qwen-Image 2.1 Turbo | Qwen Research License | **Research and evaluation only.** No commercial use without a license from Alibaba Cloud. You can skip it by uploading a photo instead of describing a face. |
+| `qwen4-35b-a3b` (mind, `single-box`) | Qwen4-35B-A3B, with a RadixArk DFlash2 drafter | Apache-2.0 | Commercial use allowed. |
+| `qwen3-embedding-4b` (`single-box`) | Qwen3-Embedding-4B | Apache-2.0 | Commercial use allowed. |
+| `mira-avatar` (starter avatar) | Made by us with the models above | CC BY 4.0 | Use, change and share with credit to Enntity. Not a real person: face, motion and voice are all generated. |
+
+This table is a summary, not legal advice; the license text in each pack governs. Built with Fish Audio. Built with Qwen.
 
 ## Connect your own bot
 

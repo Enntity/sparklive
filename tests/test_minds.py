@@ -163,6 +163,7 @@ class MindHttpTests(AioHTTPTestCase):
         self.upstream_requests: list[dict] = []
         self.spoken: list[dict] = []
         self.active_entity = "nova"
+        self.engine_has_no_language_model = False
 
         mock = web.Application()
 
@@ -177,6 +178,8 @@ class MindHttpTests(AioHTTPTestCase):
             return web.json_response({"ok": True})
 
         async def chat(req):
+            if self.engine_has_no_language_model:
+                return web.json_response({"ok": False, "error": "Chat LLM Sparkle not loaded"}, status=503)
             body = await req.json()
             self.upstream_requests.append({"auth": req.headers.get("Authorization", ""), **body})
             resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
@@ -250,6 +253,18 @@ class MindHttpTests(AioHTTPTestCase):
         self.assertTrue(body["ok"])
         self.assertIn("I heard you say", body["reply_text"])
         self.assertEqual(self.upstream_requests, [])
+
+    async def test_a_box_with_no_language_model_says_what_to_do(self):
+        """A new install's first message: the starter avatar has no mind and the box runs no model of its own."""
+        self.engine_has_no_language_model = True
+        await self.client.post("/v1/bridge/config", json={"kind": "local-glitter"})
+        for _ in range(2):  # first with no mind, then with one that names this box
+            body = await (await self.client.post("/v1/bridge/turn", json={"text": "hello"})).json()
+            self.assertFalse(body["ok"])
+            self.assertIn("runs no language model", body["error"])
+            self.assertIn("Mind panel", body["error"])
+            self.assertNotIn("503", body["error"])
+            await self.client.put("/v1/mind/nova", json={"name": "Nova", "brain": {"provider": "local"}})
 
     async def test_config_endpoint_cannot_choose_a_program_to_run(self):
         for field, value in (("binary", "/bin/sh"), ("extra_args", ["-c", "id"]), ("cwd", "/")):

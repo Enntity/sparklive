@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for the `sparklive` command: what `install` and `up` hand to Docker."""
+
+import importlib.machinery
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+import unittest.mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def sparklive(*args: str, env: dict | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(REPO_ROOT / "bin" / "sparklive"), *args],
+        capture_output=True, text=True, check=check, env={**os.environ, **(env or {})},
+    )  # fmt: skip
+
+
+class SparkLiveCli(unittest.TestCase):
+    def test_install_fetches_the_profiles_bundle_and_then_the_starter_avatar(self):
+        packs, avatars = [line for line in sparklive("install", "--profile", "compact", "--dry-run").stdout.splitlines()]
+        self.assertTrue(packs.endswith(" install sparklive-compact"), packs)
+        self.assertIn(" install-avatar hf:Enntity/", avatars)
+        for line in (packs, avatars):
+            self.assertIn("run --rm --user ", line)  # what lands belongs to whoever ran it, not to root
+            self.assertIn("docker-compose.yml", line)
+
+    def test_install_can_leave_the_starter_avatar_out(self):
+        self.assertEqual(len(sparklive("install", "--no-starter", "--dry-run").stdout.splitlines()), 1)
+
+    def test_install_defaults_to_the_profile_that_up_starts(self):
+        self.assertTrue(sparklive("install", "--dry-run").stdout.splitlines()[0].endswith(" install sparklive-presence"))
+        self.assertIn("SPARKLIVE_BUNDLE=sparklive-presence.json", sparklive("up", "--dry-run").stdout)
+
+    def test_every_profile_can_be_installed_and_started(self):
+        listed = sparklive("profiles").stdout
+        for profile in ("presence", "compact", "single-box", "avatar-only"):
+            self.assertIn(f"bundle=sparklive-{profile}.json", listed)
+            self.assertIn(f" install sparklive-{profile}", sparklive("install", "--profile", profile, "--dry-run").stdout)
+            self.assertIn(f"SPARKLIVE_BUNDLE=sparklive-{profile}.json", sparklive("up", "--profile", profile, "--dry-run").stdout)
+
+    def test_install_makes_the_folders_it_fills_so_they_are_not_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = Path(tmp) / "bin" / "docker"  # stands in for docker: this test fetches nothing
+            docker.parent.mkdir()
+            docker.write_text("#!/bin/sh\nexit 0\n")
+            docker.chmod(0o755)
+            env = {"SPARKLIVE_PACKS_DIR": f"{tmp}/packs", "SPARKLIVE_STATE_DIR": f"{tmp}/state",
+                   "SPARKLIVE_ASSETS_DIR": f"{tmp}/assets", "PATH": f"{docker.parent}:{os.environ['PATH']}"}
+            self.assertEqual(sparklive("install", env=env).returncode, 0)
+            for made in ("packs", "state/avatars", "assets"):
+                self.assertTrue((Path(tmp) / made).is_dir(), made)
+
+    def test_what_stops_an_install_is_said_in_a_line_not_a_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            no_docker = sparklive("install", env={"PATH": tmp}, check=False)
+            self.assertEqual(no_docker.returncode, 1)
+            self.assertIn("Docker", no_docker.stderr)
+            self.assertNotIn("Traceback", no_docker.stderr)
+
+            docker = Path(tmp) / "docker"
+            docker.write_text("#!/bin/sh\nexit 0\n")
+            docker.chmod(0o755)
+            (Path(tmp) / "a-file").write_text("not a folder")
+            env = {"SPARKLIVE_PACKS_DIR": f"{tmp}/a-file/packs", "PATH": f"{tmp}:{os.environ['PATH']}"}
+            no_folder = sparklive("install", env=env, check=False)
+            self.assertEqual(no_folder.returncode, 1)
+            self.assertIn("SPARKLIVE_PACKS_DIR", no_folder.stderr)
+            self.assertNotIn("Traceback", no_folder.stderr)
+
+    def test_a_folder_setting_left_empty_means_the_default_as_it_does_to_compose(self):
+        loader = importlib.machinery.SourceFileLoader("sparklive_cli", str(REPO_ROOT / "bin" / "sparklive"))
+        cli = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(cli)
+        home = Path(tempfile.gettempdir()).resolve()
+        with unittest.mock.patch.dict(os.environ, {"SPARKLIVE_PACKS_DIR": ""}):
+            self.assertEqual(cli._stack_dir("SPARKLIVE_PACKS_DIR", "./packs"), REPO_ROOT / "deploy" / "packs")
+        with unittest.mock.patch.dict(os.environ, {"SPARKLIVE_PACKS_DIR": "~/packs", "HOME": str(home)}):
+            self.assertEqual(cli._stack_dir("SPARKLIVE_PACKS_DIR", "./packs"), home / "packs")
+
+    def test_compose_serves_the_presence_bundle_and_keeps_what_the_engine_films(self):
+        compose = (REPO_ROOT / "deploy" / "docker-compose.yml").read_text()
+        self.assertIn("/packs/${SPARKLIVE_BUNDLE:-sparklive-presence.json}", compose)
+        self.assertIn("- --scene-cache\n      - /assets/scene_cache", compose)
+        self.assertIn('entrypoint: ["glitter", "install", "--dir", "/packs"]', compose)
+        self.assertIn('entrypoint: ["glitter", "install", "--dir", "/state/avatars"]', compose)
+        self.assertEqual(compose.count('profiles: ["install"]'), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

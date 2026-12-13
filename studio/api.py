@@ -17,6 +17,7 @@ from typing import Any, Callable
 from aiohttp import web
 
 from .builder import (
+    adopt_shipped_avatars,
     DEFAULT_VOICE_SEED_TEXT,
     MOTION_CLIP_SPECS,
     PORTRAIT_VARIATIONS,
@@ -85,6 +86,7 @@ def mount_studio_routes(
     def restore_avatar(slug: str) -> dict[str, Any] | None:
         """Re-register an avatar this studio built with an engine that no longer knows it (it restarted)."""
         slug = slugify_avatar(slug)
+        adopt_shipped_avatars(eff_packs, eff_banks)
         if not (eff_banks / f"{slug}_wander_bank.safetensors").is_file():
             return None
         return register_avatar_live(engine_url.rstrip("/"), slug, eff_banks, switch_to=True)
@@ -97,6 +99,8 @@ def mount_studio_routes(
         return web.FileResponse(target, headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
     async def list_avatars(_req: web.Request) -> web.Response:
+        # copying a starter avatar's files can take seconds: not on the loop that carries live calls
+        await asyncio.get_running_loop().run_in_executor(None, adopt_shipped_avatars, eff_packs, eff_banks)
         return web.json_response(
             {
                 "ok": True,

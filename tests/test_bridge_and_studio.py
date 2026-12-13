@@ -12,6 +12,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import wave
 
 from aiohttp import web
@@ -544,6 +545,47 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         # an avatar this studio never built is not ours to register
         self.assertIsNone(await asyncio.get_running_loop().run_in_executor(None, restore, "stranger"))
         self.assertEqual(len(self.registered_calls), 1)
+
+    async def test_an_avatar_that_arrives_from_elsewhere_is_ready_to_use(self):
+        """The starter avatar, or a folder copied from another box, brings its compiled files with it."""
+        from studio.api import AVATAR_RESTORE_KEY
+
+        shipped = self.tmp_path / "avatars" / "mira-avatar"
+        (shipped / "bank").mkdir(parents=True)
+        (shipped / "dynamic_pack" / "gestures").mkdir(parents=True)
+        (shipped / "manifest.json").write_text(json.dumps({"slug": "mira", "name": "Mira"}))
+        for name in ("mira_wander_bank.safetensors", "mira_wander_manifest.json", "mira_voice_ref.json"):
+            (shipped / "bank" / name).write_bytes(b"shipped " + name.encode())
+        (shipped / "bank" / "nova_voice_ref.json").write_bytes(b"not this avatar's to bring")
+        (self.tmp_path / "elsewhere.txt").write_text("a file outside the avatar's folder")
+        (shipped / "bank" / "mira_link.json").symlink_to(self.tmp_path / "elsewhere.txt")
+        (shipped / "dynamic_pack" / "gestures" / "smile.glitclip").write_bytes(b"clip")
+        elsewhere = self.tmp_path / "elsewhere"  # an avatar folder whose bank is a link to some other folder
+        elsewhere.mkdir()
+        (elsewhere / "nova_voice_ref.json").write_bytes(b"not an avatar's own file")
+        (self.tmp_path / "avatars" / "nova-avatar").mkdir()
+        (self.tmp_path / "avatars" / "nova-avatar" / "bank").symlink_to(elsewhere, target_is_directory=True)
+        banks, assets = self.tmp_path / "banks", self.tmp_path / "assets"
+
+        with unittest.mock.patch.dict(os.environ, {"SPARKLIVE_ASSETS_DIR": str(assets)}):
+            async with self.client.get("/v1/studio/avatars") as r:
+                listed = {a["slug"]: a for a in (await r.json())["avatars"]}
+            self.assertTrue(listed["mira"]["compiled"])
+            self.assertEqual((banks / "mira_wander_bank.safetensors").read_bytes(), b"shipped mira_wander_bank.safetensors")
+            self.assertFalse((banks / "nova_voice_ref.json").exists())
+            self.assertFalse((banks / "mira_link.json").exists())  # a link could point anywhere on the box
+            clip = assets / "scene_cache" / "dynamic_pack" / "mira" / "gestures" / "smile.glitclip"
+            self.assertEqual(clip.read_bytes(), b"clip")
+            self.assertEqual([f.name for f in banks.iterdir() if f.name.startswith(".")], [])  # nothing half-copied
+
+            # what was built or changed here is never replaced by what arrived
+            (banks / "mira_voice_ref.json").write_bytes(b"changed here")
+            restore = self.app[AVATAR_RESTORE_KEY]
+            res = await asyncio.get_running_loop().run_in_executor(None, restore, "mira")
+        self.assertTrue(res["ok"])
+        self.assertEqual(self.registered_calls[-1]["entity"], "mira")
+        self.assertTrue(self.registered_calls[-1]["switch_to"])
+        self.assertEqual((banks / "mira_voice_ref.json").read_bytes(), b"changed here")
 
     async def test_stdlib_attach_bridge_roundtrip(self):
         from bridge.attach import run_attach_loop

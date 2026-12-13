@@ -629,8 +629,14 @@ class VoiceCallBridge:
                         else:
                             await http.post(f"{self.engine_url}/v1/live/overlay/clear", json={})
                     elif ev.kind == "error":
-                        await self.broadcast({"type": "call.error", "error": ev.error})
-                        return {"ok": False, "error": ev.error}
+                        error = ev.error
+                        if "Chat LLM Sparkle not loaded" in error:  # the engine's words; say what to do instead
+                            error = (
+                                "This box runs no language model, so this avatar has nothing to think with. "
+                                "Open the Mind panel and choose a provider, or install the single-box profile."
+                            )
+                        await self.broadcast({"type": "call.error", "error": error})
+                        return {"ok": False, "error": error}
                     elif ev.kind == "turn_end":
                         break
 
