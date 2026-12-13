@@ -231,12 +231,32 @@ class VoiceCallBridge:
             clean["api_key"] = ""  # a key goes where it was given for: a new address brings its own or has none
         if self._config_without_mind is not None:
             self._config_without_mind.update(clean)
+            # the avatar on the call has a mind of its own: its next turn puts that back (and still knows whose turn it was)
+            self._mind_sig = self._mind_sig and self._mind_sig[:1]
         await self._use_config(clean)
         if patch.get("clear_history"):
             self.history.clear()
             self.embodiment.reset()
         await self.broadcast({"type": "bridge.config", "config": self.public_config()})
         return self.public_config()
+
+    async def check_agent(self, ask: Any, seconds: float) -> Any:
+        """Ask the attached agent something outside a call, as a turn of its own on its one session:
+        never across a call's turn, and a call's turn or a barge-in ends it."""
+        if self._turn_lock.locked() or (self._turn_task and not self._turn_task.done()):
+            raise RuntimeError("it is answering on a call right now")
+        async with self._turn_lock:
+            self._turn_task = task = asyncio.ensure_future(asyncio.wait_for(ask(), seconds))
+            try:
+                return await task
+            except asyncio.TimeoutError:
+                await self.agent_ws.notify_barge_in()  # stop it there: a late answer must not land in a call's turn
+                raise RuntimeError(f"no answer in {seconds:.0f} seconds") from None
+            except asyncio.CancelledError:
+                if not task.cancelled():  # the asker went away, not the call
+                    task.cancel()
+                    raise
+                raise RuntimeError("a call took its turn") from None
 
     async def _use_config(self, patch: dict[str, Any]) -> None:
         old_adapter = self.adapter
@@ -601,9 +621,11 @@ class VoiceCallBridge:
                 seg_idx += 1
 
             try:
+                # an agent of your own is told each turn who it speaks as: the same session may serve other avatars
+                identity = self.config.get("identity") if self.adapter is self.agent_ws else ""
                 async for ev in self.adapter.stream_turn(
                     user_text,
-                    system_hint=social_note,
+                    system_hint="\n\n".join(part for part in (identity, social_note) if part),
                     history=self.history,
                     snapshot_b64=snap_b64,
                     cancel_event=cancel_ev,

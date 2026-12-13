@@ -189,7 +189,7 @@ h2 { margin: 0 0 18px; font-size: 23px; font-weight: 500; letter-spacing: -.01em
 .mini:hover { background: rgba(255,255,255,.08); color: #fff; }
 .keyrow { display: flex; align-items: center; gap: 10px; padding: 11px 14px; margin: 0 0 14px; border-radius: 10px;
   background: rgba(0,0,0,.26); border: 1px solid var(--line-2); font-size: 15px; color: var(--soft); }
-.keyrow span { flex: 1; }
+.keyrow span, .keyrow code { flex: 1; min-width: 0; }
 .link { font-size: 14px; color: var(--soft); text-decoration: underline; text-underline-offset: 3px; }
 .link:hover { color: #fff; }
 .field select[size] { padding: 6px; }
@@ -204,7 +204,8 @@ h2 { margin: 0 0 18px; font-size: 23px; font-weight: 500; letter-spacing: -.01em
 .check:empty { display: none; }
 .check .dot { margin-top: 6px; }
 .note { margin: 0 0 14px; font-size: 13.5px; line-height: 1.5; color: var(--mute); }
-.note code, .kv code { font: 12.5px var(--mono); color: var(--soft); word-break: break-all; }
+.note code, .kv code, .keyrow code { font: 12.5px var(--mono); color: var(--soft); word-break: break-all; }
+.keyrow code { user-select: all; word-break: normal; overflow-wrap: anywhere; }
 .go { width: 100%; height: 54px; border-radius: 12px; background: #fff; color: #0b0f19; font-size: 17px; font-weight: 500;
   transition: transform .2s; }
 .go:hover:not(:disabled) { transform: scale(1.015); }
@@ -421,7 +422,7 @@ const ROOM_LOOK = " Deep charcoal studio backdrop, soft rim light.";
 const STEPS = ["face", "voice", "mind", "call"];
 
 const S = {
-  scene: "home", health: null, avatars: [], styles: {}, minds: {}, needs: {}, providers: [], moods: [], runtime: {},
+  scene: "home", health: null, avatars: [], styles: {}, minds: {}, needs: {}, providers: [], moods: [], runtime: {}, agent: {},
   draft: null, edit: "", slug: "", client: null, mic: false, cam: false, tab: "express",
   audio: null, tested: {}, models: {}, motion: null, forging: false, fps: 0, mood: "",
 };
@@ -489,19 +490,21 @@ async function loadAll() {
   S.providers = p.providers || [];
   S.moods = p.moods || [];
   S.runtime = p.runtime || {};
+  S.agent = p.agent || {};
   await loadMinds();
 }
 async function loadMinds() {
   await Promise.all(entities().map(async (slug) => {
     const r = await j(`/v1/mind/${encodeURIComponent(slug)}`);
     S.minds[slug] = r.mind || null;
-    S.needs[slug] = r.needs || ""; // what a call still lacks: "mind" (nothing to think with) or "key"
+    S.needs[slug] = r.needs || ""; // what a call still lacks: "mind" (nothing to think with), "key" or "agent"
   }));
 }
 // A first run has two things to learn: an avatar needs a mind, and the microphone needs https.
 const NEED = {
   mind: { label: "Needs a mind", why: (n) => `${n} has a face and a voice, and nothing to think with yet. Choose a provider, add your key and pick a model.` },
   key: { label: "Needs a key", why: (n) => `${n}'s provider has no key on this box. Add it below to call.` },
+  agent: { label: "Agent not attached", why: (n) => `${n} thinks with an agent of your own, and it is not attached right now. Run the command below where it is signed in.` },
 };
 const canTalk = () => Boolean(navigator.mediaDevices?.getUserMedia);
 const talkHere = () => (S.health?.https_port ? `https://${window.location.hostname}:${S.health.https_port}/` : "");
@@ -837,7 +840,8 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
   let note = "", busy = false, key = "", rtKey = ""; // typed keys live here until saved, never in the mind
   let replacing = false, typing = false, picking = false, savingKey = false, filter = "";
   const q = (sel) => root.querySelector(sel);
-  const sig = () => `${b.provider}|${b.base_url}|${b.model}`;
+  // What a check's answer belongs to. An attached agent is checked once each time it attaches.
+  const sig = () => provider(b.provider).attach ? `${b.provider}|${S.agent.connected ? S.agent.since : ""}|${mind.name}` : `${b.provider}|${b.base_url}|${b.model}`;
   const form = (root.form = {}); // the panel is reused: an answer that arrives late must not paint the next form
 
   function draw() {
@@ -855,13 +859,16 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
       <div class="field" style="margin-bottom:0">Brain</div>
       <div class="seg"><button data-mode="direct" class="${direct ? "on" : ""}">Direct model</button><button data-mode="runtime" class="${direct ? "" : "on"}">Enntity Runtime</button></div>
       ${direct ? `
-        <label class="field">Provider<select class="f-provider">${S.providers.map((x) => `<option value="${esc(x.id)}" ${x.id === b.provider ? "selected" : ""}>${esc(x.label)}</option>`).join("")}</select></label>
+        <label class="field">Provider<select class="f-provider">${[["A model", false], ["An agent of your own", true]].map(([group, own]) => `<optgroup label="${group}">${
+          S.providers.filter((x) => Boolean(x.attach) === own).map((x) => `<option value="${esc(x.id)}" ${x.id === b.provider ? "selected" : ""}>${esc(x.label)}</option>`).join("")}</optgroup>`).join("")}</select></label>
+        ${p.attach ? `<p class="note" style="margin-bottom:9px">Run this where ${esc(p.label)} is signed in, in a SparkLive folder. With none there, <code>git clone https://github.com/Enntity/sparklive</code> first: it needs only Python.</p>
+          <div class="keyrow"><code class="f-cmd">${esc(attachCommand(p))}</code><button class="link f-copy">Copy</button></div>` : ""}
         ${p.id === "custom" || p.id === "ollama" ? `<label class="field">Endpoint<input class="f-base" placeholder="${esc(p.base_url || "https://host/v1")}" value="${esc(b.base_url)}" /></label>` : ""}
         ${!p.key_env ? "" : p.has_key && !replacing
           ? `<div class="keyrow"><i class="dot ok"></i><span>Key saved on this box</span><button class="link f-replace">Replace</button></div>`
           : `<label class="field">API key<input class="f-key" type="password" autocomplete="off" value="${esc(key)}"
               placeholder="${p.needs_key ? "Paste your key. It stays on this box." : "Only if the endpoint asks for one"}" /></label>`}
-        ${p.id === "local" ? "" : modelField(p)}
+        ${p.id === "local" || p.attach ? "" : modelField(p)}
         <div class="check f-check">${checkLine()}</div>
         ${note || p.note ? `<p class="note">${esc(note || p.note)}</p>` : ""}` : `
         <div class="modelrow"><i class="dot ${rt.connected ? "ok" : "warn"}"></i>
@@ -871,7 +878,25 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
         <p class="note">This avatar becomes the face and voice of an entity on an Enntity Runtime. Identity, memory and character stay with the runtime; SparkLive performs what it says and does. Leave the address empty to let a runtime or any agent attach from its side at <code>${esc(ORIGIN.replace(/^http/, "ws"))}/ws/agent</code>.</p>`}
       <button class="go f-go" ${busy ? "disabled" : ""}>${esc(action(m.name.trim()))}</button>
       <p class="err f-err"></p>`;
-    if (direct) { loadModels(); check(); }
+    if (direct) { loadModels(); check(); watchAgent(); }
+  }
+  // The command that attaches an agent of your own to this box, from wherever it is signed in.
+  const attachCommand = (p) => `./bin/sparklive attach --url ${ORIGIN}${ORIGIN.startsWith("https:") ? " --insecure" : ""}${S.agent.needs_token ? " --token YOUR_AGENT_TOKEN" : ""} --no-auto-config ${p.attach}`;
+  const attached = (p) => Boolean(S.agent.connected && (!S.agent.adapter || S.agent.adapter === p.id));
+  // An agent attaches from outside this page: look for it while its command is on screen, and check it when it arrives.
+  let watching = 0;
+  const onScreen = () => (root.closest("#drawer") ? document.body.classList.contains("drawer") : getComputedStyle(root).visibility !== "hidden");
+  function watchAgent() {
+    if (watching || !provider(b.provider).attach) return;
+    watching = setInterval(async () => {
+      // a form that left the screen is drawn anew when it comes back, and watches again then
+      if (root.form !== form || !onScreen() || !q(".f-check") || !provider(b.provider).attach) { clearInterval(watching); watching = 0; return; }
+      const was = JSON.stringify(S.agent);
+      S.agent = (await j("/v1/mind/providers").catch(() => ({}))).agent || S.agent;
+      if (was === JSON.stringify(S.agent) || root.form !== form || !q(".f-check")) return;
+      q(".f-check").innerHTML = checkLine(); // only this line: someone may be typing above it
+      check();
+    }, 2000);
   }
   function read() {
     m.name = q(".f-name")?.value ?? m.name;
@@ -932,7 +957,7 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
   }
   function loadModels() {
     const p = provider(b.provider), at = listKey();
-    if (p.id === "local" || (p.id === "custom" && !b.base_url) || S.models[at]) return;
+    if (p.id === "local" || p.attach || (p.id === "custom" && !b.base_url) || S.models[at]) return;
     S.models[at] = { busy: true };
     j(`/v1/mind/models?provider=${encodeURIComponent(p.id)}${b.base_url ? `&base_url=${encodeURIComponent(b.base_url)}` : ""}`)
       .catch((err) => ({ error: err.message }))
@@ -953,6 +978,8 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
   const ready = () => {
     const p = provider(b.provider);
     if (b.mode === "runtime") return false;
+    // An agent is one session: it is asked once it attaches, never during a call, where that would cut across its reply.
+    if (p.attach) return attached(p) && S.scene !== "call";
     if (p.id === "local") return Boolean(S.health?.capabilities?.llm);
     const L = S.models[listKey()]; // a provider's usual model counts once its list has settled: one check, not two
     return (!p.needs_key || p.has_key) && Boolean(b.model || (L && !L.busy && p.default_model)) && (p.id !== "custom" || Boolean(b.base_url));
@@ -960,7 +987,12 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
   const reason = (r) => /\b40[13]\b/.test(r.error) ? "The endpoint did not accept that key." : /\b404\b/.test(r.error) ? "That model or address was not found."
     : String(r.error || "No answer from that model.").slice(0, 180);
   function checkLine() {
-    const t = S.tested[sig()];
+    const t = S.tested[sig()], p = provider(b.provider);
+    if (p.attach && b.mode !== "runtime") {
+      if (!S.agent.connected) return `<i class="dot busy"></i><span>Waiting for ${esc(p.label)} to attach. This turns green by itself.</span>`;
+      if (!attached(p)) return `<i class="dot warn"></i><span>Another agent is attached here: ${esc(S.agent.name || S.agent.adapter)}. Stop it, then run the command above.</span>`;
+      if (!t || !ready()) return `<i class="dot ok"></i><span>Attached: ${esc(S.agent.name)}</span>`;
+    }
     if (!ready() || !t) return "";
     if (t.busy) return `<i class="dot busy"></i><span>Checking that it answers…</span>`;
     if (!t.ok) return `<i class="dot bad"></i><span>${esc(reason(t))} <button class="link f-test">Try again</button></span>`;
@@ -977,7 +1009,14 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
     show();
   }
   let checking = Promise.resolve(); // the check in flight, so that a call can wait for its answer
-  function check() { if (ready() && !S.tested[sig()]) checking = test(); }
+  function check() {
+    read();
+    const at = sig(), t = S.tested[at];
+    if (!ready()) return;
+    if (!t) { checking = test(); if (S.tested[at]?.busy) S.tested[at].done = checking; }
+    // begun by this panel's last form: wait for the same answer, and show it here
+    else if (t.busy && t.done) checking = t.done.then(() => { if (root.form === form && at === sig() && q(".f-check")) q(".f-check").innerHTML = checkLine(); });
+  }
   async function keepKey() {
     read();
     if (!key || savingKey) return;
@@ -998,6 +1037,11 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
     else if (t.classList.contains("f-typing")) { typing = !typing; draw(); }
     else if (t.classList.contains("f-retry")) { delete S.models[listKey()]; draw(); }
     else if (t.classList.contains("f-test")) { delete S.tested[sig()]; check(); }
+    else if (t.classList.contains("f-copy")) {
+      getSelection().selectAllChildren(q(".f-cmd")); // selected either way, for a page the browser gives no clipboard
+      try { await navigator.clipboard.writeText(q(".f-cmd").textContent); } catch { document.execCommand("copy"); }
+      t.textContent = "Copied";
+    }
     else if (t.classList.contains("f-go")) {
       busy = true;
       t.disabled = true;
@@ -1005,11 +1049,13 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
         const p = provider(b.provider);
         if (b.mode !== "runtime" && b.provider === "local" && S.health && !S.health.capabilities?.llm) throw new Error("This box runs no language model. Choose another provider.");
         if (b.mode !== "runtime" && p.needs_key && !p.has_key && !key) throw new Error("Paste your key: without one they cannot answer.");
-        if (b.mode !== "runtime" && b.provider !== "local" && !b.model && !p.default_model) throw new Error("Choose a model.");
+        if (b.mode !== "runtime" && p.attach && !attached(p)) throw new Error(`${p.label} is not attached yet. Run the command above; the light turns green when it is.`);
+        if (b.mode !== "runtime" && b.provider !== "local" && !p.attach && !b.model && !p.default_model) throw new Error("Choose a model.");
         await saveKeys();
         check(); // a key or a model typed a moment ago has not been tried yet
         await checking;
         const tried = S.tested[sig()];
+        if (b.mode !== "runtime" && tried?.busy) throw new Error("Still checking that it answers. Try again in a moment.");
         if (b.mode !== "runtime" && tried && !tried.ok) throw new Error(`This mind is not answering yet. ${reason(tried)}`);
         await onSubmit(read());
       }
@@ -1039,7 +1085,7 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
     else if (e.target.classList.contains("f-filter")) { e.preventDefault(); q(".picks .pick")?.click(); }
   };
   draw();
-  return { read };
+  return { read, redraw: () => { read(); draw(); } };
 }
 async function saveMind(slug, mind) {
   const r = await send(`/v1/mind/${encodeURIComponent(slug)}`, { name: mind.name.trim(), persona: mind.persona, brain: mind.brain }, "PUT");
@@ -1192,7 +1238,10 @@ function wire(client) {
   });
 }
 async function refreshRuntime() {
-  S.runtime = (await j("/v1/mind/providers")).runtime || S.runtime;
+  const now = await j("/v1/mind/providers");
+  S.runtime = now.runtime || S.runtime;
+  S.agent = now.agent || S.agent;
+  if (document.body.classList.contains("drawer") && S.tab === "mind") return void S.drawerMind?.redraw(); // keeps what is being chosen there
   if (document.body.classList.contains("drawer")) renderDrawer();
 }
 // The engine has its own words for some moods; the page keeps to the studio's.
@@ -1371,7 +1420,7 @@ function renderDrawer() {
     if (!S.motion) loadMotion().then(() => S.tab === "motion" && S.motion && renderDrawer());
   } else if (S.tab === "mind") {
     const slug = S.slug;
-    mindForm(pane, S.minds[slug] || { ...blankMind(), name: nameOf(slug) }, {
+    S.drawerMind = mindForm(pane, S.minds[slug] || { ...blankMind(), name: nameOf(slug) }, {
       title: false, action: () => "Save",
       onSubmit: async (mind) => { await saveMind(slug, mind); drawTag(); pane.querySelector(".f-err").textContent = ""; pane.querySelector(".f-go").textContent = "Saved"; },
     });
@@ -1384,7 +1433,7 @@ function renderDrawer() {
       ["Video", h.chunk_ms ? `${Math.round(h.chunk_ms)} ms / chunk` : ""],
       ["GPU", h.gb10_duty_pct != null ? `${Number(h.gb10_duty_pct).toFixed(0)} %` : ""],
       ["Viewers", String((h.webrtc_peers || 0) + (h.ws_viewers || 0))],
-      ["Brain", mind ? (mind.mode === "runtime" ? "Enntity Runtime" : `${provider(mind.provider).label} · ${mind.model}`) : S.scene === "call" ? "bridge default" : ""],
+      ["Brain", mind ? (mind.mode === "runtime" ? "Enntity Runtime" : [provider(mind.provider).label, mind.model].filter(Boolean).join(" · ")) : S.scene === "call" ? "bridge default" : ""],
       ["Runtime", rt.connected ? rt.entity || rt.name || "connected" : "not connected"],
       ["Can do", Object.entries(h.capabilities || {}).filter(([, v]) => v).map(([k]) => k).join(" ")],
     ].filter(([, v]) => v);
@@ -1453,7 +1502,7 @@ async function boot() {
     const before = seen();
     await loadHealth();
     // What an avatar needs can be met from outside this page: a model finishing loading, a bot attached.
-    if (S.scene === "home" && Object.values(S.needs).some(Boolean)) await loadMinds();
+    if (S.scene === "home" && (Object.values(S.needs).some(Boolean) || Object.values(S.minds).some((m) => m && provider(m.brain.provider).attach))) await loadMinds();
     if (S.scene === "home" && before !== seen()) { await loadAll(); renderHome(); }
     if (document.body.classList.contains("drawer") && S.tab === "engine") renderDrawer();
   }, 4000);

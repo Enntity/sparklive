@@ -146,14 +146,21 @@ class MindStoreUnitTests(unittest.TestCase):
         self.assertEqual(loc["kind"], "local-glitter")
         rt = adapter_config_for(store.put("r", {"name": "R", "brain": {"mode": "runtime"}}), store)
         self.assertEqual(rt["kind"], "agent-ws")
+        # your own agent, attached from where it is signed in: it is told who it speaks as, and keeps its own rules
+        own = adapter_config_for(store.put("m", {"name": "Mira", "persona": "Dry wit.", "brain": {"provider": "claude-code"}}), store)
+        self.assertEqual(own, {"kind": "agent-ws", "identity": "Your name is Mira. Dry wit."})
+        self.assertEqual(store.get("m")["brain"]["model"], "")
 
     def test_every_provider_preset_is_well_formed(self):
         ids = [p["id"] for p in PROVIDERS]
         self.assertEqual(len(ids), len(set(ids)))
         for p in PROVIDERS:
-            self.assertIn(p["kind"], ("openai", "anthropic", "local-glitter"))
+            self.assertIn(p["kind"], ("openai", "anthropic", "local-glitter", "agent-ws"))
             self.assertTrue(p["label"])
-            if p["id"] not in ("local", "custom"):
+            if p["kind"] == "agent-ws":  # an agent of your own is attached, not called: no address, key or model
+                self.assertIn(p["attach"], ("claude", "codex"))
+                self.assertFalse(p["base_url"] or p["key_env"] or p["needs_key"] or p["default_model"], p["id"])
+            elif p["id"] not in ("local", "custom"):
                 self.assertTrue(p["base_url"].startswith("http"), p["id"])
 
 
@@ -279,6 +286,15 @@ class MindHttpTests(AioHTTPTestCase):
         self.assertEqual(await needs("mira"), "")
         await self.client.put("/v1/mind/mira", json={"name": "Mira", "brain": {"mode": "runtime"}})
         self.assertEqual(await needs("mira"), "")  # a Runtime brings its own mind
+        await self.client.put("/v1/mind/mira", json={"name": "Mira", "brain": {"mode": "direct", "provider": "claude-code"}})
+        self.assertEqual(await needs("mira"), "agent")  # her mind is a Claude Code session, and none is attached
+        ws = await self.client.ws_connect("/ws/agent?name=laptop-claude")
+        await asyncio.sleep(0.05)
+        self.assertEqual(await needs("mira"), "")
+        await ws.send_json({"type": "agent.hello", "name": "laptop-codex", "adapter": "codex"})
+        await asyncio.sleep(0.05)
+        self.assertEqual(await needs("mira"), "agent")  # ... and Codex is not it
+        await ws.close()
 
     async def test_a_box_with_no_language_model_says_what_to_do(self):
         """A new install's first message: the starter avatar has no mind and the box runs no model of its own."""
@@ -468,6 +484,99 @@ class MindHttpTests(AioHTTPTestCase):
         body = await (await turn).json()
         self.assertEqual(body["reply_text"], "Of course I do.")
         await ws.close()
+
+    async def test_your_own_agent_answers_as_the_avatar_and_the_page_can_see_it_connect(self):
+        async def agent() -> dict:
+            return (await (await self.client.get("/v1/mind/providers")).json())["agent"]
+
+        listing = (await (await self.client.get("/v1/mind/providers")).json())["providers"]
+        self.assertEqual({p["id"]: p.get("attach") for p in listing if p.get("attach")}, {"claude-code": "claude", "codex": "codex"})
+        await self.client.put("/v1/mind/nova", json={"name": "Nova", "persona": "Dry wit.", "brain": {"provider": "claude-code"}})
+        self.assertEqual(await agent(), {"connected": False, "name": "", "adapter": "", "since": 0, "needs_token": False})  # no light yet
+        tried = await (await self.client.post("/v1/mind/test", json={"name": "Nova", "brain": {"provider": "claude-code"}})).json()
+        self.assertEqual((tried["ok"], tried["error"]), (False, "No external bot connected to /ws/agent"))
+
+        ws = await self.client.ws_connect("/ws/agent?name=laptop-claude")
+        await ws.send_json({"type": "agent.hello", "name": "laptop-claude", "adapter": "claude-code"})
+        await asyncio.sleep(0.05)
+        now = await agent()
+        self.assertEqual((now["connected"], now["name"], now["adapter"]), (True, "laptop-claude", "claude-code"))
+        self.assertGreater(now["since"], 0)  # when it attached: a new attachment is checked anew
+
+        # attached is not the same as answering: the editor asks it for one word, as the avatar being edited
+        check = asyncio.create_task(self.client.post("/v1/mind/test", json={"name": "Orin", "brain": {"provider": "claude-code"}}))
+        msg = await ws.receive_json(timeout=3)
+        self.assertEqual(msg["social_hint"], "Your name is Orin.")
+        await ws.send_json({"type": "assistant.text_delta", "turn_id": msg["turn_id"], "text": "Hello, I'm Orin."})
+        await ws.send_json({"type": "assistant.turn_end", "turn_id": msg["turn_id"]})
+        answered = await (await check).json()
+        self.assertEqual((answered["ok"], answered["reply"], answered["agent"]["name"]), (True, "Hello, I'm Orin.", "laptop-claude"))
+
+        turn = asyncio.create_task(self.client.post("/v1/bridge/turn", json={"text": "Who are you?"}))
+        msg = await ws.receive_json(timeout=3)
+        self.assertEqual((msg["type"], msg["text"], msg["avatar"]), ("user.turn", "Who are you?", "nova"))
+        self.assertTrue(msg["social_hint"].startswith("Your name is Nova. Dry wit."))  # the session is told who it speaks as
+        await ws.send_json({"type": "assistant.text_delta", "turn_id": msg["turn_id"], "text": "Nova, at your service."})
+        await ws.send_json({"type": "assistant.turn_end", "turn_id": msg["turn_id"]})
+        self.assertEqual((await (await turn).json())["reply_text"], "Nova, at your service.")
+
+        await ws.close()
+        await asyncio.sleep(0.05)
+        self.assertFalse((await agent())["connected"])
+        # another avatar on the same attached agent is not told it is Nova
+        await self.client.put("/v1/mind/orin", json={"name": "Orin", "brain": {"mode": "runtime"}})
+        self.active_entity = "orin"
+        ws = await self.client.ws_connect("/ws/agent?name=runtime")
+        turn = asyncio.create_task(self.client.post("/v1/bridge/turn", json={"text": "hi"}))
+        msg = await ws.receive_json(timeout=3)
+        self.assertNotIn("Nova", msg["social_hint"])
+        await ws.send_json({"type": "assistant.turn_end", "turn_id": msg["turn_id"]})
+        await turn
+        await ws.close()
+
+    async def test_a_check_of_the_attached_agent_never_cuts_across_a_call(self):
+        """The agent is one session: a second turn sent to it ends the first."""
+        await self.client.put("/v1/mind/nova", json={"name": "Nova", "brain": {"provider": "claude-code"}})
+        ws = await self.client.ws_connect("/ws/agent?name=laptop-claude")
+        check = {"name": "Nova", "brain": {"provider": "claude-code"}}
+
+        turn = asyncio.create_task(self.client.post("/v1/bridge/turn", json={"text": "hi"}))
+        msg = await ws.receive_json(timeout=3)
+        refused = await (await self.client.post("/v1/mind/test", json=check)).json()
+        self.assertEqual((refused["ok"], refused["error"]), (False, "it is answering on a call right now"))
+        await ws.send_json({"type": "assistant.text_delta", "turn_id": msg["turn_id"], "text": "Hello."})
+        await ws.send_json({"type": "assistant.turn_end", "turn_id": msg["turn_id"]})
+        self.assertEqual((await (await turn).json())["reply_text"], "Hello.")  # the call's turn was left whole
+
+        # a check that is under way gives way to an interruption from the call
+        asked = asyncio.create_task(self.client.post("/v1/mind/test", json=check))
+        await ws.receive_json(timeout=3)
+        await self.bridge.barge_in()
+        self.assertEqual((await (await asked).json())["error"], "a call took its turn")
+        self.assertEqual((await ws.receive_json(timeout=3))["type"], "user.speech_start")
+
+        # and one that is never answered is given up, and stopped where it runs
+        with unittest.mock.patch("bridge.minds.AGENT_TEST_SECONDS", 0.05):
+            silent = await (await self.client.post("/v1/mind/test", json=check)).json()
+        self.assertEqual((silent["ok"], silent["error"]), (False, "no answer in 0 seconds"))
+        await ws.receive_json(timeout=3)  # the check's turn
+        self.assertEqual((await ws.receive_json(timeout=3))["type"], "user.speech_start")
+        await ws.close()
+
+    async def test_a_bridge_wide_setting_does_not_take_an_avatar_off_its_own_mind(self):
+        """`sparklive attach` sets the bridge to the attached agent; an avatar with a saved mind keeps that mind."""
+        await self.client.put("/v1/mind/nova", json={"name": "Nova", "brain": self._brain()})
+        first = await (await self.client.post("/v1/bridge/turn", json={"text": "hi"})).json()
+        self.assertIn("I'm Nova.", first["reply_text"])
+        await self.client.post("/v1/bridge/config", json={"kind": "agent-ws"})
+        again = await (await self.client.post("/v1/bridge/turn", json={"text": "hi again"})).json()
+        self.assertIn("I'm Nova.", again.get("reply_text") or "")
+        # and the next avatar still starts a conversation of its own
+        await self.client.post("/v1/bridge/config", json={"kind": "agent-ws"})
+        await self.client.put("/v1/mind/orin", json={"name": "Orin", "brain": self._brain()})
+        self.active_entity = "orin"
+        await self.client.post("/v1/bridge/turn", json={"text": "hello"})
+        self.assertNotIn("hi again", json.dumps(self.upstream_requests[-1]["messages"]))
 
 
 if __name__ == "__main__":

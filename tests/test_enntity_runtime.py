@@ -265,7 +265,7 @@ class RuntimeMindHttpTests(AioHTTPTestCase):
         store = MindStore(Path(self._tmp.name) / "x")
         with mock.patch.dict(os.environ, {COMMAND_ENV: ""}):
             waiting = adapter_config_for(store.put("a", {"brain": {"mode": "runtime", "runtime_command": "rm -rf /"}}), store)
-            self.assertEqual(waiting, {"kind": "agent-ws"})
+            self.assertEqual(waiting, {"kind": "agent-ws", "identity": ""})
             self.assertNotIn("runtime_command", json.dumps(store.get("a")))
             dialled = adapter_config_for(store.put("b", {"brain": {"mode": "runtime", "runtime_url": "wss://rt.example/acp"}}), store)
             self.assertEqual(dialled["kind"], "enntity-runtime")
