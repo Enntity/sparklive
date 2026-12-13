@@ -269,6 +269,16 @@ body.drawer #drawer { transform: none; }
 .clip small.busy { color: var(--cyan); }
 .clip .icon { width: 30px; height: 30px; }
 .clip .icon svg { width: 15px; height: 15px; }
+.clip .icon.on { color: var(--green); }
+.clip .icon.busy, .chip.busy { animation: blink 1s ease-in-out infinite; }
+.tabs button.busy::after { content: ""; display: inline-block; width: 6px; height: 6px; margin: 0 0 1px 7px; border-radius: 50%;
+  background: var(--cyan); animation: blink 1s ease-in-out infinite; }
+.making { position: sticky; top: -22px; z-index: 1; display: flex; align-items: flex-start; gap: 11px; margin: -6px -10px 18px; padding: 12px;
+  border-radius: 12px; border: 1px solid var(--line); background: rgba(16,20,33,.95); }
+.making[hidden] { display: none; }
+.making .dot { margin-top: 6px; }
+.making b { display: block; font-size: 15px; font-weight: 500; }
+.making small { display: block; margin-top: 3px; font-size: 13px; line-height: 1.45; color: var(--mute); }
 .kv { display: grid; grid-template-columns: auto 1fr; gap: 10px 18px; margin: 0 0 24px; font-size: 14.5px; }
 .kv dt { color: var(--mute); }
 .kv dd { margin: 0; text-align: right; font: 13.5px var(--mono); color: var(--ink); overflow-wrap: anywhere; }
@@ -424,7 +434,8 @@ const STEPS = ["face", "voice", "mind", "call"];
 const S = {
   scene: "home", health: null, avatars: [], styles: {}, minds: {}, needs: {}, providers: [], moods: [], runtime: {}, agent: {},
   draft: null, edit: "", slug: "", client: null, mic: false, cam: false, tab: "express",
-  audio: null, tested: {}, models: {}, motion: null, forging: false, fps: 0, mood: "",
+  audio: null, tested: {}, models: {}, motion: null, fps: 0, mood: "",
+  forge: null, made: null, move: { name: "", prompt: "" }, playing: {},
 };
 
 const j = async (url, opts) => {
@@ -1178,10 +1189,11 @@ async function learnToMove(slug) {
   $("buildSkip").hidden = false;
   $("buildLabel").textContent = "Filming how they move";
   motes.start();
-  let failed = 0, why = "";
+  let failed = 0, why = "", label = "";
   try {
     await readSSE("/v1/studio/motions/generate-stream", { entity: slug, tier: "core", only_missing: true }, (ev) => {
-      if (ev.type === "clip_start") $("buildLabel").textContent = `${ev.title} · ${ev.index + 1} of ${ev.total}`;
+      if (ev.type === "clip_start") $("buildLabel").textContent = label = `${ev.title} · ${ev.index + 1} of ${ev.total}`;
+      else if (ev.type === "clip_take" && ev.take > 1) $("buildLabel").textContent = `${label} · take ${ev.take}`;
       else if (ev.type === "clip_done") {
         $("buildBar").style.width = `${60 + (40 * (ev.index + 1)) / ev.total}%`;
         if (!ev.ok) { failed += 1; why ||= ev.error || ""; }
@@ -1265,7 +1277,7 @@ function countFrames(video) {
   if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(step);
 }
 async function startCall(slug) {
-  S.slug = slug; S.mood = ""; S.edit = ""; S.draft = null; S.motion = null; S.fps = 0;
+  S.slug = slug; S.mood = ""; S.edit = ""; S.draft = null; S.motion = null; S.made = null; S.fps = 0;
   const video = $("live");
   video.classList.remove("on");
   $("clip").classList.remove("on");
@@ -1389,6 +1401,11 @@ async function loadMotion() {
   S.motion = r.ok ? r : null;
 }
 const clips = () => [...(S.motion?.standard || []), ...(S.motion?.custom || [])];
+// What a clip's row says: being made, waiting its turn, ready to play, or the kind of clip it would be.
+const clipState = (c) => (c.status === "generating" ? ["busy", S.forge?.id === c.id && S.forge.take > 1 ? `take ${S.forge.take}/${S.forge.of}` : "making"]
+  : c.status === "queued" ? ["busy", "next"] : c.status === "ready" ? ["ok", "ready"] : ["", c.category]);
+const making = () => Boolean(S.forge) || clips().some((c) => c.status === "generating" || c.status === "queued");
+const playCls = (id) => (S.playing[id] === "asking" ? " busy" : S.playing[id] ? " on" : "");
 function renderDrawer() {
   $("tabs").querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("on", b.dataset.tab === S.tab));
   const pane = $("pane");
@@ -1398,26 +1415,29 @@ function renderDrawer() {
       <p class="cap">Mood</p>
       <div class="row">${S.moods.map((m) => `<button class="chip${m === S.mood ? " on" : ""}" data-mood="${m}">${m}</button>`).join("")}</div>
       <p class="cap">Gestures</p>
-      ${ready.length ? `<div class="row">${ready.map((c) => `<button class="chip" data-play="${esc(c.id)}">${esc(c.title)}</button>`).join("")}</div>`
+      ${ready.length ? `<div class="row">${ready.map((c) => `<button class="chip${playCls(c.id)}" data-play="${esc(c.id)}">${esc(c.title)}</button>`).join("")}</div>`
         : `<p class="note">${S.motion ? "No gestures yet. Make some under Motion." : "Loading"}</p>`}`;
     if (!S.motion) loadMotion().then(() => S.tab === "express" && S.motion && renderDrawer());
   } else if (S.tab === "motion") {
     const caps = S.health?.capabilities || {}, can = Boolean(caps.motion_forge || caps.ltx_video || caps.video_gen || S.motion?.motion_forge || S.motion?.video_gen);
-    const missing = (S.motion?.missing_ids || []).length;
+    const missing = (S.motion?.missing_ids || []).length, busy = making();
     pane.innerHTML = `
+      <div class="making" id="forgeNow" hidden></div>
       <p class="cap">Clips</p>
       ${clips().map((c) => `<div class="clip" data-clip="${esc(c.id)}"><span>${esc(c.title)}</span>
-        <small class="${c.status === "ready" ? "ok" : ""}">${esc(c.status === "ready" ? "ready" : c.category)}</small>
-        ${c.status === "ready" ? `<button class="icon" data-play="${esc(c.id)}" data-cat="${esc(c.category)}" data-mood="${esc(c.mood || "")}" aria-label="Play ${esc(c.title)}" title="Play on the avatar">${I.play}</button>` : "<span></span>"}
-        <button class="icon" data-forge="${esc(c.id)}" aria-label="Make ${esc(c.title)}" title="Make this clip" ${can && !S.forging ? "" : "disabled"}>${I.redo}</button></div>`).join("") || `<p class="note">${S.motion ? "No clips." : "Loading"}</p>`}
+        <small class="${clipState(c)[0]}">${esc(clipState(c)[1])}</small>
+        ${c.status === "ready" ? `<button class="icon${playCls(c.id)}" data-play="${esc(c.id)}" aria-label="Play ${esc(c.title)}" title="Play on the avatar">${I.play}</button>` : "<span></span>"}
+        <button class="icon" data-forge="${esc(c.id)}" aria-label="Make ${esc(c.title)}" title="Make this clip" ${can && !busy ? "" : "disabled"}>${I.redo}</button></div>`).join("") || `<p class="note">${S.motion ? "No clips." : "Loading"}</p>`}
       <div style="height:18px"></div>
-      ${can ? `<button class="ghost" id="forgeMissing" ${missing && !S.forging ? "" : "disabled"}>${missing ? `Make the ${missing} missing ${missing > 1 ? "clips" : "clip"}` : "All standard clips are ready"}</button>
+      ${can ? `<button class="ghost" id="forgeMissing" ${missing && !busy ? "" : "disabled"}>${missing ? `Make the ${missing} missing ${missing > 1 ? "clips" : "clip"}` : "All standard clips are ready"}</button>
         <p class="cap">A new move</p>
-        <label class="field">Name<input id="mvName" maxlength="40" placeholder="salute" /></label>
-        <label class="field">What happens<textarea id="mvPrompt" rows="2" placeholder="Raises two fingers to the brow, quick grin, hand drops."></textarea></label>
-        <button class="ghost" id="forgeNew" ${S.forging ? "disabled" : ""}>Make it</button>`
+        <label class="field">Name<input id="mvName" maxlength="40" placeholder="salute" value="${esc(S.move.name)}" /></label>
+        <label class="field">What happens<textarea id="mvPrompt" rows="2" placeholder="Raises two fingers to the brow, quick grin, hand drops.">${esc(S.move.prompt)}</textarea></label>
+        <button class="ghost" id="forgeNew" ${busy ? "disabled" : ""}>Make it</button>`
         : `<p class="note">No motion model is loaded on this box, so new clips cannot be made here. The avatar still speaks with live lip sync.</p>`}`;
+    drawForge();
     if (!S.motion) loadMotion().then(() => S.tab === "motion" && S.motion && renderDrawer());
+    else if (busy && !S.forge) watchMaking();
   } else if (S.tab === "mind") {
     const slug = S.slug;
     S.drawerMind = mindForm(pane, S.minds[slug] || { ...blankMind(), name: nameOf(slug) }, {
@@ -1441,36 +1461,110 @@ function renderDrawer() {
       <p class="note">Other clients reach this avatar at <code>${esc(ORIGIN)}</code>.</p>`;
   }
 }
-async function forge(payload) {
-  if (S.forging) return;
-  S.forging = true;
+const motionShown = () => document.body.classList.contains("drawer") && S.tab === "motion";
+// What is being made, or how the last making ended, in a line that stays in view at the top of the
+// list; and each clip's row. Drawn in place, so the list keeps its scroll and a move being typed
+// keeps its words.
+function drawForge() {
+  $("tabs").querySelector('[data-tab="motion"]').classList.toggle("busy", Boolean(S.forge));
+  const box = $("pane").querySelector("#forgeNow"), f = S.forge;
+  if (!box) return;
+  const away = !f && clips().find((c) => c.status === "generating");  // made from another page, or behind the first call
+  const secs = f ? Math.floor((Date.now() - f.since) / 1000) : 0;
+  const [dot, head, ...lines] = f ? ["busy", `Making ${f.title}`,
+    [f.total > 1 && `clip ${f.index + 1} of ${f.total}`, f.of > 1 && `take ${f.take} of up to ${f.of}`, `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`].filter(Boolean).join(" · "),
+    f.missed && `The last take never ${f.missed}, so it is filmed again.`]
+    : away ? ["busy", `Making ${away.title}`]
+    : S.made ? [S.made.ok ? "ok" : "warn", S.made.head, S.made.text] : [];
+  box.hidden = !head;
+  box.innerHTML = head ? `<i class="dot ${dot}"></i><div><b>${esc(head)}</b>${lines.filter(Boolean).map((l) => `<small>${esc(l)}</small>`).join("")}</div>` : "";
+  $("pane").querySelectorAll(".clip").forEach((row) => {
+    const c = clips().find((x) => x.id === row.dataset.clip), el = row.querySelector("small");
+    if (c) [el.className, el.textContent] = clipState(c);
+  });
+}
+let makingWatch = 0;
+function watchMaking() {
+  if (makingWatch) return;
+  makingWatch = setTimeout(async () => {
+    makingWatch = 0;
+    if (S.forge) return;
+    await loadMotion();
+    if (!motionShown()) return;
+    if (making()) { drawForge(); watchMaking(); } else renderDrawer();  // in place while it lasts: a move being typed keeps its cursor
+  }, 3000);
+}
+// Make clips, saying all the way what is happening: which clip, which take and why it is filmed
+// again, how long it has been, and at the end that it is ready or why it could not be made.
+async function forge(payload, title) {
+  if (making()) return;
+  const slug = S.slug, made = [], failed = [];
+  const mine = () => (S.slug === slug && S.motion ? clips() : []);
+  S.made = null;
+  S.forge = { id: "", title: title || "the missing clips", index: 0, total: 1, take: 1, of: 1, missed: "", since: Date.now() };
+  const clock = setInterval(drawForge, 1000);
   renderDrawer();
-  const mark = (id, text, cls) => { const el = $("pane").querySelector(`[data-clip="${CSS.escape(id)}"] small`); if (el) { el.textContent = text; el.className = cls; } };
   try {
-    await readSSE("/v1/studio/motions/generate-stream", { entity: S.slug, ...payload }, (ev) => {
-      if (ev.type === "clip_start") mark(ev.id, `making ${ev.index + 1}/${ev.total}`, "busy");
-      else if (ev.type === "clip_done") mark(ev.id, ev.ok ? "ready" : "failed", ev.ok ? "ok" : "");
-      else if (ev.type === "error") toast(ev.error);
+    await readSSE("/v1/studio/motions/generate-stream", { entity: slug, ...payload }, (ev) => {
+      const c = mine().find((x) => x.id === ev.id);
+      if (ev.type === "start" && mine().length) {
+        for (const id of ev.clips) {  // a move that is new gets its row now
+          const row = mine().find((x) => x.id === id) || S.motion.custom[S.motion.custom.push({ id, title: title || id, category: "gesture" }) - 1];
+          Object.assign(row, { was: row.status, status: "queued" });
+        }
+        if (motionShown()) renderDrawer();
+      } else if (ev.type === "clip_start") {
+        Object.assign(S.forge, { id: ev.id, title: ev.title, index: ev.index, total: ev.total, take: 1, of: 1, missed: "" });
+        if (c) c.status = "generating";
+      } else if (ev.type === "clip_take") Object.assign(S.forge, { take: ev.take, of: ev.of, missed: ev.missed });
+      else if (ev.type === "clip_done") {
+        if (c) c.status = ev.ok ? "ready" : c.was || "missing";
+        (ev.ok ? made : failed).push({ id: ev.id, title: ev.title, why: String(ev.error || "").replace(/ of '.*?'/, "") });
+      } else if (ev.type === "error") failed.push({ title: S.forge.title, why: ev.error });
+      drawForge();
     });
-  } catch (err) { toast(err.message); }
-  S.forging = false;
-  await loadMotion();
-  renderDrawer();
+  } catch (err) { failed.push({ title: S.forge.title, why: err.message }); }
+  clearInterval(clock);
+  S.forge = null;
+  S.made = failed.length
+    ? { ok: false, head: failed.length > 1 ? `${failed.length} clips could not be made` : `${failed[0].title} could not be made`,
+        text: `${failed.length > 1 ? `${failed[0].title}: ` : ""}${failed[0].why}. Try again, or describe a smaller move that ends as it began.` }
+    : made.length ? { ok: true, head: made.length > 1 ? `${made.length} clips are ready` : `${made[0].title} is ready`, text: "" } : null;
+  if (payload.custom_clips && !failed.length) S.move = { name: "", prompt: "" };
+  if (S.slug === slug) await loadMotion();
+  if (motionShown()) renderDrawer(); else { drawForge(); if (S.made) toast(S.made.ok ? `${S.made.head}.` : `${S.made.head}. ${S.made.text}`); }
+  if (made.length === 1 && !failed.length && S.slug === slug && S.scene === "call") play(made[0].id);  // show what was made
+}
+// Play a clip on the avatar. Its button pulses until the engine shows the clip, and is lit while it plays.
+async function play(id) {
+  const c = clips().find((x) => x.id === id);
+  if (!c || S.playing[id]) return;
+  const show = (state) => {
+    if (state) S.playing[id] = state; else delete S.playing[id];
+    $("pane").querySelectorAll(`[data-play="${CSS.escape(id)}"]`).forEach((b) => { b.classList.toggle("busy", state === "asking"); b.classList.toggle("on", state === "playing"); });
+  };
+  show("asking");
+  const r = await send("/v1/studio/motions/preview-live", { id, wait: true });
+  if (r.ok && !r.waiting) { show("playing"); setTimeout(show, 1000 * (c.duration_s || 4)); return; }
+  show();
+  toast(r.ok ? `${c.title} plays when ${nameOf(S.slug)} stops speaking.` : r.error);
 }
 $("pane").addEventListener("click", (e) => {
   const b = e.target.closest("button");
   if (!b || S.tab === "mind") return;
   if (b.dataset.mood) { S.mood = b.dataset.mood; S.client?.direct({ mood: b.dataset.mood }); drawTag(); renderDrawer(); }
-  else if (b.dataset.play) {
-    const c = clips().find((x) => x.id === b.dataset.play) || {};
-    send("/v1/studio/motions/preview-live", { id: c.id, category: c.category, mood: c.mood }).then((r) => r.ok || toast(r.error));
-  } else if (b.dataset.forge) forge({ clips: [b.dataset.forge], force: true });
+  else if (b.dataset.play) play(b.dataset.play);
+  else if (b.dataset.forge) forge({ clips: [b.dataset.forge], force: true }, clips().find((c) => c.id === b.dataset.forge)?.title);
   else if (b.id === "forgeMissing") forge({ tier: "all", only_missing: true });
   else if (b.id === "forgeNew") {
-    const name = $("mvName").value.trim(), prompt = $("mvPrompt").value.trim();
+    const name = S.move.name.trim(), prompt = S.move.prompt.trim();
     if (!name || !prompt) return toast("Give the move a name and say what happens.");
-    forge({ custom_clips: [{ id: name, title: name, category: "gesture", prompt }], force: true });
+    forge({ custom_clips: [{ id: name, title: name, category: "gesture", prompt }], force: true }, name);
   }
+});
+$("pane").addEventListener("input", (e) => {  // a move being described outlives a redraw of the list
+  if (e.target.id === "mvName") S.move.name = e.target.value;
+  else if (e.target.id === "mvPrompt") S.move.prompt = e.target.value;
 });
 
 /* ---------- keys, boot ---------- */

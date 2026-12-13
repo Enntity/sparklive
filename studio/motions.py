@@ -653,6 +653,9 @@ class MotionForgeManager:
         for cid, d_item in dyn_by_id.items():
             if cid not in seen_std:
                 custom_ids.add(cid)
+        for cid, state in live_states.items():  # a new move shows while it is being made
+            if cid not in seen_std and state in ("generating", "queued"):
+                custom_ids.add(cid)
         if clips_dir.is_dir():
             for mp4 in sorted(clips_dir.glob("*.mp4")):
                 cid = canon_motion_id(mp4.stem)
@@ -715,8 +718,11 @@ class MotionForgeManager:
         engine: str = "auto",
         enqueue: bool = False,
         wan_pack_path: str = "",
+        on_take: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
-        """Synchronously forge one idle/emotion/gesture clip via resident LTX-2.5 (or Wan fallback)."""
+        """Synchronously forge one idle/emotion/gesture clip via resident LTX-2.5 (or Wan fallback).
+        `on_take` hears of each take as it starts: its number, how many there may be, and what the
+        take before it never did."""
         cid = canon_motion_id(str(spec.get("id") or ""))
         if not cid:
             raise ValueError("motion clip id is required")
@@ -812,7 +818,10 @@ class MotionForgeManager:
             # its last take whatever the studio does, so there the best one is filmed once more.
             faults = {9.0: "moved", 8.0: "stayed quiet", 7.0: "held its framing"}
             takes: list[tuple[float, int]] = []
-            for take in range(REST_TAKES if rest else MAX_TAKES):
+            most = REST_TAKES if rest else MAX_TAKES
+            for take in range(most):
+                if on_take:
+                    on_take(take + 1, most, faults.get(takes[-1][0], "came back to the portrait") if takes else "")
                 take_seed = eff_seed + take
                 res, quality = film(take_seed)
                 if clip_is_natural(quality, one_shot=one_shot, rest=rest):
@@ -1121,11 +1130,13 @@ class MotionForgeManager:
         yield {"type": "start", "entity": slug, "total": len(specs), "clips": [s["id"] for s in specs]}
         done_urls: dict[str, str] = {}
         forged: list[dict[str, Any]] = []
+        states = self._clip_state.setdefault(slug, {})
+        filming: asyncio.Future[dict[str, Any]] | None = None
         shown = False
         try:
             for idx, spec in enumerate(specs):
                 cid = spec["id"]
-                self._clip_state.setdefault(slug, {})[cid] = "generating"
+                states[cid] = "generating"
                 yield {
                     "type": "clip_start",
                     "id": cid,
@@ -1136,19 +1147,34 @@ class MotionForgeManager:
                     "total": len(specs),
                 }
                 t0 = time.monotonic()
+                takes: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+                def film(sp: dict[str, Any] = spec, cid: str = cid, takes: asyncio.Queue = takes) -> dict[str, Any]:
+                    def on_take(take: int, of: int, missed: str) -> None:
+                        ev = {"type": "clip_take", "id": cid, "take": take, "of": of, "missed": missed}
+                        loop.call_soon_threadsafe(takes.put_nowait, ev)
+
+                    # What the filming leaves is settled here, in its own thread: it goes on to its end
+                    # whether or not anyone still listens to this stream.
+                    try:
+                        res = self.forge_single_motion_sync(
+                            slug, sp, seed=seed, engine=engine, wan_pack_path=wan_pack_path, on_take=on_take
+                        )
+                    except Exception:
+                        states[cid] = "missing"
+                        raise
+                    else:
+                        forged.append(res)
+                        states[cid] = "ready"
+                        return res
+                    finally:
+                        loop.call_soon_threadsafe(takes.put_nowait, None)
+
+                filming = loop.run_in_executor(None, film)
+                while (ev := await takes.get()) is not None:
+                    yield ev
                 try:
-                    res = await loop.run_in_executor(
-                        None,
-                        lambda sp=spec: self.forge_single_motion_sync(
-                            slug,
-                            sp,
-                            seed=seed,
-                            engine=engine,
-                            wan_pack_path=wan_pack_path,
-                        ),
-                    )
-                    self._clip_state.setdefault(slug, {})[cid] = "ready"
-                    forged.append(res)
+                    res = await filming
                     if res.get("url"):
                         done_urls[cid] = str(res["url"])
                     yield {
@@ -1168,7 +1194,6 @@ class MotionForgeManager:
                         "elapsed_s": round(time.monotonic() - t0, 2),
                     }
                 except Exception as exc:
-                    self._clip_state.setdefault(slug, {})[cid] = "missing"
                     yield {
                         "type": "clip_done",
                         "id": cid,
@@ -1184,8 +1209,16 @@ class MotionForgeManager:
             await loop.run_in_executor(None, self._show_new_bank, slug, forged)
             shown = True
         finally:
-            if not shown:  # the page stopped listening: what was filmed is still given to the engine
-                loop.run_in_executor(None, self._show_new_bank, slug, list(forged))
+            if not shown:  # the page stopped listening: what was filmed is still given to the engine,
+                # once the clip being filmed is in the bank too
+
+                def show(_: Any = None) -> None:
+                    loop.run_in_executor(None, self._show_new_bank, slug, list(forged))
+
+                if filming is not None and not filming.done():
+                    filming.add_done_callback(show)
+                else:
+                    show()
         yield {"type": "done", "ok": True, "entity": slug, "clips": done_urls}
 
     def close(self) -> None:
