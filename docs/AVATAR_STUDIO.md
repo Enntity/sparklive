@@ -17,7 +17,7 @@ Provide either your own assets or let Glitter generate them on-demand:
 2. **Voice Seed (`voice/reference.wav`)**:
    - Upload a clean 5–15 second WAV clip + its transcript, **or**
    - Click **Roll New Voice Seed** to mint fresh synthetic 44.1 kHz voices locally via Drama 3 until you find one you like.
-3. **Auto-Mint 6 Expressive Voice Registers (~20 seconds)**:
+3. **Auto-Mint 6 Expressive Voice Registers (about 2 minutes)**:
    - Enabled by default (`mint_registers: true`). From your single seed clip, Studio runs a validated 1st-gen Drama 3 pass to mint dedicated voice references for `warm`, `curious`, `playful`, `excited`, `soft`, and `thoughtful` and warms Glitter's prefix cache — giving brand-new avatars full conversational pitch range, rising questions, and unvoiced whispers without recording 6 separate takes.
 4. **Compile & Hot-Register**:
    - Compiles `<slug>_wander_bank.safetensors`, `<slug>_wander_manifest.json`, and `<slug>_voice_ref.json` via `tools/compile_entity_pack.py` and hot-registers the avatar with `/v1/live/register_entity` — **zero server restart required**.
@@ -43,6 +43,8 @@ Provide either your own assets or let Glitter generate them on-demand:
 Speech still begins on the next chunk whatever the idle is doing. When that is mid-move there is a small step as the face returns to the portrait; a hand-made pack shows the same.
 
 **Voices that suit the face.** Left to itself the voice model gives a woman's voice most of the time. The studio shows the engine the chosen portrait, asks whose voice fits, and rolls voices of that kind, checking the pitch of each and rolling again when it comes out wrong. A face it cannot place (a robot, a creature) gets any voice. `POST /v1/studio/roll-voice` and `/v1/studio/roll-voices-stream` take `portrait_b64` for this, or `kind` (`man` / `woman`) to say it outright.
+
+**A voice is cloned with its delivery.** The clip a voice is cloned from decides how every line is read, not only whose voice it is. So everything a voice says while it is being made is ordinary talk from the middle of a conversation: a greeting or an exclamation is read as a performance, and the avatar then performs every line. The first sample of a rolled voice is often a stiff read as well, because the voice model is inventing a speaker while it reads. So once a voice is chosen, the build speaks one plain line four more times in that voice and keeps the best take as the avatar's main voice (`reread_main_voice`); the moods are then takes in that voice. A recorded voice is not read again: it stays as it was said. Every clip that is kept is trimmed and brought to one level (-22 dB), so the avatar does not get louder and quieter as it changes mood. Levelling needs the engine's audio encoder (below); without it clips are kept as they come. On our test box the re-read adds about 20 seconds to a build.
 
 The face is encoded by the engine itself (`POST /v1/live/encode_anchor`: a 512×512 portrait in, the bank's anchor latent out), so a build needs no Python model stack on the box. The engine keeps registered avatars in memory only; when it restarts, the gateway registers a studio-built avatar again the first time someone calls it. Filmed clips belong to one avatar: the engine loads an avatar's clips when it takes the stage and drops the previous avatar's.
 
