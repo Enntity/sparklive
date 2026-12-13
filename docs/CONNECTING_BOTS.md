@@ -37,7 +37,7 @@ For authenticated cloud/proxy endpoints, set `OPENAI_API_KEY` in the gateway env
 export ANTHROPIC_API_KEY="sk-ant-..."
 ./bin/sparklive bridge \
   --kind anthropic \
-  --model claude-sonnet-4-20250514
+  --model claude-haiku-5-5
 ```
 
 ---
@@ -55,6 +55,17 @@ Most people keep `claude` or `codex` authenticated on their Mac/Linux laptop whi
 ./bin/sparklive attach --url https://<your-spark>.ts.net:8790 openai \
   --bot-url http://127.0.0.1:11434/v1 --model qwen3
 ```
+
+The attached session speaks through any avatar that has no mind of its own saved in the studio, such as the starter avatar. An avatar with a saved mind keeps using that mind.
+
+The session stays open for the whole call, so it remembers the conversation; interrupting it stops the reply, not the session. As started above, Claude Code brings everything it has on your laptop: tools, connectors and your personal instructions. That is the point if you want your own agent on the call, and it costs time: the first reply waits for all of it to load. For a plain conversation, leave them out:
+
+```bash
+./bin/sparklive attach --url https://<your-spark>.ts.net:8790 claude --extra-args \
+  "--model claude-sonnet-5-5 --tools '' --strict-mcp-config --disable-slash-commands --setting-sources project"
+```
+
+Measured from a Mac to a Spark on the same network, from sending a typed line to the first sentence reaching the voice: 1.2 to 1.5 s this way, against 0.8 to 1.4 s for a small cloud model called directly from the Mind panel. With nothing left out, on a laptop with many connectors, the first reply took 9 s and later ones about a second.
 
 ---
 

@@ -1668,6 +1668,32 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         print(f"[WebRTC #{pid}] answered in {(time.monotonic()-t0)*1000:.1f} ms", flush=True)
         return web.json_response({"sdp": clean_sdp, "type": pc.localDescription.type})
 
+    async def restore_avatar(app_ref: web.Application, slug: str) -> dict | None:
+        """The engine restarted and knows only its bundled avatars: put a studio-built one back."""
+        if avatar_restore_key not in app_ref:
+            return None
+        try:
+            return await asyncio.get_running_loop().run_in_executor(None, app_ref[avatar_restore_key], slug)
+        except Exception:
+            return None
+
+    def now_on_stage(slug: str) -> None:
+        """A switch took. The bridge reads who is on stage from the telemetry, which is next read from
+        the engine up to half a second from now: a turn in that gap must not go to the avatar who left."""
+        if slug:
+            hub.telemetry["entity"] = slug
+        hub.flush_media_queues()
+
+    async def ws_switch(app_ref: web.Application, payload: dict) -> None:
+        """A native client's switch, with the same care the web page's gets."""
+        slug = str(payload.get("entity") or "")
+        async with hub._http.post(f"{engine_url}/v1/live/switch", json=payload) as r:
+            took = r.status == 200
+        if not took:
+            took = bool((await restore_avatar(app_ref, slug) or {}).get("ok"))
+        if took:
+            now_on_stage(slug)
+
     async def ws_stream(req):
         # No aiohttp PING/PONG heartbeat: 25 fps binary writes + WS_SEND_TIMEOUT_SECS
         # already detect dead peers without tripping URLSessionWebSocketTask's 7.5s PONG race.
@@ -1687,8 +1713,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         req_entity = req.query.get("entity", "").strip().lower()
         if req_entity and req_entity != str(hub.telemetry.get("entity", "")).lower() and hub._http:
             try:
-                await hub._http.post(f"{engine_url}/v1/live/switch", json={"entity": req_entity})
-                hub.flush_media_queues()
+                await ws_switch(req.app, {"entity": req_entity})
             except Exception:
                 pass
         client = hub.register_ws_client(ws, pcm_rate=rate, paired=paired)
@@ -1716,8 +1741,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                             hub.silence_audio_queues()
                             await hub._http.post(f"{engine_url}/v1/live/barge_in")
                         elif mtype == "switch" and data.get("entity"):
-                            await hub._http.post(f"{engine_url}/v1/live/switch", json=data)
-                            hub.flush_media_queues()
+                            await ws_switch(req.app, data)
                     except Exception:
                         pass
                 elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR):
@@ -1776,23 +1800,22 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                     return sresp
                 raw = await r.read()
                 status = r.status
-                if target_path in ("/v1/live/switch", "/v1/live/entity") and status != 200 and avatar_restore_key in req.app:
-                    # The engine restarted and knows only its bundled avatars: put a studio-built one back.
+                if target_path in ("/v1/live/switch", "/v1/live/entity") and status != 200:
                     try:
                         wanted = str(json.loads(body.decode("utf-8")).get("entity") or "")
-                        restored = await asyncio.get_running_loop().run_in_executor(None, req.app[avatar_restore_key], wanted)
                     except Exception:
-                        restored = None
+                        wanted = ""
+                    restored = await restore_avatar(req.app, wanted)
                     if restored and restored.get("ok"):
                         raw, status = json.dumps(restored).encode("utf-8"), 200
                 if target_path in ("/v1/live/switch", "/v1/live/entity", "/v1/live/register_entity") and status == 200:
-                    if target_path in ("/v1/live/switch", "/v1/live/entity"):
-                        hub.flush_media_queues()
                     try:
                         parsed_req = json.loads(body.decode("utf-8")) if body else {}
                         sw_ent = str(parsed_req.get("entity") or "")
                     except Exception:
                         sw_ent = ""
+                    if target_path in ("/v1/live/switch", "/v1/live/entity"):
+                        now_on_stage(sw_ent)
                     asyncio.create_task(_maybe_auto_forge(req.app, sw_ent))
                 elif target_path == "/v1/live/direct" and r.status == 200 and (b'"gesture"' in body or b'"mood"' in body):
                     hub.trim_idle_for_gesture()

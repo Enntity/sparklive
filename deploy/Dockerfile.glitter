@@ -2,8 +2,13 @@
 # Reproducible NVIDIA DGX Spark (GB10 / SM121) Glitter Sparkles presence image.
 FROM nvcr.io/nvidia/pytorch:25.10-py3
 
-RUN apt-get update && apt-get install -y --no-install-recommends ninja-build cmake zlib1g-dev \
-    && rm -rf /var/lib/apt/lists/*
+# ffmpeg with libx264 is used at run time: the engine prepares a portrait for filming with it and
+# saves each filmed clip as an MP4, which the studio plays back and judges before keeping the clip.
+# The last line fails the build if the encoder is missing.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ninja-build cmake zlib1g-dev libjpeg-turbo8-dev ffmpeg libx264-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libx264
 
 ARG GLITTER_REPO=https://github.com/Enntity/glitter.git
 ARG GLITTER_REF=main

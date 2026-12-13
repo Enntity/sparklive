@@ -26,6 +26,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -1217,6 +1218,32 @@ def build_avatar_pack(
         activated=activated_live,
         warnings=warnings,
     )
+
+
+def adopt_shipped_avatars(packs_root: Path, banks_dir: Path) -> None:
+    """An avatar folder that arrived from elsewhere (the starter, or a copy from another box) carries its
+    compiled files in `bank/` and its filmed gesture clips in `dynamic_pack/`. Put each where the engine
+    reads it, unless a file of that name is already there: what was built or changed here wins.
+    Only the folder's own files are taken: a link in it could point anywhere on the box."""
+    assets_dir = os.environ.get("SPARKLIVE_ASSETS_DIR", "").strip()
+    for bank in packs_root.glob("*-avatar/bank"):
+        home = bank.parent.resolve()
+        slug = slugify_avatar(bank.parent.name.removesuffix("-avatar"))
+        moves = [(src, banks_dir / src.name) for src in bank.glob(f"{slug}_*")]
+        if assets_dir:
+            clips = bank.parent / "dynamic_pack"
+            clips_home = Path(assets_dir) / "scene_cache" / "dynamic_pack" / slug
+            moves += [(src, clips_home / src.relative_to(clips)) for src in clips.rglob("*")]
+        for src, dst in moves:
+            if dst.exists() or not src.is_file() or home not in src.resolve().parents:
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            arriving = dst.with_name(f".{dst.name}.{os.getpid()}.part")  # never a half-written file under its name
+            try:
+                shutil.copyfile(src, arriving)
+                os.replace(arriving, dst)
+            finally:
+                arriving.unlink(missing_ok=True)
 
 
 def list_studio_avatars(packs_root: Path, banks_dir: Path) -> list[dict[str, Any]]:

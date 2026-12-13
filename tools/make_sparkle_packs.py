@@ -231,13 +231,13 @@ def main() -> int:
         return out_p
 
     b_avatar = write_bundle(
-        "avatar_only_bundle.json", "sparklive-avatar-only", "avatar-only", avatar_only_packs
+        "sparklive-avatar-only.json", "sparklive-avatar-only", "avatar-only", avatar_only_packs
     )
     b_pres = write_bundle(
-        "presence_only_bundle.json", "spark-presence-only", "presence", presence_only_packs
+        "sparklive-presence.json", "sparklive-presence", "presence", presence_only_packs
     )
     b_single = write_bundle(
-        "single_box_bundle.json", "spark-single-box", "single-box", bundle_packs
+        "sparklive-single-box.json", "sparklive-single-box", "single-box", bundle_packs
     )
     # Keep presence_bundle.json as canonical default pointing to full single-box bundle
     b_compat = write_bundle(

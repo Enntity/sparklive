@@ -1,13 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SparkLive Compose Stack (Glitter Engine + WebRTC Gateway + Voice-Call Bridge + Avatar Studio).
 #
-# Deployment profiles:
-#   1. Single-Box All-in-One (voice, 25fps video, STT+prosody, SparkScore, local LLM):
-#        SPARKLIVE_BUNDLE=single_box_bundle.json docker compose up -d
-#   2. Presence Service (voice, 25fps video, STT+prosody, SparkScore — connect any external bot):
-#        SPARKLIVE_BUNDLE=presence_only_bundle.json docker compose up -d
-#   3. Avatar-Only Service (Drama 3 + FlashHead only):
-#        SPARKLIVE_BUNDLE=avatar_only_bundle.json docker compose up -d
+# `./bin/sparklive install --profile <name>` fetches a profile's model packs and writes its bundle,
+# `sparklive-<name>.json`, into the packs folder. `./bin/sparklive up --profile <name>` serves it.
+# By hand: SPARKLIVE_BUNDLE=sparklive-presence.json docker compose up -d
 
 services:
   glitter:
@@ -27,7 +23,7 @@ services:
       - glitter
       - serve-presence
       - --bundle
-      - /packs/${SPARKLIVE_BUNDLE:-presence_only_bundle.json}
+      - /packs/${SPARKLIVE_BUNDLE:-sparklive-presence.json}
       - --entity
       - ${SPARKLIVE_ENTITY:-default}
       - --mood
@@ -36,6 +32,25 @@ services:
       - ${SPARKLIVE_HEADROOM_GIB:-4}
       - --port
       - "${SPARKLIVE_ENGINE_PORT:-8791}"
+      # Where the engine keeps what it films and encodes while building avatars.
+      - --scene-cache
+      - /assets/scene_cache
+
+  # Not started by `up`. `docker compose run --rm install <bundle>` fetches a bundle's model packs;
+  # `docker compose run --rm install-avatar <source>` fetches a ready-made avatar.
+  install:
+    image: ${SPARKLIVE_GLITTER_IMAGE:-sparklive-glitter:sm121}
+    profiles: ["install"]
+    entrypoint: ["glitter", "install", "--dir", "/packs"]
+    volumes:
+      - ${SPARKLIVE_PACKS_DIR:-./packs}:/packs:rw
+
+  install-avatar:
+    image: ${SPARKLIVE_GLITTER_IMAGE:-sparklive-glitter:sm121}
+    profiles: ["install"]
+    entrypoint: ["glitter", "install", "--dir", "/state/avatars"]
+    volumes:
+      - ${SPARKLIVE_STATE_DIR:-./state}/avatars:/state/avatars:rw
 
   gateway:
     image: ${SPARKLIVE_GATEWAY_IMAGE:-sparklive-gateway:latest}

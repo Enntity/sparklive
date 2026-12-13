@@ -356,7 +356,7 @@ def _build_local_adapter(
         key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
         return AnthropicSSEAdapter(
             api_key=key,
-            model=model or "claude-sonnet-4-20250514",
+            model=model or "claude-haiku-5-5",
             base_url=bot_url or "https://api.anthropic.com",
             system_prompt=sys_prompt,
         )

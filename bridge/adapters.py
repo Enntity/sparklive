@@ -19,7 +19,6 @@ from dataclasses import dataclass, field
 import json
 import os
 import shlex
-import signal
 import uuid
 from typing import Any, AsyncIterator
 
@@ -228,7 +227,7 @@ class AnthropicSSEAdapter(BotAdapter):
     def __init__(
         self,
         api_key: str,
-        model: str = "claude-sonnet-4-20250514",
+        model: str = "claude-haiku-5-5",
         base_url: str = "https://api.anthropic.com",
         system_prompt: str = DEFAULT_VOICE_SYSTEM_PROMPT,
         max_tokens: int = 320,
@@ -249,6 +248,18 @@ class AnthropicSSEAdapter(BotAdapter):
         if self._session and not self._session.closed:
             await self._session.close()
             self._session = None
+
+    def _spoken_reply_settings(self) -> dict[str, Any]:
+        """Current Claude models think before they answer unless told not to, and thinking is paid for out
+        of max_tokens: the first word comes late and a short cap can cut the reply off. Turn it off the way
+        each family accepts; where it cannot be turned off, ask for the least and leave it room."""
+        if not self.model.startswith("claude-"):
+            return {}
+        if self.model.startswith(("claude-fable", "claude-mythos", "claude-opus-5-5")):
+            return {"output_config": {"effort": "low"}, "max_tokens": self.max_tokens + 1024}
+        if self.model.startswith("claude-sonnet-5-5"):
+            return {"thinking": {"type": "between_tools"}}
+        return {"thinking": {"type": "disabled"}}
 
     async def stream_turn(
         self,
@@ -293,6 +304,7 @@ class AnthropicSSEAdapter(BotAdapter):
             "messages": messages,
             "max_tokens": self.max_tokens,
             "stream": True,
+            **self._spoken_reply_settings(),
         }
         http = await self._http()
         try:
@@ -342,10 +354,12 @@ class ClaudeCodeAdapter(BotAdapter):
         self.system_prompt = system_prompt
         self._proc: asyncio.subprocess.Process | None = None
         self._lock = asyncio.Lock()
+        self._replying = False  # a message went in and its closing `result` has not come out yet
 
     async def _ensure_proc(self) -> asyncio.subprocess.Process:
         if self._proc is not None and self._proc.returncode is None:
             return self._proc
+        self._replying = False
         cmd = [
             self.binary,
             "--print",
@@ -370,11 +384,28 @@ class ClaudeCodeAdapter(BotAdapter):
         return self._proc
 
     async def notify_barge_in(self) -> None:
-        if self._proc is not None and self._proc.returncode is None:
-            try:
-                self._proc.send_signal(signal.SIGINT)
-            except ProcessLookupError:
-                pass
+        """Stop the reply in progress. The session, and what it remembers of the call, stays.
+
+        An interrupt signal would end the whole session, so the stop is asked for on its input.
+        """
+        if self._replying and self._proc is not None:
+            await self._ask_to_stop(self._proc)
+
+    @staticmethod
+    async def _send(proc: asyncio.subprocess.Process, line: dict[str, Any]) -> bool:
+        """Write one line to the session. False when the session is no longer there to read it."""
+        if proc.returncode is not None or proc.stdin is None:
+            return False
+        try:
+            proc.stdin.write((json.dumps(line) + "\n").encode("utf-8"))
+            await proc.stdin.drain()
+        except (ConnectionError, RuntimeError):
+            return False
+        return True
+
+    async def _ask_to_stop(self, proc: asyncio.subprocess.Process) -> None:
+        stop = {"type": "control_request", "request_id": uuid.uuid4().hex, "request": {"subtype": "interrupt"}}
+        await self._send(proc, stop)
 
     async def close(self) -> None:
         if self._proc is not None and self._proc.returncode is None:
@@ -384,6 +415,33 @@ class ClaudeCodeAdapter(BotAdapter):
             except asyncio.TimeoutError:
                 self._proc.kill()
         self._proc = None
+        self._replying = False
+
+    async def _finish_last_reply(self, proc: asyncio.subprocess.Process) -> asyncio.subprocess.Process:
+        """A reply that was cut short may still be running, and its tail is in the pipe.
+
+        Stop it (a second request is harmless), read past it, or failing that start a new session.
+        """
+        await self._ask_to_stop(proc)
+
+        async def tail_read() -> bool:
+            assert proc.stdout is not None
+            while raw := await proc.stdout.readline():
+                try:
+                    if json.loads(raw).get("type") == "result":
+                        return True
+                except json.JSONDecodeError:
+                    continue
+            return False
+
+        try:
+            if await asyncio.wait_for(tail_read(), timeout=5.0):
+                self._replying = False
+                return proc
+        except asyncio.TimeoutError:
+            pass
+        await self.close()
+        return await self._ensure_proc()
 
     async def stream_turn(
         self,
@@ -396,14 +454,19 @@ class ClaudeCodeAdapter(BotAdapter):
     ) -> AsyncIterator[BotEvent]:
         async with self._lock:
             proc = await self._ensure_proc()
-            assert proc.stdin is not None and proc.stdout is not None
+            if self._replying:
+                proc = await self._finish_last_reply(proc)
+            assert proc.stdout is not None
             prompt = f"{system_hint}\n\n{user_text}" if system_hint else user_text
             msg = {
                 "type": "user",
                 "message": {"role": "user", "content": [{"type": "text", "text": prompt}]},
             }
-            proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
-            await proc.stdin.drain()
+            self._replying = True  # before the write: a stop that arrives while it drains still counts
+            if not await self._send(proc, msg):
+                await self.close()  # the next turn starts a new session
+                yield BotEvent(kind="error", error="claude exited")
+                return
 
             emitted_text = ""
             while True:
@@ -418,7 +481,9 @@ class ClaudeCodeAdapter(BotAdapter):
                         return
                     continue
                 if not raw:
-                    break
+                    await self.close()  # the session ended; the next turn starts a new one
+                    yield BotEvent(kind="error", error="claude exited")
+                    return
                 try:
                     evt = json.loads(raw.decode("utf-8", errors="replace"))
                 except json.JSONDecodeError:
@@ -441,12 +506,12 @@ class ClaudeCodeAdapter(BotAdapter):
                         emitted_text = full
                         yield BotEvent(kind="text_delta", text=diff)
                 elif etype == "result":
+                    self._replying = False
                     if evt.get("is_error"):
                         yield BotEvent(kind="error", error=str(evt.get("result") or "claude_error"))
                         return
                     yield BotEvent(kind="turn_end")
                     return
-            yield BotEvent(kind="turn_end")
 
 
 class CodexAdapter(BotAdapter):
@@ -692,7 +757,7 @@ def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http:/
         api_key = _configured_key(cfg, "ANTHROPIC_API_KEY")
         return AnthropicSSEAdapter(
             api_key=api_key,
-            model=str(cfg.get("model") or "claude-sonnet-4-20250514"),
+            model=str(cfg.get("model") or "claude-haiku-5-5"),
             base_url=str(cfg.get("base_url") or "https://api.anthropic.com"),
             system_prompt=sys_prompt,
             max_tokens=int(cfg.get("max_tokens", 320)),
