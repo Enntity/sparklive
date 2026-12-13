@@ -838,8 +838,12 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
   let replacing = false, typing = false, picking = false, savingKey = false, filter = "";
   const q = (sel) => root.querySelector(sel);
   const sig = () => `${b.provider}|${b.base_url}|${b.model}`;
+  const form = (root.form = {}); // the panel is reused: an answer that arrives late must not paint the next form
 
   function draw() {
+    if (root.form !== form) return;
+    // Leaving a field redraws the form. Under a button that is being pressed that would swallow its click.
+    if (root.querySelector("button:active")) return void setTimeout(draw, 40);
     const p = provider(b.provider), rt = S.runtime;
     const direct = b.mode !== "runtime";
     root.innerHTML = `
@@ -881,9 +885,11 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
   }
   async function saveKeys() {
     if (key && b.mode !== "runtime") {
-      const r = await send("/v1/mind/keys", { provider: b.provider, api_key: key, base_url: b.base_url });
+      const whose = b.provider; // the provider may be changed while the key is on its way
+      const r = await send("/v1/mind/keys", { provider: whose, api_key: key, base_url: b.base_url });
       if (!r.ok) throw new Error(r.error);
-      provider(b.provider).has_key = true;
+      provider(whose).has_key = true;
+      for (const was of Object.keys(S.tested)) if (was.startsWith(`${whose}|`)) delete S.tested[was]; // checked with the old key
       key = "";
       if (q(".f-key")) q(".f-key").value = "";
     }
@@ -962,19 +968,21 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
   }
   async function test() {
     read();
-    const at = sig();
-    S.tested[at] = { busy: true };
-    const show = () => { if (at === sig() && q(".f-check")) q(".f-check").innerHTML = checkLine(); }; // only this line: someone may be typing above it
+    const at = sig(), mine = (S.tested[at] = { busy: true });
+    // only this line is redrawn: someone may be typing above it
+    const show = () => { if (root.form === form && at === sig() && q(".f-check")) q(".f-check").innerHTML = checkLine(); };
     show();
-    S.tested[at] = await send("/v1/mind/test", { slug: "test", name: m.name || "Nova", persona: m.persona, brain: b }).catch((err) => ({ ok: false, error: err.message }));
+    const answer = await send("/v1/mind/test", { slug: "test", name: m.name || "Nova", persona: m.persona, brain: b }).catch((err) => ({ ok: false, error: err.message }));
+    if (S.tested[at] === mine) S.tested[at] = answer; // unless the key changed or it was asked again meanwhile
     show();
   }
-  function check() { if (ready() && !S.tested[sig()]) test(); }
+  let checking = Promise.resolve(); // the check in flight, so that a call can wait for its answer
+  function check() { if (ready() && !S.tested[sig()]) checking = test(); }
   async function keepKey() {
     read();
     if (!key || savingKey) return;
     savingKey = true;
-    try { await saveKeys(); replacing = false; note = ""; delete S.tested[sig()]; } catch (err) { note = err.message; }
+    try { await saveKeys(); replacing = false; note = ""; } catch (err) { note = err.message; }
     savingKey = false;
     draw();
   }
@@ -989,7 +997,7 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
     else if (t.classList.contains("f-replace")) { replacing = true; draw(); q(".f-key").focus(); }
     else if (t.classList.contains("f-typing")) { typing = !typing; draw(); }
     else if (t.classList.contains("f-retry")) { delete S.models[listKey()]; draw(); }
-    else if (t.classList.contains("f-test")) { delete S.tested[sig()]; test(); }
+    else if (t.classList.contains("f-test")) { delete S.tested[sig()]; check(); }
     else if (t.classList.contains("f-go")) {
       busy = true;
       t.disabled = true;
@@ -999,8 +1007,10 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
         if (b.mode !== "runtime" && p.needs_key && !p.has_key && !key) throw new Error("Paste your key: without one they cannot answer.");
         if (b.mode !== "runtime" && b.provider !== "local" && !b.model && !p.default_model) throw new Error("Choose a model.");
         await saveKeys();
+        check(); // a key or a model typed a moment ago has not been tried yet
+        await checking;
         const tried = S.tested[sig()];
-        if (b.mode !== "runtime" && tried && !tried.busy && !tried.ok) throw new Error(`This mind is not answering yet. ${reason(tried)}`);
+        if (b.mode !== "runtime" && tried && !tried.ok) throw new Error(`This mind is not answering yet. ${reason(tried)}`);
         await onSubmit(read());
       }
       catch (err) { busy = false; draw(); q(".f-err").textContent = err.message; }
@@ -1016,7 +1026,7 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
     }
     else if (e.target.classList.contains("f-base")) { read(); b.model = ""; draw(); }
     else if (e.target.classList.contains("f-key")) keepKey();
-    else if (e.target.matches("input.f-model")) { read(); draw(); } // a model id typed by hand: check it once it is whole
+    else if (e.target.matches("input.f-model")) { read(); check(); } // a model id typed by hand: check it once it is whole
   };
   root.oninput = (e) => {
     if (e.target.classList.contains("f-name")) q(".f-go").textContent = action(e.target.value.trim());

@@ -85,6 +85,8 @@ class FirstRun(unittest.TestCase):
         self.assertNotIn("f-savekey", form)
         self.assertNotIn("Hear the first word", form)
         self.assertIn("This mind is not answering yet.", form)  # and a mind that failed its check is not called
+        self.assertLess(form.index("await checking;"), form.index("This mind is not answering yet."))  # nor one still being checked
+        self.assertIn('if (root.querySelector("button:active")) return void setTimeout(draw, 40);', form)  # a redraw never eats a click
 
     def test_a_long_model_list_is_searched_not_scrolled(self):
         form = PAGE[PAGE.index("function mindForm("):PAGE.index("async function saveMind(")]

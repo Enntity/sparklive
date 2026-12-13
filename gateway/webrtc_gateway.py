@@ -1577,15 +1577,15 @@ async def serve(app: web.Application, host: str, port: int, https_port: int, tls
     runner = web.AppRunner(app, handle_signals=True)
     await runner.setup()
     try:
-        await web.TCPSite(runner, host, port).start()
-        print(f"[gateway] http://{host}:{port}", flush=True)
-        if https_port:
+        if https_port:  # first: once the plain port answers, /health already says whether HTTPS opened
             try:
                 await web.TCPSite(runner, host, https_port, ssl_context=https_context(tls_dir)).start()
                 app[HTTPS_KEY]["port"] = https_port
                 print(f"[gateway] https://{host}:{https_port} (certificate in {tls_dir})", flush=True)
             except Exception as exc:
                 print(f"[gateway] no HTTPS on port {https_port}: {exc}", flush=True)
+        await web.TCPSite(runner, host, port).start()
+        print(f"[gateway] http://{host}:{port}", flush=True)
         await asyncio.Event().wait()
     finally:
         await runner.cleanup()

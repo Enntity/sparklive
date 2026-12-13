@@ -82,7 +82,7 @@ class SparkLiveCli(unittest.TestCase):
             docker.write_text("#!/bin/sh\nexit 0\n")
             docker.chmod(0o755)
             env = {"SPARKLIVE_PACKS_DIR": f"{tmp}/packs", "SPARKLIVE_STATE_DIR": f"{tmp}/state", "SPARKLIVE_PORT": "",
-                   "SPARKLIVE_BOT_KIND": "",
+                   "SPARKLIVE_BOT_KIND": "", "SPARKLIVE_HTTPS_PORT": "",
                    "SPARKLIVE_ASSETS_DIR": f"{tmp}/assets", "PATH": f"{tmp}:{os.environ['PATH']}"}  # fmt: skip
             self.assertIn("./bin/sparklive up", sparklive("install", env=env).stdout)
             self.assertIn("./bin/sparklive up --profile compact", sparklive("install", "--profile", "compact", env=env).stdout)

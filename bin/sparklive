@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 from pathlib import Path
@@ -234,7 +235,7 @@ def _https_port_open(port: str, wait_s: float = 6.0) -> int | None:
                 body = r.read()
         except urllib.error.HTTPError as err:  # 503 while the engine loads its models: the gateway itself is up
             body = err.read()
-        except OSError:
+        except (OSError, http.client.HTTPException):  # nothing there yet, or something that is not the gateway
             body = b""
         try:
             return int(json.loads(body)["https_port"])
@@ -259,6 +260,7 @@ def _after_up(profile: str, bot_kind: str) -> str:
     if opened or (asked and opened is None):
         lines += [
             f"  From another computer  https://{host}:{opened or asked}",
+            f"{pad}(or https://{socket.gethostname()}:{opened or asked} where that name is known)",
             f"{pad}Its certificate is self-signed, so the browser asks once before it opens the",
             f"{pad}page. Browsers allow the microphone only over https or on localhost.",
         ]
