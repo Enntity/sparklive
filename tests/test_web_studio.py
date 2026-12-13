@@ -18,7 +18,7 @@ from aiohttp.test_utils import AioHTTPTestCase, TestServer  # noqa: E402
 
 from gateway.webrtc_gateway import create_app  # noqa: E402
 from bridge.call_session import VOICE_BRIDGE_KEY  # noqa: E402
-from studio.api import AVATAR_RESTORE_KEY  # noqa: E402
+from studio.api import AVATAR_RESTORE_KEY, AVATARS_GONE_KEY  # noqa: E402
 
 PAGE = (REPO / "web" / "index.html").read_text(encoding="utf-8")
 SDK = (REPO / "sdk" / "web" / "spark-live.js").read_text(encoding="utf-8")
@@ -127,6 +127,21 @@ class FirstRun(unittest.TestCase):
         self.assertIn("else if (busy && !S.forge) watchMaking();", motion)
         self.assertIn(".making { position: sticky;", PAGE)  # the line stays in view wherever the list is scrolled
 
+    def test_deleting_an_avatar_or_a_clip_is_asked_first(self):
+        home = PAGE[PAGE.index("async function removeAvatar("):PAGE.index("async function goHome(")]
+        self.assertIn("if (!(await sure(`Delete ${name}?`", home)
+        self.assertIn('await j(`/v1/studio/avatars/${encodeURIComponent(slug)}`, { method: "DELETE" });', home)
+        self.assertIn("if (!r.ok) return toast(r.error);", home)  # the mind stays when the avatar did
+        self.assertLess(home.index("/v1/studio/avatars/"), home.index("/v1/mind/"))
+        clip = PAGE[PAGE.index("async function removeClip("):PAGE.index('$("pane").addEventListener("input"')]
+        self.assertIn("if (!(await sure(`Delete ${c.title}?`", clip)
+        self.assertIn("/v1/studio/motions/${encodeURIComponent(slug)}/${encodeURIComponent(id)}", clip)
+        # only what the studio may delete carries the button; the question starts on Keep and Escape answers it
+        self.assertIn("S.avatars.find((a) => a.slug === slug)?.removable ?", PAGE)
+        self.assertIn("${c.removable ? `<button class=\"icon bin\" data-bin=", PAGE)
+        self.assertIn('$("sureNo").focus();', PAGE)
+        self.assertIn('if ($("sure").open) return;', PAGE)
+
     def test_a_long_model_list_is_searched_not_scrolled(self):
         form = PAGE[PAGE.index("function mindForm("):PAGE.index("async function saveMind(")]
         self.assertIn('data-model="${esc(id)}"', form)  # each match is a row to click
@@ -153,7 +168,7 @@ class NativeClientStream(AioHTTPTestCase):
             return web.json_response({"ok": False, "error": "unknown entity"}, status=404)
 
         async def health(_req):
-            return web.json_response({"ok": True, "entity": self.on_stage})
+            return web.json_response({"ok": True, "entity": self.on_stage, "available_entities": ["bundled", "vale"]})
 
         engine.router.add_post("/v1/live/switch", switch)
         engine.router.add_get("/health", health)
@@ -189,16 +204,30 @@ class NativeClientStream(AioHTTPTestCase):
         mind = {"name": "Vale", "brain": {"provider": "ollama"}}
         elsewhere = {"Sec-Fetch-Site": "cross-site", "Origin": "https://elsewhere.example"}
         for method, path in (("PUT", "/v1/mind/vale"), ("POST", "/v1/mind/keys"), ("POST", "/v1/studio/avatars"),
+                             ("DELETE", "/v1/studio/avatars/vale"), ("DELETE", "/v1/studio/motions/vale/nod"),
                              ("OPTIONS", "/v1/mind/vale")):  # fmt: skip
             r = await self.client.request(method, path, json=mind, headers=elsewhere)
             self.assertEqual(r.status, 403, f"{method} {path}")
+        # over plain http a browser sends no Sec-Fetch-Site, only where the page came from
+        for method, path in (("PUT", "/v1/mind/vale"), ("DELETE", "/v1/studio/avatars/vale"), ("OPTIONS", "/v1/mind/vale")):
+            r = await self.client.request(method, path, json=mind, headers={"Origin": "http://elsewhere.example"})
+            self.assertEqual(r.status, 403, f"{method} {path} over plain http")
         self.assertIsNone((await (await self.client.get("/v1/mind/vale")).json())["mind"])
+        own = {"Origin": str(self.client.make_url("")).rstrip("/")}
+        self.assertEqual((await self.client.put("/v1/mind/vale", json=mind, headers=own)).status, 200)
+        self.assertEqual((await self.client.delete("/v1/mind/vale", headers=own)).status, 200)
 
         for headers in ({"Sec-Fetch-Site": "same-origin"}, {}):  # this box's own page; an app that is not a browser
             self.assertEqual((await self.client.put("/v1/mind/vale", json=mind, headers=headers)).status, 200)
         # A page elsewhere that embeds the SDK still places calls and reads what is here.
         self.assertEqual((await self.client.get("/v1/mind/vale", headers=elsewhere)).status, 200)
         self.assertNotEqual((await self.client.post("/v1/bridge/config", json={}, headers=elsewhere)).status, 403)
+
+    async def test_a_deleted_avatar_is_not_offered_while_the_engine_still_holds_it(self):
+        offered = lambda: self.client.get("/health")
+        self.assertEqual((await (await offered()).json())["available_entities"], ["bundled", "vale"])
+        self.app[AVATARS_GONE_KEY] = lambda: {"vale"}
+        self.assertEqual((await (await offered()).json())["available_entities"], ["bundled"])
 
     async def test_an_avatar_a_restarted_engine_forgot_is_put_back(self):
         async with self.client.ws_connect("/ws/stream?paired=1&entity=vale") as ws:

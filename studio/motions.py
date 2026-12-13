@@ -29,7 +29,17 @@ import urllib.error
 import urllib.request
 from typing import Any, AsyncIterator, Callable
 
-from .builder import IDLE_MOODS, add_bank_clip, bank_takes_clips, register_avatar_live
+from .builder import (
+    IDLE_MOODS,
+    add_bank_clip,
+    bank_clip_ids,
+    bank_takes_clips,
+    filmed_clips_dir,
+    register_avatar_live,
+    remove_avatar,
+    remove_bank_clip,
+    studio_made,
+)
 
 
 # Canonical Standard Motion Catalog (plain-English 1-sentence prompts; aligned with Glitter
@@ -497,6 +507,9 @@ def clip_is_natural(quality: dict[str, Any] | None, *, one_shot: bool = False, r
     )
 
 
+_FILMING = threading.Lock()
+
+
 @dataclass
 class MotionForgeManager:
     """Coordinates automatic missing-motion backfill and on-demand Avatar Studio clip forging."""
@@ -516,9 +529,13 @@ class MotionForgeManager:
     )
     _tasks: dict[str, asyncio.Task[Any]] = field(default_factory=dict, init=False, repr=False)
     _clip_state: dict[str, dict[str, str]] = field(default_factory=dict, init=False, repr=False)
-    _filming: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    # One clip is filmed at a time on this box, whichever manager asks: they write the same banks.
+    _filming: threading.Lock = field(default_factory=lambda: _FILMING, init=False, repr=False)
     _filmed: dict[tuple[str, str], tuple[float, dict[str, Any]]] = field(default_factory=dict, init=False, repr=False)
     _clip_meta: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict, init=False, repr=False)
+    # Clips deleted here. The engine has no way to forget a clip it kept as filmed: it plays one
+    # until the avatar next comes on stage, and the studio stops listing it at once.
+    _deleted: dict[str, set[str]] = field(default_factory=dict, init=False, repr=False)
 
     def _base(self) -> str:
         return self.engine_url.rstrip("/")
@@ -529,38 +546,99 @@ class MotionForgeManager:
     def _clips_dir(self, slug: str) -> Path:
         return self._pack_dir(slug) / "clips"
 
-    def _update_pack_manifest_clip(self, slug: str, spec: dict[str, Any], mp4_path: Path) -> None:
-        pack_dir = self._pack_dir(slug)
-        man_path = pack_dir / "manifest.json"
-        if not man_path.is_file():
-            return
+    def _update_pack_manifest_clip(self, slug: str, clip_id: str, spec: dict[str, Any] | None) -> None:
+        """Write a clip into the avatar folder's own list of clips, or with no spec take it out."""
+        man_path = self._pack_dir(slug) / "manifest.json"
         try:
             meta = json.loads(man_path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, ValueError):
             return
-        clips = meta.get("clips")
-        if not isinstance(clips, list):
-            clips = []
-        cid = canon_motion_id(spec["id"])
-        rel_video = f"clips/{cid}.mp4"
-        entry = {
-            "id": cid,
-            "title": str(spec.get("title") or cid),
-            "category": str(spec.get("category") or "gesture"),
-            "mood": str(spec.get("mood") or "warm"),
-            "one_shot": bool(spec.get("one_shot", spec.get("category") != "idle")),
-            "is_base_idle": bool(spec.get("is_base_idle", cid == "idle-warm")),
-            "video": rel_video,
-            "bookended": True,
-            "prompt": str(spec.get("prompt") or ""),
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }
-        clips = [c for c in clips if canon_motion_id(str(c.get("id") or "")) != cid]
-        clips.append(entry)
+        cid = canon_motion_id(clip_id)
+        listed = meta.get("clips") if isinstance(meta.get("clips"), list) else []
+        clips = [c for c in listed if canon_motion_id(str(c.get("id") or "")) != cid]
+        if spec is None and len(clips) == len(listed):
+            return
+        if spec is not None:
+            clips.append(
+                {
+                    "id": cid,
+                    "title": str(spec.get("title") or cid),
+                    "category": str(spec.get("category") or "gesture"),
+                    "mood": str(spec.get("mood") or "warm"),
+                    "one_shot": bool(spec.get("one_shot", spec.get("category") != "idle")),
+                    "is_base_idle": bool(spec.get("is_base_idle", cid == "idle-warm")),
+                    "video": f"clips/{cid}.mp4",
+                    "bookended": True,
+                    "prompt": str(spec.get("prompt") or ""),
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            if meta.get("pack_tier") == "minimal":
+                meta["pack_tier"] = "core"
         meta["clips"] = clips
-        if meta.get("pack_tier") == "minimal" and clips:
-            meta["pack_tier"] = "core"
         man_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    def _clip_files(self, slug: str, cid: str) -> list[Path]:
+        """Where a clip of an avatar the studio made is kept besides the bank: its film, the engine's
+        copy when it stayed as filmed, and the copy a starter avatar arrived with, which would be
+        adopted again. A hand-made pack's files are not the studio's: for one, nothing."""
+        if not studio_made(self._pack_dir(slug), self.banks_dir, slug):
+            return []
+        engine_kept = filmed_clips_dir(slug)
+        kept = [
+            self._clips_dir(slug) / f"{cid}.mp4",
+            self._pack_dir(slug) / "dynamic_pack" / "gestures" / f"{cid}.glitclip",
+            *([engine_kept / "gestures" / f"{cid}.glitclip"] if engine_kept else []),
+        ]
+        return [path for path in kept if path.is_file()]
+
+    def making(self, slug: str) -> bool:
+        """Whether a clip of this avatar is being made, or waits its turn."""
+        task = self._tasks.get(slug)
+        return (task is not None and not task.done()) or any(
+            state in ("generating", "queued") for state in (self._clip_state.get(slug) or {}).values()
+        )
+
+    def remove_avatar(self, slug: str) -> bool:
+        """Delete an avatar's files and what is remembered of it, so one built again under the name
+        starts clean. False while a clip is being filmed: a filming would write its bank back."""
+        if not self._filming.acquire(blocking=False):
+            return False
+        try:
+            remove_avatar(self.packs_root, self.banks_dir, slug)
+            for remembered in (self._tasks, self._clip_state, self._clip_meta, self._deleted):
+                remembered.pop(slug, None)
+            for key in [key for key in self._filmed if key[0] == slug]:
+                del self._filmed[key]
+        finally:
+            self._filming.release()
+        return True
+
+    def remove_clip(self, slug: str, clip_id: str) -> dict[str, Any]:
+        """Delete one clip of an avatar: out of its bank, its folder and the engine's own store. A
+        standard clip can be made again; a move of the user's own is gone. `status` is the answer's."""
+        cid = canon_motion_id(clip_id)
+        spec = _CATALOG_BY_ID.get(cid) or {}
+        title = str(spec.get("title") or cid.replace("-", " ").title())
+        if spec.get("is_base_idle"):
+            return {"ok": False, "status": 409, "error": f"{title} is a clip the avatar rests on, so it stays."}
+        if not self._filming.acquire(blocking=False):  # a filming writes the same bank
+            return {"ok": False, "status": 409, "error": "A clip is being made. Delete this one when it is done."}
+        try:
+            files = self._clip_files(slug, cid)
+            if not (files or cid in bank_clip_ids(self.banks_dir, slug)):
+                return {"ok": False, "status": 404, "error": f"{title} is not a clip the studio can delete."}
+            for path in files:
+                path.unlink(missing_ok=True)
+            in_bank = remove_bank_clip(self.banks_dir, slug, cid)
+            self._update_pack_manifest_clip(slug, cid, None)
+            self._deleted.setdefault(slug, set()).add(cid)
+            for remembered in (self._clip_state, self._clip_meta):
+                remembered.get(slug, {}).pop(cid, None)
+        finally:
+            self._filming.release()
+        self._show_new_bank(slug, [{"compiled": in_bank}])
+        return {"ok": True, "status": 200, "deleted": cid}
 
     def inspect_entity_motions(self, slug: str) -> dict[str, Any]:
         """Return unified Ready / Generating / Missing inventory across Glitter + local Studio clips."""
@@ -582,15 +660,20 @@ class MotionForgeManager:
         has_ltx_forge = bool(caps.get("motion_forge") or caps.get("ltx_video"))
         has_wan = bool(caps.get("video_gen")) and not has_ltx_forge
 
+        deleted = self._deleted.get(slug) or set()
         ready_glitter: dict[str, dict[str, Any]] = {}
         for item in glitter_inv.get("standard") or []:
-            if item.get("status") == "ready":
-                ready_glitter[canon_motion_id(str(item.get("id") or ""))] = item
+            cid = canon_motion_id(str(item.get("id") or ""))
+            if item.get("status") == "ready" and cid not in deleted:
+                ready_glitter[cid] = item
         dyn_by_id: dict[str, dict[str, Any]] = {}
         for c in (glitter_inv.get("dynamic") or {}).get("clips") or []:
             cid = canon_motion_id(str(c.get("id") or ""))
-            if cid:
+            if cid and cid not in deleted:
                 dyn_by_id[cid] = c
+        in_bank = bank_clip_ids(self.banks_dir, slug)
+        # a clip the studio can delete: one it holds, other than the clips the avatar rests on
+        removable = lambda cid, rest=False: not rest and (cid in in_bank or bool(self._clip_files(slug, cid)))
 
         clips_dir = self._clips_dir(slug)
         live_states = dict(self._clip_state.get(slug) or {})  # a copy: a stream may add a clip while this is read
@@ -641,6 +724,7 @@ class MotionForgeManager:
                     "prompt_key": spec.get("prompt_key", ""),
                     "status": status,
                     "source": source,
+                    "removable": status == "ready" and removable(cid, bool(spec.get("is_base_idle"))),
                     "preview_url": f"/v1/studio/clip/{slug}/{cid}.mp4" if has_mp4 else None,
                     "duration_s": (d_item or {}).get("duration_s") or extra.get("duration_s"),
                     "bookend_psnr_db": extra.get("bookend_psnr_db"),
@@ -675,6 +759,7 @@ class MotionForgeManager:
                     "prompt": str((d_item or {}).get("prompt") or ""),
                     "status": live_states.get(cid) or "ready",
                     "source": "dynamic_pack" if d_item else "studio_clip",
+                    "removable": (live_states.get(cid) or "ready") == "ready" and removable(cid),
                     "preview_url": f"/v1/studio/clip/{slug}/{cid}.mp4" if has_mp4 else None,
                     "duration_s": (d_item or {}).get("duration_s"),
                 }
@@ -707,6 +792,8 @@ class MotionForgeManager:
                 return filmed[1]
             res = self._film(slug, spec, **how)
             self._filmed[key] = (time.monotonic(), res)
+            if res.get("ok"):
+                self._deleted.get(slug, set()).discard(key[1])  # made again: listed again
             return res
 
     def _film(
@@ -843,7 +930,7 @@ class MotionForgeManager:
                 if min(takes)[1] != take_seed:
                     res, quality = film(min(takes)[1])
             if out_mp4.is_file():
-                self._update_pack_manifest_clip(slug, {**spec, "id": cid}, out_mp4)
+                self._update_pack_manifest_clip(slug, cid, spec)
             compiled = bool(res.get("latent_b64"))
             if compiled:
                 add_bank_clip(
@@ -909,7 +996,7 @@ class MotionForgeManager:
             if not out_mp4.is_file() and res.get("b64_mp4"):
                 out_mp4.write_bytes(base64.b64decode(res["b64_mp4"]))
             if out_mp4.is_file():
-                self._update_pack_manifest_clip(slug, {**spec, "id": cid}, out_mp4)
+                self._update_pack_manifest_clip(slug, cid, spec)
             meta = {
                 "ok": out_mp4.is_file(),
                 "id": cid,

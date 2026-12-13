@@ -30,12 +30,14 @@ from .builder import (
     roll_voice_seed,
     register_avatar_live,
     register_forgotten_avatars,
+    removed_avatars,
     slugify_avatar,
     voice_kind_for_portrait,
 )
 from .motions import (
     STANDARD_MOTION_CATALOG,
     MotionForgeManager,
+    _http_json,
     canon_motion_id,
     compose_open_video_sync,
     render_avatar_video_sync,
@@ -54,6 +56,9 @@ PLAY_ASK_EVERY = 2.0
 
 AVATAR_RESTORE_KEY: Any = (
     web.AppKey("sparklive_avatar_restore", Callable[[str], Any]) if hasattr(web, "AppKey") else "sparklive_avatar_restore"
+)
+AVATARS_GONE_KEY: Any = (
+    web.AppKey("sparklive_avatars_gone", Callable[[], set]) if hasattr(web, "AppKey") else "sparklive_avatars_gone"
 )
 
 
@@ -99,6 +104,53 @@ def mount_studio_routes(
         return register_avatar_live(engine_url.rstrip("/"), slug, eff_banks, switch_to=True)
 
     app[AVATAR_RESTORE_KEY] = restore_avatar
+
+    avatars_gone = app[AVATARS_GONE_KEY] = lambda: removed_avatars(eff_packs, eff_banks)
+    building: set[str] = set()  # avatars a build is writing now: not deleted under it
+
+    def delete_avatar(slug: str) -> tuple[int, dict[str, Any]]:
+        avatar = next((a for a in list_studio_avatars(eff_packs, eff_banks) if a["slug"] == slug), None)
+        if avatar is None:
+            return 404, {"ok": False, "error": "There is no avatar of that name here."}
+        name = avatar["name"]
+        if not avatar["removable"]:
+            return 403, {"ok": False, "error": f"{name} was not made in this studio, so it is not the studio's to delete."}
+        try:
+            stage = _http_json(f"{engine_url.rstrip('/')}/health", timeout=5.0)
+        except Exception:  # it may be busy, with this avatar in a call
+            return 503, {"ok": False, "error": f"The engine is not answering, so {name} stays for now. Try again."}
+        on_stage = stage.get("entity") == slug
+        if on_stage and is_live_active is not None and is_live_active():
+            return 409, {"ok": False, "error": f"{name} is in a call. End the call, then delete."}
+        if slug in building:
+            return 409, {"ok": False, "error": f"{name} is still being built. Delete when it is done."}
+        busy = 409, {"ok": False, "error": f"A clip is being made for {name}. Delete when it is done."}
+        if motion_mgr.making(slug):
+            return busy
+        gone = avatars_gone() | {slug}
+        stays = next((e for e in stage.get("available_entities") or [] if e not in gone), "") if on_stage else ""
+        if stays:  # nobody is watching: the stage goes to an avatar who is still here
+            try:
+                _http_json(f"{engine_url.rstrip('/')}/v1/live/switch", {"entity": stays}, timeout=15.0)
+            except Exception:
+                stays = ""
+        if not motion_mgr.remove_avatar(slug):
+            return busy
+        return 200, {"ok": True, "deleted": slug, "on_stage": stays}
+
+    async def api_delete_avatar(req: web.Request) -> web.Response:
+        """Delete an avatar the studio built or installed, with everything it keeps on this box."""
+        slug = slugify_avatar(req.match_info["slug"])
+        status, answer = await asyncio.get_running_loop().run_in_executor(None, delete_avatar, slug)
+        return web.json_response(answer, status=status)
+
+    async def api_delete_motion(req: web.Request) -> web.Response:
+        """Delete one clip of an avatar. A standard clip can be made again."""
+        slug = slugify_avatar(req.match_info["slug"])
+        answer = await asyncio.get_running_loop().run_in_executor(
+            None, motion_mgr.remove_clip, slug, req.match_info["clip_id"]
+        )
+        return web.json_response(answer, status=answer.pop("status"))
 
     async def studio_ui(_req: web.Request) -> web.StreamResponse:
         studio_html = web_root / "studio.html"
@@ -353,6 +405,33 @@ def mount_studio_routes(
         await resp.write_eof()
         return resp
 
+    def build(body: dict[str, Any], name: str, portrait: bytes | None, voice_wav: bytes | None, on_progress=None):
+        """Build the avatar a request describes. While it is written, it is not deleted."""
+        slug = slugify_avatar(name)
+        building.add(slug)
+        try:
+            return build_avatar_pack(
+                name=name,
+                packs_root=eff_packs,
+                banks_dir=eff_banks,
+                glitter_url=engine_url,
+                portrait_bytes=portrait,
+                portrait_prompt=str(body.get("portrait_prompt") or ""),
+                voice_wav_bytes=voice_wav,
+                voice_ref_text=str(body.get("voice_ref_text") or ""),
+                voice_codes=body.get("voice_codes") if isinstance(body.get("voice_codes"), list) else None,
+                flux2_pack_path=str(body.get("flux2_pack") or ""),
+                wan_pack_path=str(body.get("wan_pack") or ""),
+                mint_registers=bool(body.get("mint_registers", True)),
+                generate_motion=bool(body.get("generate_motion", False)),
+                compile_bank=bool(body.get("compile_bank", True)),
+                register_live=bool(body.get("register_live", True)),
+                activate=bool(body.get("activate", True)),
+                on_progress=on_progress,
+            )
+        finally:
+            building.discard(slug)
+
     async def api_build(req: web.Request) -> web.Response:
         try:
             body = await req.json()
@@ -367,24 +446,7 @@ def mount_studio_routes(
         try:
             res = await loop.run_in_executor(
                 None,
-                lambda: build_avatar_pack(
-                    name=name,
-                    packs_root=eff_packs,
-                    banks_dir=eff_banks,
-                    glitter_url=engine_url,
-                    portrait_bytes=portrait_bytes,
-                    portrait_prompt=str(body.get("portrait_prompt") or ""),
-                    voice_wav_bytes=voice_wav_bytes,
-                    voice_ref_text=str(body.get("voice_ref_text") or ""),
-                    voice_codes=body.get("voice_codes") if isinstance(body.get("voice_codes"), list) else None,
-                    flux2_pack_path=str(body.get("flux2_pack") or ""),
-                    wan_pack_path=str(body.get("wan_pack") or ""),
-                    mint_registers=bool(body.get("mint_registers", True)),
-                    generate_motion=bool(body.get("generate_motion", False)),
-                    compile_bank=bool(body.get("compile_bank", True)),
-                    register_live=bool(body.get("register_live", True)),
-                    activate=bool(body.get("activate", True)),
-                ),
+                lambda: build(body, name, portrait_bytes, voice_wav_bytes),
             )
             if bool(body.get("auto_forge_motions", True)) and motion_mgr.auto_forge_enabled:
                 inv = await loop.run_in_executor(None, lambda: motion_mgr.inspect_entity_motions(res.slug))
@@ -425,25 +487,7 @@ def mount_studio_routes(
 
         def _run() -> None:
             try:
-                res = build_avatar_pack(
-                    name=name,
-                    packs_root=eff_packs,
-                    banks_dir=eff_banks,
-                    glitter_url=engine_url,
-                    portrait_bytes=portrait_bytes,
-                    portrait_prompt=str(body.get("portrait_prompt") or ""),
-                    voice_wav_bytes=voice_wav_bytes,
-                    voice_ref_text=str(body.get("voice_ref_text") or ""),
-                    voice_codes=body.get("voice_codes") if isinstance(body.get("voice_codes"), list) else None,
-                    flux2_pack_path=str(body.get("flux2_pack") or ""),
-                    wan_pack_path=str(body.get("wan_pack") or ""),
-                    mint_registers=bool(body.get("mint_registers", True)),
-                    generate_motion=bool(body.get("generate_motion", False)),
-                    compile_bank=bool(body.get("compile_bank", True)),
-                    register_live=bool(body.get("register_live", True)),
-                    activate=bool(body.get("activate", True)),
-                    on_progress=_on_progress,
-                )
+                res = build(body, name, portrait_bytes, voice_wav_bytes, _on_progress)
                 loop.call_soon_threadsafe(q.put_nowait, {"type": "done", "ok": True, "avatar": res.__dict__})
             except Exception as exc:
                 loop.call_soon_threadsafe(q.put_nowait, {"type": "error", "ok": False, "error": str(exc)})
@@ -560,13 +604,12 @@ def mount_studio_routes(
         direct_body: dict[str, Any] = {"source": "avatar-studio", **({"gesture": cid} if cid else {"mood": mood})}
         loop = asyncio.get_running_loop()
         base = engine_url.rstrip("/")
-        from .motions import _http_json as _m_http_json
 
         def ask() -> Any:
-            return loop.run_in_executor(None, lambda: _m_http_json(f"{base}/v1/live/direct", direct_body, timeout=15.0))
+            return loop.run_in_executor(None, lambda: _http_json(f"{base}/v1/live/direct", direct_body, timeout=15.0))
 
         def stage() -> Any:
-            return loop.run_in_executor(None, lambda: _m_http_json(f"{base}/health", timeout=5.0))
+            return loop.run_in_executor(None, lambda: _http_json(f"{base}/health", timeout=5.0))
 
         def showing(now: dict[str, Any]) -> bool:
             return canon_motion_id(str(now.get("active_clip") or "")) in (cid, f"forged-{cid}")
@@ -681,6 +724,8 @@ def mount_studio_routes(
 
     app.router.add_get("/studio", studio_ui)
     app.router.add_get("/v1/studio/avatars", list_avatars)
+    app.router.add_delete("/v1/studio/avatars/{slug}", api_delete_avatar)
+    app.router.add_delete("/v1/studio/motions/{slug}/{clip_id}", api_delete_motion)
     app.router.add_get("/v1/studio/clip/{slug}/{clip_id}.mp4", api_serve_clip)
     app.router.add_get("/v1/studio/motions/{slug}", api_list_motions)
     app.router.add_post("/v1/studio/motions/ensure", api_ensure_motions)
