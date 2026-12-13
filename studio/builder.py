@@ -17,6 +17,7 @@ Supports a 3-tier cold-start ladder from zero assets to live 25 fps voice + vide
 from __future__ import annotations
 
 import base64
+import difflib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import io
@@ -34,9 +35,12 @@ import urllib.request
 import wave
 from typing import Any, Callable
 
+# What a voice says while it is being made. Each text is plain, natural speech of about ten seconds:
+# a reference that long holds a voice far better than a short one, and its transcript is exactly what
+# was said. A direction for the take ("[excited]") is a `cue`: it shapes the take and is never stored.
 DEFAULT_VOICE_SEED_TEXT = (
-    "Hey there, nice to finally meet you. Take your time, settle in, and let me know "
-    "whatever you want to explore or build together today."
+    "Hey there, it's really nice to finally meet you. Take your time, settle in, there's no rush. "
+    "And, you know, whenever you're ready, tell me what's on your mind and we'll figure it out together."
 )
 
 PORTRAIT_VARIATIONS: list[str] = [
@@ -49,66 +53,87 @@ PORTRAIT_VARIATIONS: list[str] = [
 ]
 
 VOICE_STYLE_PRESETS: dict[str, dict[str, Any]] = {
-    "warm": {
-        "label": "Warm & Friendly",
-        "text": "Hey there, nice to finally meet you! Take your time, settle in, and tell me what we're building together today.",
-        "temperature": 1.00,
-    },
+    "warm": {"label": "Warm & Friendly", "cue": "", "text": DEFAULT_VOICE_SEED_TEXT, "temperature": 1.00},
     "bright": {
         "label": "Bright & Upbeat",
-        "text": "[excited] Oh hey! I am super excited to jump in with you — tell me what's on your mind and let's get rolling!",
+        "cue": "[excited]",
+        "text": "Oh, hey! Okay, I'm really glad you're here, because I've been wanting to get into this all day. "
+        "So, tell me everything that's on your mind, and let's get rolling!",
         "temperature": 1.04,
     },
     "calm": {
         "label": "Calm & Grounded",
-        "text": "[soft] Hey, good to meet you. No rush at all — whenever you're ready, we can think through it together step by step.",
+        "cue": "[soft]",
+        "text": "Hey, it's good to meet you. There's no rush at all, honestly. Whenever you're ready, "
+        "we can, you know, just think it through together, one small step at a time.",
         "temperature": 0.96,
     },
     "witty": {
         "label": "Playful & Witty",
-        "text": "[chuckle] Alright, let's see what trouble we're getting into today. Hit me with the wild idea first!",
+        "cue": "",
+        "text": "Alright, alright, let's see what kind of trouble we're getting into today. "
+        "Go on, hit me with the wild idea first, and I'll, uh, try very hard to keep a straight face.",
         "temperature": 1.05,
     },
     "thoughtful": {
         "label": "Thoughtful & Sharp",
-        "text": "Interesting — I love a good puzzle. Walk me through how you're thinking about it and let's test the edges.",
+        "cue": "",
+        "text": "Hmm, interesting. You know, I do love a good puzzle. So, walk me through how you're thinking "
+        "about it, and then let's, well, let's go and test the edges a little.",
         "temperature": 0.98,
     },
     "surprise": {
         "label": "Surprise Me",
-        "text": "Hey! Good to finally put a voice to the face. Whenever you're ready, let's jump right in and make something cool.",
+        "cue": "",
+        "text": "Hey! It's so good to finally put a voice to the face. I mean, I've been curious about you "
+        "for a while. So, whenever you're ready, let's jump right in and make something.",
         "temperature": 1.06,
     },
 }
 
-# Proven 1st-gen Drama 3 register prompts for automatic 7-register voice bank minting
+# The moods an avatar speaks in besides its main voice. Each is spoken `REGISTER_TAKES` times in the
+# avatar's voice and the best take is kept as that mood's reference (see `_fit`). `lift` is how many
+# semitones above the main voice the mood naturally sits.
+REGISTER_TAKES = 4
 REGISTER_SCRIPTS: dict[str, dict[str, Any]] = {
     "curious": {
-        "text": "[curious] Wait a second, hold on — how did you actually get that working so cleanly? Tell me what changed.",
+        "cue": "",
+        "text": "Wait, hold on, go back a second. How did you actually get that working? Because, I mean, "
+        "I tried something really similar last week and it just fell apart on me. What did you change?",
         "temperature": 1.03,
         "top_p": 0.90,
         "top_k": 30,
     },
     "playful": {
-        "text": "[playful] Oh come on, caught you red-handed! [laughs softly] Don't tell me you wandered back over just to tweak one more knob.",
-        "temperature": 1.05,
+        "cue": "",
+        "text": "Oh, come on, you did not just say that. Okay, fine, you win this round, but I'm, uh, "
+        "definitely keeping score, and I have a very long memory for this kind of thing.",
+        "temperature": 1.04,
         "top_p": 0.91,
         "top_k": 30,
     },
     "excited": {
-        "text": "[excited] Oh no way — look at this, it actually worked on the very first try! That changes everything!",
-        "temperature": 1.05,
+        "cue": "[excited]",
+        "lift": 3.0,
+        "text": "Oh my gosh, it worked! It actually worked, on the very first try! I honestly thought we'd be "
+        "stuck on this all week, and look at it, it's just running. This is so good!",
+        "temperature": 1.04,
         "top_p": 0.91,
         "top_k": 30,
     },
     "soft": {
-        "text": "[sighs] [softly] Hey, take a breath. No rush at all — we can leave it right here and pick it up tomorrow.",
+        "cue": "[softly]",
+        "lift": -1.0,
+        "text": "Hey. It's okay, really. You don't have to figure all of it out tonight. Just, um, take a breath, "
+        "get some rest, and we'll look at it together in the morning.",
         "temperature": 1.00,
         "top_p": 0.90,
         "top_k": 30,
     },
     "thoughtful": {
-        "text": "[thoughtful] Honestly, I've been turning that over, and it makes a lot of sense once you see how the pieces fit together.",
+        "cue": "",
+        "text": "Hmm. So, I've been turning that over, and I think the part that matters isn't really the plan "
+        "itself. It's, well, it's what you do when the plan stops working.",
         "temperature": 1.00,
         "top_p": 0.90,
         "top_k": 30,
@@ -633,16 +658,69 @@ def voice_kind_for_portrait(glitter_url: str, portrait: bytes) -> str:
         return ""
 
 
-def _speaking_pitch_hz(base_url: str, wav_bytes: bytes) -> float:
-    """Median speaking pitch as the engine's listener measures it; 0 when it cannot."""
+def _hears(base_url: str, wav_bytes: bytes) -> dict[str, Any]:
+    """What the engine's listener makes of a take: its words (`text`) and how they were said
+    (`f0_median_hz`, `f0_range_st`, `words_per_sec`, …). Empty when it cannot listen."""
     req = urllib.request.Request(
         f"{base_url}/v1/audio/transcriptions", data=wav_bytes, headers={"Content-Type": "audio/wav"}, method="POST"
     )
     try:
         with urllib.request.urlopen(req, timeout=30.0) as resp:
-            return float(json.loads(resp.read())["prosody"]["f0_median_hz"])
+            heard = json.loads(resp.read())
+        return {**heard["prosody"], "text": str(heard.get("text") or "")}
     except Exception:
-        return 0.0
+        return {}
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9']+", re.sub(r"\[[^\]]*\]", " ", text.lower()))
+
+
+def _said(script: str, heard: str) -> float:
+    """How much of a script was heard in a take, 0 to 1. Cues are directions and do not count."""
+    want, got = _words(script), _words(heard)
+    same = difflib.SequenceMatcher(None, want, got, autojunk=False).get_matching_blocks()
+    return sum(block.size for block in same) / len(want) if want else 1.0
+
+
+def _measure(base_url: str, wav_bytes: bytes, script: str) -> dict[str, float]:
+    """A take in the numbers `_fit` judges it by. What cannot be told is 0."""
+    try:
+        dur_s, rms_db = _wav_stats(wav_bytes)
+    except (wave.Error, EOFError, struct.error):  # a voice someone uploaded need not be a PCM WAV
+        dur_s, rms_db = 0.0, 0.0
+    heard = _hears(base_url, wav_bytes)
+    return {
+        "dur": dur_s,
+        "rms": rms_db,
+        "pitch": float(heard.get("f0_median_hz") or 0.0),
+        "range": float(heard.get("f0_range_st") or 0.0),
+        "pace": float(heard.get("words_per_sec") or 0.0),
+        "said": _said(script, heard["text"]) if heard else 1.0,
+    }
+
+
+def _fit(take: dict[str, float], main: dict[str, float], *, lift: float = 0.0) -> float:
+    """How well a take serves as a voice reference; higher is better. A lively pitch counts for it.
+    Against it count sounding like someone else, a pace or loudness unlike the main voice's (the
+    avatar changes reference from sentence to sentence, and would lurch), a length that holds a
+    voice badly, and lost words. `lift`: semitones above the main voice where this mood sits."""
+    score = min(take["range"], 14.0)  # past lively, a wider range is only an odd take
+    if take["pitch"] and main["pitch"]:
+        score -= 2.0 * max(0.0, abs(12.0 * math.log2(take["pitch"] / main["pitch"]) - lift) - 2.0)
+    if take["pace"] and main["pace"]:
+        score -= 40.0 * max(0.0, abs(take["pace"] / main["pace"] - 1.0) - 0.20)
+    if main["dur"]:
+        score -= max(0.0, abs(take["rms"] - main["rms"]) - 2.0)
+    if not 6.0 <= take["dur"] <= 11.8:
+        score -= 10.0
+    if take["said"] < 0.85:
+        score -= 20.0
+    return score
+
+
+def _new_seed() -> int:
+    return random.SystemRandom().randint(1, 2_147_483_646)
 
 
 def roll_voice_seed(
@@ -650,36 +728,50 @@ def roll_voice_seed(
     out_wav: Path,
     *,
     seed_text: str = DEFAULT_VOICE_SEED_TEXT,
+    cue: str = "",
     voice_hint: str = "__unconditioned__",
     seed: int = 0,
     temperature: float = 1.02,
     kind: str = "",
+    takes: int = 1,
 ) -> dict[str, Any]:
     """Synthesize a brand-new 44.1 kHz voice seed WAV + exact Fish DAC codes via Glitter Drama 3.
 
     `kind` (a `VOICE_KINDS` key) asks for a voice that suits the face, and rolls again when the pitch
-    of what came back says otherwise.
+    of what came back says otherwise. `cue` directs the delivery. Someone choosing by ear wants one
+    take; a build with nobody listening asks for several (`takes`) and keeps the one `_fit` rates best.
     """
     base = glitter_url.rstrip("/")
-    cue, pitch_lo, pitch_hi = VOICE_KINDS.get(kind, ("", 0.0, 0.0))
-    eff_seed = int(seed) if int(seed or 0) > 0 else random.SystemRandom().randint(1, 2_147_483_646)
-    for attempt in range(4 if cue else 1):
-        if attempt:
-            eff_seed = random.SystemRandom().randint(1, 2_147_483_646)
-        wav_bytes, codes = _synth_drama3_with_codes(
-            base,
-            {
-                "input": f"{cue} {seed_text}".strip(),
-                "voice": voice_hint,
-                "temperature": temperature,
-                "top_p": 0.90,
-                "top_k": 30,
-                "seed": eff_seed,
-            },
-            timeout=120.0,
-        )
-        pitch = _speaking_pitch_hz(base, wav_bytes) if cue else 0.0
-        if not pitch or pitch_lo <= pitch <= pitch_hi:
+    kind_cue, pitch_lo, pitch_hi = VOICE_KINDS.get(kind, ("", 0.0, 0.0))
+    takes = max(1, takes)
+    best: tuple[bool, float] | None = None
+    suited = 0
+    for attempt in range(takes + (3 if kind_cue else 0)):
+        take_seed = int(seed) if int(seed or 0) > 0 and not attempt else _new_seed()
+        try:
+            take_wav, take_codes = _synth_drama3_with_codes(
+                base,
+                {
+                    "input": " ".join(part for part in (kind_cue, cue, seed_text) if part),
+                    "voice": voice_hint,
+                    "temperature": temperature,
+                    "top_p": 0.90,
+                    "top_k": 30,
+                    "seed": take_seed,
+                },
+                timeout=120.0,
+            )
+        except Exception:
+            if best is None:
+                raise  # the engine is not speaking at all
+            continue  # one failed take does not lose the ones already made
+        judged = _measure(base, take_wav, seed_text) if kind_cue or takes > 1 else None
+        suits = not (kind_cue and judged["pitch"]) or pitch_lo <= judged["pitch"] <= pitch_hi
+        rated = (suits, _fit(judged, judged) if judged else 0.0)
+        if best is None or rated > best:
+            best, wav_bytes, codes, eff_seed = rated, take_wav, take_codes, take_seed
+        suited += suits
+        if suited >= takes:
             break
     dur_s, rms_db = _wav_stats(wav_bytes)
     if dur_s < 1.5 or rms_db < -48.0:
@@ -707,9 +799,12 @@ def mint_expressive_voice_registers(
     *,
     seed_codes: list[list[int]] | None = None,
     on_register_done: Callable[[str, int, int], None] | None = None,
+    takes: int = REGISTER_TAKES,
 ) -> dict[str, Any]:
-    """Mint all 6 expressive Drama 3 register takes (`warm`, `curious`, `playful`, `excited`, `soft`, `thoughtful`)
-    in a single 1st-gen pass from a registered seed voice, capturing both WAVs and exact codebook tokens.
+    """Give a registered seed voice its moods (`REGISTER_SCRIPTS`; the seed itself is `warm`).
+
+    Each mood is spoken `takes` times in the seed's voice and the take `_fit` rates best against the
+    seed is kept, as a WAV and as its exact codebook tokens.
     """
     base = glitter_url.rstrip("/")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -722,19 +817,16 @@ def mint_expressive_voice_registers(
         }
     }
     warnings: list[str] = []
-    total_regs = len(REGISTER_SCRIPTS)
-    done_regs = 0
+    main = _measure(base, seed_wav.read_bytes() if seed_wav.is_file() else b"", seed_text)
 
-    for reg_name, spec in REGISTER_SCRIPTS.items():
-        best_wav: bytes | None = None
-        best_codes: list[list[int]] | None = None
-        best_stats = (0.0, -90.0)
-        for _attempt in range(2):
+    for done, (reg_name, spec) in enumerate(REGISTER_SCRIPTS.items(), 1):
+        best: tuple[float, bytes, list[list[int]] | None, dict[str, float]] | None = None
+        for _take in range(takes):
             try:
                 cand, codes = _synth_drama3_with_codes(
                     base,
                     {
-                        "input": spec["text"],
+                        "input": f"{spec['cue']} {spec['text']}".strip(),
                         "voice": entity_slug,
                         "temperature": spec["temperature"],
                         "top_p": spec["top_p"],
@@ -742,25 +834,32 @@ def mint_expressive_voice_registers(
                         "tower_temperature": 1.00,
                         "tower_top_p": 0.90,
                         "cfg_gamma": 1.0,
+                        "seed": _new_seed(),
                     },
                     timeout=120.0,
                 )
-                dur_s, rms_db = _wav_stats(cand)
-                if dur_s >= 2.0 and rms_db >= -40.0:
-                    best_wav = cand
-                    best_codes = codes
-                    best_stats = (dur_s, rms_db)
-                    break
             except Exception as exc:
                 warnings.append(f"register '{reg_name}' synth error: {exc}")
-        if best_wav is not None:
+                continue
+            judged = _measure(base, cand, spec["text"])
+            if judged["dur"] < 2.0 or judged["rms"] < -40.0:
+                continue  # silence, or nearly: not a take
+            score = _fit(judged, main, lift=spec.get("lift", 0.0))
+            if best is None or score > best[0]:
+                best = (score, cand, codes, judged)
+        if best is not None:
+            score, best_wav, best_codes, judged = best
             reg_wav = out_dir / f"{reg_name}.wav"
             reg_wav.write_bytes(best_wav)
             entry: dict[str, Any] = {
                 "wav": str(reg_wav.resolve()),
                 "text": spec["text"],
-                "duration_s": round(best_stats[0], 2),
-                "rms_db": round(best_stats[1], 1),
+                "duration_s": round(judged["dur"], 2),
+                "rms_db": round(judged["rms"], 1),
+                "pitch_range_st": round(judged["range"], 1),
+                "pace_wps": round(judged["pace"], 2),
+                "fit": round(score, 1),
+                "takes": takes,
                 "source": "drama3-1st-gen",
             }
             if best_codes:
@@ -769,10 +868,9 @@ def mint_expressive_voice_registers(
         else:
             warnings.append(f"register '{reg_name}' fell back to seed")
             registers[reg_name] = dict(registers["warm"])
-        done_regs += 1
         if on_register_done is not None:
             try:
-                on_register_done(reg_name, done_regs, total_regs)
+                on_register_done(reg_name, done, len(REGISTER_SCRIPTS))
             except Exception:
                 pass
 
@@ -1036,6 +1134,7 @@ def build_avatar_pack(
             ref_wav,
             seed_text=effective_ref_text,
             kind=voice_kind_for_portrait(glitter_url, home_png.read_bytes()),
+            takes=3,  # nobody is listening to choose one
         )
         effective_ref_text = str(rolled.get("text") or effective_ref_text)
         if isinstance(rolled.get("codes"), list) and len(rolled["codes"]) == 10:

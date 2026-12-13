@@ -402,6 +402,12 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         self.assertEqual(len(self.speech_calls), 1)
         self.assertTrue(self.speech_calls[0]["input"].startswith("Hey there"))
 
+        # a style directs the take with a cue of its own, which is not part of what was said either
+        async with self.client.post("/v1/studio/roll-voice", json={"style": "bright"}) as r:
+            said = (await r.json())["text"]
+        self.assertTrue(self.speech_calls[-1]["input"].startswith("[excited] Oh, hey!"))
+        self.assertTrue(said.startswith("Oh, hey!"))
+
     async def test_studio_native_glitter_compile_and_6register_mint(self):
         # Full cold-start compile + 6-register minting with ZERO PyTorch or external repos!
         async with self.client.post("/v1/studio/roll-voice", json={"text": "Hey there, ready to build!"}) as r:
