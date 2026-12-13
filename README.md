@@ -26,7 +26,7 @@ SparkLive gives any AI a face and a voice you can call from a browser. Make an a
 
 ## Before you start
 
-SparkLive is working software that has not had a tagged release yet. Read this first.
+This is SparkLive 0.4.0, the first release with the web studio and a one-command install. It is young software, so read this first.
 
 - **Hardware**: one NVIDIA DGX Spark (GB10, 128 GB unified memory), with Docker and the NVIDIA container runtime. The default profile holds about 43 GiB of GPU memory at rest and 61 GiB at its peak while an avatar is being built; the [profiles](#profiles) table has the others, including one sized for a 64 GB box.
 - **Models install as packs, each under its own license.** `./bin/sparklive install` fetches every model a profile needs from Hugging Face, checks each file against its checksum, and adds a starter avatar. See [Models and licenses](#models-and-licenses) for what each allows: the video pack and the portrait pack are for research use only.
@@ -60,11 +60,13 @@ cp deploy/.env.example deploy/.env
 The first screen is "Who are you calling?", with Mira, the starter avatar, already there. On the default profile the box runs no language model, so she is marked "Needs a mind": click her, choose a provider, paste your key, pick a model, and the same button saves it and starts the call. The `single-box` profile needs no key. Making your own avatar is four steps:
 
 1. **Face**: describe a face, or drop a photo. Portraits are photorealistic unless you name a style.
-2. **Voice**: pick one of three voices rolled to suit the face, or roll again in another style. Where the installed voice pack carries the voice model's audio encoder you can also record your own by reading a line aloud; the page offers that only on a box that has one.
+2. **Voice**: pick one of three voices rolled to suit the face, or roll again in another style. Recording your own voice by reading a line aloud needs the voice model's audio encoder in the voice pack. The published pack does not carry it yet, so on a standard install the page does not offer it.
 3. **Mind**: a name, a manner, and the brain behind it. The panel shows how long the model takes to say its first word.
 4. **Meet**: the avatar is built, the engine films its idle and gesture clips from the portrait (each plays as it lands), and the page becomes the call. Talk, or type.
 
 A fresh build takes about 7 minutes on our test box, most of it filming.
+
+During a call, the ✦ button opens a drawer with four tabs. **Express** sets the mood and plays gestures. **Motion** lists the avatar's clips: play one, delete one, or film one again from a sentence of your own. **Mind** changes the brain behind the face, and **Engine** shows what the box is doing. An avatar you made can be deleted from the first screen; the page asks first.
 
 ### Talking from another computer
 
@@ -168,7 +170,7 @@ The tests run without a GPU or an engine. To change the cards above, edit `docs/
 
 - `gateway/webrtc_gateway.py`: the WebRTC and WebSocket media gateway, which also serves the web page and the studio and mind APIs.
 - `bridge/`: the Voice-Call Bridge (`call_session.py`, `embodiment.py`, `adapters.py`), per-avatar minds (`minds.py`), and an optional MCP server for desk presence (`mcp_server.py`).
-- `studio/`: the avatar builder (`builder.py`, `api.py`).
+- `studio/`: the avatar builder (`builder.py`, `api.py`) and the clips an avatar is filmed with (`motions.py`).
 - `web/`: the page, which is studio and call in one.
 - `sdk/web/`, `sdk/python/`: client SDKs.
 - `clients/mac-reference/`: the SwiftUI macOS client.
