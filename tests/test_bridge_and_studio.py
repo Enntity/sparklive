@@ -25,7 +25,7 @@ sys.path.insert(0, str(REPO_ROOT / "sdk" / "python"))
 from bridge.adapters import OpenAISSEAdapter
 from bridge.call_session import EnergyVAD, mount_bridge_routes, pcm16k_to_wav
 from studio.api import mount_studio_routes
-from studio.builder import portrait_prompt, validate_avatar_request, slugify_avatar
+from studio.builder import _level_recording, _wav_stats, encode_voice, portrait_prompt, validate_avatar_request, slugify_avatar
 
 
 def make_sine_pcm16k(freq_hz: float, dur_s: float, amp: float = 0.25) -> bytes:
@@ -89,12 +89,15 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         self.registered_calls: list[dict] = []
         self.barge_count = 0
         self.engine_cannot_encode_faces = False
+        self.voice_encoder = False  # whether the engine's voice pack carries the audio encoder
+        self.encoded_recordings: list[bytes] = []
+        self.heard: str | None = None  # what the listener hears, when not its usual line
 
         # Dedicated mock Glitter server started before gateway app is frozen
         mock_app = web.Application()
 
         async def mock_health(_req):
-            return web.json_response({"ok": True, "entity": "nova", "capabilities": {"tts": True, "stt": True, "image_gen": True},
+            return web.json_response({"ok": True, "entity": "nova", "capabilities": {"tts": True, "stt": True, "image_gen": True, "voice_encode": self.voice_encoder},
                                       "available_entities": sorted({c["entity"] for c in self.registered_calls})})  # fmt: skip
 
         async def mock_speak(req):
@@ -147,7 +150,7 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
             return web.json_response(
                 {
                     "ok": True,
-                    "text": "Hey there, how is the build looking?",
+                    "text": self.heard or "Hey there, how is the build looking?",
                     "prosody": {
                         "rms_db": -22.0,
                         "brightness_db": -5.5,
@@ -177,6 +180,18 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
                     }
                 )
             return web.Response(body=wav_raw, content_type="audio/wav")
+
+        async def mock_encode(req):
+            wav = await req.read()
+            if not self.voice_encoder:
+                return web.json_response({"ok": False, "error": "no audio encoder: the voice pack carries no dac_enc_plan"}, status=501)  # fmt: skip
+            if self.voice_encoder == "broken":
+                return web.json_response({"ok": False, "error": "failed to deserialize TRT plan"}, status=500)
+            if _wav_stats(wav)[0] > 29.7:
+                return web.json_response({"ok": False, "error": "recording too long: the audio encoder takes at most 29 seconds"}, status=400)  # fmt: skip
+            self.encoded_recordings.append(wav)
+            codes = [[(700 + cb + t) % 1024 for t in range(40)] for cb in range(10)]
+            return web.json_response({"ok": True, "sample_rate": 44100, "num_frames": 40, "codes": codes})
 
         async def mock_systemone(req):
             body = await req.json()
@@ -239,6 +254,7 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         mock_app.router.add_post("/v1/live/warm_voice_registers", mock_warm_regs)
         mock_app.router.add_post("/v1/audio/transcriptions", mock_stt)
         mock_app.router.add_post("/v1/audio/speech", mock_speech)
+        mock_app.router.add_post("/v1/audio/encode", mock_encode)
         mock_app.router.add_post("/v1/systemone", mock_systemone)
         mock_app.router.add_post("/v1/chat/completions", mock_openai_sse)
 
@@ -381,25 +397,127 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         self.assertEqual(listed["avatars"][0]["slug"], "nova")
 
     async def test_a_recorded_voice_is_refused_where_it_cannot_be_made_into_one(self):
-        """A recording becomes a voice through the voice model's audio encoder. A box without it used
-        to build the avatar anyway, with no voice of its own: it spoke in a different voice every line."""
-        from unittest import mock
-
+        """A recording becomes a voice through the voice model's audio encoder. A box whose voice pack
+        has none used to build the avatar anyway, with no voice of its own: it spoke in a different
+        voice every line."""
+        recording = pcm16k_to_wav(make_sine_pcm16k(150.0, 6.0, amp=0.2), 16000)
         build = {"name": "Nova", "portrait_b64": base64.b64encode(make_tiny_png()).decode("ascii"),
-                 "voice_wav_b64": base64.b64encode(b"RIFF" + b"\0" * 64).decode("ascii"), "voice_ref_text": "Hello."}  # fmt: skip
-        for cannot, route in ((True, "/v1/studio/build"), (True, "/v1/studio/build-stream"), (False, "/v1/studio/avatars")):
-            with mock.patch("studio.builder.can_clone_voice", return_value=not cannot), \
-                    mock.patch("studio.api.can_clone_voice", return_value=not cannot):  # fmt: skip
-                if route.endswith("avatars"):
-                    self.assertTrue((await (await self.client.get(route)).json())["can_record_voice"])
-                    continue
-                self.assertFalse((await (await self.client.get("/v1/studio/avatars")).json())["can_record_voice"])
-                async with self.client.post(route, json=build) as r:
-                    text = await r.text()
+                 "voice_wav_b64": base64.b64encode(recording).decode("ascii"), "voice_ref_text": "Hello."}  # fmt: skip
+        self.assertFalse((await (await self.client.get("/v1/studio/avatars")).json())["can_record_voice"])
+        for route in ("/v1/studio/build", "/v1/studio/build-stream"):
+            async with self.client.post(route, json=build) as r:
+                text = await r.text()
             self.assertIn("recording", text)
             self.assertIn("rolled voices", text)
             self.assertNotIn('"ok": true', text)
             self.assertFalse((self.tmp_path / "avatars" / "nova-avatar").exists(), "nothing of the avatar is left behind")
+
+        # nor is anything left behind by a recording the encoder will not take
+        self.voice_encoder = True
+        build["voice_wav_b64"] = base64.b64encode(pcm16k_to_wav(make_sine_pcm16k(150.0, 16.0), 8000)).decode("ascii")  # 32 s
+        async with self.client.post("/v1/studio/build", json=build) as r:
+            self.assertEqual(r.status, 400)
+            self.assertIn("too long", (await r.json())["error"])
+        self.assertFalse((self.tmp_path / "avatars" / "nova-avatar").exists())
+
+    async def test_a_recorded_voice_becomes_the_avatars_voice(self):
+        """The engine's audio encoder turns the recording into the codes a rolled voice comes with, so
+        the avatar is registered with a voice of its own and its moods are takes in that voice."""
+        self.voice_encoder = True
+        self.assertTrue((await (await self.client.get("/v1/studio/avatars")).json())["can_record_voice"])
+        said = "Hey there, how is the build looking?"
+        quiet = make_sine_pcm16k(150.0, 6.0, amp=0.02)
+        recording = pcm16k_to_wav(b"\0" * 32000 + quiet + b"\0" * 48000, 16000)  # a second of nothing, a faint voice, more nothing
+        async with self.client.post(
+            "/v1/studio/build",
+            json={"name": "Nova", "portrait_b64": base64.b64encode(make_tiny_png()).decode("ascii"),
+                  "voice_wav_b64": base64.b64encode(recording).decode("ascii"), "voice_ref_text": said},  # fmt: skip
+        ) as r:
+            self.assertEqual(r.status, 200, await r.text())
+            self.assertTrue((await r.json())["ok"])
+
+        # the encoder heard the recording without its dead air, at a speaking level
+        self.assertEqual(len(self.encoded_recordings), 1)
+        dur, rms = _wav_stats(self.encoded_recordings[0])
+        self.assertAlmostEqual(dur, 6.3, delta=0.1)
+        self.assertAlmostEqual(rms, -22.0, delta=1.0)
+
+        ref = json.loads((self.tmp_path / "banks" / "nova_voice_ref.json").read_text())
+        self.assertEqual(ref["codes"], [[(700 + cb + t) % 1024 for t in range(40)] for cb in range(10)])
+        self.assertEqual(ref["transcript"], said)
+        self.assertEqual(self.registered_calls[-1]["entity"], "nova")
+        self.assertTrue(self.registered_calls[-1].get("voice_ref_path", "").endswith("nova_voice_ref.json"))
+        # its moods are takes spoken by the avatar the recording was registered as
+        self.assertTrue(self.speech_calls)
+        self.assertTrue(all(c["voice"] == "nova" for c in self.speech_calls))
+        self.assertEqual(ref["registers"]["warm"]["codes"], ref["codes"])
+        self.assertGreater(len(ref["registers"]), 1)
+
+    async def test_a_click_in_a_recording_does_not_cost_it_its_voice(self):
+        """One loud click (a key, a knock on the desk) used to set the level everything else was
+        measured against: the quiet voice after it was cut away as dead air, and the click kept."""
+        self.voice_encoder = True
+        click = struct.pack("<h", 32767) * 4
+        voice = make_sine_pcm16k(150.0, 6.0, amp=0.03)
+        recording = pcm16k_to_wav(b"\0" * 16000 + click + b"\0" * 32000 + voice + b"\0" * 32000, 16000)
+        async with self.client.post(
+            "/v1/studio/build",
+            json={"name": "Nova", "portrait_b64": base64.b64encode(make_tiny_png()).decode("ascii"),
+                  "voice_wav_b64": base64.b64encode(recording).decode("ascii"), "mint_registers": False},  # fmt: skip
+        ) as r:
+            self.assertEqual(r.status, 200, await r.text())
+        dur, rms = _wav_stats(self.encoded_recordings[0])
+        self.assertAlmostEqual(dur, 6.3, delta=0.1)  # the voice, without the click and the quiet around it
+        self.assertAlmostEqual(rms, -22.0, delta=1.0)
+
+    async def test_a_recording_with_too_little_voice_is_refused(self):
+        """A voice is cloned from a few seconds of someone speaking. A cough and silence, or half a
+        minute of talk, is refused before the engine is asked and before anything is built."""
+        self.voice_encoder = True
+        build = {"name": "Nova", "portrait_b64": base64.b64encode(make_tiny_png()).decode("ascii")}
+        for pcm, rate, why in (
+            (b"\0" * 32000 + make_sine_pcm16k(150.0, 1.5) + b"\0" * 96000, 16000, "three seconds"),
+            (b"\0" * 200000, 16000, "three seconds"),
+        ):
+            build["voice_wav_b64"] = base64.b64encode(pcm16k_to_wav(pcm, rate)).decode("ascii")
+            async with self.client.post("/v1/studio/build", json=build) as r:
+                self.assertEqual(r.status, 400)
+                self.assertIn(why, (await r.json())["error"])
+        self.assertEqual(self.encoded_recordings, [])
+        self.assertFalse((self.tmp_path / "avatars" / "nova-avatar").exists())
+        with self.assertRaisesRegex(ValueError, "too long"):
+            _level_recording(pcm16k_to_wav(make_sine_pcm16k(150.0, 31.0), 8000))  # 62 s
+
+    async def test_an_encoder_that_fails_or_does_not_answer_says_so(self):
+        """The recording was fine and the engine was not: the page is told that, not that the user
+        sent something wrong, and no avatar is left half made."""
+        self.voice_encoder = "broken"
+        recording = pcm16k_to_wav(make_sine_pcm16k(150.0, 6.0, amp=0.2), 16000)
+        async with self.client.post(
+            "/v1/studio/build",
+            json={"name": "Nova", "portrait_b64": base64.b64encode(make_tiny_png()).decode("ascii"),
+                  "voice_wav_b64": base64.b64encode(recording).decode("ascii")},  # fmt: skip
+        ) as r:
+            self.assertIn("could not be made into a voice: failed to deserialize", (await r.json())["error"])
+        self.assertFalse((self.tmp_path / "avatars" / "nova-avatar").exists())
+        with self.assertRaisesRegex(RuntimeError, "did not answer"):
+            await asyncio.get_running_loop().run_in_executor(None, encode_voice, "http://127.0.0.1:9", recording)
+
+    async def test_a_recorded_voice_keeps_the_words_that_were_said(self):
+        """A voice is cloned from a recording and its words together. When the user said something
+        other than the line on the page, the words kept are the ones the listener heard."""
+        self.voice_encoder = True
+        self.heard = "Okay, this is me talking about something else entirely."
+        recording = pcm16k_to_wav(make_sine_pcm16k(150.0, 6.0, amp=0.2), 16000)
+        async with self.client.post(
+            "/v1/studio/build",
+            json={"name": "Nova", "portrait_b64": base64.b64encode(make_tiny_png()).decode("ascii"),
+                  "voice_wav_b64": base64.b64encode(recording).decode("ascii"),
+                  "voice_ref_text": "Hey there, nice to meet you.", "mint_registers": False},  # fmt: skip
+        ) as r:
+            self.assertEqual(r.status, 200, await r.text())
+        ref = json.loads((self.tmp_path / "banks" / "nova_voice_ref.json").read_text())
+        self.assertEqual(ref["transcript"], self.heard)
 
     async def test_rolled_voices_suit_the_face(self):
         portrait = base64.b64encode(make_tiny_png()).decode("ascii")

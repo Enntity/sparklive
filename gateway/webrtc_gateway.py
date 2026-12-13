@@ -2356,6 +2356,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         ("/v1/presence/turn", "/v1/presence/turn"),
         ("/v1/audio/speech", "/v1/audio/speech"),
         ("/v1/audio/transcriptions", "/v1/audio/transcriptions"),
+        ("/v1/audio/encode", "/v1/audio/encode"),
         ("/v1/live/video_chunk", "/v1/live/video_chunk"),
         ("/v1/live/speak", "/v1/live/speak"),
         ("/v1/live/play_pcm", "/v1/live/play_pcm"),
