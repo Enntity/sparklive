@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import urllib.request
@@ -205,7 +206,43 @@ def cmd_install(args: argparse.Namespace) -> int:
         code = subprocess.call(cmd)
         if code:
             return code
+    flag = "" if args.profile == "presence" else f" --profile {args.profile}"
+    print(f"\nInstalled. Start it with: ./bin/sparklive up{flag}")
     return 0
+
+
+def _after_up(profile: str, bot_kind: str) -> str:
+    """What to open, and what a first call still needs."""
+    port, https_port = _setting("SPARKLIVE_PORT", "8790"), _setting("SPARKLIVE_HTTPS_PORT", "")
+    host = socket.gethostname()
+    lines = [
+        "",
+        "SparkLive is starting. The engine takes a moment to load its models: ./bin/sparklive status",
+        "",
+        f"  On this box            http://localhost:{port}",
+    ]
+    if https_port:
+        lines += [
+            f"  From another computer  https://{host}:{https_port}",
+            "                         Its certificate is self-signed, so the browser asks once before it opens the",
+            "                         page. Browsers allow the microphone only over https or on localhost.",
+        ]
+    else:
+        lines += [
+            f"  From another computer  http://{host}:{port}  (typing only: browsers allow the microphone only over",
+            "                         https or on localhost. Set SPARKLIVE_HTTPS_PORT=8443 in deploy/.env for https.)",
+        ]
+    if bot_kind not in ("local", "local-glitter", "local_glitter", "glitter"):
+        lines += ["", f"Avatars are answered by the {bot_kind} bot set for this stack until you give them a mind of their own."]
+    elif "qwen4" in PROFILES[profile]["sparkles"]:  # a language model on the box
+        lines += ["", "Avatars think with the language model on this box until you give them another mind."]
+    else:
+        lines += [
+            "",
+            "This profile runs no language model, so an avatar needs a mind before it can answer: a provider,",
+            "your key and a model. The page asks for them the first time you call.",
+        ]
+    return "\n".join(lines)
 
 
 def cmd_up(args: argparse.Namespace) -> int:
@@ -224,7 +261,10 @@ def cmd_up(args: argparse.Namespace) -> int:
         print(f"SPARKLIVE_BUNDLE={bundle} SPARKLIVE_ENTITY={args.entity} " + " ".join(cmd))
         return 0
     _needs_docker()
-    return subprocess.call(cmd, env=env)
+    code = subprocess.call(cmd, env=env)
+    if not code:
+        print(_after_up(args.profile, args.bot_kind or _setting("SPARKLIVE_BOT_KIND", "local-glitter")))
+    return code
 
 
 def cmd_mcp(_args: argparse.Namespace) -> int:

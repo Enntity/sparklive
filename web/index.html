@@ -108,6 +108,7 @@ h1 { margin: 0; font-size: clamp(19px, 2vw, 25px); font-weight: 400; color: var(
 .card .edit { position: absolute; top: 12px; left: 12px; opacity: 0; background: rgba(10,12,20,.6); backdrop-filter: blur(10px);
   transition: opacity .25s; }
 .card:hover .edit, .card .edit:focus-visible { opacity: 1; }
+.card .need { display: block; margin-top: 5px; font-size: 13.5px; color: var(--mute); }
 .quiet { font-size: 15px; color: var(--mute); min-height: 22px; }
 
 /* ---- face ---- */
@@ -412,7 +413,7 @@ const ROOM_LOOK = " Deep charcoal studio backdrop, soft rim light.";
 const STEPS = ["face", "voice", "mind", "call"];
 
 const S = {
-  scene: "home", health: null, avatars: [], styles: {}, minds: {}, providers: [], moods: [], runtime: {},
+  scene: "home", health: null, avatars: [], styles: {}, minds: {}, needs: {}, providers: [], moods: [], runtime: {},
   draft: null, edit: "", slug: "", client: null, mic: false, cam: false, tab: "express",
   audio: null, tested: {}, models: {}, motion: null, forging: false, fps: 0, mood: "",
 };
@@ -479,8 +480,22 @@ async function loadAll() {
   S.providers = p.providers || [];
   S.moods = p.moods || [];
   S.runtime = p.runtime || {};
-  await Promise.all(entities().map(async (slug) => { S.minds[slug] = (await j(`/v1/mind/${encodeURIComponent(slug)}`)).mind || null; }));
+  await loadMinds();
 }
+async function loadMinds() {
+  await Promise.all(entities().map(async (slug) => {
+    const r = await j(`/v1/mind/${encodeURIComponent(slug)}`);
+    S.minds[slug] = r.mind || null;
+    S.needs[slug] = r.needs || ""; // what a call still lacks: "mind" (nothing to think with) or "key"
+  }));
+}
+// A first run has two things to learn: an avatar needs a mind, and the microphone needs https.
+const NEED = {
+  mind: { label: "Needs a mind", why: (n) => `${n} has a face and a voice, and nothing to think with yet. Choose a provider, add your key and pick a model.` },
+  key: { label: "Needs a key", why: (n) => `${n}'s provider has no key on this box. Add it below to call.` },
+};
+const canTalk = () => Boolean(navigator.mediaDevices?.getUserMedia);
+const talkHere = () => (S.health?.https_port ? `https://${window.location.hostname}:${S.health.https_port}/` : "");
 function blankMind() {
   const hasLocal = Boolean(S.health?.capabilities?.llm);
   const keyed = S.providers.find((p) => p.needs_key && p.has_key);
@@ -551,11 +566,15 @@ function renderHome() {
   const active = S.health?.entity;
   const order = [...ents].sort((a, b) => (b === active) - (a === active));
   $("homeTitle").textContent = S.health ? (ents.length ? "Who are you calling?" : "Give a mind a face.") : "Waking the engine";
-  $("homeNote").textContent = S.health ? "" : "SparkLive is waiting for Glitter to come up on this box.";
+  $("homeNote").innerHTML = !S.health ? "SparkLive is waiting for Glitter to come up on this box."
+    : canTalk() ? ""
+    : talkHere() ? `Here you can type. To talk, open <a class="link" href="${esc(talkHere())}">${esc(talkHere())}</a>: browsers allow the microphone only over https.`
+    : "Here you can type. Browsers allow the microphone only over https or on localhost: the README has two ways to talk from another computer.";
   $("cards").innerHTML = order.map((slug, i) => `
     <div class="card${i === 0 ? " lead" : ""}">
       <button class="face" data-call="${esc(slug)}">
         <span class="ph">${portraitOf(slug) ? `<img src="${esc(portraitOf(slug))}" alt="" />` : ""}</span>${esc(nameOf(slug))}
+        ${NEED[S.needs[slug]] ? `<small class="need">${NEED[S.needs[slug]].label}</small>` : ""}
       </button>
       ${slug === active ? '<i class="dot ok live" title="On stage"></i>' : ""}
       <button class="icon edit" data-edit="${esc(slug)}" aria-label="Edit ${esc(nameOf(slug))}" title="Mind">${I.pencil}</button>
@@ -565,7 +584,7 @@ function renderHome() {
 $("cards").addEventListener("click", (e) => {
   const b = e.target.closest("button");
   if (!b) return;
-  if (b.dataset.call) startCall(b.dataset.call);
+  if (b.dataset.call) (S.needs[b.dataset.call] ? openEdit(b.dataset.call) : startCall(b.dataset.call));
   else if (b.dataset.edit) openEdit(b.dataset.edit);
   else if (b.dataset.new) startNew();
 });
@@ -803,7 +822,7 @@ async function recordStop() {
 
 /* ---------- mind ---------- */
 // One form, used while making an avatar (in the panel) and for one that exists (drawer or panel).
-function mindForm(root, mind, { action, onSubmit, title = true }) {
+function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
   const m = structuredClone(mind);
   const b = m.brain;
   let note = "", busy = false, key = "", rtKey = ""; // typed keys live here until saved, never in the mind
@@ -816,6 +835,7 @@ function mindForm(root, mind, { action, onSubmit, title = true }) {
     const direct = b.mode !== "runtime";
     root.innerHTML = `
       ${title ? "<h2>Mind</h2>" : ""}
+      ${why ? `<p class="note">${esc(why)}</p>` : ""}
       <label class="field">Name<input class="f-name" maxlength="40" placeholder="Nova" value="${esc(m.name)}" /></label>
       ${direct ? `<label class="field">How do they come across?<textarea class="f-persona" rows="3" maxlength="4000"
         placeholder="Warm, curious, quick to laugh. Speaks plainly.">${esc(m.persona)}</textarea></label>` : ""}
@@ -938,7 +958,10 @@ function mindForm(root, mind, { action, onSubmit, title = true }) {
       busy = true;
       t.disabled = true;
       try {
-        if (b.mode !== "runtime" && b.provider !== "local" && !b.model && !provider(b.provider).default_model) throw new Error("Choose a model.");
+        const p = provider(b.provider);
+        if (b.mode !== "runtime" && b.provider === "local" && S.health && !S.health.capabilities?.llm) throw new Error("This box runs no language model. Choose another provider.");
+        if (b.mode !== "runtime" && p.needs_key && !p.has_key && !key) throw new Error("Paste your key: without one they cannot answer.");
+        if (b.mode !== "runtime" && b.provider !== "local" && !b.model && !p.default_model) throw new Error("Choose a model.");
         await saveKeys(); await onSubmit(read());
       }
       catch (err) { busy = false; draw(); q(".f-err").textContent = err.message; }
@@ -986,7 +1009,8 @@ function openEdit(slug) {
   go("mind");
   mindForm($("panel"), S.minds[slug] || { ...blankMind(), name: nameOf(slug) }, {
     action: (name) => `Save and call ${name || nameOf(slug)}`,
-    onSubmit: async (mind) => { await saveMind(slug, mind); await startCall(slug); },
+    why: NEED[S.needs[slug]]?.why(nameOf(slug)),
+    onSubmit: async (mind) => { await saveMind(slug, mind); S.needs[slug] = ""; await startCall(slug); },
   });
 }
 $("panel").addEventListener("click", (e) => {
@@ -1151,12 +1175,13 @@ async function startCall(slug) {
   const client = (S.client = new SparkLiveClient({ url: ORIGIN, entity: slug }));
   wire(client);
   const show = () => { video.classList.add("on"); setLive("ok", "Live"); countFrames(video); };
+  let reached = true;
   try {
     await client.connect(video, { mic: true });
   } catch (err) {
     if (S.client !== client) return;
     try { await client.connect(video, { mic: false }); }
-    catch (err2) { setLive("bad", "Offline"); toast(`Could not reach the avatar: ${err2.message}`); }
+    catch (err2) { reached = false; setLive("bad", "Offline"); toast(`Could not reach the avatar: ${err2.message}`); }
   }
   if (S.client !== client) return;
   // Never show one avatar's face under another's name: the engine must really be on this one.
@@ -1174,6 +1199,8 @@ async function startCall(slug) {
   video.muted = false;
   video.play().catch(() => { video.muted = true; video.play().catch(() => {}); setCaption("Click anywhere to hear them", { you: true }); });
   if (!S.mic) openSay();
+  if (reached && !canTalk()) toast(talkHere() ? `To talk, open ${talkHere()}: browsers allow the microphone only over https. Here you can type.`
+    : "Browsers allow the microphone only over https or on localhost. Here you can type.");
 }
 async function endCall() {
   const client = S.client;
@@ -1199,7 +1226,8 @@ $("bMic").addEventListener("click", async () => {
   if (!c) return;
   const track = c.localMicStream?.getAudioTracks()[0];
   if (track) { S.mic = !S.mic; track.enabled = S.mic; return drawDock(); }
-  if (!navigator.mediaDevices?.getUserMedia) return toast("The microphone needs https or localhost. You can still write to them.");
+  if (!canTalk()) return toast(talkHere() ? `To talk, open ${talkHere()}: browsers allow the microphone only over https.`
+    : "The microphone needs https or localhost. You can still write to them.");
   try {
     await c.connect($("live"), { mic: true });
     S.mic = Boolean(c.localMicStream);
@@ -1367,9 +1395,12 @@ async function boot() {
   if (S.health && (!entities().length || hash === "#studio" || window.location.pathname.startsWith("/studio"))) startNew();
   else if ((hash === "#bot" || hash === "#agent" || hash === "#mind") && S.health?.entity) openEdit(S.health.entity);
   setInterval(async () => {
-    const before = JSON.stringify([entities(), S.health?.entity, Boolean(S.health)]);
+    const seen = () => JSON.stringify([entities(), S.health?.entity, Boolean(S.health), S.needs]);
+    const before = seen();
     await loadHealth();
-    if (S.scene === "home" && before !== JSON.stringify([entities(), S.health?.entity, Boolean(S.health)])) { await loadAll(); renderHome(); }
+    // What an avatar needs can be met from outside this page: a model finishing loading, a bot attached.
+    if (S.scene === "home" && Object.values(S.needs).some(Boolean)) await loadMinds();
+    if (S.scene === "home" && before !== seen()) { await loadAll(); renderHome(); }
     if (document.body.classList.contains("drawer") && S.tab === "engine") renderDrawer();
   }, 4000);
 }

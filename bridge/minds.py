@@ -21,7 +21,7 @@ from typing import Any
 
 from aiohttp import web
 
-from .adapters import DEFAULT_VOICE_SYSTEM_PROMPT, create_adapter_from_config
+from .adapters import DEFAULT_VOICE_SYSTEM_PROMPT, LOCAL_KINDS, create_adapter_from_config
 from .enntity_runtime import TOKEN_ENV, runtime_command_from_env
 
 try:
@@ -296,6 +296,20 @@ def adapter_config_for(mind: dict[str, Any], store: MindStore, motions: dict[str
     }
 
 
+def needs_before_a_call(mind: dict[str, Any] | None, store: MindStore, *, local_model: bool, bridge_kind: str) -> str:
+    """What an avatar still lacks before it can answer: "" (nothing), "key", or "mind" (nothing to think with).
+
+    An avatar with no mind of its own is answered by whatever the bridge is set to."""
+    brain = (mind or {}).get("brain") or {}
+    if brain.get("mode") == "runtime":
+        return ""
+    preset = _PROVIDER_BY_ID[brain.get("provider") or "local"]
+    kind = preset["kind"] if mind else bridge_kind
+    if kind in LOCAL_KINDS:
+        return "" if local_model else "mind"
+    return "key" if mind and preset["needs_key"] and not store.has_key(preset["id"], brain.get("base_url") or "") else ""
+
+
 async def _first_word(cfg: dict[str, Any], *, engine_url: str, prompt: str) -> dict[str, Any]:
     """One short streamed turn straight to the model. Never touches the avatar."""
     adapter = create_adapter_from_config(cfg, engine_url=engine_url)
@@ -355,7 +369,10 @@ def mount_mind_routes(app: web.Application, *, bridge: Any, store: MindStore) ->
 
     async def get_mind(req: web.Request) -> web.Response:
         mind = store.public(req.match_info["slug"])
-        return web.json_response({"ok": True, "mind": mind, "runtime": _runtime_status()})
+        needs = needs_before_a_call(
+            mind, store, local_model=await bridge.has_local_model(), bridge_kind=bridge.kind_without_mind()
+        )
+        return web.json_response({"ok": True, "mind": mind, "needs": needs, "runtime": _runtime_status()})
 
     async def put_mind(req: web.Request) -> web.Response:
         try:

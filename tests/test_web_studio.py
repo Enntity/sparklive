@@ -62,6 +62,20 @@ class WebStudioContract(unittest.TestCase):
         self.assertNotIn("document.cookie", PAGE)
 
 
+class FirstRun(unittest.TestCase):
+    """What a new install has to be told: an avatar needs a mind, and the microphone needs https."""
+
+    def test_an_avatar_that_cannot_answer_opens_on_its_mind_not_on_a_call(self):
+        self.assertIn("S.needs[b.dataset.call] ? openEdit(b.dataset.call) : startCall(b.dataset.call)", PAGE)
+        self.assertIn("Needs a mind", PAGE)
+        self.assertIn("nothing to think with yet", PAGE)
+        self.assertIn("Paste your key: without one they cannot answer.", PAGE)
+
+    def test_a_page_without_the_microphone_says_where_to_talk(self):
+        self.assertIn("S.health?.https_port", PAGE)
+        self.assertIn("browsers allow the microphone only over https", PAGE)
+
+
 class NativeClientStream(AioHTTPTestCase):
     """An app on the paired stream asks for an avatar by name, the same as the web page does."""
 
@@ -107,6 +121,22 @@ class NativeClientStream(AioHTTPTestCase):
                 return
             await asyncio.sleep(0.02)
         self.assertEqual(self.restored, want)
+
+    async def test_a_page_from_another_site_cannot_change_minds_or_avatars(self):
+        """A browser that trusts this box's HTTPS would otherwise let any site it has open rewrite a mind."""
+        mind = {"name": "Vale", "brain": {"provider": "ollama"}}
+        elsewhere = {"Sec-Fetch-Site": "cross-site", "Origin": "https://elsewhere.example"}
+        for method, path in (("PUT", "/v1/mind/vale"), ("POST", "/v1/mind/keys"), ("POST", "/v1/studio/avatars"),
+                             ("OPTIONS", "/v1/mind/vale")):  # fmt: skip
+            r = await self.client.request(method, path, json=mind, headers=elsewhere)
+            self.assertEqual(r.status, 403, f"{method} {path}")
+        self.assertIsNone((await (await self.client.get("/v1/mind/vale")).json())["mind"])
+
+        for headers in ({"Sec-Fetch-Site": "same-origin"}, {}):  # this box's own page; an app that is not a browser
+            self.assertEqual((await self.client.put("/v1/mind/vale", json=mind, headers=headers)).status, 200)
+        # A page elsewhere that embeds the SDK still places calls and reads what is here.
+        self.assertEqual((await self.client.get("/v1/mind/vale", headers=elsewhere)).status, 200)
+        self.assertNotEqual((await self.client.post("/v1/bridge/config", json={}, headers=elsewhere)).status, 403)
 
     async def test_an_avatar_a_restarted_engine_forgot_is_put_back(self):
         async with self.client.ws_connect("/ws/stream?paired=1&entity=vale") as ws:
