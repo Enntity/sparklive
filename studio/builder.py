@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import difflib
+import importlib.util
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import io
@@ -211,6 +212,16 @@ _MINOR_RE = re.compile(
 def slugify_avatar(name: str) -> str:
     slug = re.sub(r"[^a-z0-9_-]+", "-", str(name or "").strip().lower()).strip("-_")
     return slug[:40]
+
+
+_COMPILER = Path(__file__).resolve().parent.parent / "tools" / "compile_entity_pack.py"
+
+
+def can_clone_voice() -> bool:
+    """Whether this box can make a voice from a recording. That takes the voice model's audio encoder,
+    which the offline compiler runs with torch. The published voice pack carries only the decoder, so
+    a box installed from it cannot: there a voice is one the engine rolled, which comes with its codes."""
+    return _COMPILER.is_file() and importlib.util.find_spec("torch") is not None
 
 
 def validate_avatar_request(name: str, *, portrait_prompt: str = "") -> list[str]:
@@ -1131,6 +1142,15 @@ def build_avatar_pack(
     if errs:
         raise ValueError(" | ".join(errs))
 
+    effective_codes: list[list[int]] | None = (
+        voice_codes if (isinstance(voice_codes, list) and len(voice_codes) == 10 and voice_codes[0]) else None
+    )
+    if voice_wav_bytes and effective_codes is None and compile_bank and not can_clone_voice():
+        raise ValueError(
+            "This box cannot turn a recording into a voice yet: that takes the voice model's audio "
+            "encoder, which the installed voice pack does not carry. Pick one of the rolled voices."
+        )
+
     slug = slugify_avatar(name)
     _emit("prepare", f"Preparing {name.strip()} avatar pack…", 8)
     pack_dir = (packs_root / f"{slug}-avatar").resolve()
@@ -1152,9 +1172,6 @@ def build_avatar_pack(
     # 2. Seed Voice (`voice/reference.wav` + exact Fish DAC `codes` when rolled via Drama 3)
     ref_wav = pack_dir / "voice" / "reference.wav"
     effective_ref_text = voice_ref_text.strip() or DEFAULT_VOICE_SEED_TEXT
-    effective_codes: list[list[int]] | None = (
-        voice_codes if (isinstance(voice_codes, list) and len(voice_codes) == 10 and voice_codes[0]) else None
-    )
     if voice_wav_bytes:
         ref_wav.write_bytes(voice_wav_bytes)
     elif not ref_wav.is_file():
@@ -1198,7 +1215,7 @@ def build_avatar_pack(
     bank_file = banks_dir / f"{slug}_wander_bank.safetensors"
     manifest_file = banks_dir / f"{slug}_wander_manifest.json"
     voice_ref_file = banks_dir / f"{slug}_voice_ref.json"
-    compiler = Path(__file__).resolve().parent.parent / "tools" / "compile_entity_pack.py"
+    compiler = _COMPILER
 
     if compile_bank:
         native_bank_ok = False
@@ -1246,6 +1263,13 @@ def build_avatar_pack(
                 warnings.append(f"compile_entity_pack failed: {(proc.stderr or proc.stdout).strip()[-240:]}")
         else:
             compiled = bank_file.is_file() and voice_ref_file.is_file()
+
+    # Nor is a face with no voice of its own: it would speak in a different voice every line.
+    if compile_bank and voice_wav_bytes and effective_codes is None and not voice_ref_file.is_file():
+        raise RuntimeError(
+            "The recording could not be made into a voice, so the avatar was not registered. "
+            + (warnings[-1][:200] if warnings else "")
+        )
 
     # A voice with no face is not an avatar: never register or activate one on the live stage.
     if compile_bank and register_live and not bank_file.is_file():

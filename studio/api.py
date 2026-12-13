@@ -18,6 +18,7 @@ from aiohttp import web
 
 from .builder import (
     adopt_shipped_avatars,
+    can_clone_voice,
     DEFAULT_VOICE_SEED_TEXT,
     MOTION_CLIP_SPECS,
     PORTRAIT_VARIATIONS,
@@ -171,6 +172,7 @@ def mount_studio_routes(
                 "ok": True,
                 "avatars": avatars,
                 "voice_styles": {k: {"label": v["label"], "text": v["text"]} for k, v in VOICE_STYLE_PRESETS.items()},
+                "can_record_voice": can_clone_voice(),  # the page offers a recording only where it works
                 "motion_clips": [
                     {
                         "id": s["id"],
@@ -680,6 +682,7 @@ def mount_studio_routes(
                 custom_clips=custom_clips,
                 only_missing=only_missing,
                 force=force,
+                directions=body.get("directions") if isinstance(body.get("directions"), dict) else None,
                 seed=seed,
                 engine=engine,
                 wan_pack_path=wan_pack,

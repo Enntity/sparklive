@@ -80,10 +80,13 @@ REST_ZOOM_OK = 0.02
 # What an avatar rests on: quiet presence with no move a viewer would know again. The video model
 # performs whatever a direction names, so this one names only small things. Every rest clip is
 # filmed from it; they differ by their seed, which decides the motion far more than the words do.
+# It names no expression: the face keeps the portrait's own. A smile named here is performed, over
+# and over, through the whole of an avatar's rest, and strained on a portrait that already smiles.
 _REST = (
-    "A calm, attentive person listens quietly, eyes on the camera, with a faint closed-mouth smile. "
+    "A calm, attentive person listens quietly, eyes on the camera. "
     "Subtle natural micro-movements: quiet breathing, a quick blink, the slightest sway."
 )
+DIRECTION_MAX = 600  # characters of a direction somebody writes for a clip
 
 
 def _idle(
@@ -115,7 +118,7 @@ STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
         "idle-breath",
         "Deep Breath",
         "warm",
-        "The person looks into the camera with soft, attentive eyes and a relaxed closed-mouth half-smile. "
+        "The person looks into the camera with soft, attentive eyes. "
         "Slow natural breathing lifts the chest and shoulders, the head shifts a little, and they blink once.",
         ["idle_breath", "idle_breathe", "idle-breathe"],
     ),
@@ -123,8 +126,8 @@ STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
         "idle-shrug",
         "Easy Shrug",
         "warm",
-        "The person looks at the camera with kind attentive eyes, glances briefly a little to one side and "
-        "warmly back, breathes gently at the shoulders, and blinks once.",
+        "The person looks at the camera with attentive eyes, glances briefly a little to one side and "
+        "back, breathes gently at the shoulders, and blinks once.",
         ["idle_shrug"],
     ),
     _idle(
@@ -333,6 +336,22 @@ def canon_motion_id(raw: str) -> str:
 
 def find_standard_motion(raw: str) -> dict[str, Any] | None:
     return _CATALOG_BY_ID.get(canon_motion_id(raw))
+
+
+def default_direction(clip_id: str) -> str:
+    """What a standard clip is filmed from when nobody directs it, as a person would write it: the
+    line that holds an idle's camera still is the studio's to add. Empty for a move of the user's own."""
+    return str((find_standard_motion(clip_id) or {}).get("prompt") or "").removesuffix(_CAMERA)
+
+
+def directed(spec: dict[str, Any], direction: Any) -> dict[str, Any]:
+    """A clip's spec, filmed from somebody's own direction. With nothing written, or the standard
+    words, a standard clip stays the standard one."""
+    text = " ".join(str(direction or "").split())[:DIRECTION_MAX]
+    if not text or text == default_direction(spec["id"]):
+        return spec
+    rest = {key: value for key, value in spec.items() if key != "prompt_key"}  # a key is the standard words
+    return {**rest, "prompt": text + (_CAMERA if spec.get("category") == "idle" else ""), "direction": text}
 
 
 def _http_json(
@@ -570,6 +589,7 @@ class MotionForgeManager:
                     "video": f"clips/{cid}.mp4",
                     "bookended": True,
                     "prompt": str(spec.get("prompt") or ""),
+                    **({"direction": str(spec["direction"])} if spec.get("direction") else {}),
                     "updated_at": datetime.now(timezone.utc).isoformat(),
                 }
             )
@@ -577,6 +597,23 @@ class MotionForgeManager:
                 meta["pack_tier"] = "core"
         meta["clips"] = clips
         man_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    def _directions(self, slug: str) -> dict[str, str]:
+        """The words somebody wrote for a clip of this avatar, as it was last filmed. A move of the
+        user's own has no others; a standard clip is listed only when it was directed."""
+        try:
+            clips = json.loads((self._pack_dir(slug) / "manifest.json").read_text(encoding="utf-8")).get("clips")
+        except (OSError, ValueError, AttributeError):
+            return {}
+        written: dict[str, str] = {}
+        for clip in clips if isinstance(clips, list) else []:
+            if not isinstance(clip, dict):
+                continue
+            cid = canon_motion_id(str(clip.get("id") or ""))
+            own = clip.get("direction") or ("" if cid in _CATALOG_BY_ID else clip.get("prompt"))
+            if cid and own:
+                written[cid] = str(own).removesuffix(_CAMERA)
+        return written
 
     def _clip_files(self, slug: str, cid: str) -> list[Path]:
         """Where a clip of an avatar the studio made is kept besides the bank: its film, the engine's
@@ -672,6 +709,7 @@ class MotionForgeManager:
             if cid and cid not in deleted:
                 dyn_by_id[cid] = c
         in_bank = bank_clip_ids(self.banks_dir, slug)
+        written = self._directions(slug)
         # a clip the studio can delete: one it holds, other than the clips the avatar rests on
         removable = lambda cid, rest=False: not rest and (cid in in_bank or bool(self._clip_files(slug, cid)))
 
@@ -722,6 +760,9 @@ class MotionForgeManager:
                     "decoupled": spec["decoupled"],
                     "prompt": spec["prompt"],
                     "prompt_key": spec.get("prompt_key", ""),
+                    # what it is filmed from if made again: somebody's own words, or the standard ones
+                    "direction": written.get(cid) or default_direction(cid),
+                    "default_direction": default_direction(cid),
                     "status": status,
                     "source": source,
                     "removable": status == "ready" and removable(cid, bool(spec.get("is_base_idle"))),
@@ -757,6 +798,8 @@ class MotionForgeManager:
                     "mood": str((d_item or {}).get("mood") or "warm"),
                     "one_shot": bool((d_item or {}).get("one_shot", True)),
                     "prompt": str((d_item or {}).get("prompt") or ""),
+                    "direction": written.get(cid, ""),
+                    "default_direction": "",
                     "status": live_states.get(cid) or "ready",
                     "source": "dynamic_pack" if d_item else "studio_clip",
                     "removable": (live_states.get(cid) or "ready") == "ready" and removable(cid),
@@ -1037,6 +1080,7 @@ class MotionForgeManager:
         custom_clips: list[dict[str, Any]] | None = None,
         only_missing: bool = False,
         force: bool = False,
+        directions: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         inv = self.inspect_entity_motions(slug)
         ready_set = {
@@ -1085,6 +1129,10 @@ class MotionForgeManager:
             )
         if only_missing and not force:
             specs = [s for s in specs if canon_motion_id(s["id"]) not in ready_set]
+        if directions:
+            asked = {canon_motion_id(str(cid)): text for cid, text in directions.items()}
+            written = {c["id"]: c["direction"] for c in inv["custom"]}  # a move of the user's own keeps its words
+            specs = [directed(s, asked[s["id"]] or written.get(s["id"])) if s["id"] in asked else s for s in specs]
         return specs
 
     def _is_standby_sync(self, *, require_zero_viewers: bool = True) -> bool:
@@ -1197,6 +1245,7 @@ class MotionForgeManager:
         custom_clips: list[dict[str, Any]] | None = None,
         only_missing: bool = False,
         force: bool = False,
+        directions: dict[str, Any] | None = None,
         seed: int = 0,
         engine: str = "auto",
         wan_pack_path: str = "",
@@ -1212,6 +1261,7 @@ class MotionForgeManager:
                 custom_clips=custom_clips,
                 only_missing=only_missing,
                 force=force,
+                directions=directions,
             ),
         )
         yield {"type": "start", "entity": slug, "total": len(specs), "clips": [s["id"] for s in specs]}

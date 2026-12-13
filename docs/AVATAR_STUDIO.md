@@ -3,7 +3,7 @@
 
 SparkLive builds a new live 25 fps voice + video avatar from a face and a voice, on the box, with no cloud service. In the browser studio a fresh build takes about 7 minutes on our test box, most of it the engine filming the avatar's idle and gesture clips.
 
-In the browser the studio is four steps in one room: **Face** (describe someone or drop a photo), **Voice** (pick, roll again, or record your own by reading a line aloud), **Mind** (the name, manner and brain this face is for; see `docs/CONNECTING_BOTS.md`), and **Meet**, which builds the avatar, films the core idle and gesture clips from the portrait when a motion model is loaded, and turns the page into the call. More clips can be made from the ✦ drawer during a call. Portraits are photorealistic unless the description names a style. The tiers below describe what is built and the command-line equivalents.
+In the browser the studio is four steps in one room: **Face** (describe someone or drop a photo), **Voice** (pick or roll again; on a box that has the voice model's audio encoder, which the published voice pack does not carry yet, also record your own by reading a line aloud), **Mind** (the name, manner and brain this face is for; see `docs/CONNECTING_BOTS.md`), and **Meet**, which builds the avatar, films the core idle and gesture clips from the portrait when a motion model is loaded, and turns the page into the call. More clips can be made from the ✦ drawer during a call. Making a clip there shows the sentence it is filmed from, to keep or rewrite, and a clip the studio made can be deleted. Portraits are photorealistic unless the description names a style. The tiers below describe what is built and the command-line equivalents.
 
 ---
 
