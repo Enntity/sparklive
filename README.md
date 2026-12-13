@@ -60,7 +60,7 @@ cp deploy/.env.example deploy/.env
 The first screen is "Who are you calling?", with Mira, the starter avatar, already there. On the default profile the box runs no language model, so she is marked "Needs a mind": click her, choose a provider, paste your key, pick a model, and the same button saves it and starts the call. The `single-box` profile needs no key. Making your own avatar is four steps:
 
 1. **Face**: describe a face, or drop a photo. Portraits are photorealistic unless you name a style.
-2. **Voice**: pick one of three voices rolled to suit the face, or roll again in another style. (Recording your own needs the voice model's audio encoder, which the published voice pack does not carry yet: the page offers it only on a box that has one.)
+2. **Voice**: pick one of three voices rolled to suit the face, or roll again in another style. Where the installed voice pack carries the voice model's audio encoder you can also record your own by reading a line aloud; the page offers that only on a box that has one.
 3. **Mind**: a name, a manner, and the brain behind it. The panel shows how long the model takes to say its first word.
 4. **Meet**: the avatar is built, the engine films its idle and gesture clips from the portrait (each plays as it lands), and the page becomes the call. Talk, or type.
 

@@ -17,7 +17,14 @@ import torch
 import torch.nn as nn
 
 FLASHHEAD_ROOT = os.environ.get("FLASHHEAD_ROOT", "/workspace/sparklive/eval/SoulX-FlashHead")
-SPARKDRAMA_CODEC_ROOT = "/workspace/sparklive/tools"
+SPARKDRAMA_CODEC_ROOT = os.environ.get("SPARKDRAMA_CODEC_ROOT", "/workspace/sparklive/tools")
+
+# The audio encoder's fixed window: 640 frames of 2048 samples, 29.7 s at 44.1 kHz.
+DAC_ENC_FRAMES = 640
+DAC_HOP = 2048
+# A code is the nearest of 1024 or 4096 neighbours, so rounding moves a frame here and there (a good
+# plan agrees on 99% or more in every codebook). Under this the plan is wrong, and is not kept.
+DAC_ENC_MIN_SAME = 0.95
 
 
 class LtxVaeDecoderWrapper(nn.Module):
@@ -116,6 +123,24 @@ class FishDacDecoderWrapper(nn.Module):
         z_q = self.post_module(z_q)
         z_q = self.upsample(z_q)
         return self.decoder(z_q)
+
+
+class FishDacEncoderWrapper(nn.Module):
+    """Static-shape Fish DAC encoder: [1, 1, 640 * 2048] float32 at 44.1 kHz -> [1, 10, 640] int32,
+    the ten codebooks a voice reference stores.
+
+    Every layer is causal, so a shorter recording padded with silence on the right gets the same
+    codes for its own frames as the reference encoder gives it: the caller keeps the first
+    ceil(samples / 2048) frames.
+    """
+
+    def __init__(self, dac_model):
+        super().__init__()
+        self.encoder = dac_model.encoder
+        self.quantizer = dac_model.quantizer
+
+    def forward(self, pcm_44k: torch.Tensor) -> torch.Tensor:
+        return self.quantizer.encode_codes(self.encoder(pcm_44k)).to(torch.int32)
 
 
 def run_trtexec(
@@ -252,22 +277,8 @@ def export_ltx_vae_encoder(vae_dir: Path, out_dir: Path, frames: int, output_nam
 
 
 def export_fish_dac(drama_dir: Path, out_dir: Path):
-    sys.path.insert(0, SPARKDRAMA_CODEC_ROOT)
-    from sparkdrama.reference import codec_layers
-    from sparkdrama.reference.codec_factory import load_codec
-
-    def eager_snake_forward(self, x):
-        return x + (self.alpha + 1e-9).reciprocal() * torch.sin(self.alpha * x).pow(2)
-
-    codec_layers.Snake1d.forward = eager_snake_forward
-
     print(f"[Export 3/3] Exporting Fish DAC 44.1 kHz Decoder (static [1, 10, 32] -> [1, 1, 65536])...", flush=True)
-    dac = load_codec(str(drama_dir), device="cuda")
-    try:
-        dac.fold_weight_norm()
-    except Exception as exc:
-        print(f"  fold_weight_norm note: {exc}", flush=True)
-    dac = dac.eval().float().cuda()
+    dac = _load_fish_dac(drama_dir)
     wrap = FishDacDecoderWrapper(dac).eval().cuda()
 
     dummy = torch.randint(0, 1024, (1, 10, 32), device="cuda", dtype=torch.int32)
@@ -298,6 +309,120 @@ def export_fish_dac(drama_dir: Path, out_dir: Path):
         )
     # Build TRT engine in FP32 (Snake1d reciprocal saturates FP16; FP32 runs in 16.9 ms = 2.2% GB10!)
     run_trtexec(onnx_path, plan_path, [], "")
+
+
+def _load_fish_dac(drama_dir: Path):
+    sys.path.insert(0, SPARKDRAMA_CODEC_ROOT)
+    from sparkdrama.reference import codec_layers
+    from sparkdrama.reference.codec_factory import load_codec
+
+    def eager_snake_forward(self, x):
+        return x + (self.alpha + 1e-9).reciprocal() * torch.sin(self.alpha * x).pow(2)
+
+    codec_layers.Snake1d.forward = eager_snake_forward
+    dac = load_codec(str(drama_dir), device="cuda")
+    try:
+        dac.fold_weight_norm()
+    except Exception as exc:
+        print(f"  fold_weight_norm note: {exc}", flush=True)
+    return dac.eval().float().cuda()
+
+
+def _run_plan(plan_path: Path, feeds: dict[str, torch.Tensor], outputs: dict[str, torch.Tensor]) -> None:
+    """Run a built plan once on tensors already on the GPU."""
+    import tensorrt as trt
+
+    logger = trt.Logger(trt.Logger.WARNING)
+    engine = trt.Runtime(logger).deserialize_cuda_engine(plan_path.read_bytes())
+    ctx = engine.create_execution_context()
+    for name, tensor in {**feeds, **outputs}.items():
+        ctx.set_tensor_address(name, tensor.data_ptr())
+    if not ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream):
+        raise RuntimeError(f"{plan_path.name} did not run")
+    torch.cuda.synchronize()
+
+
+def _same_codes(a: torch.Tensor, b: torch.Tensor) -> list[float]:
+    """Share of frames with the same code, for each of the ten codebooks."""
+    return [round(float((a[cb] == b[cb]).float().mean()), 4) for cb in range(a.shape[0])]
+
+
+def export_fish_dac_encoder(drama_dir: Path, out_dir: Path, check_wav: Path | None = None):
+    samples = DAC_ENC_FRAMES * DAC_HOP
+    print(
+        f"[Export] Exporting Fish DAC 44.1 kHz Encoder (static [1, 1, {samples}] -> [1, 10, {DAC_ENC_FRAMES}])...",
+        flush=True,
+    )
+    dac = _load_fish_dac(drama_dir)
+    wrap = FishDacEncoderWrapper(dac).eval().cuda()
+    torch.backends.cudnn.allow_tf32 = False  # the reference the plan is checked against, in full FP32
+
+    if check_wav is not None:
+        import soundfile as sf
+
+        clip, sr = sf.read(str(check_wav), dtype="float32")
+        if clip.ndim > 1:
+            clip = clip.mean(axis=1)
+        if sr != 44100:
+            import librosa
+
+            clip = librosa.resample(clip, orig_sr=sr, target_sr=44100)
+        clip = torch.from_numpy(clip[:samples]).cuda()
+    else:  # no recording to hand: noise still shows whether the plan and the model agree
+        clip = torch.randn(10 * 44100, device="cuda") * 0.1
+    padded = torch.zeros(1, 1, samples, device="cuda")
+    padded[0, 0, : clip.numel()] = clip
+
+    with torch.no_grad():
+        ref, lengths = dac.encode(clip.unsqueeze(0))
+        n = int(lengths[0].item())
+        ref = ref[0, :, :n].to(torch.int32)
+        if n != -(-clip.numel() // DAC_HOP):
+            raise RuntimeError(f"the codec gave {n} frames for {clip.numel()} samples: not one per {DAC_HOP}")
+        same = _same_codes(wrap(padded)[0, :, :n], ref)
+        print(
+            f"  Fish DAC encoder eager: {n} frames ({n * DAC_HOP / 44100:.2f} s), "
+            f"same codes as the reference encoder per codebook: {same}",
+            flush=True,
+        )
+        if min(same) < DAC_ENC_MIN_SAME:  # padding on the right changed the recording's own frames
+            raise RuntimeError("the padded encoder disagrees with the reference encoder: is the codec still causal?")
+
+    onnx_path = out_dir / "fish_dac_enc_fp32.onnx"
+    plan_path = out_dir / "fish_dac_enc_fp32.plan"
+    with torch.no_grad():
+        torch.onnx.export(
+            wrap,
+            (padded,),
+            str(onnx_path),
+            input_names=["pcm_44k"],
+            output_names=["codes"],
+            opset_version=18,
+            do_constant_folding=True,
+            dynamo=False,
+        )
+    # FP32 for the reason the decoder is: Snake1d's reciprocal saturates in FP16. And no TF32: a
+    # code is the nearest of 1024 or 4096 neighbours, and its 10-bit mantissa picks another one.
+    run_trtexec(onnx_path, plan_path, ["--noTF32"], "", workspace="16384M")
+
+    got = torch.zeros(1, 10, DAC_ENC_FRAMES, device="cuda", dtype=torch.int32)
+    _run_plan(plan_path, {"pcm_44k": padded}, {"codes": got})
+    got = got[0, :, :n]
+    with torch.no_grad():
+        heard_ref = dac.from_indices(ref.unsqueeze(0).long())[0, 0]
+        heard_got = dac.from_indices(got.unsqueeze(0).long())[0, 0]
+        both = min(heard_ref.numel(), heard_got.numel(), clip.numel())
+        apart = (heard_ref[:both] - heard_got[:both]).pow(2).mean().sqrt().item()
+        loud = heard_ref[:both].pow(2).mean().sqrt().item()
+    same = _same_codes(got, ref)
+    print(
+        f"  Fish DAC encoder plan: same codes as the reference encoder per codebook: {same}; "
+        f"decoded back, the two differ by {apart:.5f} RMS against a signal of {loud:.5f} RMS",
+        flush=True,
+    )
+    if min(same) < DAC_ENC_MIN_SAME:
+        plan_path.unlink()
+        raise RuntimeError(f"{plan_path.name} disagrees with the reference encoder and was not kept")
 
 
 def encode_voice_refs(drama_dir: Path, out_dir: Path):
@@ -354,8 +479,11 @@ def main():
     ap.add_argument("--out-dir", default="/workspace/sparklive/trt_engines")
     ap.add_argument(
         "--only",
-        choices=["all", "wav2vec", "vae", "vae_enc9", "vae_enc33", "dac", "refs", "wav2vec_dac_refs"],
+        choices=["all", "wav2vec", "vae", "vae_enc9", "vae_enc33", "dac", "dac_enc", "refs", "wav2vec_dac_refs"],
         default="all",
+    )
+    ap.add_argument(
+        "--check-wav", default="", help="A recording to check the audio encoder plan against the reference encoder"
     )
     args = ap.parse_args()
 
@@ -371,6 +499,8 @@ def main():
         export_ltx_vae_encoder(Path(args.vae_dir), out_dir, 33, "chunk_latents")
     if args.only in ("all", "dac", "wav2vec_dac_refs"):
         export_fish_dac(Path(args.drama_dir), out_dir)
+    if args.only in ("all", "dac_enc"):
+        export_fish_dac_encoder(Path(args.drama_dir), out_dir, Path(args.check_wav) if args.check_wav else None)
     if args.only in ("all", "refs", "wav2vec_dac_refs"):
         encode_voice_refs(Path(args.drama_dir), out_dir)
 

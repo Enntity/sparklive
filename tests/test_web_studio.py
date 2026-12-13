@@ -156,6 +156,19 @@ class FirstRun(unittest.TestCase):
         self.assertIn("S.canRecord = Boolean(a.can_record_voice);", PAGE)
         self.assertIn('${S.canRecord ? `<button class="chip" id="recGo"', PAGE)
 
+    def test_a_voice_is_recorded_in_full_and_never_past_what_the_encoder_takes(self):
+        """The voice codec works at 44.1 kHz: a recording made at 16 kHz had lost everything above
+        8 kHz before it was cloned. And the encoder takes under 30 seconds, so the page stops first."""
+        start = PAGE[PAGE.index("async function recordStart()"):PAGE.index("async function recordStop()")]
+        self.assertIn("new AudioContext({ sampleRate: 44100 })", start)
+        self.assertNotIn("16000", start)
+        self.assertIn("if (heard >= REC_MAX_S * ctx.sampleRate) recordStop();", start)
+        self.assertIn("const REC_MAX_S = 25;", PAGE)
+        # the microphone is let go, once, even when the draft it was for is gone
+        stop = PAGE[PAGE.index("async function recordStop()"):PAGE.index("/* ---------- mind ---------- */")]
+        self.assertLess(stop.index("rec = null;"), stop.index("await ctx.close()"))
+        self.assertLess(stop.index("getTracks().forEach((t) => t.stop())"), stop.index("if (!d) return;"))
+
     def test_a_long_model_list_is_searched_not_scrolled(self):
         form = PAGE[PAGE.index("function mindForm("):PAGE.index("async function saveMind(")]
         self.assertIn('data-model="${esc(id)}"', form)  # each match is a row to click

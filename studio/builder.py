@@ -16,9 +16,9 @@ Supports a 3-tier cold-start ladder from zero assets to live 25 fps voice + vide
 
 from __future__ import annotations
 
+import array
 import base64
 import difflib
-import importlib.util
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import io
@@ -32,6 +32,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 import wave
 from typing import Any, Callable
@@ -217,11 +218,15 @@ def slugify_avatar(name: str) -> str:
 _COMPILER = Path(__file__).resolve().parent.parent / "tools" / "compile_entity_pack.py"
 
 
-def can_clone_voice() -> bool:
+def can_clone_voice(glitter_url: str) -> bool:
     """Whether this box can make a voice from a recording. That takes the voice model's audio encoder,
-    which the offline compiler runs with torch. The published voice pack carries only the decoder, so
-    a box installed from it cannot: there a voice is one the engine rolled, which comes with its codes."""
-    return _COMPILER.is_file() and importlib.util.find_spec("torch") is not None
+    which the engine reports when its voice pack carries one. Without it a voice is one the engine
+    rolled, which comes with its codes."""
+    try:
+        health = _http_json(f"{glitter_url.rstrip('/')}/health", timeout=5.0)
+    except Exception:
+        return False
+    return bool((health.get("capabilities") or {}).get("voice_encode"))
 
 
 def validate_avatar_request(name: str, *, portrait_prompt: str = "") -> list[str]:
@@ -698,6 +703,87 @@ def voice_kind_for_portrait(glitter_url: str, portrait: bytes) -> str:
         return ""
 
 
+def _level_recording(wav_bytes: bytes) -> bytes:
+    """A recording without the dead air around it, at the level a rolled voice speaks at: a voice is
+    cloned with its loudness and its pauses. Refused when it is far too long or holds too little
+    voice. Anything but a 16-bit mono WAV is returned as it came, for the engine to judge."""
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            rate, frames = wf.getframerate(), wf.getnframes()
+            mono16 = wf.getnchannels() == 1 and wf.getsampwidth() == 2
+            too_long = frames > rate * 60  # no line read aloud is: and it bounds the work below
+            pcm = array.array("h", wf.readframes(frames) if mono16 and not too_long else b"")
+    except (wave.Error, EOFError):
+        return wav_bytes
+    if too_long:
+        raise ValueError("That recording is too long. Read one line aloud: under half a minute.")
+    if not mono16:
+        return wav_bytes
+    if sys.byteorder == "big":
+        pcm.byteswap()
+    # Loudness in 20 ms windows. Speech is judged against its own level (most windows of a read line
+    # are speech), never against the loudest sample: one click must not make the voice look like silence.
+    win = max(1, rate // 50)
+    loud = [math.sqrt(sum(v * v for v in pcm[i : i + win]) / win) for i in range(0, len(pcm) - win + 1, win)]
+    level = sorted(loud)[len(loud) * 9 // 10] if loud else 0.0
+    voiced = [v > level * 0.1 for v in loud] if level > 0 else []
+    # Voice starts and ends where five windows in a row are above the floor: a click is one or two.
+    runs = [i for i in range(len(voiced) - 4) if all(voiced[i : i + 5])]
+    if not runs or sum(voiced) * win < rate * 3:
+        raise ValueError(
+            "There are under three seconds of voice in that recording. "
+            "Read the whole line aloud, close to the microphone."
+        )
+    margin = int(rate * 0.15)
+    pcm = pcm[max(0, runs[0] * win - margin) : (runs[-1] + 5) * win + margin]
+    rms = math.sqrt(sum(v * v for v in pcm) / len(pcm))
+    top = 0.88 * 32768
+    peaks = sorted(map(abs, pcm[::4]))
+    peak = peaks[-max(1, len(peaks) // 1000)]  # where the voice peaks, not a stray click
+    gain = min(10 ** (-22 / 20) * 32768 / rms, top / max(1, peak))
+    pcm = array.array("h", (int(max(-top, min(top, v * gain))) for v in pcm))
+    if sys.byteorder == "big":
+        pcm.byteswap()
+    out = io.BytesIO()
+    with wave.open(out, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(pcm.tobytes())
+    return out.getvalue()
+
+
+def encode_voice(base_url: str, wav_bytes: bytes) -> list[list[int]]:
+    """The codes of a recorded voice, from the engine's audio encoder: what a rolled voice comes with.
+    A recording the encoder will not take is a `ValueError`; an engine that fails is a `RuntimeError`."""
+    req = urllib.request.Request(
+        f"{base_url}/v1/audio/encode", data=wav_bytes, headers={"Content-Type": "audio/wav"}, method="POST"
+    )
+    failed = "The recording could not be made into a voice"
+    try:
+        # The encoder waits its turn behind whatever the engine is filming.
+        with urllib.request.urlopen(req, timeout=300.0) as resp:
+            codes = json.loads(resp.read()).get("codes")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 501:
+            raise ValueError(
+                "This box cannot turn a recording into a voice: that takes the voice model's audio "
+                "encoder, which the installed voice pack does not carry. Pick one of the rolled voices."
+            ) from exc
+        try:
+            why = str(json.loads(exc.read()).get("error") or exc)
+        except ValueError:
+            why = str(exc)
+        raise (ValueError if exc.code < 500 else RuntimeError)(f"{failed}: {why}") from exc
+    except (OSError, ValueError) as exc:  # no answer in time, no engine there, or not JSON
+        raise RuntimeError(
+            f"{failed}: the engine did not answer. It may be busy filming another avatar: try again in a few minutes."
+        ) from exc
+    if not (isinstance(codes, list) and len(codes) == 10 and codes[0]):
+        raise RuntimeError(f"{failed}: the engine answered without its codes.")
+    return codes
+
+
 def _hears(base_url: str, wav_bytes: bytes) -> dict[str, Any]:
     """What the engine's listener makes of a take: its words (`text`) and how they were said
     (`f0_median_hz`, `f0_range_st`, `words_per_sec`, …). Empty when it cannot listen."""
@@ -1145,11 +1231,17 @@ def build_avatar_pack(
     effective_codes: list[list[int]] | None = (
         voice_codes if (isinstance(voice_codes, list) and len(voice_codes) == 10 and voice_codes[0]) else None
     )
-    if voice_wav_bytes and effective_codes is None and compile_bank and not can_clone_voice():
-        raise ValueError(
-            "This box cannot turn a recording into a voice yet: that takes the voice model's audio "
-            "encoder, which the installed voice pack does not carry. Pick one of the rolled voices."
-        )
+    base = glitter_url.rstrip("/")
+    effective_ref_text = voice_ref_text.strip() or DEFAULT_VOICE_SEED_TEXT
+    if voice_wav_bytes and effective_codes is None and compile_bank:
+        # A recording becomes a voice before anything is written: an avatar with no voice of its own
+        # would speak in a different voice every line.
+        voice_wav_bytes = _level_recording(voice_wav_bytes)
+        effective_codes = encode_voice(base, voice_wav_bytes)
+        # A voice is cloned from a recording and its words together: keep the words that were said.
+        heard = _hears(base, voice_wav_bytes).get("text", "")
+        if heard and _said(effective_ref_text, heard) < 0.8:
+            effective_ref_text = heard
 
     slug = slugify_avatar(name)
     _emit("prepare", f"Preparing {name.strip()} avatar pack…", 8)
@@ -1171,7 +1263,6 @@ def build_avatar_pack(
 
     # 2. Seed Voice (`voice/reference.wav` + exact Fish DAC `codes` when rolled via Drama 3)
     ref_wav = pack_dir / "voice" / "reference.wav"
-    effective_ref_text = voice_ref_text.strip() or DEFAULT_VOICE_SEED_TEXT
     if voice_wav_bytes:
         ref_wav.write_bytes(voice_wav_bytes)
     elif not ref_wav.is_file():
@@ -1211,7 +1302,6 @@ def build_avatar_pack(
     # 5. Compile wander bank + voice_ref.json
     #    Prefer zero-PyTorch native compilation via Glitter `/v1/live/encode_anchor` + Drama 3 `codes`!
     compiled = False
-    base = glitter_url.rstrip("/")
     bank_file = banks_dir / f"{slug}_wander_bank.safetensors"
     manifest_file = banks_dir / f"{slug}_wander_manifest.json"
     voice_ref_file = banks_dir / f"{slug}_voice_ref.json"
@@ -1263,13 +1353,6 @@ def build_avatar_pack(
                 warnings.append(f"compile_entity_pack failed: {(proc.stderr or proc.stdout).strip()[-240:]}")
         else:
             compiled = bank_file.is_file() and voice_ref_file.is_file()
-
-    # Nor is a face with no voice of its own: it would speak in a different voice every line.
-    if compile_bank and voice_wav_bytes and effective_codes is None and not voice_ref_file.is_file():
-        raise RuntimeError(
-            "The recording could not be made into a voice, so the avatar was not registered. "
-            + (warnings[-1][:200] if warnings else "")
-        )
 
     # A voice with no face is not an avatar: never register or activate one on the live stage.
     if compile_bank and register_live and not bank_file.is_file():

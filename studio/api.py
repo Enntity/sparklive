@@ -159,20 +159,20 @@ def mount_studio_routes(
         return web.FileResponse(target, headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
     async def list_avatars(_req: web.Request) -> web.Response:
-        def avatars_here() -> list[dict[str, Any]]:
+        def avatars_here() -> tuple[list[dict[str, Any]], bool]:
             adopt_shipped_avatars(eff_packs, eff_banks)
             avatars = list_studio_avatars(eff_packs, eff_banks)
             register_forgotten_avatars(engine_url.rstrip("/"), avatars, eff_banks)
-            return avatars
+            return avatars, can_clone_voice(engine_url)
 
         # copying a starter avatar's files and registering it can take seconds: not on the loop that carries live calls
-        avatars = await asyncio.get_running_loop().run_in_executor(None, avatars_here)
+        avatars, can_record = await asyncio.get_running_loop().run_in_executor(None, avatars_here)
         return web.json_response(
             {
                 "ok": True,
                 "avatars": avatars,
                 "voice_styles": {k: {"label": v["label"], "text": v["text"]} for k, v in VOICE_STYLE_PRESETS.items()},
-                "can_record_voice": can_clone_voice(),  # the page offers a recording only where it works
+                "can_record_voice": can_record,  # the page offers a recording only where it works
                 "motion_clips": [
                     {
                         "id": s["id"],

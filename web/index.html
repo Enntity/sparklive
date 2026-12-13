@@ -869,6 +869,7 @@ function playVoice(i) {
 }
 
 let rec = null;
+const REC_MAX_S = 25;  // the voice model's audio encoder takes under 30 seconds
 function wavOf(chunks, rate) {
   const n = chunks.reduce((a, c) => a + c.length, 0), buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
   const str = (o, s) => [...s].forEach((c, k) => v.setUint8(o + k, c.charCodeAt(0)));
@@ -887,10 +888,15 @@ async function recordStart() {
   try {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error("the microphone needs https or localhost");
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const ctx = new AudioContext({ sampleRate: 16000 });
+    const ctx = new AudioContext({ sampleRate: 44100 });  // the rate the voice is cloned at
     const node = ctx.createScriptProcessor(4096, 1, 1);
     const chunks = [];
-    node.onaudioprocess = (ev) => chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+    let heard = 0;
+    node.onaudioprocess = (ev) => {
+      chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+      heard += ev.inputBuffer.length;
+      if (heard >= REC_MAX_S * ctx.sampleRate) recordStop();
+    };
     ctx.createMediaStreamSource(stream).connect(node);
     node.connect(ctx.destination);
     rec = { stream, ctx, chunks };
@@ -900,13 +906,14 @@ async function recordStart() {
   } catch (err) { toast(`Could not record: ${err.message}`); }
 }
 async function recordStop() {
+  if (!rec) return;
+  const { stream, ctx, chunks } = rec;
+  rec = null;  // the recorder keeps hearing until it is closed: stop only once
+  stream.getTracks().forEach((t) => t.stop());  // the microphone is let go even if the draft is gone
+  await ctx.close();
   const d = S.draft;
-  if (!rec || !d) return;
-  rec.stream.getTracks().forEach((t) => t.stop());
-  const rate = rec.ctx.sampleRate;
-  await rec.ctx.close();
-  const { b64, seconds } = wavOf(rec.chunks, rate);
-  rec = null;
+  if (!d) return;
+  const { b64, seconds } = wavOf(chunks, ctx.sampleRate);
   d.recording = false;
   if (seconds < 4) toast("That was short. Read the whole line so the voice has enough to learn from.");
   else {
