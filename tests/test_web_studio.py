@@ -140,7 +140,21 @@ class FirstRun(unittest.TestCase):
         self.assertIn("S.avatars.find((a) => a.slug === slug)?.removable ?", PAGE)
         self.assertIn("${c.removable ? `<button class=\"icon bin\" data-bin=", PAGE)
         self.assertIn('$("sureNo").focus();', PAGE)
-        self.assertIn('if ($("sure").open) return;', PAGE)
+        self.assertIn('if (document.querySelector("dialog[open]")) return;', PAGE)
+
+    def test_a_clip_is_made_again_from_words_the_user_may_rewrite(self):
+        again = PAGE[PAGE.index("async function remake("):PAGE.index("async function removeClip(")]
+        self.assertIn("const words = await direct(c);", again)
+        self.assertIn("if (words === null) return;", again)  # called off: nothing is filmed
+        self.assertIn("forge({ clips: [id], force: true, directions: { [id]: words } }, c.title);", again)
+        self.assertIn("else if (b.dataset.forge) remake(b.dataset.forge);", PAGE)
+        ask = PAGE[PAGE.index("function direct(c)"):PAGE.index('$("directYes").addEventListener')]
+        self.assertIn("box.value = c.direction || std;", ask)
+        self.assertIn('$("directStd").hidden = !std || box.value.trim() === std;', ask)
+
+    def test_a_voice_is_recorded_only_where_a_recording_can_become_one(self):
+        self.assertIn("S.canRecord = Boolean(a.can_record_voice);", PAGE)
+        self.assertIn('${S.canRecord ? `<button class="chip" id="recGo"', PAGE)
 
     def test_a_long_model_list_is_searched_not_scrolled(self):
         form = PAGE[PAGE.index("function mindForm("):PAGE.index("async function saveMind(")]

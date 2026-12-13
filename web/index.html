@@ -286,13 +286,16 @@ body.drawer #drawer { transform: none; }
 .kv dt { color: var(--mute); }
 .kv dd { margin: 0; text-align: right; font: 13.5px var(--mono); color: var(--ink); overflow-wrap: anywhere; }
 
-#sure { width: min(430px, 88vw); padding: 26px; border: 1px solid var(--line-2); border-radius: 18px; background: rgba(14,17,27,.97);
+dialog { width: min(430px, 88vw); padding: 26px; border: 1px solid var(--line-2); border-radius: 18px; background: rgba(14,17,27,.97);
   color: var(--ink); }
-#sure::backdrop { background: rgba(4,6,12,.62); backdrop-filter: blur(6px); }
-#sure h2 { margin: 0 0 8px; font-size: 19px; font-weight: 500; }
-#sure p { margin: 0 0 22px; font-size: 15px; color: var(--soft); }
-#sure div { display: flex; gap: 12px; }
-#sure .ghost { margin: 0; }
+dialog::backdrop { background: rgba(4,6,12,.62); backdrop-filter: blur(6px); }
+dialog h2 { margin: 0 0 8px; font-size: 19px; font-weight: 500; }
+dialog p { margin: 0 0 22px; font-size: 15px; color: var(--soft); }
+dialog div { display: flex; gap: 12px; }
+dialog .ghost { margin: 0; }
+#direct { width: min(520px, 92vw); }
+#direct h2 { margin-bottom: 16px; }
+#direct .go { height: 42px; font-size: 15px; color: #0b0f19; }
 #sure .danger { border-color: rgba(240,68,82,.6); color: #ffc2c8; }
 #sure .danger:hover { background: rgba(240,68,82,.2); color: #fff; }
 #toast { position: fixed; left: 50%; top: 92px; transform: translate(-50%, -12px); max-width: min(560px, 90vw); padding: 11px 18px;
@@ -417,6 +420,12 @@ body.dragging #veil { display: grid; }
   <p id="sureNote"></p>
   <div><button class="ghost" id="sureNo">Keep</button><button class="ghost danger" id="sureYes">Delete</button></div>
 </dialog>
+<dialog id="direct" aria-labelledby="directAsk">
+  <h2 id="directAsk"></h2>
+  <label class="field">What happens<textarea id="directText" rows="4" maxlength="600"></textarea></label>
+  <p id="directNote"></p>
+  <div><button class="ghost" id="directNo">Cancel</button><button class="ghost" id="directStd">Standard words</button><button class="ghost go" id="directYes">Make it</button></div>
+</dialog>
 <div id="toast" role="alert"></div>
 <div id="veil">Drop a photo to use this face</div>
 
@@ -513,6 +522,27 @@ function sure(ask, note) {
 $("sureYes").addEventListener("click", () => $("sure").close("yes"));
 $("sureNo").addEventListener("click", () => $("sure").close());
 
+// A clip is filmed from a sentence. Making one shows the sentence, to keep or to rewrite: the words
+// are how its maker says what the avatar does. Answers the words, or null when it is called off.
+function direct(c) {
+  const d = $("direct"), box = $("directText"), std = c.default_direction || "";
+  const offerStd = () => { $("directStd").hidden = !std || box.value.trim() === std; };
+  $("directAsk").textContent = `Make ${c.title}${c.status === "ready" ? " again" : ""}`;
+  $("directNote").textContent = c.category === "idle"
+    ? "Say what they do, small and quiet. The clip starts and ends on the portrait, and the camera stays still."
+    : "Say what they do. The clip starts and ends on the portrait.";
+  box.value = c.direction || std;
+  box.oninput = offerStd;
+  $("directStd").onclick = () => { box.value = std; offerStd(); box.focus(); };
+  offerStd();
+  d.returnValue = "";
+  d.showModal();
+  box.focus();
+  return new Promise((done) => d.addEventListener("close", () => done(d.returnValue === "yes" ? box.value.trim() : null), { once: true }));
+}
+$("directYes").addEventListener("click", () => $("direct").close("yes"));
+$("directNo").addEventListener("click", () => $("direct").close());
+
 /* ---------- data ---------- */
 const entities = () => S.health?.available_entities || [];
 const nameOf = (slug) => S.minds[slug]?.name || S.avatars.find((a) => a.slug === slug)?.name?.replace(/^./, (c) => c.toUpperCase()) || cap(slug);
@@ -529,6 +559,7 @@ async function loadAll() {
   await loadHealth(); // after the avatars: listing them is what tells a newly started engine who is here
   S.avatars = a.avatars || [];
   S.styles = a.voice_styles || {};
+  S.canRecord = Boolean(a.can_record_voice);
   S.providers = p.providers || [];
   S.moods = p.moods || [];
   S.runtime = p.runtime || {};
@@ -776,7 +807,7 @@ function renderVoice() {
       <div class="row"><button class="chip on" id="recStop">Stop recording</button></div></div>` : `
     <div class="row">
       <button class="chip" id="roll" ${d.busyVoice ? "disabled" : ""}>Roll again</button>
-      <button class="chip" id="recGo" ${d.busyVoice ? "disabled" : ""}>Record your own</button>
+      ${S.canRecord ? `<button class="chip" id="recGo" ${d.busyVoice ? "disabled" : ""}>Record your own</button>` : ""}
     </div>`}
     <div class="styles">${keys.map((k) => `<button data-style="${esc(k)}" class="${k === d.style ? "on" : ""}">${esc(k)}</button>`).join("")}</div>
     <button class="go" id="voiceNext" ${d.voice < 0 ? "disabled" : ""}>Continue</button>`;
@@ -1615,7 +1646,7 @@ $("pane").addEventListener("click", (e) => {
   if (!b || S.tab === "mind") return;
   if (b.dataset.mood) { S.mood = b.dataset.mood; S.client?.direct({ mood: b.dataset.mood }); drawTag(); renderDrawer(); }
   else if (b.dataset.play) play(b.dataset.play);
-  else if (b.dataset.forge) forge({ clips: [b.dataset.forge], force: true }, clips().find((c) => c.id === b.dataset.forge)?.title);
+  else if (b.dataset.forge) remake(b.dataset.forge);
   else if (b.dataset.bin) removeClip(b.dataset.bin);
   else if (b.id === "forgeMissing") forge({ tier: "all", only_missing: true });
   else if (b.id === "forgeNew") {
@@ -1625,6 +1656,14 @@ $("pane").addEventListener("click", (e) => {
     forge({ custom_clips: [{ id: name, title: name, category: "gesture", prompt }], force: true }, name);
   }
 });
+async function remake(id) {
+  const c = clips().find((c) => c.id === id);
+  if (!c) return;
+  const words = await direct(c);
+  if (words === null) return;
+  if (!words && !c.default_direction) return toast("Say what happens in the move.");
+  forge({ clips: [id], force: true, directions: { [id]: words } }, c.title);
+}
 async function removeClip(id) {
   const slug = S.slug, c = clips().find((c) => c.id === id);
   if (!c) return;
@@ -1643,7 +1682,7 @@ $("pane").addEventListener("input", (e) => {  // a move being described outlives
 /* ---------- keys, boot ---------- */
 window.addEventListener("keydown", (e) => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "");
-  if ($("sure").open) return;  // Escape answers the question, and closes nothing behind it
+  if (document.querySelector("dialog[open]")) return;  // Escape answers the question, and closes nothing behind it
   if (e.key === "Escape") {
     if (document.body.classList.contains("drawer")) closeDrawer();
     else if (document.body.classList.contains("typing")) closeSay();

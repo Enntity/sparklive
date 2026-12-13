@@ -966,6 +966,54 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             text = await r.text()
         return [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: ")]
 
+    def test_no_clip_of_the_warm_mood_is_directed_to_smile(self):
+        # The video model performs what a direction names. A smile named in the clips an avatar rests
+        # on is held through its whole rest, and on a portrait that already smiles it turns strained.
+        warm = [s for s in STANDARD_MOTION_CATALOG if s["category"] == "idle" and s["mood"] == "warm"]
+        self.assertGreaterEqual(len(warm), 6)
+        for spec in warm:
+            self.assertNotRegex(spec["prompt"].lower(), r"smil|grin", spec["id"])
+
+    async def test_a_clip_is_made_again_with_the_users_own_direction(self):
+        from studio.motions import _CAMERA, find_standard_motion
+
+        await self._build_nova_bank()
+        await self._film("nod", "idle-curious")
+        encoded = lambda: [b["prompt"] for path, b in self.glitter_requests if path == "/v1/live/encode_prompt"]
+        rows = await self._clip_rows()
+        standard = find_standard_motion("idle-curious")["prompt"].removesuffix(_CAMERA)
+        # what the box shows before anybody directs a clip: the standard direction, without the camera line
+        self.assertEqual((rows["idle-curious"]["direction"], rows["idle-curious"]["default_direction"]), (standard, standard))
+        self.assertEqual(rows["nod"]["direction"], find_standard_motion("nod")["prompt"])
+
+        own = {"nod": "  Nods twice, slowly, with the eyes closed.  ", "idle-curious": "Looks down at notes, then back up."}
+        events = await self._stream(clips=["nod", "idle-curious"], force=True, directions=own)
+        self.assertEqual([e["ok"] for e in events if e["type"] == "clip_done"], [True, True])
+        # a gesture is filmed from the words as written; an idle keeps the line that holds its camera still
+        self.assertEqual(encoded()[-2:], ["Nods twice, slowly, with the eyes closed.", "Looks down at notes, then back up." + _CAMERA])
+        rows = await self._clip_rows()
+        self.assertEqual(rows["nod"]["direction"], "Nods twice, slowly, with the eyes closed.")
+        self.assertEqual((rows["idle-curious"]["direction"], rows["idle-curious"]["default_direction"]), (own["idle-curious"], standard))
+
+        # made again with nothing written, or with the standard words, a clip is the standard one again
+        before = len(encoded())
+        await self._stream(clips=["nod", "idle-curious"], force=True, directions={"nod": "", "idle-curious": standard})
+        rows = await self._clip_rows()
+        self.assertEqual(rows["nod"]["direction"], find_standard_motion("nod")["prompt"])
+        self.assertEqual(rows["idle-curious"]["direction"], standard)
+        self.assertFalse([text for text in encoded()[before:] if "eyes closed" in text or "notes" in text])
+
+    async def test_a_move_of_the_users_own_keeps_its_direction_when_made_again(self):
+        await self._build_nova_bank()
+        move = {"id": "salute", "title": "Salute", "category": "gesture", "prompt": "Two fingers to the brow."}
+        await self._stream(custom_clips=[move], force=True)
+        self.assertEqual((await self._clip_rows())["salute"]["direction"], "Two fingers to the brow.")
+        await self._stream(clips=["salute"], force=True, directions={"salute": "Two fingers to the brow, then a wink."})
+        row = (await self._clip_rows())["salute"]
+        self.assertEqual((row["direction"], row["default_direction"]), ("Two fingers to the brow, then a wink.", ""))
+        long = await self._stream(clips=["salute"], force=True, directions={"salute": "x" * 5000})
+        self.assertEqual(len((await self._clip_rows())["salute"]["direction"]), 600, long)
+
     async def test_the_stream_says_which_take_is_being_filmed_and_why_it_films_again(self):
         from unittest import mock
 

@@ -380,6 +380,27 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         self.assertEqual(len(listed["avatars"]), 1)
         self.assertEqual(listed["avatars"][0]["slug"], "nova")
 
+    async def test_a_recorded_voice_is_refused_where_it_cannot_be_made_into_one(self):
+        """A recording becomes a voice through the voice model's audio encoder. A box without it used
+        to build the avatar anyway, with no voice of its own: it spoke in a different voice every line."""
+        from unittest import mock
+
+        build = {"name": "Nova", "portrait_b64": base64.b64encode(make_tiny_png()).decode("ascii"),
+                 "voice_wav_b64": base64.b64encode(b"RIFF" + b"\0" * 64).decode("ascii"), "voice_ref_text": "Hello."}  # fmt: skip
+        for cannot, route in ((True, "/v1/studio/build"), (True, "/v1/studio/build-stream"), (False, "/v1/studio/avatars")):
+            with mock.patch("studio.builder.can_clone_voice", return_value=not cannot), \
+                    mock.patch("studio.api.can_clone_voice", return_value=not cannot):  # fmt: skip
+                if route.endswith("avatars"):
+                    self.assertTrue((await (await self.client.get(route)).json())["can_record_voice"])
+                    continue
+                self.assertFalse((await (await self.client.get("/v1/studio/avatars")).json())["can_record_voice"])
+                async with self.client.post(route, json=build) as r:
+                    text = await r.text()
+            self.assertIn("recording", text)
+            self.assertIn("rolled voices", text)
+            self.assertNotIn('"ok": true', text)
+            self.assertFalse((self.tmp_path / "avatars" / "nova-avatar").exists(), "nothing of the avatar is left behind")
+
     async def test_rolled_voices_suit_the_face(self):
         portrait = base64.b64encode(make_tiny_png()).decode("ascii")
         self.portrait_voice = "man"
