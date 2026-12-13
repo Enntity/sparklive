@@ -114,7 +114,13 @@ class FirstRun(unittest.TestCase):
         self.assertIn("a move that is new gets its row now", motion)
         # the end: ready, and shown on the avatar; or why not, with the words of the move kept to try again
         self.assertIn("could not be made`", motion)
-        self.assertIn('if (payload.custom_clips && !failed.length) S.move = { name: "", prompt: "" };', motion)
+        self.assertIn("S.move.name.trim() === asked.title && S.move.prompt.trim() === asked.prompt) S.move = { name:", motion)
+        # a clip the studio films by itself after the call does not lock the buttons, a stream lost on
+        # the way is not called a failed clip, and one avatar's result is not shown under another
+        self.assertIn('const making = () => Boolean(S.forge) || clips().some((c) => c.status === "generating");', motion)
+        self.assertIn("if (heard) lost = true; else failed.push(", motion)
+        self.assertIn("if (S.slug !== slug) {", motion)
+        self.assertIn("if (S.slug === slug) S.motion = r.ok ? r : null;", motion)
         self.assertIn('S.scene === "call") play(made[0].id);', motion)
         self.assertIn('value="${esc(S.move.name)}"', motion)
         # a making this page did not start is shown too, and watched to its end

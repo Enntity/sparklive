@@ -593,7 +593,7 @@ class MotionForgeManager:
                 dyn_by_id[cid] = c
 
         clips_dir = self._clips_dir(slug)
-        live_states = self._clip_state.get(slug) or {}
+        live_states = dict(self._clip_state.get(slug) or {})  # a copy: a stream may add a clip while this is read
         live_meta = self._clip_meta.get(slug) or {}
 
         standard_out: list[dict[str, Any]] = []
@@ -1136,7 +1136,6 @@ class MotionForgeManager:
         try:
             for idx, spec in enumerate(specs):
                 cid = spec["id"]
-                states[cid] = "generating"
                 yield {
                     "type": "clip_start",
                     "id": cid,
@@ -1170,6 +1169,7 @@ class MotionForgeManager:
                     finally:
                         loop.call_soon_threadsafe(takes.put_nowait, None)
 
+                states[cid] = "generating"  # only once it is: a stream dropped before this leaves nothing to settle
                 filming = loop.run_in_executor(None, film)
                 while (ev := await takes.get()) is not None:
                     yield ev
@@ -1212,7 +1212,9 @@ class MotionForgeManager:
             if not shown:  # the page stopped listening: what was filmed is still given to the engine,
                 # once the clip being filmed is in the bank too
 
-                def show(_: Any = None) -> None:
+                def show(done: asyncio.Future[dict[str, Any]] | None = None) -> None:
+                    if done is not None and not done.cancelled():
+                        done.exception()  # read here, as nobody is left to be told
                     loop.run_in_executor(None, self._show_new_bank, slug, list(forged))
 
                 if filming is not None and not filming.done():

@@ -666,7 +666,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.stage.update(active_clip="idle-warm", state="idle")
         self.on_direct = lambda body: self.stage.update(active_clip=body["gesture"])
         res = await self._play(id="wave", category="gesture", wait=True)
-        self.assertEqual((res["ok"], res["playing"], res["clip"]), (True, True, "wave"))
+        self.assertEqual((res["ok"], res["playing"]), (True, True))
         self.on_direct = lambda body: self.stage.update(active_clip="forged_" + body["gesture"])
         self.assertTrue((await self._play(id="smile", category="emotion", wait=True))["playing"])
 
@@ -685,7 +685,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             asks.clear()
             self.on_direct = asks.append
             res = await self._play(id="nod", category="gesture", wait=True)
-            self.assertEqual((res["ok"], res["playing"], res["waiting"]), (True, False, "speaking"))
+            self.assertEqual((res["ok"], res.get("playing"), res["waiting"]), (True, None, "speaking"))
             self.assertEqual(len(asks), 1)
 
             # a clip the engine never plays is not reported as played
@@ -693,6 +693,17 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             res = await self._play(id="nod", category="gesture", wait=True)
             self.assertFalse(res["ok"])
             self.assertIn("Nod did not start", res["error"])
+
+    async def test_play_of_a_clip_still_on_stage_waits_for_that_showing_to_end(self):
+        # The engine leaves out a clip that is on its stage. Seeing it there is no proof the press
+        # played it: the clip is asked for when the showing before it is over.
+        self.stage.update(active_clip="nod", state="idle")
+        on_stage_when_asked: list[str] = []
+        self.on_direct = lambda body: (on_stage_when_asked.append(self.stage["active_clip"]), self.stage.update(active_clip="nod"))
+        asyncio.get_running_loop().call_later(0.3, lambda: self.stage.update(active_clip="idle-warm"))
+        res = await self._play(id="nod", category="gesture", wait=True)
+        self.assertTrue(res["playing"])
+        self.assertEqual(on_stage_when_asked, ["idle-warm"])
 
     async def _stream(self, **body) -> list[dict]:
         async with self.client.post("/v1/studio/motions/generate-stream", json={"entity": "nova", **body}) as r:
@@ -735,14 +746,27 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         await self._build_nova_bank()
         filming, go_on = asyncio.Event(), asyncio.Event()
 
-        async def hold():
-            filming.set()
-            await go_on.wait()
+        filmed: list[int] = []
+
+        async def hold():  # the second clip is held while it is filmed; the first is in the bank by then
+            filmed.append(1)
+            if len(filmed) == 2:
+                filming.set()
+                await go_on.wait()
+
+        manager = self.app[MOTION_MANAGER_KEY]
+        # dropped before a clip is filmed at all: nothing is left looking as if it were being made
+        stream = manager.stream_generate_motions("nova", clip_ids=["wave"], force=True)
+        async for ev in stream:
+            if ev["type"] == "clip_start":
+                break
+        await stream.aclose()
+        self.assertNotEqual(manager._clip_state.get("nova", {}).get("wave"), "generating")
 
         self.during_forge = hold
-        stream = self.app[MOTION_MANAGER_KEY].stream_generate_motions("nova", clip_ids=["wave"], force=True)
+        stream = manager.stream_generate_motions("nova", clip_ids=["nod", "wave"], force=True)
         async for ev in stream:
-            if ev["type"] == "clip_take":
+            if ev["type"] == "clip_take" and ev["id"] == "wave":
                 break
         await filming.wait()
         await stream.aclose()

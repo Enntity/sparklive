@@ -565,19 +565,29 @@ def mount_studio_routes(
         def ask() -> Any:
             return loop.run_in_executor(None, lambda: _m_http_json(f"{base}/v1/live/direct", direct_body, timeout=15.0))
 
+        def stage() -> Any:
+            return loop.run_in_executor(None, lambda: _m_http_json(f"{base}/health", timeout=5.0))
+
+        def showing(now: dict[str, Any]) -> bool:
+            return canon_motion_id(str(now.get("active_clip") or "")) in (cid, f"forged-{cid}")
+
         try:
+            watch = bool(cid and body.get("wait"))
+            started = time.monotonic()
+            # the engine leaves out a clip that is on its stage already: ask when that showing is over
+            while watch and showing(await stage()) and time.monotonic() - started < PLAY_WAIT:
+                await asyncio.sleep(min(0.25, PLAY_ASK_EVERY))
             out: dict[str, Any] = {"ok": True, "directed": direct_body, "engine": await ask()}
             started = asked = time.monotonic()
-            while cid and body.get("wait"):
-                stage = await loop.run_in_executor(None, lambda: _m_http_json(f"{base}/health", timeout=5.0))
-                on = stage.get("active_clip")
-                if on is None:  # an engine that does not say what is on its stage
+            while watch:
+                now_on = await stage()
+                if now_on.get("active_clip") is None:  # an engine that does not say what is on its stage
                     break
-                if canon_motion_id(str(on)) in (cid, f"forged-{cid}"):
-                    out.update(playing=True, clip=on, after_ms=round(1000 * (time.monotonic() - started)))
+                if showing(now_on):
+                    out["playing"] = True
                     break
-                if stage.get("state") == "speaking":  # the engine holds the clip until the speech is over
-                    out.update(playing=False, waiting="speaking")
+                if now_on.get("state") == "speaking":  # the engine holds the clip until the speech is over
+                    out["waiting"] = "speaking"
                     break
                 now = time.monotonic()
                 if now - started > PLAY_WAIT:
