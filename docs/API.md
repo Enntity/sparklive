@@ -49,12 +49,14 @@ A mind belongs to one avatar slug. The Voice-Call Bridge uses the mind of whiche
 
 ## Avatar Studio
 - `GET /studio` — Browser Avatar Studio UI.
-- `GET /v1/studio/avatars` — List local studio & compiled avatars.
+- `GET /v1/studio/avatars` — List local studio & compiled avatars. Each says whether the studio may delete it (`removable`).
+- `DELETE /v1/studio/avatars/{slug}` — Delete an avatar the studio built or installed: its folder, bank, voice and filmed clips. `409` while it is in a call, being built, or a clip of it is being made; `403` for a hand-made pack; `503` when the engine does not answer. The engine holds an avatar until it restarts, so `GET /health` leaves a deleted one out of `available_entities`. Its mind is removed with `DELETE /v1/mind/{slug}`.
 - `POST /v1/studio/generate-portrait` — On-demand portrait generation with the engine's image model.
 - `POST /v1/studio/roll-voice` — Drama 3 synthetic voice seed generation. Send `portrait_b64` (or `kind`: `man` / `woman`) for a voice that suits the face.
 - `POST /v1/studio/build` — Build, compile, mint 6 voice registers, and hot-register a new avatar.
 - `POST /v1/studio/mint-voices` — Mint 6 expressive registers for an existing avatar.
-- `GET /v1/studio/motions/{slug}` — An avatar's clips, each with its `status`: `ready`, `missing`, `queued` or `generating`.
+- `GET /v1/studio/motions/{slug}` — An avatar's clips, each with its `status` (`ready`, `missing`, `queued` or `generating`) and whether it can be deleted (`removable`).
+- `DELETE /v1/studio/motions/{slug}/{clip_id}` — Delete a clip the listing marks `removable`. A standard clip goes back to `missing`; the clips an avatar rests on stay (`409`).
 - `POST /v1/studio/motions/generate-stream` — Film clips (`clips`, `custom_clips`, or a `tier` with `only_missing`), with progress over SSE: `start`, then for each clip `clip_start`, a `clip_take` for every take (its number `take`, how many there may be `of`, and what the take before it never did, `missed`) and `clip_done` (`ok`, or `error` saying why no take was kept), then `done`.
 - `POST /v1/studio/motions/preview-live` — Play a clip by `id` on the avatar on stage, whatever its kind. With `wait: true` the answer says whether it started (`playing`), or that it waits for the avatar to stop speaking (`waiting: "speaking"`); a clip that never starts is `ok: false`.
 

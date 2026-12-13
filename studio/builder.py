@@ -514,15 +514,49 @@ def _bank_files(banks_dir: Path, slug: str) -> tuple[Path, Path]:
     return banks_dir / f"{slug}_wander_bank.safetensors", banks_dir / f"{slug}_wander_manifest.json"
 
 
-def bank_takes_clips(banks_dir: Path, slug: str) -> bool:
-    """Whether the studio built this avatar's bank, and so may add filmed clips to it. A hand-made
-    pack's bank is never written here: its clips were compiled with the pack."""
+STUDIO_TIERS = ("minimal", "core")  # what the studio builds: a pack of any other tier was made by hand
+
+
+def _studio_bank_manifest(banks_dir: Path, slug: str) -> dict[str, Any] | None:
+    """The manifest of a bank the studio built, and so may change. A hand-made pack's bank is never
+    written here: its clips were compiled with the pack."""
     bank_path, manifest_path = _bank_files(banks_dir, slug)
     try:
-        tier = json.loads(manifest_path.read_text(encoding="utf-8")).get("pack_tier")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return None
+    return manifest if manifest.get("pack_tier") in STUDIO_TIERS and bank_path.is_file() else None
+
+
+def bank_takes_clips(banks_dir: Path, slug: str) -> bool:
+    """Whether the studio built this avatar's bank, and so may add filmed clips to it."""
+    return _studio_bank_manifest(banks_dir, slug) is not None
+
+
+def bank_clip_ids(banks_dir: Path, slug: str) -> set[str]:
+    """The clips in a bank the studio built: the ones it may take out again."""
+    return {str(c.get("id")) for c in (_studio_bank_manifest(banks_dir, slug) or {}).get("clips") or []}
+
+
+def _save_bank(banks_dir: Path, slug: str, tensors: dict[str, Any], manifest: dict[str, Any], clips: dict[str, Any]) -> None:
+    """Write a bank that holds these clips and no others, and the manifest that names them."""
+    bank_path, manifest_path = _bank_files(banks_dir, slug)
+    _write_safetensors(bank_path, {n: t for n, t in tensors.items() if not n.startswith("clip.") or n[5:] in clips})
+    manifest["clips"] = list(clips.values())
+    tmp = manifest_path.with_name(manifest_path.name + ".tmp")  # swapped in whole, like the bank
+    tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, manifest_path)
+
+
+def remove_bank_clip(banks_dir: Path, slug: str, cid: str) -> bool:
+    """Take a clip out of a studio-built avatar's bank. False when the bank holds no such clip, or
+    is not the studio's to change."""
+    manifest = _studio_bank_manifest(banks_dir, slug)
+    clips = {c["id"]: c for c in (manifest or {}).get("clips") or []}
+    if manifest is None or clips.pop(cid, None) is None:
         return False
-    return tier in ("minimal", "core") and bank_path.is_file()
+    _save_bank(banks_dir, slug, _read_safetensors(_bank_files(banks_dir, slug)[0]), manifest, clips)
+    return True
 
 
 def add_bank_clip(
@@ -557,14 +591,9 @@ def add_bank_clip(
         "num_latents": shape[1],
         "num_chunks": chunks,
     }
-    tensors = {name: t for name, t in tensors.items() if not name.startswith("clip.") or name[5:] in clips}
     tensors[f"clip.{cid}"] = (dtype, shape, latents)
-
-    _write_safetensors(bank_path, tensors)
-    manifest.update(clips=list(clips.values()), pack_tier="core")
-    tmp = manifest_path.with_name(manifest_path.name + ".tmp")  # swapped in whole, like the bank
-    tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, manifest_path)
+    manifest["pack_tier"] = "core"
+    _save_bank(banks_dir, slug, tensors, manifest, clips)
 
 
 def register_avatar_live(base: str, slug: str, banks_dir: Path, *, switch_to: bool) -> dict[str, Any] | None:
@@ -1333,19 +1362,72 @@ def build_avatar_pack(
     )
 
 
+def filmed_clips_dir(slug: str) -> Path | None:
+    """Where the engine keeps an avatar's clips as filmed, when this process can see the engine's files."""
+    assets_dir = os.environ.get("SPARKLIVE_ASSETS_DIR", "").strip()
+    return Path(assets_dir) / "scene_cache" / "dynamic_pack" / slug if assets_dir else None
+
+
+def studio_made(pack_dir: Path, banks_dir: Path, slug: str) -> bool:
+    """Whether the studio built or installed this avatar, and so may delete it or its clips: its folder
+    carries its name and a studio tier, and so does its bank if it has one. A hand-made pack cannot be
+    made again here, and a folder under another name is somebody's own arrangement."""
+    try:
+        meta = json.loads((pack_dir / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        bool(slug)
+        and pack_dir.name == f"{slug}-avatar"
+        and isinstance(meta, dict)
+        and meta.get("pack_tier") in STUDIO_TIERS
+        and (not _bank_files(banks_dir, slug)[0].is_file() or _studio_bank_manifest(banks_dir, slug) is not None)
+    )
+
+
+def removed_avatars(packs_root: Path, banks_dir: Path) -> set[str]:
+    """Avatars deleted here that a running engine may still hold: it cannot forget one, so until it
+    restarts this box leaves them out of what it offers. One built again under the name is back."""
+    try:
+        removed = json.loads((packs_root / ".removed.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(removed, list):
+        return set()
+    return {slug for slug in removed if isinstance(slug, str) and not _bank_files(banks_dir, slug)[0].is_file()}
+
+
+def remove_avatar(packs_root: Path, banks_dir: Path, slug: str) -> None:
+    """Delete what an avatar keeps on this box: its folder, its compiled bank and voice, and the clips
+    the engine kept as filmed. Each file is named: another avatar's name may begin with this one's."""
+    if not slug:
+        raise ValueError("an avatar has a name")
+    home = packs_root / f"{slug}-avatar"
+    if home.is_symlink():
+        home.unlink()  # a link to a folder kept elsewhere: the link goes, the folder is its owner's
+    for folder in (home, filmed_clips_dir(slug)):
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
+    for file in (*_bank_files(banks_dir, slug), banks_dir / f"{slug}_voice_ref.json"):
+        file.unlink(missing_ok=True)
+    removed = sorted(removed_avatars(packs_root, banks_dir) | {slug})
+    tmp = packs_root / ".removed.json.tmp"
+    tmp.write_text(json.dumps(removed), encoding="utf-8")
+    os.replace(tmp, packs_root / ".removed.json")
+
+
 def adopt_shipped_avatars(packs_root: Path, banks_dir: Path) -> None:
     """An avatar folder that arrived from elsewhere (the starter, or a copy from another box) carries its
     compiled files in `bank/` and its filmed gesture clips in `dynamic_pack/`. Put each where the engine
     reads it, unless a file of that name is already there: what was built or changed here wins.
     Only the folder's own files are taken: a link in it could point anywhere on the box."""
-    assets_dir = os.environ.get("SPARKLIVE_ASSETS_DIR", "").strip()
     for bank in packs_root.glob("*-avatar/bank"):
         home = bank.parent.resolve()
         slug = slugify_avatar(bank.parent.name.removesuffix("-avatar"))
         moves = [(src, banks_dir / src.name) for src in bank.glob(f"{slug}_*")]
-        if assets_dir:
+        clips_home = filmed_clips_dir(slug)
+        if clips_home:
             clips = bank.parent / "dynamic_pack"
-            clips_home = Path(assets_dir) / "scene_cache" / "dynamic_pack" / slug
             moves += [(src, clips_home / src.relative_to(clips)) for src in clips.rglob("*")]
         for src, dst in moves:
             if dst.exists() or not src.is_file() or home not in src.resolve().parents:
@@ -1391,6 +1473,8 @@ def list_studio_avatars(packs_root: Path, banks_dir: Path) -> list[dict[str, Any
                 "compiled": (banks_dir / f"{slug}_wander_bank.safetensors").is_file()
                 and (banks_dir / f"{slug}_voice_ref.json").is_file(),
                 "created_at": meta.get("created_at"),
+                # one built here, or installed as a starter. A hand-made pack cannot be made again here.
+                "removable": studio_made(child, banks_dir, slug),
             }
     if banks_dir.is_dir():
         for bank in sorted(banks_dir.glob("*_wander_bank.safetensors")):
@@ -1406,5 +1490,6 @@ def list_studio_avatars(packs_root: Path, banks_dir: Path) -> list[dict[str, Any
                     "voice_registers": ["warm"],
                     "compiled": True,
                     "created_at": None,
+                    "removable": False,  # somebody's own bank, with no avatar folder here
                 }
     return list(avatars.values())

@@ -105,9 +105,12 @@ h1 { margin: 0; font-size: clamp(19px, 2vw, 25px); font-weight: 400; color: var(
 .card .ph.new { display: grid; place-items: center; color: var(--soft); backdrop-filter: blur(20px); }
 .card .ph.new svg { width: 34px; height: 34px; }
 .card .live { position: absolute; top: 18px; right: 18px; }
-.card .edit { position: absolute; top: 12px; left: 12px; opacity: 0; background: rgba(10,12,20,.6); backdrop-filter: blur(10px);
+.card .edit, .card .bin { position: absolute; top: 12px; left: 12px; opacity: 0; background: rgba(10,12,20,.6); backdrop-filter: blur(10px);
   transition: opacity .25s; }
-.card:hover .edit, .card .edit:focus-visible { opacity: 1; }
+.card .bin { left: 58px; }
+.card:hover .edit, .card .edit:focus-visible, .card:hover .bin, .card .bin:focus-visible { opacity: 1; }
+@media (hover: none) { .card .edit, .card .bin { opacity: 1; } }
+.icon.bin:hover { color: var(--red); }
 .card .need { display: block; margin-top: 5px; font-size: 13.5px; color: var(--mute); }
 .quiet { font-size: 15px; color: var(--mute); min-height: 22px; }
 
@@ -262,7 +265,7 @@ body.drawer #drawer { transform: none; }
 .pane { flex: 1; overflow-y: auto; padding: 22px 24px 24px; scrollbar-width: thin; }
 .cap { margin: 0 0 12px; font-size: 12px; letter-spacing: .09em; text-transform: uppercase; color: var(--mute); }
 .pane .row { justify-content: flex-start; margin-bottom: 24px; }
-.clip { display: grid; grid-template-columns: 1fr auto auto auto; align-items: center; gap: 8px; padding: 9px 0;
+.clip { display: grid; grid-template-columns: 1fr auto auto auto auto; align-items: center; gap: 8px; padding: 9px 0;
   border-bottom: 1px solid rgba(255,255,255,.07); font-size: 15px; }
 .clip small { font: 11.5px var(--mono); color: var(--mute); text-transform: uppercase; letter-spacing: .05em; }
 .clip small.ok { color: var(--green); }
@@ -283,6 +286,15 @@ body.drawer #drawer { transform: none; }
 .kv dt { color: var(--mute); }
 .kv dd { margin: 0; text-align: right; font: 13.5px var(--mono); color: var(--ink); overflow-wrap: anywhere; }
 
+#sure { width: min(430px, 88vw); padding: 26px; border: 1px solid var(--line-2); border-radius: 18px; background: rgba(14,17,27,.97);
+  color: var(--ink); }
+#sure::backdrop { background: rgba(4,6,12,.62); backdrop-filter: blur(6px); }
+#sure h2 { margin: 0 0 8px; font-size: 19px; font-weight: 500; }
+#sure p { margin: 0 0 22px; font-size: 15px; color: var(--soft); }
+#sure div { display: flex; gap: 12px; }
+#sure .ghost { margin: 0; }
+#sure .danger { border-color: rgba(240,68,82,.6); color: #ffc2c8; }
+#sure .danger:hover { background: rgba(240,68,82,.2); color: #fff; }
 #toast { position: fixed; left: 50%; top: 92px; transform: translate(-50%, -12px); max-width: min(560px, 90vw); padding: 11px 18px;
   border-radius: 12px; background: rgba(40,16,22,.86); border: 1px solid rgba(240,68,82,.5); backdrop-filter: blur(20px);
   font-size: 15px; opacity: 0; visibility: hidden; transition: opacity .3s, transform .3s, visibility 0s .3s; z-index: 60; }
@@ -400,6 +412,11 @@ body.dragging #veil { display: grid; }
   <div class="pane" id="pane"></div>
 </aside>
 
+<dialog id="sure" aria-labelledby="sureAsk">
+  <h2 id="sureAsk"></h2>
+  <p id="sureNote"></p>
+  <div><button class="ghost" id="sureNo">Keep</button><button class="ghost danger" id="sureYes">Delete</button></div>
+</dialog>
 <div id="toast" role="alert"></div>
 <div id="veil">Drop a photo to use this face</div>
 
@@ -426,6 +443,7 @@ const I = {
   pencil: svg('<path d="M4 20h4L19.5 8.5a2.1 2.1 0 0 0-3-3L5 17v3ZM14.5 7.5l3 3"/>'),
   redo: svg('<path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/>'),
   x: svg('<path d="M6 6l12 12M18 6 6 18"/>'),
+  bin: svg('<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5M10 10.5v6M14 10.5v6"/>'),
 };
 // The engine paints a head-and-shoulders portrait; this keeps it sitting in the dark room.
 const ROOM_LOOK = " Deep charcoal studio backdrop, soft rim light.";
@@ -481,6 +499,19 @@ function toast(msg) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => $("toast").classList.remove("on"), 5200);
 }
+
+// Nothing deleted here can be brought back, so it is asked first. Keep is where the focus starts.
+function sure(ask, note) {
+  const d = $("sure");
+  $("sureAsk").textContent = ask;
+  $("sureNote").textContent = note;
+  d.returnValue = "";
+  d.showModal();
+  $("sureNo").focus();
+  return new Promise((done) => d.addEventListener("close", () => done(d.returnValue === "yes"), { once: true }));
+}
+$("sureYes").addEventListener("click", () => $("sure").close("yes"));
+$("sureNo").addEventListener("click", () => $("sure").close());
 
 /* ---------- data ---------- */
 const entities = () => S.health?.available_entities || [];
@@ -601,6 +632,7 @@ function renderHome() {
       </button>
       ${slug === active ? '<i class="dot ok live" title="On stage"></i>' : ""}
       <button class="icon edit" data-edit="${esc(slug)}" aria-label="Edit ${esc(nameOf(slug))}" title="Mind">${I.pencil}</button>
+      ${S.avatars.find((a) => a.slug === slug)?.removable ? `<button class="icon bin" data-bin="${esc(slug)}" aria-label="Delete ${esc(nameOf(slug))}" title="Delete">${I.bin}</button>` : ""}
     </div>`).join("") + (S.health ? `
     <div class="card"><button class="face" data-new="1"><span class="ph new">${I.plus}</span>New</button></div>` : "");
 }
@@ -609,8 +641,20 @@ $("cards").addEventListener("click", (e) => {
   if (!b) return;
   if (b.dataset.call) (S.needs[b.dataset.call] ? openEdit(b.dataset.call) : startCall(b.dataset.call));
   else if (b.dataset.edit) openEdit(b.dataset.edit);
+  else if (b.dataset.bin) removeAvatar(b.dataset.bin);
   else if (b.dataset.new) startNew();
 });
+async function removeAvatar(slug) {
+  const name = nameOf(slug);
+  if (!(await sure(`Delete ${name}?`, `${name}'s face, voice, clips and mind leave this box. This cannot be undone.`))) return;
+  const r = await j(`/v1/studio/avatars/${encodeURIComponent(slug)}`, { method: "DELETE" });
+  if (!r.ok) return toast(r.error);
+  const mind = await j(`/v1/mind/${encodeURIComponent(slug)}`, { method: "DELETE" });
+  if (!mind.ok) toast(`${name} is deleted, but its mind stayed: ${mind.error || "try again from a new avatar of that name"}`);
+  delete S.minds[slug]; delete S.needs[slug];
+  await loadAll();
+  renderHome();
+}
 async function goHome() {
   S.draft = null; S.edit = "";
   go("home");
@@ -1430,7 +1474,8 @@ function renderDrawer() {
       ${clips().map((c) => [c, ...clipState(c)]).map(([c, cls, says]) => `<div class="clip" data-clip="${esc(c.id)}"><span>${esc(c.title)}</span>
         <small class="${cls}">${esc(says)}</small>
         ${c.status === "ready" ? `<button class="icon${playCls(c.id)}" data-play="${esc(c.id)}" aria-label="Play ${esc(c.title)}" title="Play on the avatar">${I.play}</button>` : "<span></span>"}
-        <button class="icon" data-forge="${esc(c.id)}" aria-label="Make ${esc(c.title)}" title="Make this clip" ${can && !busy ? "" : "disabled"}>${I.redo}</button></div>`).join("") || `<p class="note">${S.motion ? "No clips." : "Loading"}</p>`}
+        <button class="icon" data-forge="${esc(c.id)}" aria-label="Make ${esc(c.title)}" title="Make this clip" ${can && !busy ? "" : "disabled"}>${I.redo}</button>
+        ${c.removable ? `<button class="icon bin" data-bin="${esc(c.id)}" aria-label="Delete ${esc(c.title)}" title="Delete this clip" ${busy ? "disabled" : ""}>${I.bin}</button>` : "<span></span>"}</div>`).join("") || `<p class="note">${S.motion ? "No clips." : "Loading"}</p>`}
       <div style="height:18px"></div>
       ${can ? `<button class="ghost" id="forgeMissing" ${missing && !busy ? "" : "disabled"}>${missing ? `Make the ${missing} missing ${missing > 1 ? "clips" : "clip"}` : "All standard clips are ready"}</button>
         <p class="cap">A new move</p>
@@ -1571,6 +1616,7 @@ $("pane").addEventListener("click", (e) => {
   if (b.dataset.mood) { S.mood = b.dataset.mood; S.client?.direct({ mood: b.dataset.mood }); drawTag(); renderDrawer(); }
   else if (b.dataset.play) play(b.dataset.play);
   else if (b.dataset.forge) forge({ clips: [b.dataset.forge], force: true }, clips().find((c) => c.id === b.dataset.forge)?.title);
+  else if (b.dataset.bin) removeClip(b.dataset.bin);
   else if (b.id === "forgeMissing") forge({ tier: "all", only_missing: true });
   else if (b.id === "forgeNew") {
     const name = S.move.name.trim(), prompt = S.move.prompt.trim();
@@ -1579,6 +1625,16 @@ $("pane").addEventListener("click", (e) => {
     forge({ custom_clips: [{ id: name, title: name, category: "gesture", prompt }], force: true }, name);
   }
 });
+async function removeClip(id) {
+  const slug = S.slug, c = clips().find((c) => c.id === id);
+  if (!c) return;
+  const again = (S.motion?.standard || []).includes(c) ? "It can be made again." : "It is a move of your own: it cannot be brought back.";
+  if (!(await sure(`Delete ${c.title}?`, `${nameOf(slug)} loses this clip. ${again}`))) return;
+  const r = await j(`/v1/studio/motions/${encodeURIComponent(slug)}/${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (!r.ok) toast(r.error);
+  await loadMotion();
+  if (S.slug === slug) renderDrawer();
+}
 $("pane").addEventListener("input", (e) => {  // a move being described outlives a redraw of the list
   if (e.target.id === "mvName") S.move.name = e.target.value;
   else if (e.target.id === "mvPrompt") S.move.prompt = e.target.value;
@@ -1587,6 +1643,7 @@ $("pane").addEventListener("input", (e) => {  // a move being described outlives
 /* ---------- keys, boot ---------- */
 window.addEventListener("keydown", (e) => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "");
+  if ($("sure").open) return;  // Escape answers the question, and closes nothing behind it
   if (e.key === "Escape") {
     if (document.body.classList.contains("drawer")) closeDrawer();
     else if (document.body.classList.contains("typing")) closeSay();

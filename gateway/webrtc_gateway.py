@@ -36,6 +36,7 @@ import ssl
 import struct
 import sys
 import time
+from urllib.parse import urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -1598,6 +1599,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
 
     motion_manager_key = None
     avatar_restore_key: Any = "sparklive_avatar_restore"
+    avatars_gone_key: Any = "sparklive_avatars_gone"
 
     async def _maybe_auto_forge(app_ref: web.Application, slug_hint: str = "") -> None:
         if motion_manager_key is None or motion_manager_key not in app_ref:
@@ -2151,6 +2153,9 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                 data["pull_chunks_total"] = hub.pull_chunks_total
                 data["webrtc_enabled"] = ENABLE_WEBRTC
                 data["https_port"] = req.app[HTTPS_KEY]["port"]  # where a page on plain http can find the microphone
+                gone = req.app[avatars_gone_key]() if avatars_gone_key in req.app else ()
+                if gone:  # deleted in the studio; the engine holds an avatar until it restarts
+                    data["available_entities"] = [e for e in data.get("available_entities") or [] if e not in gone]
                 active_ent = _sanitize_entity_slug(req.query.get("entity") or str(data.get("entity") or "default"))
                 portraits_map = {}
                 for cand_ent in list(data.get("available_entities") or []) + [active_ent]:
@@ -2185,11 +2190,11 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
     async def cors_middleware(req: web.Request, handler):
         # Minds, keys and avatars are changed by this box's own page, never by a page from another site
         # that a browser on this network happens to have open. Apps that are not browsers send no such header.
-        if (
-            req.headers.get("Sec-Fetch-Site") == "cross-site"
-            and req.method not in ("GET", "HEAD")
-            and req.path.startswith(("/v1/mind/", "/v1/studio/"))
-        ):
+        # Over plain http a browser says only where the page came from: `Origin`, on every request that
+        # changes something.
+        site, origin = req.headers.get("Sec-Fetch-Site"), req.headers.get("Origin")
+        elsewhere = site == "cross-site" or (site is None and origin is not None and urlsplit(origin).netloc != req.host)
+        if elsewhere and req.method not in ("GET", "HEAD") and req.path.startswith(("/v1/mind/", "/v1/studio/")):
             return web.json_response({"ok": False, "error": "Only this box's own page may change it."}, status=403)
         if req.method == "OPTIONS":
             return web.Response(
@@ -2376,10 +2381,10 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
     if repo_root_str not in sys.path:
         sys.path.insert(0, repo_root_str)
     try:
-        from studio.api import AVATAR_RESTORE_KEY, MOTION_MANAGER_KEY, mount_studio_routes
+        from studio.api import AVATAR_RESTORE_KEY, AVATARS_GONE_KEY, MOTION_MANAGER_KEY, mount_studio_routes
 
         motion_manager_key = MOTION_MANAGER_KEY
-        avatar_restore_key = AVATAR_RESTORE_KEY
+        avatar_restore_key, avatars_gone_key = AVATAR_RESTORE_KEY, AVATARS_GONE_KEY
         mount_studio_routes(
             app,
             engine_url=engine_url,

@@ -78,6 +78,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
                 {
                     "ok": True,
                     "entity": "nova",
+                    "available_entities": ["nova"],
                     "state": "idle",
                     "capabilities": {
                         "tts": True,
@@ -238,6 +239,13 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             self.registered.append(await req.json())
             return web.json_response({"ok": True})
 
+        async def mock_switch(req):
+            body = await req.json()
+            self.glitter_requests.append(("/v1/live/switch", body))
+            self.stage["entity"] = body["entity"]
+            return web.json_response({"ok": True})
+
+        mock_glitter.router.add_post("/v1/live/switch", mock_switch)
         mock_glitter.router.add_post("/v1/live/encode_anchor", mock_encode_anchor)
         mock_glitter.router.add_post("/v1/live/register_entity", mock_register)
         mock_glitter.router.add_get("/health", mock_health)
@@ -576,6 +584,253 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertFalse(clip_is_natural(never_back))
         self.assertFalse(clip_is_natural(held))
         self.assertIsNone(clip_quality(self.packs_dir / "missing.mp4"))
+
+    async def _clip_rows(self):
+        inv = await (await self.client.get("/v1/studio/motions/nova")).json()
+        return {c["id"]: c for c in inv["standard"] + inv["custom"]}
+
+    async def test_a_deleted_gesture_leaves_the_bank_and_the_folder_and_can_be_made_again(self):
+        from studio.builder import _read_safetensors
+
+        bank, manifest = await self._build_nova_bank()
+        await self._film("idle-warm", "nod", "wave")
+        pack = self.packs_dir / "nova-avatar"
+        meta = json.loads((pack / "manifest.json").read_text())
+        (pack / "manifest.json").write_text(json.dumps({**meta, "clips": [{"id": "nod"}, {"id": "wave"}]}))
+        rows = await self._clip_rows()
+        # a gesture can go; a clip the avatar rests on stays, and so does one that was never made
+        self.assertEqual([rows[c]["removable"] for c in ("nod", "wave", "idle-warm", "laugh")], [True, True, False, False])
+
+        r = await self.client.delete("/v1/studio/motions/nova/nod")
+        self.assertEqual((r.status, (await r.json())["ok"]), (200, True))
+        self.assertNotIn("clip.nod", _read_safetensors(bank))
+        self.assertIn("clip.wave", _read_safetensors(bank))
+        self.assertEqual(sorted(c["id"] for c in json.loads(manifest.read_text())["clips"]), ["idle-warm", "wave"])
+        self.assertFalse((pack / "clips" / "nod.mp4").exists())
+        self.assertEqual([c["id"] for c in json.loads((pack / "manifest.json").read_text())["clips"]], ["wave"])
+        # the engine is given the bank without it, and nobody is moved off stage
+        self.assertEqual([(g["entity"], g["switch_to"]) for g in self.registered], [("nova", False)] * 2)
+        rows = await self._clip_rows()
+        self.assertEqual((rows["nod"]["status"], rows["nod"]["removable"]), ("missing", False))
+
+        again = await self.client.delete("/v1/studio/motions/nova/nod")
+        self.assertEqual(again.status, 404)
+        rest = await self.client.delete("/v1/studio/motions/nova/idle-warm")
+        self.assertEqual(rest.status, 409)
+        self.assertIn("rests on", (await rest.json())["error"])
+        self.assertIn("clip.idle-warm", _read_safetensors(bank))
+
+        await self._film("nod")
+        self.assertEqual((await self._clip_rows())["nod"]["status"], "ready")
+        self.assertIn("clip.nod", _read_safetensors(bank))
+
+    async def test_a_clip_the_engine_kept_as_filmed_goes_with_its_files(self):
+        """The engine holds such a clip in memory until the avatar next comes on stage: the studio
+        stops listing it at once, and a starter avatar's own copy does not bring it back."""
+        from studio.builder import adopt_shipped_avatars
+
+        assets = self.tmp_root / "assets"
+        pack = self.packs_dir / "nova-avatar"
+        shipped = pack / "dynamic_pack" / "gestures" / "salute.glitclip"
+        shipped.parent.mkdir(parents=True)
+        shipped.write_bytes(b"GCLP")
+        (pack / "bank").mkdir()  # an avatar that arrived whole, as the starter does
+        (pack / "clips").mkdir()
+        (pack / "clips" / "salute.mp4").write_bytes(TINY_MP4)
+        with unittest.mock.patch.dict(os.environ, {"SPARKLIVE_ASSETS_DIR": str(assets)}):
+            adopt_shipped_avatars(self.packs_dir, self.banks_dir)
+            kept = assets / "scene_cache" / "dynamic_pack" / "nova" / "gestures" / "salute.glitclip"
+            self.assertTrue(kept.is_file())
+            self.forged_clips["salute"] = {"id": "salute", "entity": "nova", "category": "gesture", "one_shot": True}
+            self.assertTrue((await self._clip_rows())["salute"]["removable"])
+
+            r = await self.client.delete("/v1/studio/motions/nova/salute")
+            self.assertEqual(r.status, 200)
+            self.assertFalse(kept.exists() or shipped.exists() or (pack / "clips" / "salute.mp4").exists())
+            adopt_shipped_avatars(self.packs_dir, self.banks_dir)
+            self.assertFalse(kept.exists())
+            self.assertIn("salute", self.forged_clips)  # the engine has no way to forget it
+            self.assertNotIn("salute", await self._clip_rows())
+            self.assertEqual(self.registered, [])  # no bank changed: nothing to give the engine
+
+            # made again, it is listed again
+            async with self.client.post(
+                "/v1/studio/motions/ensure", json={"entity": "nova", "clips": ["salute"], "background": False}
+            ) as made:
+                self.assertTrue((await made.json())["ok"])
+            self.assertEqual((await self._clip_rows())["salute"]["status"], "ready")
+
+    async def test_a_clip_of_a_hand_made_pack_is_not_the_studios_to_delete(self):
+        bank, manifest = await self._build_nova_bank()
+        await self._film("nod")
+        manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "pack_tier": "full"}))
+        film = self.packs_dir / "nova-avatar" / "clips" / "nod.mp4"
+        self.forged_clips["nod"] = {"id": "nod", "entity": "nova"}  # the engine plays it from the pack
+        before = bank.read_bytes(), manifest.read_bytes()
+        self.assertFalse((await self._clip_rows())["nod"]["removable"])
+        r = await self.client.delete("/v1/studio/motions/nova/nod")
+        self.assertEqual(r.status, 404)
+        self.assertEqual((bank.read_bytes(), manifest.read_bytes()), before)
+        self.assertTrue(film.is_file(), "the pack's own film of the clip stays too")
+        self.assertFalse((await self._avatars())["nova"]["removable"])
+
+    async def test_a_clip_filmed_by_the_fallback_video_model_is_recorded(self):
+        from studio.api import MOTION_MANAGER_KEY
+
+        home = self.packs_dir / "nova-avatar" / "identity" / "home.png"
+        home.write_bytes(PORTRAIT_PNG)
+
+        def engine(url, body=None, timeout=0.0):
+            if url.endswith("/health"):
+                return {"capabilities": {"video_gen": True}}
+            Path(body["output_path"]).write_bytes(b"film")
+            return {"ok": True}
+
+        with unittest.mock.patch("studio.motions._http_json", engine):
+            meta = self.app[MOTION_MANAGER_KEY]._film("nova", {"id": "nod", "title": "Nod", "category": "gesture"}, engine="wan")
+        self.assertTrue(meta["ok"])
+        pack = json.loads((self.packs_dir / "nova-avatar" / "manifest.json").read_text())
+        self.assertEqual([c["id"] for c in pack["clips"]], ["nod"])
+
+    async def test_a_clip_is_not_deleted_while_one_is_being_made(self):
+        bank, _ = await self._build_nova_bank()
+        await self._film("nod")
+        answers = []
+
+        async def meanwhile():
+            answers.append(await self.client.delete("/v1/studio/motions/nova/nod"))
+            answers.append(await self.client.delete("/v1/studio/avatars/nova"))
+
+        self.during_forge = meanwhile
+        await self._film("wave")
+        self.assertEqual([a.status for a in answers], [409, 409])
+        self.assertIn("being made", (await answers[0].json())["error"])
+        self.assertTrue(bank.is_file())
+
+    async def _two_avatars(self):
+        """Nova, built here with a clip of each kind, and Nova_two, whose name begins with hers."""
+        bank, manifest = await self._build_nova_bank()
+        await self._film("nod")
+        (self.banks_dir / "nova_voice_ref.json").write_text("{}")
+        other = self.packs_dir / "nova_two-avatar"
+        other.mkdir()
+        (other / "manifest.json").write_text(json.dumps({"slug": "nova_two", "name": "Nova Two", "pack_tier": "core"}))
+        for name in ("nova_two_wander_bank.safetensors", "nova_two_wander_manifest.json", "nova_two_voice_ref.json"):
+            (self.banks_dir / name).write_text(json.dumps({"pack_tier": "core"}))
+        self.stage["available_entities"] = ["nova", "nova_two"]
+        return bank, manifest
+
+    async def _avatars(self):
+        return {a["slug"]: a for a in (await (await self.client.get("/v1/studio/avatars")).json())["avatars"]}
+
+    async def test_a_deleted_avatar_leaves_nothing_behind(self):
+        from studio.api import AVATARS_GONE_KEY
+
+        assets = self.tmp_root / "assets"
+        raw = assets / "scene_cache" / "dynamic_pack" / "nova" / "gestures" / "smile.glitclip"
+        raw.parent.mkdir(parents=True)
+        raw.write_bytes(b"GCLP")
+        bank, manifest = await self._two_avatars()
+        self.assertEqual({s: a["removable"] for s, a in (await self._avatars()).items()}, {"nova": True, "nova_two": True})
+        with unittest.mock.patch.dict(os.environ, {"SPARKLIVE_ASSETS_DIR": str(assets)}):
+            r = await self.client.delete("/v1/studio/avatars/nova")
+        self.assertEqual((r.status, await r.json()), (200, {"ok": True, "deleted": "nova", "on_stage": "nova_two"}))
+        self.assertFalse((self.packs_dir / "nova-avatar").exists() or raw.parent.parent.exists())
+        # every file of hers is gone, and none of the avatar whose name begins with hers
+        self.assertEqual(
+            sorted(p.name for p in self.banks_dir.iterdir()),
+            ["nova_two_voice_ref.json", "nova_two_wander_bank.safetensors", "nova_two_wander_manifest.json"],
+        )
+        self.assertTrue((self.packs_dir / "nova_two-avatar" / "manifest.json").is_file())
+        # she was on stage with nobody watching: the stage goes to an avatar who is still here
+        self.assertEqual([b for path, b in self.glitter_requests if path == "/v1/live/switch"], [{"entity": "nova_two"}])
+        self.assertEqual(sorted(await self._avatars()), ["nova_two"])
+        # the engine cannot forget an avatar, so this box stops offering her until it restarts
+        self.assertEqual(self.app[AVATARS_GONE_KEY](), {"nova"})
+        self.assertEqual((await self.client.delete("/v1/studio/avatars/nova")).status, 404)
+
+        # an avatar built again under the name is offered again
+        pack = self.packs_dir / "nova-avatar"
+        (pack / "identity").mkdir(parents=True)
+        (pack / "manifest.json").write_text(json.dumps({"slug": "nova", "name": "Nova", "pack_tier": "minimal"}))
+        await self._build_nova_bank()
+        self.assertEqual(self.app[AVATARS_GONE_KEY](), set())
+        self.assertEqual((await self._clip_rows())["nod"]["status"], "missing")  # and starts with no clips of the old one
+
+    async def test_an_avatar_in_a_call_is_not_deleted(self):
+        bank, _ = await self._two_avatars()
+        self.live_viewers_active = True
+        r = await self.client.delete("/v1/studio/avatars/nova")
+        self.assertEqual(r.status, 409)
+        self.assertIn("in a call", (await r.json())["error"])
+        self.assertTrue(bank.is_file() and (self.packs_dir / "nova-avatar").is_dir())
+        # the call is with her; another avatar may go
+        self.assertEqual((await self.client.delete("/v1/studio/avatars/nova_two")).status, 200)
+        self.assertEqual([path for path, _ in self.glitter_requests if path == "/v1/live/switch"], [])
+
+    async def test_an_avatar_is_not_deleted_while_it_is_built_or_the_engine_is_silent(self):
+        import threading
+        import types
+
+        bank, _ = await self._two_avatars()
+        entered, finish = threading.Event(), threading.Event()
+
+        def slow_build(**_):
+            entered.set()
+            finish.wait(10)
+            return types.SimpleNamespace(slug="nova")
+
+        with unittest.mock.patch("studio.api.build_avatar_pack", slow_build):
+            build = asyncio.ensure_future(
+                self.client.post("/v1/studio/build", json={"name": "Nova", "auto_forge_motions": False})
+            )
+            await asyncio.get_running_loop().run_in_executor(None, entered.wait, 10)
+            r = await self.client.delete("/v1/studio/avatars/nova")
+            self.assertEqual(r.status, 409)
+            self.assertIn("still being built", (await r.json())["error"])
+            finish.set()
+            self.assertEqual((await build).status, 200)
+
+        with unittest.mock.patch("studio.api._http_json", side_effect=OSError("timed out")):
+            r = await self.client.delete("/v1/studio/avatars/nova")
+        self.assertEqual(r.status, 503)  # it may be busy with her in a call
+        self.assertTrue(bank.is_file() and (self.packs_dir / "nova-avatar").is_dir())
+        self.assertEqual((await self.client.delete("/v1/studio/avatars/nova")).status, 200)
+
+    def test_only_a_folder_under_the_avatars_own_name_is_the_studios(self):
+        from studio.builder import removed_avatars, studio_made
+
+        made = self.packs_dir / "ada-avatar"
+        other = self.packs_dir / "ada-by-hand"
+        for folder, tier in ((made, {"pack_tier": "minimal"}), (other, {"pack_tier": "core"})):
+            folder.mkdir()
+            (folder / "manifest.json").write_text(json.dumps({"slug": "ada", **tier}))
+        self.assertTrue(studio_made(made, self.banks_dir, "ada"))
+        self.assertFalse(studio_made(other, self.banks_dir, "ada"))  # delete would not find this folder
+        (made / "manifest.json").write_text(json.dumps({"slug": "ada"}))  # compiled by hand: no tier
+        self.assertFalse(studio_made(made, self.banks_dir, "ada"))
+        (made / "manifest.json").write_text(json.dumps({"slug": "ada", "pack_tier": "core"}))
+        (self.banks_dir / "ada_wander_bank.safetensors").write_bytes(b"x")
+        (self.banks_dir / "ada_wander_manifest.json").write_text(json.dumps({"pack_tier": "full"}))
+        self.assertFalse(studio_made(made, self.banks_dir, "ada"))  # a bank compiled by hand under her folder
+        for damaged in ("null", "{}", "[1, null]", "not json"):
+            (self.packs_dir / ".removed.json").write_text(damaged)
+            self.assertEqual(removed_avatars(self.packs_dir, self.banks_dir), set())
+
+    async def test_an_avatar_the_studio_did_not_make_is_not_deleted(self):
+        await self._two_avatars()
+        hand_made = self.packs_dir / "nova_two-avatar" / "manifest.json"
+        hand_made.write_text(json.dumps({"slug": "nova_two", "name": "Nova Two", "pack_tier": "full"}))
+        (self.banks_dir / "orin_wander_bank.safetensors").write_bytes(b"{}")  # a bank somebody put here themselves
+        self.assertEqual(
+            {s: a["removable"] for s, a in (await self._avatars()).items()},
+            {"nova": True, "nova_two": False, "orin": False},
+        )
+        for slug in ("nova_two", "orin"):
+            r = await self.client.delete(f"/v1/studio/avatars/{slug}")
+            self.assertEqual(r.status, 403, slug)
+        self.assertEqual((await self.client.delete("/v1/studio/avatars/nobody")).status, 404)
+        self.assertTrue(hand_made.is_file() and (self.banks_dir / "orin_wander_bank.safetensors").is_file())
 
     async def test_another_avatars_clips_are_not_counted_as_this_ones(self):
         # The engine's inventory describes whoever is on its stage ("nova" here), not the avatar asked about.
