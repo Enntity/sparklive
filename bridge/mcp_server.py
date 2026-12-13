@@ -54,7 +54,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "required": ["text"],
             "properties": {
-                "text": {"type": "string", "description": "Spoken text (optional inline cues: [laughs], [sighs], [whispering])."},
+                "text": {"type": "string", "description": "Spoken text (optional inline cues: [laughs], [sighs], [whispering]). A tone cue holds until another one or [normal]."},
                 "tone": {
                     "type": "string",
                     "enum": ["warm", "curious", "playful", "excited", "soft", "thoughtful", "whisper", "neutral"],
@@ -129,11 +129,12 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         splitter = StreamingSentenceSplitter()
         segs = splitter.push(text) + splitter.flush()
         sent = 0
-        for idx, seg in enumerate(segs):
-            plan = _director.plan_segment(seg, explicit_tone=tone, is_followup=(idx > 0))
+        plan = None
+        for seg in segs:
+            plan = _director.plan_segment(seg, explicit_tone=tone, previous=plan)
             if not plan.text:
                 continue
-            _http_json("POST", "/v1/live/speak", plan.to_speak_payload(entity, queue=(idx > 0)))
+            _http_json("POST", "/v1/live/speak", plan.to_speak_payload(entity, queue=(sent > 0)))
             sent += 1
         return {"ok": True, "entity": entity, "segments": sent}
 
