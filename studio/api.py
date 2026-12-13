@@ -29,6 +29,7 @@ from .builder import (
     mint_expressive_voice_registers,
     roll_voice_seed,
     register_avatar_live,
+    register_forgotten_avatars,
     slugify_avatar,
     voice_kind_for_portrait,
 )
@@ -99,12 +100,18 @@ def mount_studio_routes(
         return web.FileResponse(target, headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
     async def list_avatars(_req: web.Request) -> web.Response:
-        # copying a starter avatar's files can take seconds: not on the loop that carries live calls
-        await asyncio.get_running_loop().run_in_executor(None, adopt_shipped_avatars, eff_packs, eff_banks)
+        def avatars_here() -> list[dict[str, Any]]:
+            adopt_shipped_avatars(eff_packs, eff_banks)
+            avatars = list_studio_avatars(eff_packs, eff_banks)
+            register_forgotten_avatars(engine_url.rstrip("/"), avatars, eff_banks)
+            return avatars
+
+        # copying a starter avatar's files and registering it can take seconds: not on the loop that carries live calls
+        avatars = await asyncio.get_running_loop().run_in_executor(None, avatars_here)
         return web.json_response(
             {
                 "ok": True,
-                "avatars": list_studio_avatars(eff_packs, eff_banks),
+                "avatars": avatars,
                 "voice_styles": {k: {"label": v["label"], "text": v["text"]} for k, v in VOICE_STYLE_PRESETS.items()},
                 "motion_clips": [
                     {

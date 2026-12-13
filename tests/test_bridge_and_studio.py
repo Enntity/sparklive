@@ -94,7 +94,8 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         mock_app = web.Application()
 
         async def mock_health(_req):
-            return web.json_response({"ok": True, "entity": "nova", "capabilities": {"tts": True, "stt": True, "image_gen": True}})
+            return web.json_response({"ok": True, "entity": "nova", "capabilities": {"tts": True, "stt": True, "image_gen": True},
+                                      "available_entities": sorted({c["entity"] for c in self.registered_calls})})  # fmt: skip
 
         async def mock_speak(req):
             body = await req.json()
@@ -545,6 +546,29 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         # an avatar this studio never built is not ours to register
         self.assertIsNone(await asyncio.get_running_loop().run_in_executor(None, restore, "stranger"))
         self.assertEqual(len(self.registered_calls), 1)
+
+    async def test_an_engine_that_has_just_started_is_told_who_is_here(self):
+        """The page lists the avatars the engine knows, and a new engine knows none: on a new install
+        the first screen would have no starter avatar, and after any restart none of the avatars built here."""
+        packs, banks = self.tmp_path / "avatars", self.tmp_path / "banks"
+        for slug in ("mira", "unfinished"):
+            (packs / f"{slug}-avatar").mkdir(parents=True)
+            (packs / f"{slug}-avatar" / "manifest.json").write_text(json.dumps({"slug": slug, "name": slug.title()}))
+        banks.mkdir(exist_ok=True)
+        for slug in ("mira", "handmade"):  # the second: a bank put here by hand, with no avatar folder
+            for suffix in ("_wander_bank.safetensors", "_voice_ref.json"):
+                (banks / f"{slug}{suffix}").write_bytes(b"compiled")
+        self.registered_calls.clear()
+
+        for _ in range(2):  # the second look finds the engine already knows her
+            async with self.client.get("/v1/studio/avatars") as r:
+                self.assertLessEqual({"mira", "unfinished", "handmade"}, {a["slug"] for a in (await r.json())["avatars"]})
+        self.assertEqual([(c["entity"], c["switch_to"]) for c in self.registered_calls], [("mira", False)])
+
+        self.registered_calls.clear()  # the engine restarts
+        async with self.client.get("/v1/studio/avatars"):
+            pass
+        self.assertEqual([c["entity"] for c in self.registered_calls], ["mira"])
 
     async def test_an_avatar_that_arrives_from_elsewhere_is_ready_to_use(self):
         """The starter avatar, or a folder copied from another box, brings its compiled files with it."""

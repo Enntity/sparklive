@@ -71,6 +71,12 @@ class FirstRun(unittest.TestCase):
         self.assertIn("nothing to think with yet", PAGE)
         self.assertIn("Paste your key: without one they cannot answer.", PAGE)
 
+    def test_the_page_asks_who_is_here_before_it_asks_the_engine_who_it_knows(self):
+        """Listing the avatars is what tells a newly started engine about them."""
+        load = PAGE[PAGE.index("async function loadAll()"):PAGE.index("async function loadMinds()")]
+        self.assertLess(load.index('j("/v1/studio/avatars")'), load.index("loadHealth()"))
+        self.assertNotIn("Promise.all([loadHealth()", load)
+
     def test_a_page_without_the_microphone_says_where_to_talk(self):
         self.assertIn("S.health?.https_port", PAGE)
         self.assertIn("browsers allow the microphone only over https", PAGE)

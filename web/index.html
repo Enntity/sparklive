@@ -474,7 +474,8 @@ async function loadHealth() {
   return S.health;
 }
 async function loadAll() {
-  const [, a, p] = await Promise.all([loadHealth(), j("/v1/studio/avatars"), j("/v1/mind/providers")]);
+  const [a, p] = await Promise.all([j("/v1/studio/avatars"), j("/v1/mind/providers")]);
+  await loadHealth(); // after the avatars: listing them is what tells a newly started engine who is here
   S.avatars = a.avatars || [];
   S.styles = a.voice_styles || {};
   S.providers = p.providers || [];

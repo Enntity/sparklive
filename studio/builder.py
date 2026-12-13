@@ -558,6 +558,20 @@ def register_avatar_live(base: str, slug: str, banks_dir: Path, *, switch_to: bo
     return _http_json(f"{base}/v1/live/register_entity", {"entity": slug, **paths, "switch_to": switch_to}, timeout=60.0)
 
 
+def register_forgotten_avatars(base: str, avatars: list[dict[str, Any]], banks_dir: Path) -> None:
+    """Tell the engine of the finished avatars built or installed here that it does not know (a bank
+    with no avatar folder is somebody's own, and theirs to load). An engine that has just
+    started knows only its bundle's, and the page lists who the engine can show: without this a new
+    install opens with no starter avatar, and a restart loses every avatar built here."""
+    try:
+        known = _http_json(f"{base}/health", timeout=3.0).get("available_entities") or []
+        for avatar in avatars:
+            if avatar["compiled"] and avatar["pack_dir"] and avatar["slug"] not in known:
+                register_avatar_live(base, avatar["slug"], banks_dir, switch_to=False)
+    except Exception:
+        pass  # the engine is still starting: the page asks again
+
+
 def _synth_drama3_with_codes(
     base_url: str, payload: dict[str, Any], *, timeout: float = 120.0
 ) -> tuple[bytes, list[list[int]] | None]:
