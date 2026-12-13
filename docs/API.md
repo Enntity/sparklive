@@ -41,10 +41,10 @@ Gateway default port: **`:8790`** (proxies engine endpoints to Glitter on **`:87
 
 ## Minds (who an avatar is and what it thinks with)
 A mind belongs to one avatar slug. The Voice-Call Bridge uses the mind of whichever avatar is on the call; an avatar with no saved mind leaves the bridge as configured above. Keys are stored on the box (`$SPARKLIVE_STATE_DIR/secrets.json`, owner-only) and no endpoint returns them.
-- `GET /v1/mind/providers` — Model presets (`local`, `anthropic`, `openai`, `gemini`, `groq`, `openrouter`, `deepseek`, `ollama`, `custom`) with `has_key`, the mood list, and Enntity Runtime status.
+- `GET /v1/mind/providers` — Model presets (`local`, `anthropic`, `openai`, `gemini`, `groq`, `openrouter`, `deepseek`, `ollama`, `custom`) with `has_key`, agents of your own (`claude-code`, `codex`: presets with an `attach` name and no key or model), the mood list, Enntity Runtime status, and `agent`: what is attached on `/ws/agent` (`{connected, name, adapter, since, needs_token}`).
 - `GET /v1/mind/models?provider=<id>&base_url=<url>` — Model ids from that endpoint's own list.
 - `POST /v1/mind/keys` `{provider, api_key, base_url?}` — Save a provider key (`provider: "runtime"` saves an Enntity Runtime token). A cloud provider's key is only ever sent to that provider's own address; a `custom` key only to the `base_url` it was saved with. A key in the gateway's environment is used the same way and no other.
-- `POST /v1/mind/test` `{name, persona, brain, api_key?}` — One short streamed turn straight to the model: `{ok, reply, first_token_ms, total_ms}`. Does not touch the avatar.
+- `POST /v1/mind/test` `{name, persona, brain, api_key?}` — One short streamed turn straight to the model, or to the attached agent when the brain is one: `{ok, reply, first_token_ms, total_ms}`. Does not touch the avatar. An agent is not asked while it is answering a call.
 - `GET | PUT | DELETE /v1/mind/{slug}` — Read, save or remove a mind (any avatar name except `providers` and `models`, which are the lists above): `{name, persona, brain: {mode: "direct" | "runtime", provider, model, base_url, temperature, max_tokens, runtime_url}}`.
 
 ## Avatar Studio

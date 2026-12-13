@@ -3,7 +3,9 @@
 
 A mind is either:
   - "direct": one streaming call per turn to any OpenAI-compatible or Anthropic endpoint
-    (cloud or local). The avatar knows its name and manner and nothing else.
+    (cloud or local). The avatar knows its name and manner and nothing else. An agent of your own
+    (Claude Code, Codex) is chosen the same way: it is attached on `/ws/agent` from where it is
+    signed in (`sparklive attach`), told the avatar's name and manner, and keeps all else it has.
   - "runtime": turns are handed to an Enntity Runtime connected on `/ws/agent`, which brings
     its own identity, memory and embodiment direction.
 
@@ -29,11 +31,14 @@ try:
 except ImportError:  # pragma: no cover
     aiohttp = None  # type: ignore[assignment]
 
+AGENT_KIND = "agent-ws"  # answered by whichever program is attached on /ws/agent
+AGENT_TEST_SECONDS = 60.0  # an agent with many tools can take a while over its first reply
+
 # Presets. A blank `default_model` means "pick one from the endpoint's own list" (`/v1/mind/models`).
 PROVIDERS: list[dict[str, Any]] = [
     {"id": "local", "label": "This Spark", "kind": "local-glitter", "base_url": "", "key_env": "", "needs_key": False,
      "default_model": "default", "note": "The model served by Glitter on this box. Nothing leaves the machine."},
-    {"id": "anthropic", "label": "Anthropic", "kind": "anthropic", "base_url": "https://api.anthropic.com",
+    {"id": "anthropic", "label": "Anthropic (Claude)", "kind": "anthropic", "base_url": "https://api.anthropic.com",
      "key_env": "ANTHROPIC_API_KEY", "needs_key": True, "default_model": "claude-haiku-5-5", "note": ""},
     {"id": "openai", "label": "OpenAI", "kind": "openai", "base_url": "https://api.openai.com/v1",
      "key_env": "OPENAI_API_KEY", "needs_key": True, "default_model": "", "note": ""},
@@ -51,6 +56,11 @@ PROVIDERS: list[dict[str, Any]] = [
     {"id": "custom", "label": "Any OpenAI-compatible endpoint", "kind": "openai", "base_url": "",
      "key_env": "SPARKLIVE_BOT_API_KEY", "needs_key": False, "default_model": "",
      "note": "vLLM, LLooM, LiteLLM, Hermes, OpenClaw or your own server."},
+    # Agents of your own. `attach` is the bot `sparklive attach` is given; the id is the name it reports back.
+    *({"id": bot_id, "label": label, "kind": AGENT_KIND, "attach": bot, "base_url": "", "key_env": "", "needs_key": False,
+       "default_model": "", "note": f"It answers as itself, with everything it has where it runs: tools, connectors and "
+       f"your instructions. The first reply waits for those to load. Stop the command and {label} leaves the call."}
+      for bot_id, label, bot in (("claude-code", "Claude Code", "claude"), ("codex", "Codex", "codex"))),
 ]
 _PROVIDER_BY_ID = {p["id"]: p for p in PROVIDERS}
 MODES = ("direct", "runtime")
@@ -73,17 +83,15 @@ def slugify(value: str) -> str:
     return re.sub(r"[^a-z0-9_-]+", "-", str(value or "").strip().lower()).strip("-_")[:40]
 
 
+def identity_of(mind: dict[str, Any]) -> str:
+    """Who an avatar is, as it is told: its name and manner."""
+    name = str(mind.get("name") or "").strip()
+    return " ".join(part for part in (f"Your name is {name}." if name else "", str(mind.get("persona") or "").strip()) if part)
+
+
 def compose_system_prompt(mind: dict[str, Any]) -> str:
     """The whole of a direct-model avatar's identity: name, manner, and the rules of speaking live."""
-    name = str(mind.get("name") or "").strip()
-    persona = str(mind.get("persona") or "").strip()
-    parts = []
-    if name:
-        parts.append(f"Your name is {name}.")
-    if persona:
-        parts.append(persona)
-    parts += [DEFAULT_VOICE_SYSTEM_PROMPT, _NO_PAST]
-    return " ".join(parts)
+    return " ".join(part for part in (identity_of(mind), DEFAULT_VOICE_SYSTEM_PROMPT, _NO_PAST) if part)
 
 
 def _clean_url(value: Any, *, schemes: str = "https?", field: str = "base_url") -> str:
@@ -182,11 +190,12 @@ class MindStore:
             brain["model"] = ""
         if provider_changed and "base_url" not in incoming:
             brain["base_url"] = ""
+        attached = preset["kind"] == AGENT_KIND  # an agent has no address or model here: it calls in
         clean = {
             "mode": mode,
             "provider": provider,
-            "base_url": "" if preset["needs_key"] else _clean_url(brain.get("base_url")),
-            "model": str(brain.get("model") or "").strip()[:200] or preset["default_model"],
+            "base_url": "" if preset["needs_key"] or attached else _clean_url(brain.get("base_url")),
+            "model": "" if attached else str(brain.get("model") or "").strip()[:200] or preset["default_model"],
             "temperature": max(0.0, min(2.0, float(brain.get("temperature", 0.7)))),
             "max_tokens": max(16, min(4096, int(brain.get("max_tokens", 220)))),
             "runtime_url": _clean_url(brain.get("runtime_url"), schemes="wss?", field="runtime_url"),
@@ -283,8 +292,10 @@ def adapter_config_for(mind: dict[str, Any], store: MindStore, motions: dict[str
             return {"kind": "enntity-runtime", "runtime_url": brain.get("runtime_url") or "",
                     "api_key": store.key_for(RUNTIME_KEY, brain.get("runtime_url") or ""),
                     "presentation": presentation_for(mind, motions)}
-        return {"kind": "agent-ws"}
+        return {"kind": AGENT_KIND, "identity": ""}  # a Runtime knows who it is
     preset = _PROVIDER_BY_ID[brain.get("provider") or "local"]
+    if preset["kind"] == AGENT_KIND:
+        return {"kind": AGENT_KIND, "identity": identity_of(mind)}
     return {
         "kind": preset["kind"],
         "base_url": _address(preset, brain.get("base_url") or ""),
@@ -296,8 +307,11 @@ def adapter_config_for(mind: dict[str, Any], store: MindStore, motions: dict[str
     }
 
 
-def needs_before_a_call(mind: dict[str, Any] | None, store: MindStore, *, local_model: bool, bridge_kind: str) -> str:
-    """What an avatar still lacks before it can answer: "" (nothing), "key", or "mind" (nothing to think with).
+def needs_before_a_call(
+    mind: dict[str, Any] | None, store: MindStore, *, local_model: bool, bridge_kind: str, agent: str | None = None
+) -> str:
+    """What an avatar still lacks before it can answer: "" (nothing), "key", "agent" (its own agent is not
+    attached), or "mind" (nothing to think with). `agent` is the attached agent's name for itself, None with none.
 
     An avatar with no mind of its own is answered by whatever the bridge is set to."""
     brain = (mind or {}).get("brain") or {}
@@ -305,19 +319,21 @@ def needs_before_a_call(mind: dict[str, Any] | None, store: MindStore, *, local_
         return ""
     preset = _PROVIDER_BY_ID[brain.get("provider") or "local"]
     kind = preset["kind"] if mind else bridge_kind
+    if mind and kind == AGENT_KIND:  # an agent that does not say what it is passes for any
+        return "" if agent is not None and agent in ("", preset["id"]) else "agent"
     if kind in LOCAL_KINDS:
         return "" if local_model else "mind"
     return "key" if mind and preset["needs_key"] and not store.has_key(preset["id"], brain.get("base_url") or "") else ""
 
 
-async def _first_word(cfg: dict[str, Any], *, engine_url: str, prompt: str) -> dict[str, Any]:
-    """One short streamed turn straight to the model. Never touches the avatar."""
-    adapter = create_adapter_from_config(cfg, engine_url=engine_url)
+async def _first_word(cfg: dict[str, Any], *, engine_url: str, prompt: str, agent_ws: Any = None) -> dict[str, Any]:
+    """One short streamed turn straight to the model, or to the attached agent. Never touches the avatar."""
+    adapter = create_adapter_from_config(cfg, engine_url=engine_url, agent_ws=agent_ws)
     t0 = time.monotonic()
     first_ms = 0.0
     parts: list[str] = []
     try:
-        async for ev in adapter.stream_turn(prompt):
+        async for ev in adapter.stream_turn(prompt, system_hint=cfg.get("identity") or ""):
             if ev.kind == "text_delta" and ev.text:
                 if not first_ms:
                     first_ms = (time.monotonic() - t0) * 1000
@@ -327,7 +343,8 @@ async def _first_word(cfg: dict[str, Any], *, engine_url: str, prompt: str) -> d
             elif ev.kind == "turn_end":
                 break
     finally:
-        await adapter.close()
+        if adapter is not agent_ws:  # the attached agent is the bridge's, and stays
+            await adapter.close()
     reply = "".join(parts).strip()
     if not reply:
         return {"ok": False, "error": "the model returned no text"}
@@ -363,14 +380,22 @@ def mount_mind_routes(app: web.Application, *, bridge: Any, store: MindStore) ->
             "connect_path": "/ws/agent",
         }
 
+    def _agent_status() -> dict[str, Any]:
+        """The program attached on /ws/agent, for the page's light: who it says it is, and whether it must show a token."""
+        info = bridge.agent_ws.agent_info if bridge.agent_ws.connected else {}
+        return {"connected": bool(info), "name": str(info.get("name") or ""), "adapter": str(info.get("adapter") or ""),
+                "since": info.get("connected_at") or 0, "needs_token": bool(os.environ.get("SPARKLIVE_AGENT_TOKEN", "").strip())}
+
     async def providers(_req: web.Request) -> web.Response:
         listing = [{**p, "has_key": store.has_key(p["id"])} for p in PROVIDERS]
-        return web.json_response({"ok": True, "providers": listing, "moods": list(MOODS), "runtime": _runtime_status()})
+        return web.json_response({"ok": True, "providers": listing, "moods": list(MOODS), "runtime": _runtime_status(),
+                                  "agent": _agent_status()})
 
     async def get_mind(req: web.Request) -> web.Response:
         mind = store.public(req.match_info["slug"])
         needs = needs_before_a_call(
-            mind, store, local_model=await bridge.has_local_model(), bridge_kind=bridge.kind_without_mind()
+            mind, store, local_model=await bridge.has_local_model(), bridge_kind=bridge.kind_without_mind(),
+            agent=_agent_status()["adapter"] if bridge.agent_ws.connected else None,
         )
         return web.json_response({"ok": True, "mind": mind, "needs": needs, "runtime": _runtime_status()})
 
@@ -408,7 +433,13 @@ def mount_mind_routes(app: web.Application, *, bridge: Any, store: MindStore) ->
             cfg["api_key"] = str(body["api_key"]).strip()
         prompt = str(body.get("text") or "Say hello and tell me your name in one short sentence.")
         try:
-            result = await _first_word(cfg, engine_url=bridge.engine_url, prompt=prompt)
+            if cfg["kind"] == AGENT_KIND:  # attached is not yet answering: the program behind it may be missing or signed out
+                asked = await bridge.check_agent(
+                    lambda: _first_word(cfg, engine_url=bridge.engine_url, prompt=prompt, agent_ws=bridge.agent_ws), AGENT_TEST_SECONDS
+                )
+                result = {**asked, "agent": _agent_status()}
+            else:
+                result = await _first_word(cfg, engine_url=bridge.engine_url, prompt=prompt)
         except Exception as exc:  # a bad endpoint must read as a result, not a crash
             result = {"ok": False, "error": str(exc) or exc.__class__.__name__}
         return web.json_response(result)

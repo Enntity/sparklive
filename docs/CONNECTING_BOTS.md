@@ -56,7 +56,9 @@ Most people keep `claude` or `codex` authenticated on their Mac/Linux laptop whi
   --bot-url http://127.0.0.1:11434/v1 --model qwen3
 ```
 
-The attached session speaks through any avatar that has no mind of its own saved in the studio, such as the starter avatar. An avatar with a saved mind keeps using that mind.
+The studio gives you the command. In an avatar's Mind editor, choose **Claude Code** or **Codex** under Provider: it shows the command for your box, waits while you run it, and turns green once the session has attached and answered one line as the avatar. Chosen that way, the session is told the avatar's name and manner on every turn. The studio's command adds `--no-auto-config`, so the session answers only for avatars whose mind is that agent.
+
+Run as above, without that flag, the attached session also speaks through any avatar that has no mind of its own saved in the studio. An avatar whose saved mind is a model keeps using that model.
 
 The session stays open for the whole call, so it remembers the conversation; interrupting it stops the reply, not the session. As started above, Claude Code brings everything it has on your laptop: tools, connectors and your personal instructions. That is the point if you want your own agent on the call, and it costs time: the first reply waits for all of it to load. For a plain conversation, leave them out:
 

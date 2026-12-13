@@ -79,7 +79,7 @@ class FirstRun(unittest.TestCase):
 
     def test_a_mind_confirms_itself_with_no_button_to_press(self):
         form = PAGE[PAGE.index("function mindForm("):PAGE.index("async function saveMind(")]
-        self.assertIn("if (direct) { loadModels(); check(); }", form)  # asked for one word as soon as it can answer
+        self.assertIn("if (direct) { loadModels(); check(); watchAgent(); }", form)  # asked for one word as soon as it can answer
         self.assertIn("Checking that it answers", form)
         self.assertIn('e.inputType === "insertFromPaste") keepKey()', form)  # a pasted key is kept: nothing to click
         self.assertNotIn("f-savekey", form)
@@ -87,6 +87,18 @@ class FirstRun(unittest.TestCase):
         self.assertIn("This mind is not answering yet.", form)  # and a mind that failed its check is not called
         self.assertLess(form.index("await checking;"), form.index("This mind is not answering yet."))  # nor one still being checked
         self.assertIn('if (root.querySelector("button:active")) return void setTimeout(draw, 40);', form)  # a redraw never eats a click
+
+    def test_an_agent_of_your_own_is_chosen_like_a_model_and_shows_when_it_attaches(self):
+        form = PAGE[PAGE.index("function mindForm("):PAGE.index("async function saveMind(")]
+        self.assertIn('["A model", false], ["An agent of your own", true]', form)  # one list, two kinds
+        self.assertIn("./bin/sparklive attach --url ${ORIGIN}", form)  # the command to run, for this very box
+        self.assertIn(" --no-auto-config ${p.attach}", form)  # which changes nothing for the other avatars
+        self.assertIn('ORIGIN.startsWith("https:") ? " --insecure"', form)  # whose certificate is its own
+        self.assertIn("This turns green by itself.", form)
+        self.assertIn('S.agent = (await j("/v1/mind/providers").catch(() => ({}))).agent || S.agent;', form)  # watched, not asked for
+        self.assertIn('if (p.attach) return attached(p) && S.scene !== "call";', form)  # asked one word once attached, never mid-call
+        self.assertIn("is not attached yet. Run the command above", form)  # and not called before it is there
+        self.assertIn("Agent not attached", PAGE)
 
     def test_a_long_model_list_is_searched_not_scrolled(self):
         form = PAGE[PAGE.index("function mindForm("):PAGE.index("async function saveMind(")]
