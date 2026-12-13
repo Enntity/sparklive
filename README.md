@@ -26,7 +26,7 @@ SparkLive gives any AI a face and a voice you can call from a browser. Make an a
 
 ## Before you start
 
-This is SparkLive 0.4.0, the first release with the web studio and a one-command install. It is young software, so read this first.
+This is SparkLive 0.4.1. The web studio and the one-command install arrived in 0.4.0, so it is young software: read this first.
 
 - **Hardware**: one NVIDIA DGX Spark (GB10, 128 GB unified memory), with Docker and the NVIDIA container runtime. The default profile holds about 43 GiB of GPU memory at rest and 61 GiB at its peak while an avatar is being built; the [profiles](#profiles) table has the others, including one sized for a 64 GB box.
 - **Models install as packs, each under its own license.** `./bin/sparklive install` fetches every model a profile needs from Hugging Face, checks each file against its checksum, and adds a starter avatar. See [Models and licenses](#models-and-licenses) for what each allows: the video pack and the portrait pack are for research use only.
@@ -46,7 +46,7 @@ docker build -f deploy/Dockerfile.gateway -t sparklive-gateway:latest .
 #    and the page is also served over HTTPS on port 8443
 cp deploy/.env.example deploy/.env
 
-# 3. Fetch the model packs (about 76 GB for the default profile) and Mira, the starter avatar
+# 3. Fetch the model packs (about 77 GB for the default profile) and Mira, the starter avatar
 ./bin/sparklive install
 
 # 4. Start the engine and the gateway
@@ -60,7 +60,7 @@ cp deploy/.env.example deploy/.env
 The first screen is "Who are you calling?", with Mira, the starter avatar, already there. On the default profile the box runs no language model, so she is marked "Needs a mind": click her, choose a provider, paste your key, pick a model, and the same button saves it and starts the call. The `single-box` profile needs no key. Making your own avatar is four steps:
 
 1. **Face**: describe a face, or drop a photo. Portraits are photorealistic unless you name a style.
-2. **Voice**: pick one of three voices rolled to suit the face, or roll again in another style. Recording your own voice by reading a line aloud needs the voice model's audio encoder in the voice pack. The published pack does not carry it yet, so on a standard install the page does not offer it.
+2. **Voice**: pick one of three voices rolled to suit the face, roll again in another style, or record your own by reading a line aloud. Only record a voice that is yours, or that you have consent to use.
 3. **Mind**: a name, a manner, and the brain behind it. The panel shows how long the model takes to say its first word.
 4. **Meet**: the avatar is built, the engine films its idle and gesture clips from the portrait (each plays as it lands), and the page becomes the call. Talk, or type.
 
@@ -83,14 +83,26 @@ Port `8790` stays plain HTTP for the box itself, native apps and the command lin
 
 | Profile | What runs on the box | Mind | Download | GPU memory, at rest / building an avatar |
 |---|---|---|---|---|
-| `presence` (default) | Voice, video, ears, scorer | A cloud model, your own agent, or an Enntity Runtime | 76 GB | 43 / 61 GiB |
-| `compact` | Voice, video, ears | The same, off the box | 59 GB | 26 / 43 GiB |
-| `single-box` | Everything in `presence`, plus Qwen4-35B-A3B and an embedding model | On the box ("This Spark" in the Mind panel), or any of the others | 123 GB | 72 / 97 GiB |
-| `avatar-only` | Voice and video, for avatars you bring yourself | Yours, over the API | 21 GB | 25 GiB (builds no avatars) |
+| `presence` (default) | Voice, video, ears, scorer | A cloud model, your own agent, or an Enntity Runtime | 77 GB | 43 / 61 GiB |
+| `compact` | Voice, video, ears | The same, off the box | 60 GB | 26 / 43 GiB |
+| `single-box` | Everything in `presence`, plus Qwen4-35B-A3B and an embedding model | On the box ("This Spark" in the Mind panel), or any of the others | 124 GB | 72 / 97 GiB |
+| `avatar-only` | Voice and video, for avatars you bring yourself | Yours, over the API | 22 GB | 25 GiB (builds no avatars) |
 
 Measured on a 128 GB DGX Spark. `single-box` needs one; it also reaches 97 GiB for a minute as it loads. `compact` and `avatar-only` are sized for a 64 GB box, but we have only run them on a Spark, and the packs' TensorRT engines are built for the Spark's GB10 with TensorRT 10.13: another GPU needs them rebuilt.
 
 Changing profile later is `install --profile <name>` again: packs already on disk are checked, not fetched twice. `--no-starter` leaves Mira out.
+
+### Updating
+
+```bash
+git pull
+docker build --no-cache -f deploy/Dockerfile.glitter -t sparklive-glitter:sm121 deploy
+docker build -f deploy/Dockerfile.gateway -t sparklive-gateway:latest .
+./bin/sparklive install --no-starter
+./bin/sparklive up
+```
+
+`--no-cache` makes the engine image fetch the current engine. `install` checks the packs already on disk and fetches only what changed, and `--no-starter` leaves the Mira you have alone. Your avatars, minds and keys are kept; the engine restarts, so calls in progress end.
 
 ## Models and licenses
 
