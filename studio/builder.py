@@ -37,12 +37,14 @@ import urllib.request
 import wave
 from typing import Any, Callable
 
-# What a voice says while it is being made. Each text is plain, natural speech of about ten seconds:
-# a reference that long holds a voice far better than a short one, and its transcript is exactly what
-# was said. A direction for the take ("[excited]") is a `cue`: it shapes the take and is never stored.
+# What a voice says while it is being made. Each text is a line from the middle of an ordinary
+# conversation, about ten seconds long: a reference that long holds a voice far better than a short
+# one, and its transcript is exactly what was said. A voice is cloned with its delivery, so a greeting
+# or an exclamation, which is read as a performance, makes an avatar that performs every line. A
+# direction for the take ("[excited]") is a `cue`: it shapes the take and is never stored.
 DEFAULT_VOICE_SEED_TEXT = (
-    "Hey there, it's really nice to finally meet you. Take your time, settle in, there's no rush. "
-    "And, you know, whenever you're ready, tell me what's on your mind and we'll figure it out together."
+    "Yeah, that sounds good to me. I'm around for most of the afternoon, so just let me know when "
+    "you want to start, and we can go through it one step at a time."
 )
 
 PORTRAIT_VARIATIONS: list[str] = [
@@ -59,57 +61,59 @@ VOICE_STYLE_PRESETS: dict[str, dict[str, Any]] = {
     "bright": {
         "label": "Bright & Upbeat",
         "cue": "[excited]",
-        "text": "Oh, hey! Okay, I'm really glad you're here, because I've been wanting to get into this all day. "
-        "So, tell me everything that's on your mind, and let's get rolling!",
+        "text": "Oh, that's a great idea, honestly. I was just thinking we should try something like that, "
+        "so let's pick a time this week and actually make it happen.",
         "temperature": 1.04,
     },
     "calm": {
         "label": "Calm & Grounded",
         "cue": "[soft]",
-        "text": "Hey, it's good to meet you. There's no rush at all, honestly. Whenever you're ready, "
-        "we can, you know, just think it through together, one small step at a time.",
+        "text": "That's fine, there's really no hurry. We can take it slowly, look at one thing at a time, "
+        "and stop whenever you feel like you've had enough for the day.",
         "temperature": 0.96,
     },
     "witty": {
         "label": "Playful & Witty",
         "cue": "",
-        "text": "Alright, alright, let's see what kind of trouble we're getting into today. "
-        "Go on, hit me with the wild idea first, and I'll, uh, try very hard to keep a straight face.",
+        "text": "Okay, so I have a theory about this, and you're probably not going to like it. "
+        "But hear me out first, and then you can tell me exactly how wrong I am.",
         "temperature": 1.05,
     },
     "thoughtful": {
         "label": "Thoughtful & Sharp",
         "cue": "",
-        "text": "Hmm, interesting. You know, I do love a good puzzle. So, walk me through how you're thinking "
-        "about it, and then let's, well, let's go and test the edges a little.",
+        "text": "Hmm, I've been thinking about what you said earlier. I'm not sure I agree with all of it, "
+        "but the part about starting small makes a lot of sense to me.",
         "temperature": 0.98,
     },
     "surprise": {
         "label": "Surprise Me",
         "cue": "",
-        "text": "Hey! It's so good to finally put a voice to the face. I mean, I've been curious about you "
-        "for a while. So, whenever you're ready, let's jump right in and make something.",
+        "text": "So, I looked into it a bit more this morning. It turns out there are a few different ways "
+        "we could do it, and I think one of them might actually be pretty easy.",
         "temperature": 1.06,
     },
 }
 
 # The moods an avatar speaks in besides its main voice. Each is spoken `REGISTER_TAKES` times in the
 # avatar's voice and the best take is kept as that mood's reference (see `_fit`). `lift` is how many
-# semitones above the main voice the mood naturally sits.
+# semitones above the main voice the mood naturally sits. The mood is in the wording and the cue:
+# a script written to be acted out is acted out, in every line the avatar later says in that mood.
 REGISTER_TAKES = 4
+MAIN_VOICE_TAKES = 4  # how often a rolled voice reads its main line again (`reread_main_voice`)
 REGISTER_SCRIPTS: dict[str, dict[str, Any]] = {
     "curious": {
         "cue": "",
-        "text": "Wait, hold on, go back a second. How did you actually get that working? Because, I mean, "
-        "I tried something really similar last week and it just fell apart on me. What did you change?",
+        "text": "Wait, so how did you end up getting that to work? I tried something pretty similar last week "
+        "and couldn't get it to behave, so I'm wondering what you did differently.",
         "temperature": 1.03,
         "top_p": 0.90,
         "top_k": 30,
     },
     "playful": {
         "cue": "",
-        "text": "Oh, come on, you did not just say that. Okay, fine, you win this round, but I'm, uh, "
-        "definitely keeping score, and I have a very long memory for this kind of thing.",
+        "text": "Okay, fine, you win this one. But I'm keeping track, just so you know, and I've got a pretty "
+        "good memory for this kind of thing, so don't get too comfortable.",
         "temperature": 1.04,
         "top_p": 0.91,
         "top_k": 30,
@@ -117,8 +121,8 @@ REGISTER_SCRIPTS: dict[str, dict[str, Any]] = {
     "excited": {
         "cue": "[excited]",
         "lift": 3.0,
-        "text": "Oh my gosh, it worked! It actually worked, on the very first try! I honestly thought we'd be "
-        "stuck on this all week, and look at it, it's just running. This is so good!",
+        "text": "Oh, nice, that actually worked. I really thought we'd be stuck on this for the rest of the "
+        "week, and now it's just running. That is such a good feeling.",
         "temperature": 1.04,
         "top_p": 0.91,
         "top_k": 30,
@@ -126,16 +130,16 @@ REGISTER_SCRIPTS: dict[str, dict[str, Any]] = {
     "soft": {
         "cue": "[softly]",
         "lift": -1.0,
-        "text": "Hey. It's okay, really. You don't have to figure all of it out tonight. Just, um, take a breath, "
-        "get some rest, and we'll look at it together in the morning.",
+        "text": "Hey, it's okay. You don't have to sort all of it out tonight. Get some rest, and we can look "
+        "at it together in the morning when things are a little quieter.",
         "temperature": 1.00,
         "top_p": 0.90,
         "top_k": 30,
     },
     "thoughtful": {
         "cue": "",
-        "text": "Hmm. So, I've been turning that over, and I think the part that matters isn't really the plan "
-        "itself. It's, well, it's what you do when the plan stops working.",
+        "text": "Hmm. I've been thinking about that, and I'm not sure the plan is really the important part. "
+        "I think it's more about what you do once the plan stops working.",
         "temperature": 1.00,
         "top_p": 0.90,
         "top_k": 30,
@@ -784,6 +788,20 @@ def encode_voice(base_url: str, wav_bytes: bytes) -> list[list[int]]:
     return codes
 
 
+def _levelled(
+    base_url: str, wav_bytes: bytes, codes: list[list[int]] | None
+) -> tuple[bytes, list[list[int]] | None]:
+    """A voice clip at the level every clip is kept at, with the codes of what it now sounds like: a
+    voice is cloned with its loudness, so clips at different levels make an avatar louder and
+    quieter as it changes mood. The clip comes back as it was given where it cannot be levelled or
+    the engine has no audio encoder to give the levelled clip its codes."""
+    try:
+        level = _level_recording(wav_bytes)
+        return level, encode_voice(base_url, level)
+    except (ValueError, RuntimeError):
+        return wav_bytes, codes
+
+
 def _hears(base_url: str, wav_bytes: bytes) -> dict[str, Any]:
     """What the engine's listener makes of a take: its words (`text`) and how they were said
     (`f0_median_hz`, `f0_range_st`, `words_per_sec`, …). Empty when it cannot listen."""
@@ -847,6 +865,49 @@ def _fit(take: dict[str, float], main: dict[str, float], *, lift: float = 0.0) -
 
 def _new_seed() -> int:
     return random.SystemRandom().randint(1, 2_147_483_646)
+
+
+def reread_main_voice(
+    glitter_url: str, entity_slug: str, first_wav: bytes, *, takes: int = MAIN_VOICE_TAKES
+) -> tuple[bytes, list[list[int]]] | None:
+    """A rolled voice's main line, spoken again in that voice: the best of `takes`, with its codes.
+
+    The first sample of a voice is the model inventing a speaker while it reads, and it is often a
+    stiff read. Every mood is a take in that voice, so the stiffness went into all of them and the
+    avatar performed every line it spoke. A line spoken again by the voice it now has comes out
+    as speech. `entity_slug` is registered with the first sample. None when no take said the line.
+    """
+    base = glitter_url.rstrip("/")
+    # The same voice by its pitch. A take is not held to the first sample's pace, which is part of
+    # what a stiff read gets wrong, nor to its level, which is set afterwards.
+    first = {"pitch": float(_hears(base, first_wav).get("f0_median_hz") or 0.0), "pace": 0.0, "dur": 0.0, "rms": 0.0}
+    best: tuple[float, bytes, list[list[int]]] | None = None
+    for _take in range(max(1, takes)):
+        try:
+            cand, codes = _synth_drama3_with_codes(
+                base,
+                {
+                    "input": DEFAULT_VOICE_SEED_TEXT,
+                    "voice": entity_slug,
+                    "temperature": 1.00,
+                    "top_p": 0.90,
+                    "top_k": 30,
+                    "tower_temperature": 1.00,
+                    "tower_top_p": 0.90,
+                    "cfg_gamma": 1.0,
+                    "seed": _new_seed(),
+                },
+                timeout=120.0,
+            )
+        except Exception:
+            continue
+        judged = _measure(base, cand, DEFAULT_VOICE_SEED_TEXT)
+        if not codes or judged["dur"] < 2.0 or judged["rms"] < -40.0 or judged["said"] < 0.85:
+            continue  # silence, or not the line: not a take
+        score = _fit(judged, first)
+        if best is None or score > best[0]:
+            best = (score, cand, codes)
+    return best[1:] if best else None
 
 
 def roll_voice_seed(
@@ -930,7 +991,7 @@ def mint_expressive_voice_registers(
     """Give a registered seed voice its moods (`REGISTER_SCRIPTS`; the seed itself is `warm`).
 
     Each mood is spoken `takes` times in the seed's voice and the take `_fit` rates best against the
-    seed is kept, as a WAV and as its exact codebook tokens.
+    seed is kept, levelled (`_levelled`), as a WAV and as its codebook tokens.
     """
     base = glitter_url.rstrip("/")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -975,13 +1036,15 @@ def mint_expressive_voice_registers(
                 best = (score, cand, codes, judged)
         if best is not None:
             score, best_wav, best_codes, judged = best
+            best_wav, best_codes = _levelled(base, best_wav, best_codes)
+            dur_s, rms_db = _wav_stats(best_wav)
             reg_wav = out_dir / f"{reg_name}.wav"
             reg_wav.write_bytes(best_wav)
             entry: dict[str, Any] = {
                 "wav": str(reg_wav.resolve()),
                 "text": spec["text"],
-                "duration_s": round(judged["dur"], 2),
-                "rms_db": round(judged["rms"], 1),
+                "duration_s": round(dur_s, 2),
+                "rms_db": round(rms_db, 1),
                 "pitch_range_st": round(judged["range"], 1),
                 "pace_wps": round(judged["pace"], 2),
                 "fit": round(score, 1),
@@ -1233,7 +1296,8 @@ def build_avatar_pack(
     )
     base = glitter_url.rstrip("/")
     effective_ref_text = voice_ref_text.strip() or DEFAULT_VOICE_SEED_TEXT
-    if voice_wav_bytes and effective_codes is None and compile_bank:
+    recorded = bool(voice_wav_bytes) and effective_codes is None  # someone's own voice, not a rolled one
+    if recorded and compile_bank:
         # A recording becomes a voice before anything is written: an avatar with no voice of its own
         # would speak in a different voice every line.
         voice_wav_bytes = _level_recording(voice_wav_bytes)
@@ -1373,6 +1437,26 @@ def build_avatar_pack(
                 activated_live = True
         except Exception as exc:
             warnings.append(f"live register skipped: {exc}")
+
+    # 6b. A rolled voice reads its main line again, in the voice it now has (see `reread_main_voice`),
+    #     and that take, at the level every clip is kept at, is the voice the moods are made from.
+    #     A recording is someone's own voice: it stays as they said it.
+    if registered_live and not recorded and effective_codes is not None:
+        _emit("reread", "Giving the voice a natural read…", 39)
+        first_wav = ref_wav.read_bytes()
+        again = reread_main_voice(base, slug, first_wav)
+        main_wav, main_codes = _levelled(base, *(again or (first_wav, effective_codes)))
+        if main_codes != effective_codes:
+            if again:
+                effective_ref_text = pack_meta["voice"]["refText"] = DEFAULT_VOICE_SEED_TEXT
+                (pack_dir / "manifest.json").write_text(json.dumps(pack_meta, indent=2) + "\n", encoding="utf-8")
+            ref_wav.write_bytes(main_wav)
+            effective_codes = main_codes
+            _write_voice_ref_json(voice_ref_file, entity=slug, transcript=effective_ref_text, codes=effective_codes)
+            try:
+                register_avatar_live(base, slug, banks_dir, switch_to=False)
+            except Exception as exc:
+                warnings.append(f"live register of the re-read voice skipped: {exc}")
 
     # 7. Optional 6-register expressive voice bank minting (100% native via Drama 3 `return_codes`!)
     voice_registers = ["warm"]

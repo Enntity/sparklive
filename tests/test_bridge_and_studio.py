@@ -25,7 +25,16 @@ sys.path.insert(0, str(REPO_ROOT / "sdk" / "python"))
 from bridge.adapters import OpenAISSEAdapter
 from bridge.call_session import EnergyVAD, mount_bridge_routes, pcm16k_to_wav
 from studio.api import mount_studio_routes
-from studio.builder import _level_recording, _wav_stats, encode_voice, portrait_prompt, validate_avatar_request, slugify_avatar
+from studio.builder import (
+    DEFAULT_VOICE_SEED_TEXT,
+    VOICE_STYLE_PRESETS,
+    _level_recording,
+    _wav_stats,
+    encode_voice,
+    portrait_prompt,
+    slugify_avatar,
+    validate_avatar_request,
+)
 
 
 def make_sine_pcm16k(freq_hz: float, dur_s: float, amp: float = 0.25) -> bytes:
@@ -92,6 +101,7 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         self.voice_encoder = False  # whether the engine's voice pack carries the audio encoder
         self.encoded_recordings: list[bytes] = []
         self.heard: str | None = None  # what the listener hears, when not its usual line
+        self.take_seconds = 2.5  # how long the engine speaks for
 
         # Dedicated mock Glitter server started before gateway app is frozen
         mock_app = web.Application()
@@ -167,7 +177,7 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         async def mock_speech(req):
             body = await req.json()
             self.speech_calls.append(body)
-            wav_raw = pcm16k_to_wav(make_sine_pcm16k(180.0, 2.5, amp=0.15), 16000)
+            wav_raw = pcm16k_to_wav(make_sine_pcm16k(180.0, self.take_seconds, amp=0.15), 16000)
             if body.get("return_codes") or body.get("response_format") == "json":
                 codes = [[(cb * 10 + t) % 1024 for t in range(12)] for cb in range(10)]
                 return web.json_response(
@@ -447,8 +457,10 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         self.assertEqual(ref["transcript"], said)
         self.assertEqual(self.registered_calls[-1]["entity"], "nova")
         self.assertTrue(self.registered_calls[-1].get("voice_ref_path", "").endswith("nova_voice_ref.json"))
-        # its moods are takes spoken by the avatar the recording was registered as
+        # its moods are takes spoken by the avatar the recording was registered as; the recording
+        # itself stays the main voice, and is never read again by the voice model
         self.assertTrue(self.speech_calls)
+        self.assertNotIn(DEFAULT_VOICE_SEED_TEXT, [c["input"] for c in self.speech_calls])
         self.assertTrue(all(c["voice"] == "nova" for c in self.speech_calls))
         self.assertEqual(ref["registers"]["warm"]["codes"], ref["codes"])
         self.assertGreater(len(ref["registers"]), 1)
@@ -519,6 +531,47 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         ref = json.loads((self.tmp_path / "banks" / "nova_voice_ref.json").read_text())
         self.assertEqual(ref["transcript"], self.heard)
 
+    async def test_a_rolled_voice_is_read_again_before_its_moods_are_made(self):
+        """The first sample of a rolled voice is often a stiff read, and every mood made from it was
+        stiff too. The build speaks a plain line again in the chosen voice, keeps the best take at
+        the level every clip is kept at, and makes the moods from that."""
+        self.voice_encoder, self.take_seconds = True, 8.0
+        async with self.client.post("/v1/studio/roll-voice", json={"style": "witty"}) as r:
+            rv = await r.json()
+        self.assertNotEqual(rv["text"], DEFAULT_VOICE_SEED_TEXT)
+        self.speech_calls.clear()
+        build = {"name": "Nova", "portrait_b64": base64.b64encode(make_tiny_png()).decode("ascii"),
+                 "voice_wav_b64": rv["wav_b64"], "voice_ref_text": rv["text"], "voice_codes": rv["voice_codes"]}  # fmt: skip
+        encoded = [[(700 + cb + t) % 1024 for t in range(40)] for cb in range(10)]
+
+        # a re-read that does not come out as the line leaves the chosen sample as the main voice
+        async with self.client.post("/v1/studio/build", json=build) as r:
+            self.assertTrue((await r.json())["ok"])
+        ref = json.loads((self.tmp_path / "banks" / "nova_voice_ref.json").read_text())
+        self.assertEqual(ref["transcript"], rv["text"])
+        self.assertEqual([c["input"] for c in self.speech_calls[:4]], [DEFAULT_VOICE_SEED_TEXT] * 4)
+
+        self.heard = DEFAULT_VOICE_SEED_TEXT
+        self.speech_calls.clear(), self.registered_calls.clear()
+        async with self.client.post("/v1/studio/build", json=build) as r:
+            self.assertTrue((await r.json())["ok"])
+        pack = self.tmp_path / "avatars" / "nova-avatar"
+        ref = json.loads((self.tmp_path / "banks" / "nova_voice_ref.json").read_text())
+        self.assertEqual(ref["transcript"], DEFAULT_VOICE_SEED_TEXT)
+        self.assertEqual(json.loads((pack / "manifest.json").read_text())["voice"]["refText"], DEFAULT_VOICE_SEED_TEXT)
+        self.assertEqual(ref["codes"], encoded)
+        self.assertEqual(ref["registers"]["warm"]["codes"], encoded)
+        main = (pack / "voice" / "reference.wav").read_bytes()
+        self.assertIn(main, self.encoded_recordings)
+        self.assertAlmostEqual(_wav_stats(main)[1], -22.0, delta=1.0)
+        # four takes of the line in the avatar's own voice, then the moods
+        self.assertEqual([c["input"] for c in self.speech_calls[:4]], [DEFAULT_VOICE_SEED_TEXT] * 4)
+        self.assertTrue(all(c["voice"] == "nova" for c in self.speech_calls))
+        self.assertGreater(len(self.speech_calls), 4)
+        self.assertNotIn(DEFAULT_VOICE_SEED_TEXT, [c["input"] for c in self.speech_calls[4:]])
+        # the engine is given the new main voice before the moods are spoken from it
+        self.assertGreaterEqual(sum("voice_ref_path" in c for c in self.registered_calls), 2)
+
     async def test_rolled_voices_suit_the_face(self):
         portrait = base64.b64encode(make_tiny_png()).decode("ascii")
         self.portrait_voice = "man"
@@ -531,23 +584,23 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         # the face is looked at once; every roll asks for a man's voice, and the high one is rolled again
         self.assertEqual(self.portrait_looks, 1)
         self.assertEqual(len(self.speech_calls), 3)
-        self.assertTrue(all(c["input"].startswith("[deep male voice] Hey there") for c in self.speech_calls))
+        self.assertTrue(all(c["input"] == f"[deep male voice] {DEFAULT_VOICE_SEED_TEXT}" for c in self.speech_calls))
         self.assertEqual(len({c["seed"] for c in self.speech_calls}), 3)
         # the cue directs the voice; it is not part of what was said
-        self.assertTrue(voices[0]["text"].startswith("Hey there"))
+        self.assertEqual(voices[0]["text"], DEFAULT_VOICE_SEED_TEXT)
 
         # a face the engine cannot place gets any voice, unchecked
         self.portrait_voice, self.speech_calls, self.pitches = "", [], [300.0]
         async with self.client.post("/v1/studio/roll-voice", json={"portrait_b64": portrait}) as r:
             self.assertTrue((await r.json())["ok"])
         self.assertEqual(len(self.speech_calls), 1)
-        self.assertTrue(self.speech_calls[0]["input"].startswith("Hey there"))
+        self.assertEqual(self.speech_calls[0]["input"], DEFAULT_VOICE_SEED_TEXT)
 
         # a style directs the take with a cue of its own, which is not part of what was said either
         async with self.client.post("/v1/studio/roll-voice", json={"style": "bright"}) as r:
             said = (await r.json())["text"]
-        self.assertTrue(self.speech_calls[-1]["input"].startswith("[excited] Oh, hey!"))
-        self.assertTrue(said.startswith("Oh, hey!"))
+        self.assertEqual(self.speech_calls[-1]["input"], f"[excited] {said}")
+        self.assertEqual(said, VOICE_STYLE_PRESETS["bright"]["text"])
 
     async def test_studio_native_glitter_compile_and_6register_mint(self):
         # Full cold-start compile + 6-register minting with ZERO PyTorch or external repos!

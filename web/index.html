@@ -803,7 +803,7 @@ function renderVoice() {
         <span class="wave">${v.peaks.map((p) => `<i style="height:${Math.round(p * 100)}%"></i>`).join("")}</span>
         <span>${esc(v.label)}</span>
       </button>` : `<div class="voice wait">Finding a voice</div>`).join("")}</div>
-    ${d.recording ? `<div class="rec">Read this aloud, then stop.<q>${esc(spoken(S.styles[d.style]?.text) || "Hey there, nice to meet you. Take your time and tell me what we are making today.")}</q>
+    ${d.recording ? `<div class="rec">Read this aloud, then stop.<q>${esc(spoken(S.styles[d.style]?.text) || "Yeah, that sounds good to me. I'm around for most of the afternoon, so just let me know when you want to start, and we can go through it one step at a time.")}</q>
       <div class="row"><button class="chip on" id="recStop">Stop recording</button></div></div>` : `
     <div class="row">
       <button class="chip" id="roll" ${d.busyVoice ? "disabled" : ""}>Roll again</button>
@@ -919,7 +919,7 @@ async function recordStop() {
   else {
     d.voices = d.voices.filter((v) => !v?.own);
     d.voices.unshift({ wav: b64, codes: null, own: true, label: "Your recording", peaks: peaks(b64),
-      text: spoken(S.styles[d.style]?.text) || "Hey there, nice to meet you. Take your time and tell me what we are making today." });
+      text: spoken(S.styles[d.style]?.text) || "Yeah, that sounds good to me. I'm around for most of the afternoon, so just let me know when you want to start, and we can go through it one step at a time." });
     d.voice = 0;
   }
   renderVoice();

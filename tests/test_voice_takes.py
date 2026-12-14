@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""A mood's voice reference is the best of several takes, judged by what the engine's listener hears."""
+"""A voice clip is the best of several takes, judged by what the engine's listener hears, and is kept
+at one level. A rolled voice's main clip is read again in that voice before its moods are made."""
 
 import io
 import json
@@ -23,6 +24,7 @@ from studio.builder import (
     _fit,
     _said,
     mint_expressive_voice_registers,
+    reread_main_voice,
     roll_voice_seed,
 )
 
@@ -38,6 +40,7 @@ def wav(seconds: float, amp: float = 0.1) -> bytes:
     return out.getvalue()
 
 
+ENCODED = [[900 + cb] * 6 for cb in range(10)]  # the codes the audio encoder gives a clip
 SEED = {"dur": 10.0, "rms": -20.0, "pitch": 200.0, "range": 12.0, "pace": 4.0, "said": 1.0}
 
 
@@ -51,6 +54,10 @@ class WhatIsSaid(unittest.TestCase):
         texts += [p["text"] for p in VOICE_STYLE_PRESETS.values()]
         for text in texts:
             self.assertNotIn("[", text, text)  # a direction is a cue: it is never part of what was said
+            # A clip is cloned with its delivery. A greeting or an exclamation is read as a performance,
+            # and the avatar then performs every line: these are lines from the middle of a conversation.
+            self.assertNotIn("!", text, text)
+            self.assertNotRegex(text.lower(), r"meet you|welcome|hey there", text)
             self.assertTrue(24 <= len(text.split()) <= 38, (len(text.split()), text))  # about ten seconds
 
     def test_a_take_that_loses_words_is_heard_as_such(self):
@@ -84,7 +91,9 @@ class TheBestTake(unittest.TestCase):
         self.assertEqual(_fit(deaf, SEED), 0.0)
 
 
-class Minting(unittest.TestCase):
+class Takes(unittest.TestCase):
+    """An engine that speaks takes of known liveliness, and hears them."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -92,6 +101,9 @@ class Minting(unittest.TestCase):
         self.seed_wav.write_bytes(wav(10.0))
         self.spoken: list[dict] = []
         self.ranges = [5.0, 12.0, 8.0, 3.0]  # how lively each take of a mood comes out, in turn
+        self.pitches = [200.0] * 4  # and how high
+        self.words_lost = False  # whether the listener hears none of what a take was meant to say
+        self.encoded: list[bytes] | None = None  # what the audio encoder was given; None: the engine has none
 
         def speak(_base, payload, **_kw):
             self.spoken.append(payload)
@@ -103,13 +115,22 @@ class Minting(unittest.TestCase):
                 return {"text": DEFAULT_VOICE_SEED_TEXT, "f0_median_hz": 200.0, "f0_range_st": 12.0, "words_per_sec": 4.0}
             with wave.open(io.BytesIO(wav_bytes)) as w:
                 which = round((w.getnframes() / w.getframerate() - 8.0) * 10)
-            return {"text": self.spoken[-1]["input"], "f0_median_hz": 200.0, "f0_range_st": self.ranges[which], "words_per_sec": 4.0}
+            text = "" if self.words_lost else self.spoken[-1]["input"]
+            return {"text": text, "f0_median_hz": self.pitches[which], "f0_range_st": self.ranges[which], "words_per_sec": 4.0}
 
-        for name, fake in (("_synth_drama3_with_codes", speak), ("_hears", hear)):
+        def encode(_base, wav_bytes):
+            if self.encoded is None:
+                raise ValueError("no audio encoder: the voice pack carries no dac_enc_plan")
+            self.encoded.append(wav_bytes)
+            return ENCODED
+
+        for name, fake in (("_synth_drama3_with_codes", speak), ("_hears", hear), ("encode_voice", encode)):
             patch = unittest.mock.patch.object(builder, name, fake)
             patch.start()
             self.addCleanup(patch.stop)
 
+
+class Minting(Takes):
     def mint(self, **kw):
         return mint_expressive_voice_registers(
             "http://engine", "nova", self.seed_wav, DEFAULT_VOICE_SEED_TEXT, Path(self.tmp.name) / "registers", **kw
@@ -131,6 +152,22 @@ class Minting(unittest.TestCase):
         self.assertEqual(res["registers"]["warm"]["source"], "seed")
         on_disk = json.loads((Path(self.tmp.name) / "registers" / "registers.json").read_text())
         self.assertNotIn("codes", on_disk["registers"]["curious"])
+
+    def test_a_kept_take_is_levelled_and_carries_the_codes_of_what_it_now_sounds_like(self):
+        """Clips at one level keep an avatar from getting louder and quieter as it changes mood. Only
+        the take that is kept is levelled, and its codes are those of the levelled clip."""
+        self.encoded = []
+        res = self.mint()
+        self.assertEqual(len(self.encoded), len(REGISTER_SCRIPTS))
+        for mood in REGISTER_SCRIPTS:
+            reg = res["registers"][mood]
+            self.assertEqual(reg["codes"], ENCODED)
+            kept = Path(reg["wav"]).read_bytes()
+            self.assertIn(kept, self.encoded)
+            dur, rms = builder._wav_stats(kept)
+            self.assertAlmostEqual(dur, 8.1, delta=0.2)  # still the lively take
+            self.assertAlmostEqual(rms, -22.0, delta=1.0)
+            self.assertEqual((reg["duration_s"], reg["rms_db"]), (round(dur, 2), round(rms, 1)))
 
     def test_a_seed_that_cannot_be_measured_still_gets_its_moods(self):
         self.seed_wav.write_bytes(b"an upload that is no PCM WAV")
@@ -169,6 +206,32 @@ class Minting(unittest.TestCase):
         self.spoken.clear()
         roll_voice_seed("http://engine", out, cue="[soft]", seed_text="Hello there.")  # asked for by ear: one take
         self.assertEqual([p["input"] for p in self.spoken], ["[soft] Hello there."])
+
+
+class ReadingTheMainVoiceAgain(Takes):
+    """The first sample of a rolled voice is the model inventing a speaker as it reads, and it is often
+    stiff. Every mood is a take in that voice, so the stiffness went into all of them."""
+
+    def reread(self, **kw):
+        return reread_main_voice("http://engine", "nova", wav(10.0), **kw)
+
+    def test_the_line_is_spoken_again_in_the_voice_and_the_best_take_kept(self):
+        got = self.reread()
+        self.assertEqual([p["input"] for p in self.spoken], [DEFAULT_VOICE_SEED_TEXT] * 4)
+        self.assertTrue(all(p["voice"] == "nova" for p in self.spoken))
+        self.assertEqual(len({p["seed"] for p in self.spoken}), 4)
+        self.assertEqual(got, (wav(8.1), [[1] * 4 for _ in range(10)]))  # the lively one, as it came
+
+    def test_a_take_in_another_voice_loses_to_one_in_the_same_voice(self):
+        self.pitches = [200.0, 300.0, 200.0, 200.0]  # the lively take is seven semitones off the first sample
+        self.assertEqual(self.reread()[1][0][0], 2)
+
+    def test_no_take_that_says_the_line_means_the_first_sample_stays(self):
+        self.words_lost = True
+        self.assertIsNone(self.reread())
+        self.spoken.clear()
+        with unittest.mock.patch.object(builder, "_synth_drama3_with_codes", side_effect=OSError("engine busy")):
+            self.assertIsNone(self.reread())
 
 
 if __name__ == "__main__":
