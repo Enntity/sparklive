@@ -104,7 +104,7 @@ docker build -f deploy/Dockerfile.gateway -t sparklive-gateway:latest .
 
 `--no-cache` makes the engine image fetch the current engine. `install` checks the packs already on disk and fetches only what changed, and `--no-starter` leaves the Mira you have alone. Your avatars, minds and keys are kept; the engine restarts, so calls in progress end.
 
-To take a newer Mira instead, leave `--no-starter` off and, before `up`, remove the engine's copy of her voice: `sudo rm deploy/assets/banks/mira_voice_ref.json`. The engine reads each avatar's voice from its own copy, and a copy that is already there is never replaced. This puts Mira's shipped files back, so only do it if you have not changed her.
+To take a newer Mira instead, leave `--no-starter` off. The engine reads each avatar from its own copy of her files: if nobody changed Mira on this box, that copy is replaced with the new one, and if somebody did (a new voice, a filmed clip) it is kept, so there `--no-starter` is the right choice. A box that has only ever run 0.4.2 or earlier kept no note of the Mira it was given: there, also remove the engine's copy of her voice before `up`, with `sudo rm deploy/assets/banks/mira_voice_ref.json`.
 
 ## Models and licenses
 
