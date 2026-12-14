@@ -1979,6 +1979,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                     live_world_flag: bool | None = None
                     activated_now = True
                     resp_scene_gen = 0
+                    is_seamless_fh_gesture = False
                     try:
                         parsed_resp = json.loads(raw.decode("utf-8")) if raw else {}
                         if "live_world" in parsed_resp:
@@ -1990,12 +1991,19 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                         elif "ready_now" in parsed_resp:
                             activated_now = bool(parsed_resp.get("ready_now"))
                         resp_scene_gen = int(parsed_resp.get("scene_gen") or 0)
+                        if target_path == "/v1/live/perform" and resp_scene_gen == 0 and (
+                            parsed_resp.get("seamless_flashhead") or parsed_resp.get("already_exists")
+                        ):
+                            is_seamless_fh_gesture = True
                         cf = int(parsed_resp.get("chunk_frames") or 0)
                         if cf > 0:
                             hub.note_engine_chunk_frames(cf, live_world=live_world_flag)
                     except Exception:
                         pass
-                    if activated_now:
+                    if is_seamless_fh_gesture:
+                        hub._pending_async_scene = False
+                        hub.trim_idle_for_gesture()
+                    elif activated_now:
                         # Do NOT prematurely fade an active overlay back to FlashHead — let
                         # `head[0].clear_overlay_on_show` dissolve directly from the overlay
                         # into Frame 0 of the new live scene!
