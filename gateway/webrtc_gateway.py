@@ -1535,12 +1535,15 @@ def _sanitize_entity_slug(raw: str | None) -> str:
     return slug or "default"
 
 
-def _portrait_search_roots(repo_root: Path) -> list[Path]:
-    roots: list[Path] = []
+def _portrait_search_roots(repo_root: Path, extra_roots: list[Path] | None = None) -> list[Path]:
+    roots: list[Path] = list(extra_roots or [])
     for env_key in ("SPARKLIVE_PACKS_DIR", "SPARKLIVE_ASSETS_DIR"):
         raw = (os.environ.get(env_key) or "").strip()
         if raw:
             roots.append(Path(raw))
+    state_raw = (os.environ.get("SPARKLIVE_STATE_DIR") or "").strip()
+    if state_raw:
+        roots.append(Path(state_raw) / "avatars")
     banks_raw = (os.environ.get("SPARKLIVE_BANKS_DIR") or "").strip()
     if banks_raw:
         roots.append(Path(banks_raw).parent)
@@ -1557,11 +1560,14 @@ def _portrait_search_roots(repo_root: Path) -> list[Path]:
     return unique
 
 
-def _find_entity_portrait_path(repo_root: Path, entity: str) -> Path | None:
+def _find_entity_portrait_path(repo_root: Path, entity: str, extra_roots: list[Path] | None = None) -> Path | None:
     slug = _sanitize_entity_slug(entity)
     candidates: list[Path] = []
-    for root in _portrait_search_roots(repo_root):
+    for root in _portrait_search_roots(repo_root, extra_roots=extra_roots):
         base: list[Path] = [
+            root / slug / "portrait.png",
+            root / slug / "portrait.jpg",
+            root / slug / "home.png",
             root / f"{slug}-avatar" / "identity" / "home.png",
             root / f"{slug}-avatar" / "identity" / "home.jpg",
             root / "sparklive" / "avatars" / f"{slug}-avatar" / "identity" / "home.png",
@@ -1590,9 +1596,11 @@ def _find_entity_portrait_path(repo_root: Path, entity: str) -> Path | None:
     return None
 
 
-def _load_entity_portrait(repo_root: Path, entity: str) -> tuple[bytes, str, str] | None:
+def _load_entity_portrait(
+    repo_root: Path, entity: str, extra_roots: list[Path] | None = None
+) -> tuple[bytes, str, str] | None:
     slug = _sanitize_entity_slug(entity)
-    path = _find_entity_portrait_path(repo_root, slug)
+    path = _find_entity_portrait_path(repo_root, slug, extra_roots=extra_roots)
     if path is None:
         return None
     try:
@@ -1676,7 +1684,44 @@ async def serve(app: web.Application, host: str, port: int, https_port: int, tls
         await runner.cleanup()
 
 
-def create_app(engine_url: str, web_root: Path) -> web.Application:
+def create_app(
+    engine_url: str,
+    web_root: Path,
+    *,
+    admin_token: str | None = None,
+    state_dir: Path | None = None,
+    avatars_root: Path | None = None,
+) -> web.Application:
+    repo_root_path = Path(__file__).resolve().parent.parent
+    repo_root_str = str(repo_root_path)
+    if repo_root_str not in sys.path:
+        sys.path.insert(0, repo_root_str)
+    from gateway.pack_sync import PACK_SYNC_KEY, mount_pack_sync_routes
+    from gateway.session_auth import (
+        AUTH_CTX_KEY,
+        SessionAuthManager,
+        make_auth_middleware,
+        mount_session_auth_routes,
+    )
+
+    resolved_state_dir = (
+        Path(state_dir)
+        if state_dir is not None
+        else Path(os.environ.get("SPARKLIVE_STATE_DIR") or (repo_root_path / "state"))
+    )
+    resolved_avatars_root = (
+        Path(avatars_root)
+        if avatars_root is not None
+        else Path(os.environ.get("SPARKLIVE_PACKS_DIR") or (resolved_state_dir / "avatars"))
+    )
+    resolved_admin_token = (
+        os.environ.get("SPARKLIVE_ADMIN_TOKEN", "")
+        if admin_token is None
+        else str(admin_token)
+    )
+    auth_manager = SessionAuthManager(admin_token=resolved_admin_token)
+    extra_portrait_roots = [resolved_avatars_root]
+
     hub = GlitterMediaHub(engine_url)
     engine_url = engine_url.rstrip("/")
     voice_bridge_key = None
@@ -1823,13 +1868,21 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         return web.json_response({"sdp": clean_sdp, "type": pc.localDescription.type})
 
     async def restore_avatar(app_ref: web.Application, slug: str) -> dict | None:
-        """The engine restarted and knows only its bundled avatars: put a studio-built one back."""
-        if avatar_restore_key not in app_ref:
-            return None
-        try:
-            return await asyncio.get_running_loop().run_in_executor(None, app_ref[avatar_restore_key], slug)
-        except Exception:
-            return None
+        """The engine restarted and knows only its bundled avatars: put a studio-built or synced one back."""
+        if avatar_restore_key in app_ref:
+            try:
+                res = await asyncio.get_running_loop().run_in_executor(None, app_ref[avatar_restore_key], slug)
+                if res and res.get("ok"):
+                    return res
+            except Exception:
+                pass
+        pack_ctx = app_ref.get(PACK_SYNC_KEY)
+        if isinstance(pack_ctx, dict) and callable(pack_ctx.get("restore")):
+            try:
+                return await pack_ctx["restore"](slug)
+            except Exception:
+                return None
+        return None
 
     def now_on_stage(slug: str) -> None:
         """A switch took. The bridge reads who is on stage from the telemetry, which is next read from
@@ -1864,7 +1917,9 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         req_rate = int(req.query.get("pcm_rate", str(OPUS_SR)))
         rate = SRC_SR if req_rate == SRC_SR else OPUS_SR
         paired = req.query.get("paired", "0") in ("1", "true", "yes")
-        req_entity = req.query.get("entity", "").strip().lower()
+        auth_ctx = req.get(AUTH_CTX_KEY)
+        bound_entity = auth_ctx.entity if (auth_ctx is not None and not auth_ctx.is_admin) else None
+        req_entity = req.query.get("entity", "").strip().lower() or (bound_entity or "")
         if req_entity and req_entity != str(hub.telemetry.get("entity", "")).lower() and hub._http:
             try:
                 await ws_switch(req.app, {"entity": req_entity})
@@ -1895,7 +1950,16 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                             hub.silence_audio_queues()
                             await hub._http.post(f"{engine_url}/v1/live/barge_in")
                         elif mtype == "switch" and data.get("entity"):
-                            await ws_switch(req.app, data)
+                            target_ent = _sanitize_entity_slug(str(data.get("entity") or ""))
+                            if bound_entity and target_ent != bound_entity:
+                                await ws.send_json({
+                                    "type": "error",
+                                    "error": "entity_scope_violation",
+                                    "allowed_entity": bound_entity,
+                                    "requested_entity": target_ent,
+                                })
+                            else:
+                                await ws_switch(req.app, data)
                     except Exception:
                         pass
                 elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR):
@@ -2190,7 +2254,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
 
     async def live_portrait(req: web.Request):
         entity = _sanitize_entity_slug(req.query.get("entity") or str(hub.telemetry.get("entity") or "default"))
-        loaded = _load_entity_portrait(portrait_repo_root, entity)
+        loaded = _load_entity_portrait(portrait_repo_root, entity, extra_roots=extra_portrait_roots)
         if loaded is None:
             return web.json_response({"ok": False, "error": f"portrait not found for {entity}"}, status=404)
         raw, ctype, sha256 = loaded
@@ -2259,6 +2323,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                 data["overlay"] = hub.overlay_status()
                 data["pull_chunks_total"] = hub.pull_chunks_total
                 data["webrtc_enabled"] = ENABLE_WEBRTC
+                data["auth_enabled"] = auth_manager.enabled
                 data["https_port"] = req.app[HTTPS_KEY]["port"]  # where a page on plain http can find the microphone
                 gone = req.app[avatars_gone_key]() if avatars_gone_key in req.app else ()
                 if gone:  # deleted in the studio; the engine holds an avatar until it restarts
@@ -2269,7 +2334,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                     slug = _sanitize_entity_slug(str(cand_ent))
                     if slug in portraits_map:
                         continue
-                    loaded = _load_entity_portrait(portrait_repo_root, slug)
+                    loaded = _load_entity_portrait(portrait_repo_root, slug, extra_roots=extra_portrait_roots)
                     if loaded is not None:
                         _, _, sha = loaded
                         portraits_map[slug] = {
@@ -2309,7 +2374,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                 headers={
                     "Access-Control-Allow-Origin": "*",
                     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-                    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+                    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-SparkLive-Admin-Token, X-SparkLive-Session-Token, X-SparkLive-Entity, X-SparkLive-Pack-Sha256",
                 },
             )
         resp = await handler(req)
@@ -2402,10 +2467,21 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         except (ConnectionResetError, aiohttp.ClientConnectionResetError, asyncio.CancelledError):
             return web.Response(status=499)
 
-    app = web.Application(client_max_size=64 * 1024 * 1024, middlewares=[cors_middleware])
+    app = web.Application(
+        client_max_size=256 * 1024 * 1024,
+        middlewares=[cors_middleware, make_auth_middleware(auth_manager)],
+    )
     app[HTTPS_KEY] = {"port": 0}  # set by serve() once the HTTPS port is up
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
+    mount_session_auth_routes(app, auth_manager)
+    mount_pack_sync_routes(
+        app,
+        avatars_root=resolved_avatars_root,
+        engine_url=engine_url,
+        get_http_session=lambda: hub._http,
+        on_pack_updated=lambda slug: _PORTRAIT_CACHE.pop(slug, None),
+    )
     app.router.add_get("/", index)
     app.router.add_get("/health", health)
     app.router.add_get("/v1/live/portrait", live_portrait)
@@ -2479,15 +2555,11 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
     app.router.add_post("/v1/images/edits", lambda req: proxy_images(req, "/v1/images/edits"))
 
     # Serve embeddable zero-dep browser SDK (`/sdk/web/spark-live.js`)
-    repo_root_path = Path(__file__).resolve().parent.parent
     sdk_web_dir = repo_root_path / "sdk" / "web"
     if sdk_web_dir.is_dir():
         app.router.add_static("/sdk/web", sdk_web_dir)
 
     # Mount Avatar Studio (`/studio`, `/v1/studio/*`) and Voice-Call Bridge (`/ws/call`, `/ws/agent`, `/v1/bridge/*`)
-    repo_root_str = str(repo_root_path)
-    if repo_root_str not in sys.path:
-        sys.path.insert(0, repo_root_str)
     try:
         from studio.api import AVATAR_RESTORE_KEY, AVATARS_GONE_KEY, MOTION_MANAGER_KEY, mount_studio_routes
 
@@ -2508,8 +2580,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         bridge = mount_bridge_routes(app, engine_url=engine_url, hub=hub)
         from bridge.minds import MindStore, mount_mind_routes
 
-        state_dir = Path(os.environ.get("SPARKLIVE_STATE_DIR") or (repo_root_path / "state"))
-        mount_mind_routes(app, bridge=bridge, store=MindStore(state_dir))
+        mount_mind_routes(app, bridge=bridge, store=MindStore(resolved_state_dir))
         if motion_manager_key is not None and motion_manager_key in app:
             bridge.motions_for = app[motion_manager_key].inspect_entity_motions
     except Exception as exc:
