@@ -1,0 +1,382 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit & integration tests for SparkLive scoped session auth and portable pack sync."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import json
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+import aiohttp
+from aiohttp import web
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from gateway.pack_sync import compute_pack_digest
+from gateway.webrtc_gateway import create_app
+
+
+def _make_pack_tar(files: dict[str, bytes], *, gzipped: bool = True) -> bytes:
+    buf = io.BytesIO()
+    mode = "w:gz" if gzipped else "w"
+    with tarfile.open(fileobj=buf, mode=mode) as tf:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+async def _start_mock_engine() -> tuple[web.AppRunner, str, dict]:
+    state = {
+        "entity": "default",
+        "available_entities": ["default"],
+        "register_calls": [],
+        "stt_calls": 0,
+        "vision_calls": 0,
+        "speak_calls": 0,
+    }
+
+    async def health(_req: web.Request) -> web.Response:
+        return web.json_response({
+            "ok": True,
+            "entity": state["entity"],
+            "available_entities": state["available_entities"],
+            "state": "idle",
+            "mood": "warm",
+        })
+
+    async def register_entity(req: web.Request) -> web.Response:
+        body = await req.json()
+        state["register_calls"].append(body)
+        ent = str(body.get("entity") or "").strip().lower()
+        if ent and ent not in state["available_entities"]:
+            state["available_entities"].append(ent)
+        if body.get("switch_to"):
+            state["entity"] = ent
+        return web.json_response({
+            "ok": True,
+            "entity": ent,
+            "flashhead": {"ok": True, "entity": ent, "portrait_registered": bool(body.get("portrait_path"))},
+            "drama3": {"ok": True, "entity": ent, "registers": sorted((body.get("voice_registers") or {}).keys())},
+        })
+
+    async def switch_entity(req: web.Request) -> web.Response:
+        body = await req.json()
+        ent = str(body.get("entity") or "").strip().lower()
+        if ent not in state["available_entities"]:
+            return web.json_response({"ok": False, "error": "unknown entity"}, status=404)
+        state["entity"] = ent
+        return web.json_response({"ok": True, "entity": ent})
+
+    async def transcriptions(req: web.Request) -> web.Response:
+        await req.read()
+        state["stt_calls"] += 1
+        return web.json_response({"text": "hello from direct stt", "prosody": {"rms_db": -18.5, "words_per_sec": 2.9}})
+
+    async def systemone(req: web.Request) -> web.Response:
+        await req.read()
+        state["vision_calls"] += 1
+        return web.json_response({
+            "ok": True,
+            "answers": {
+                "people_count": {"choice": "one", "confidence": 0.96},
+                "emotion": {"choice": "smiling", "confidence": 0.88},
+                "attention": {"choice": "engaged_here", "confidence": 0.92},
+                "activity": {"choice": "conversing", "confidence": 0.91},
+                "lighting": {"choice": "bright", "confidence": 0.95},
+                "room_safety": {"choice": "normal", "confidence": 0.99},
+            },
+            "timing": {"total_ms": 42},
+        })
+
+    async def speak(req: web.Request) -> web.Response:
+        await req.read()
+        state["speak_calls"] += 1
+        return web.json_response({"ok": True, "queued": True})
+
+    async def live_state(_req: web.Request) -> web.Response:
+        return web.json_response({"ok": True, "entity": state["entity"], "state": "idle"})
+
+    async def next_chunk(_req: web.Request) -> web.Response:
+        await asyncio.sleep(0.05)
+        return web.Response(status=204)
+
+    app = web.Application()
+    app.router.add_get("/health", health)
+    app.router.add_get("/v1/live/state", live_state)
+    app.router.add_get("/v1/live/next_chunk", next_chunk)
+    app.router.add_post("/v1/live/register_entity", register_entity)
+    app.router.add_post("/v1/live/switch", switch_entity)
+    app.router.add_post("/v1/audio/transcriptions", transcriptions)
+    app.router.add_post("/v1/systemone", systemone)
+    app.router.add_post("/v1/live/speak", speak)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    return runner, f"http://127.0.0.1:{port}", state
+
+
+async def _start_gateway(engine_url: str, tmpdir: Path, admin_token: str = "") -> tuple[web.AppRunner, str]:
+    app = create_app(
+        engine_url,
+        ROOT / "web",
+        admin_token=admin_token,
+        state_dir=tmpdir / "state",
+        avatars_root=tmpdir / "avatars",
+    )
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    return runner, f"http://127.0.0.1:{port}"
+
+
+class TestSessionAuthAndPackSync(unittest.IsolatedAsyncioTestCase):
+    async def test_open_mode_backward_compatible(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng_runner, eng_url, eng_state = await _start_mock_engine()
+            gw_runner, gw_url = await _start_gateway(eng_url, Path(td), admin_token="")
+            try:
+                async with aiohttp.ClientSession() as client:
+                    async with client.get(f"{gw_url}/health") as r:
+                        self.assertEqual(r.status, 200)
+                        body = await r.json()
+                        self.assertFalse(body["auth_enabled"])
+
+                    # Open mode permits direct media & control without tokens.
+                    async with client.post(f"{gw_url}/v1/audio/transcriptions", data=b"RIFF") as r:
+                        self.assertEqual(r.status, 200)
+                    async with client.post(f"{gw_url}/v1/systemone", json={"state": "test"}) as r:
+                        self.assertEqual(r.status, 200)
+                    async with client.post(f"{gw_url}/v1/live/speak", json={"entity": "default", "text": "hi"}) as r:
+                        self.assertEqual(r.status, 200)
+                    # Session minting still works cleanly in open mode.
+                    async with client.post(f"{gw_url}/v1/live/sessions", json={"entity": "nova"}) as r:
+                        self.assertEqual(r.status, 200)
+                        sdata = await r.json()
+                        self.assertTrue(sdata["ok"])
+                        self.assertTrue(sdata["token"].startswith("slk_"))
+                        self.assertEqual(sdata["entity"], "nova")
+                    self.assertEqual(eng_state["stt_calls"], 1)
+                    self.assertEqual(eng_state["vision_calls"], 1)
+                    self.assertEqual(eng_state["speak_calls"], 1)
+            finally:
+                await gw_runner.cleanup()
+                await eng_runner.cleanup()
+
+    async def test_enforced_auth_scopes_entity_isolation_and_revocation(self) -> None:
+        admin_tok = "test-admin-secret-999"
+        admin_hdr = {"Authorization": f"Bearer {admin_tok}"}
+        with tempfile.TemporaryDirectory() as td:
+            eng_runner, eng_url, eng_state = await _start_mock_engine()
+            eng_state["available_entities"] = ["default", "nova", "other"]
+            gw_runner, gw_url = await _start_gateway(eng_url, Path(td), admin_token=admin_tok)
+            try:
+                async with aiohttp.ClientSession() as client:
+                    # /health is readable without auth and reports auth_enabled=True
+                    async with client.get(f"{gw_url}/health") as r:
+                        self.assertEqual(r.status, 200)
+                        self.assertTrue((await r.json())["auth_enabled"])
+
+                    # Unauthenticated requests fail with 401 across client and admin routes.
+                    for method, path in [
+                        ("POST", "/v1/live/sessions"),
+                        ("POST", "/v1/live/speak"),
+                        ("POST", "/v1/audio/transcriptions"),
+                        ("POST", "/v1/systemone"),
+                        ("GET", "/v1/live/state"),
+                        ("GET", "/ws/stream?entity=nova"),
+                        ("GET", "/v1/live/packs/nova"),
+                    ]:
+                        async with client.request(method, f"{gw_url}{path}") as r:
+                            self.assertEqual(r.status, 401, f"expected 401 for {method} {path}, got {r.status}")
+
+                    # Mint full-scope session token for nova
+                    async with client.post(
+                        f"{gw_url}/v1/live/sessions",
+                        headers=admin_hdr,
+                        json={"entity": "nova", "scopes": ["stream", "stt", "vision"], "ttl_sec": 600},
+                    ) as r:
+                        self.assertEqual(r.status, 200)
+                        sess = await r.json()
+                        tok = sess["token"]
+                        self.assertEqual(sess["entity"], "nova")
+                        self.assertEqual(sess["scopes"], ["stream", "stt", "vision"])
+
+                    sess_hdr = {"Authorization": f"Bearer {tok}"}
+
+                    # Session token works on stt, vision, and stream state
+                    async with client.post(f"{gw_url}/v1/audio/transcriptions", headers=sess_hdr, data=b"RIFF") as r:
+                        self.assertEqual(r.status, 200)
+                        self.assertEqual((await r.json())["text"], "hello from direct stt")
+                    async with client.post(f"{gw_url}/v1/systemone", headers=sess_hdr, json={"state": "room"}) as r:
+                        self.assertEqual(r.status, 200)
+                    async with client.get(f"{gw_url}/v1/live/state", headers=sess_hdr) as r:
+                        self.assertEqual(r.status, 200)
+
+                    # Session token CANNOT call admin control routes
+                    async with client.post(f"{gw_url}/v1/live/speak", headers=sess_hdr, json={"text": "hack"}) as r:
+                        self.assertEqual(r.status, 401)
+                    async with client.post(f"{gw_url}/v1/live/sessions", headers=sess_hdr, json={"entity": "other"}) as r:
+                        self.assertEqual(r.status, 401)
+
+                    # Entity isolation on HTTP query & WebSocket switch
+                    async with client.get(f"{gw_url}/v1/live/portrait?entity=other&token={tok}") as r:
+                        self.assertEqual(r.status, 403)
+                        self.assertEqual((await r.json())["error"], "entity_scope_violation")
+
+                    ws_url = gw_url.replace("http://", "ws://") + f"/ws/stream?entity=nova&paired=1&token={tok}"
+                    async with client.ws_connect(ws_url) as ws:
+                        await ws.send_json({"type": "switch", "entity": "other"})
+                        msg = await ws.receive_json(timeout=2.0)
+                        self.assertEqual(msg.get("type"), "error")
+                        self.assertEqual(msg.get("error"), "entity_scope_violation")
+
+                    # Mint stream-only token and verify stt/vision get 403
+                    async with client.post(
+                        f"{gw_url}/v1/live/sessions",
+                        headers=admin_hdr,
+                        json={"entity": "nova", "scopes": ["stream"]},
+                    ) as r:
+                        stream_tok = (await r.json())["token"]
+                    async with client.post(
+                        f"{gw_url}/v1/audio/transcriptions",
+                        headers={"Authorization": f"Bearer {stream_tok}"},
+                        data=b"RIFF",
+                    ) as r:
+                        self.assertEqual(r.status, 403)
+                    async with client.post(
+                        f"{gw_url}/v1/systemone",
+                        headers={"Authorization": f"Bearer {stream_tok}"},
+                        json={"state": "room"},
+                    ) as r:
+                        self.assertEqual(r.status, 403)
+
+                    # Revoke session token and confirm 401
+                    async with client.delete(f"{gw_url}/v1/live/sessions/{tok}", headers=admin_hdr) as r:
+                        self.assertEqual(r.status, 200)
+                        self.assertTrue((await r.json())["revoked"])
+                    async with client.post(f"{gw_url}/v1/audio/transcriptions", headers=sess_hdr, data=b"RIFF") as r:
+                        self.assertEqual(r.status, 401)
+            finally:
+                await gw_runner.cleanup()
+                await eng_runner.cleanup()
+
+    async def test_portable_pack_upload_digest_and_glitter_registration(self) -> None:
+        admin_tok = "pack-admin-secret"
+        admin_hdr = {"Authorization": f"Bearer {admin_tok}"}
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            eng_runner, eng_url, eng_state = await _start_mock_engine()
+            gw_runner, gw_url = await _start_gateway(eng_url, tmp, admin_token=admin_tok)
+            try:
+                async with aiohttp.ClientSession() as client:
+                    # 1. Not installed initially
+                    async with client.get(f"{gw_url}/v1/live/packs/nova", headers=admin_hdr) as r:
+                        self.assertEqual(r.status, 200)
+                        st = await r.json()
+                        self.assertFalse(st["installed"])
+                        self.assertIsNone(st["sha256"])
+
+                    # 2. Path traversal archive is rejected
+                    bad_tar = _make_pack_tar({"../../escape.txt": b"nope"})
+                    async with client.post(
+                        f"{gw_url}/v1/live/upload_pack?entity=nova",
+                        headers={**admin_hdr, "Content-Type": "application/gzip"},
+                        data=bad_tar,
+                    ) as r:
+                        self.assertEqual(r.status, 400)
+
+                    # 3. Upload valid canonical avatar pack
+                    fake_png = b"\x89PNG\r\n\x1a\nFAKE_PORTRAIT_DATA_1234567890"
+                    pack_files = {
+                        "nova_wander_bank.safetensors": b"SAFETENSORS_BYTES",
+                        "nova_wander_manifest.json": b'{"entity":"nova","fps":25}',
+                        "nova_voice_ref.json": b'{"transcript":"Hi","sample_rate":44100,"num_frames":1,"codes":[[0],[0],[0],[0],[0],[0],[0],[0],[0],[0]]}',
+                        "voice_registers/nova_warm.json": b'{"transcript":"Warm","sample_rate":44100,"num_frames":1,"codes":[[1],[1],[1],[1],[1],[1],[1],[1],[1],[1]]}',
+                        "voice_registers/nova_curious.json": b'{"transcript":"Curious?","sample_rate":44100,"num_frames":1,"codes":[[2],[2],[2],[2],[2],[2],[2],[2],[2],[2]]}',
+                        "home.png": fake_png,
+                    }
+                    tar_bytes = _make_pack_tar(pack_files)
+                    async with client.post(
+                        f"{gw_url}/v1/live/upload_pack?entity=nova",
+                        headers={**admin_hdr, "Content-Type": "application/gzip"},
+                        data=tar_bytes,
+                    ) as r:
+                        self.assertEqual(r.status, 200, await r.text())
+                        up = await r.json()
+                        self.assertTrue(up["ok"])
+                        self.assertTrue(up["installed"])
+                        self.assertTrue(up["registered"])
+                        self.assertEqual(up["registers"], ["curious", "warm"])
+                        self.assertTrue(up["has_bank"])
+                        self.assertTrue(up["has_voice_ref"])
+                        self.assertTrue(up["has_portrait"])
+                        uploaded_sha = up["sha256"]
+
+                    # Verify canonical digest matches disk computation
+                    disk_sha, _ = compute_pack_digest(tmp / "avatars" / "nova")
+                    self.assertEqual(uploaded_sha, disk_sha)
+
+                    # Verify Glitter received bank, manifest, voice_ref, all registers, and portrait_path
+                    self.assertEqual(len(eng_state["register_calls"]), 1)
+                    reg = eng_state["register_calls"][0]
+                    self.assertEqual(reg["entity"], "nova")
+                    self.assertTrue(reg["bank_path"].endswith("/nova/wander_bank.safetensors"))
+                    self.assertTrue(reg["manifest_path"].endswith("/nova/wander_manifest.json"))
+                    self.assertTrue(reg["voice_ref_path"].endswith("/nova/voice_ref.json"))
+                    self.assertTrue(reg["portrait_path"].endswith("/nova/portrait.png"))
+                    self.assertEqual(sorted(reg["voice_registers"].keys()), ["curious", "warm"])
+
+                    # 4. GET /v1/live/packs/nova now reports installed + engine_loaded + matching sha256
+                    async with client.get(f"{gw_url}/v1/live/packs/nova", headers=admin_hdr) as r:
+                        self.assertEqual(r.status, 200)
+                        st = await r.json()
+                        self.assertTrue(st["installed"])
+                        self.assertEqual(st["sha256"], uploaded_sha)
+                        self.assertTrue(st["engine_loaded"])
+                        self.assertEqual(st["registers"], ["curious", "warm"])
+
+                    # 5. Portrait endpoint immediately serves uploaded portrait PNG with session token
+                    async with client.post(
+                        f"{gw_url}/v1/live/sessions",
+                        headers=admin_hdr,
+                        json={"entity": "nova", "scopes": ["stream"]},
+                    ) as r:
+                        tok = (await r.json())["token"]
+                    async with client.get(f"{gw_url}/v1/live/portrait?entity=nova&token={tok}") as r:
+                        self.assertEqual(r.status, 200)
+                        self.assertEqual(await r.read(), fake_png)
+                        self.assertEqual(r.headers.get("X-Portrait-Sha256"), hashlib.sha256(fake_png).hexdigest())
+
+                    # 6. Cached pack re-registration works without re-uploading bytes
+                    async with client.post(
+                        f"{gw_url}/v1/live/packs/nova/register",
+                        headers=admin_hdr,
+                        json={"switch_to": True},
+                    ) as r:
+                        self.assertEqual(r.status, 200)
+                        rr = await r.json()
+                        self.assertTrue(rr["registered"])
+                    self.assertEqual(len(eng_state["register_calls"]), 2)
+                    self.assertEqual(eng_state["entity"], "nova")
+            finally:
+                await gw_runner.cleanup()
+                await eng_runner.cleanup()
+
+
+if __name__ == "__main__":
+    unittest.main()
