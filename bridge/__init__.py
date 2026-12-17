@@ -20,6 +20,16 @@ from .adapters import (
     EchoAdapter,
     create_adapter_from_config,
 )
+from .turn_engine import (
+    TurnEvent,
+    HybridFastVAD,
+    AtdTurnDetector,
+)
+from .tool_runner import (
+    ToolSpec,
+    BackgroundTask,
+    BackgroundToolManager,
+)
 
 __all__ = [
     "VOICE_REGISTERS",
@@ -37,4 +47,10 @@ __all__ = [
     "AgentWSAdapter",
     "EchoAdapter",
     "create_adapter_from_config",
+    "TurnEvent",
+    "HybridFastVAD",
+    "AtdTurnDetector",
+    "ToolSpec",
+    "BackgroundTask",
+    "BackgroundToolManager",
 ]

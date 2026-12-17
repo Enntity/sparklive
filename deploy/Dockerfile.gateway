@@ -15,6 +15,7 @@ COPY studio/ /app/studio/
 COPY sdk/ /app/sdk/
 COPY web/ /app/web/
 COPY bin/ /app/bin/
+COPY deploy/mira_demo.py deploy/mira-models.json deploy/mira-requirements.txt /app/deploy/
 COPY tools/ /app/tools/
 
 EXPOSE 8790

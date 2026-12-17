@@ -774,7 +774,8 @@ class MotionForgeManager:
 
         # Include any user/entity-authored custom clips not in the standard catalog
         custom_out: list[dict[str, Any]] = []
-        custom_ids: set[str] = set()
+        # The live forge can compile a gesture without an MP4 sidecar.
+        custom_ids = bank_clip_ids(self.banks_dir, slug, gestures_only=True) - seen_std
         for cid, d_item in dyn_by_id.items():
             if cid not in seen_std:
                 custom_ids.add(cid)
@@ -801,7 +802,7 @@ class MotionForgeManager:
                     "direction": written.get(cid, ""),
                     "default_direction": "",
                     "status": live_states.get(cid) or "ready",
-                    "source": "dynamic_pack" if d_item else "studio_clip",
+                    "source": "dynamic_pack" if d_item else ("studio_clip" if has_mp4 else "bank"),
                     "removable": (live_states.get(cid) or "ready") == "ready" and removable(cid),
                     "preview_url": f"/v1/studio/clip/{slug}/{cid}.mp4" if has_mp4 else None,
                     "duration_s": (d_item or {}).get("duration_s"),

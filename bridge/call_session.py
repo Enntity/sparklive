@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Real-time bidirectional Voice-Call Bridge for SparkLive.
+"""Real-time full-duplex Voice-Call Bridge for SparkLive.
 
-Owns the hard real-time voice/video turn loop when connecting ANY external bot
-(Hermes, OpenClaw, Claude Code, Codex, OpenAI/Anthropic SSE, or custom `/ws/agent` bots)
-without requiring a separate companion runtime:
+Owns the hard real-time voice/video turn loop when connecting local Glitter Q4 or ANY external bot
+(Hermes, OpenClaw, Claude Code, Codex, OpenAI/Anthropic SSE, or custom `/ws/agent` bots):
   - Mic PCM (16 kHz mono int16 from WebRTC Opus uplink OR `/ws/call` binary frames)
-  - Zero-dep EnergyVAD with 240 ms pre-roll, 100 ms speech onset, 550 ms silence hangover
-  - Instant barge-in (<30 ms: aborts upstream bot stream + hits Glitter `/v1/live/barge_in`)
-  - Parakeet STT + zero-latency CPU prosody -> self-calibrating `EmbodimentDirector`
-  - Optional opportunistic SparkScore `voiceTone` + 3.5 s camera facial-expression mirroring
+  - Full-duplex turn engine (`AtdTurnDetector` via Glitter `/v1/turn/step` when ATD Sparkle is
+    loaded, or zero-dep `HybridFastVAD` with adaptive noise floor & backchannel tolerance)
+  - Speculative eager drafting: starts Parakeet STT + SparkScore tone + LLM streaming on
+    `eager_end`, cancels silently on `turn_resumed`, and promotes directly to Drama 3 on `turn_end`
+  - Instant barge-in (<30 ms: aborts foreground reply + hits Glitter `/v1/live/barge_in`) while
+    keeping background tool tasks alive and delivering their results cleanly once quiet
+  - Post-turn Bank-0 KV warm (`/v1/chat/warm`) for local Glitter Q4
   - Live token streaming -> `StreamingSentenceSplitter` -> Drama 3 register-steered `/v1/live/speak`
 """
 
@@ -17,14 +19,18 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import deque
+from dataclasses import dataclass, field, replace
 import io
+import ipaddress
+from urllib.parse import urlsplit
 import json
 import math
 import os
+import re
 import struct
 import time
 import wave
-from typing import Any
+from typing import Any, Callable
 
 import aiohttp
 from aiohttp import web
@@ -32,6 +38,7 @@ from aiohttp import web
 from .adapters import (
     AgentWSAdapter,
     BotAdapter,
+    BotEvent,
     DEFAULT_VOICE_SYSTEM_PROMPT,
     create_adapter_from_config,
 )
@@ -39,10 +46,19 @@ from .embodiment import (
     ENERGY_QUESTION,
     ENERGY_WHEN_ALONE,
     EmbodimentDirector,
+    REGISTER_PROFILES,
+    SpeechSegmentPlan,
     StreamingSentenceSplitter,
     VISION_ATTENTION_CRITERIA,
     VISION_EMOTION_CRITERIA,
     VOICE_TONE_CRITERIA,
+)
+from .tool_runner import BackgroundTask, BackgroundToolManager
+from .turn_engine import AtdTurnDetector, HybridFastVAD, TurnEvent
+
+_AUTO_SYNTH_CUE_PREFIX_RE = re.compile(
+    r"^(?:\[(?:warm|curious|playful|teasing|laughs softly|laughs|sarcastic|excited|surprised|softly|thoughtful|sighs)\]\s*)+",
+    re.I,
 )
 
 
@@ -139,8 +155,90 @@ class EnergyVAD:
         return events
 
 
+@dataclass
+class DraftTone:
+    """A suggestion belongs to one utterance only. Freeze even an empty result."""
+    status: str = "pending"
+    choice: str = ""
+    confidence: float = 0.0
+    elapsed_ms: float | None = None
+    backend: str = ""
+    selected: str | None = None
+    prior: str = ""
+
+    def freeze(self) -> str:
+        if self.selected is None:
+            self.selected = ""
+            if self.status == "pending":
+                self.status = "late"
+            elif self.status == "ready" and self.confidence <= 1.0 and (
+                self.confidence >= (0.55 if self.choice == "soft" else 0.70)
+            ):
+                if self.choice in ("warm", "neutral"):
+                    # An intentional return to neutral differs from a weak or missing vote.
+                    self.prior = ""
+                # Keep amusement in the voice. A literal laugh is up to the speaker.
+                if self.choice in ("amused", "playful"):
+                    self.selected = "playful"
+                elif self.choice in ("excited", "soft", "surprised", "thoughtful", "curious"):
+                    self.selected = self.choice
+        return self.selected
+
+    def trace(self) -> dict[str, Any]:
+        return {"status": self.status, "choice": self.choice, "confidence": self.confidence,
+                "backend": self.backend, "score_ms": self.elapsed_ms, "selected": self.selected}
+
+
+@dataclass
+class SpeculativeDraft:
+    """In-flight eager turn draft: runs STT + tone + LLM streaming while holding TTS & tools."""
+
+    cancel_event: asyncio.Event
+    confirmed: asyncio.Event = field(default_factory=asyncio.Event)
+    ready_evt: asyncio.Event = field(default_factory=asyncio.Event)
+    queue: asyncio.Queue[BotEvent | None] = field(default_factory=asyncio.Queue)
+    task: asyncio.Task[Any] | None = None
+    tone_task: asyncio.Task[str] | None = None
+    delivery: DraftTone | None = None
+    user_text: str = ""
+    prosody_raw: dict[str, Any] | None = None
+    prosody_obs: Any = None
+    delivery_hint: str = ""
+    social_note: str = ""
+    mirror_reg: str = ""
+    included_pending_ids: list[str] = field(default_factory=list)
+    stt_error: str = ""
+    started_at: float = field(default_factory=time.monotonic)
+    stt_done_at: float = 0.0
+    stt_engine_ms: float | None = None
+    first_token_at: float = 0.0
+    stage_id: str = ""
+    staged_text: str = ""
+    staged_register: str = ""
+    staged_direction: tuple[tuple[str, str, str], SpeechSegmentPlan] | None = None
+    recent_tone: str = ""
+    entity: str = ""
+    promoted: bool = False
+    stage_ack: asyncio.Event = field(default_factory=asyncio.Event)
+    stage_outcome: str = "not_started"
+    stage_started_at: float = 0.0
+    staged_started: bool = False
+    stage_task: asyncio.Task[Any] | None = None
+
+
+def local_lite_owner(req: web.Request) -> bool:
+    """Only a same-origin browser on the loopback listener (including SSH forwarding)."""
+    try:
+        origin = urlsplit(req.headers.get("Origin", ""))
+        return (ipaddress.ip_address(req.remote or "").is_loopback and
+                origin.scheme in ("http", "https") and origin.netloc == req.host and
+                origin.hostname in ("127.0.0.1", "::1", "localhost"))
+    except ValueError:
+        return False
+
+
 class VoiceCallBridge:
-    """Manages interactive voice/video calls between browsers/clients, Glitter, and an external BotAdapter."""
+    """Manages interactive full-duplex voice/video calls between clients, Glitter, and a BotAdapter."""
 
     def __init__(
         self,
@@ -152,6 +250,7 @@ class VoiceCallBridge:
         self.engine_url = engine_url.rstrip("/")
         self.hub = hub
         self.agent_ws = AgentWSAdapter()
+        self.agent_ws.on_agent_event = self._on_external_agent_event
         self.config: dict[str, Any] = dict(
             initial_config
             or {
@@ -163,25 +262,72 @@ class VoiceCallBridge:
                 "entity": os.environ.get("SPARKLIVE_ENTITY", ""),
                 "enable_vision_perception": True,
                 "enable_sparkscore_tone": True,
+                "sparkscore_tone_mode": os.environ.get("SPARKLIVE_SPARKSCORE_TONE_MODE", "auto"),
+                "enable_eager_drafting": True,
+                "enable_staged_tts": True,
+                "enable_kv_warm": True,
+                "conversational": os.environ.get("SPARKLIVE_CONVERSATIONAL", "0") == "1",
+                "first_clause_chars": int(os.environ.get("SPARKLIVE_FIRST_CLAUSE_CHARS", "44")),
+                "turn_detector": os.environ.get("SPARKLIVE_TURN_DETECTOR", "auto"),
+                "reasoning_effort": os.environ.get("SPARKLIVE_REASONING_EFFORT", "off"),
+                "voice_consistency_mode": os.environ.get("SPARKLIVE_VOICE_CONSISTENCY_MODE", "anchored"),
+                "max_history_frames": int(os.environ.get("SPARKLIVE_MAX_HISTORY_FRAMES", "180")),
+                "tool_ack_phrase": "On it — I'll check that in the background.",
             }
         )
         self.adapter: BotAdapter = create_adapter_from_config(
             self.config, engine_url=self.engine_url, agent_ws=self.agent_ws
         )
         self.embodiment = EmbodimentDirector()
-        self._energy_posts: set[asyncio.Task] = set()
+        self._energy_posts: set[asyncio.Task[Any]] = set()
+        self._aux_tasks: set[asyncio.Task[Any]] = set()
         self.history: list[dict[str, str]] = []
+        self._lite_job_id = ""
+        self._lite_motion = 0
+        self._lite_job_started = 0.0
+        self._lite_profile: str | None = None
+        self._lite_owner: web.WebSocketResponse | None = None
         self.call_clients: set[web.WebSocketResponse] = set()
+
+        # Turn detection: `vad` kept for legacy compatibility; `fast_vad` & `atd` power full-duplex
         self.vad = EnergyVAD()
+        self._anchored_cfg = float(os.environ.get("SPARKLIVE_ANCHORED_CFG", REGISTER_PROFILES["warm"]["cfg_gamma"]))
+        if not 1.0 <= self._anchored_cfg <= 3.0:
+            raise ValueError("SPARKLIVE_ANCHORED_CFG must be between 1 and 3")
+        self.fast_vad = HybridFastVAD(
+            eager_hangover_frames=int(os.environ.get("SPARKLIVE_VAD_EAGER_MS", "240")) // 20,
+            commit_hangover_frames=int(os.environ.get("SPARKLIVE_VAD_COMMIT_MS", "520")) // 20,
+        )
+        self.atd = AtdTurnDetector(self.engine_url)
+        self._atd_available: bool | None = None
+        self._atd_checked_at: float = 0.0
+
+        # Barge-in-independent background tool manager
+        self.tool_manager = BackgroundToolManager(
+            on_event=self.broadcast,
+            on_task_finished=self._on_background_task_finished,
+        )
+
         self._http: aiohttp.ClientSession | None = None
-        self._turn_task: asyncio.Task | None = None
+        self._turn_task: asyncio.Task[Any] | None = None
         self._cancel_event: asyncio.Event | None = None
+        self._spec_draft: SpeculativeDraft | None = None
+        self._stage_counter: int = 0
+        self._barge_epoch: int = 0
+        self._speaking_live: bool = False
+        self._drama_has_history: bool = False
+        self._drama_last_entity: str = ""
+        self._drama_last_register: str = ""
+        self._session_warmed: bool = False
+        self._pending_delivery_timer: asyncio.Task[Any] | None = None
+        self._camera_active: bool = False
         self._latest_cam_b64: str = ""
         self._latest_cam_at: float = 0.0
         self._last_vision_scored_at: float = 0.0
         self._vision_in_flight: bool = False
         self._turn_lock = asyncio.Lock()
         self.minds: Any = None  # bridge.minds.MindStore, set by mount_mind_routes
+        self.voice_profiles: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
         self.motions_for: Any = None  # slug -> motion inventory (studio), set by the gateway
         self._mind_sig: tuple[Any, ...] | None = None
         self._config_without_mind: dict[str, Any] | None = None
@@ -191,9 +337,22 @@ class VoiceCallBridge:
             self._http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60))
         return self._http
 
+    def _track_aux(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._aux_tasks.add(task)
+        task.add_done_callback(self._aux_tasks.discard)
+        return task
+
     async def close(self) -> None:
+        self._cancel_speculative_draft(reason="close")
+        self._reset_drama_voice_history()
         if self._turn_task and not self._turn_task.done():
             self._turn_task.cancel()
+        await self.tool_manager.cancel_all(reason="bridge_close")
+        for t in list(self._aux_tasks):
+            if not t.done():
+                t.cancel()
+        self._aux_tasks.clear()
         await self.adapter.close()
         if self._http and not self._http.closed:
             await self._http.close()
@@ -203,17 +362,42 @@ class VoiceCallBridge:
         """The bot that answers for an avatar with no mind of its own."""
         return str((self._config_without_mind or self.config).get("kind") or "local-glitter").strip().lower()
 
-    async def has_local_model(self) -> bool:
-        """Whether the engine on this box runs a language model."""
+    async def _engine_capabilities(self) -> dict[str, Any]:
         health = getattr(self.hub, "telemetry", None) or {}
         if "capabilities" not in health:
             try:
                 http = await self._session()
                 async with http.get(f"{self.engine_url}/health", timeout=aiohttp.ClientTimeout(total=2.0)) as r:
-                    health = await r.json()
+                    if r.status == 200:
+                        health = await r.json()
             except Exception:
-                return False
-        return bool((health.get("capabilities") or {}).get("llm"))
+                return {}
+        caps = health.get("capabilities")
+        return caps if isinstance(caps, dict) else {}
+
+    async def has_local_model(self) -> bool:
+        """Whether the engine on this box runs a language model."""
+        return bool((await self._engine_capabilities()).get("llm"))
+
+    async def _use_atd(self) -> bool:
+        mode = str(self.config.get("turn_detector") or "auto").strip().lower()
+        if mode in ("hybrid_vad", "energy_vad", "vad"):
+            return False
+        if mode == "atd":
+            return True
+        now = time.monotonic()
+        if self._atd_available is None or (now - self._atd_checked_at) > 15.0:
+            caps = await self._engine_capabilities()
+            self._atd_available = bool(caps.get("atd"))
+            self._atd_checked_at = now
+        return bool(self._atd_available)
+
+    def _is_assistant_playing(self) -> bool:
+        hub_speaking = bool(getattr(self.hub, "speaking_hint", False)) if self.hub else False
+        return hub_speaking or self._speaking_live
+
+    def _is_user_speaking(self) -> bool:
+        return self.fast_vad.in_turn or self.atd.in_turn
 
     def public_config(self) -> dict[str, Any]:
         safe = {k: v for k, v in self.config.items() if k != "api_key"}
@@ -221,22 +405,28 @@ class VoiceCallBridge:
         safe["agent_ws_connected"] = self.agent_ws.connected
         safe["agent_ws_info"] = self.agent_ws.agent_info
         safe["active_adapter"] = self.adapter.name
+        entity = str(self.config.get("entity") or (getattr(self.hub, "telemetry", None) or {}).get("entity") or "")
+        if entity in self.voice_profiles:
+            active, cues = self._voice_policy(entity)
+            safe["voice_delivery"] = {"entity": entity, "registers": sorted(active), "warm_cues": sorted(cues)}
         safe["call_clients"] = len(self.call_clients)
+        safe["active_turn_detector"] = "atd" if self._atd_available else str(self.config.get("turn_detector") or "hybrid_vad")
+        safe["running_background_tasks"] = len(self.tool_manager.running_tasks())
         return safe
 
     async def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         await self.barge_in(reason="config_change")
         clean = {k: v for k, v in patch.items() if v is not None}
         if ("base_url" in clean or "runtime_url" in clean) and "api_key" not in clean:
-            clean["api_key"] = ""  # a key goes where it was given for: a new address brings its own or has none
+            clean["api_key"] = ""
         if self._config_without_mind is not None:
             self._config_without_mind.update(clean)
-            # the avatar on the call has a mind of its own: its next turn puts that back (and still knows whose turn it was)
             self._mind_sig = self._mind_sig and self._mind_sig[:1]
         await self._use_config(clean)
         if patch.get("clear_history"):
             self.history.clear()
             self.embodiment.reset()
+            self._reset_drama_voice_history()
         await self.broadcast({"type": "bridge.config", "config": self.public_config()})
         return self.public_config()
 
@@ -250,10 +440,10 @@ class VoiceCallBridge:
             try:
                 return await task
             except asyncio.TimeoutError:
-                await self.agent_ws.notify_barge_in()  # stop it there: a late answer must not land in a call's turn
+                await self.agent_ws.notify_barge_in()
                 raise RuntimeError(f"no answer in {seconds:.0f} seconds") from None
             except asyncio.CancelledError:
-                if not task.cancelled():  # the asker went away, not the call
+                if not task.cancelled():
                     task.cancel()
                     raise
                 raise RuntimeError("a call took its turn") from None
@@ -279,6 +469,7 @@ class VoiceCallBridge:
         if self._mind_sig is not None and self._mind_sig[0] != entity:
             self.history.clear()
             self.embodiment.reset()
+            self._reset_drama_voice_history()
         self._mind_sig = sig
         if mind is not None:
             from .minds import adapter_config_for
@@ -287,7 +478,7 @@ class VoiceCallBridge:
                 self._config_without_mind = dict(self.config)
             motions = None
             if self.motions_for and (mind.get("brain") or {}).get("mode") == "runtime":
-                try:  # a Runtime is told which gestures exist; without the list it still gets the moods
+                try:
                     motions = await asyncio.get_running_loop().run_in_executor(None, self.motions_for, entity)
                 except Exception:
                     motions = None
@@ -328,41 +519,1019 @@ class VoiceCallBridge:
             pass
         return "default"
 
-    async def barge_in(self, *, reason: str = "user_interrupt") -> None:
-        if self._cancel_event is not None:
-            self._cancel_event.set()
-        if self._turn_task and not self._turn_task.done():
-            self._turn_task.cancel()
-        await self.adapter.notify_barge_in()
-        if self.hub is not None and hasattr(self.hub, "flush_media_queues"):
-            self.hub.flush_media_queues()
+    async def _cancel_staged_remote(self, stage_id: str) -> None:
+        if not stage_id:
+            return
         try:
             http = await self._session()
-            await http.post(f"{self.engine_url}/v1/live/barge_in", json={}, timeout=aiohttp.ClientTimeout(total=2.0))
+            async with http.post(
+                f"{self.engine_url}/v1/live/cancel_staged",
+                json={"stage_id": stage_id},
+                timeout=aiohttp.ClientTimeout(total=2.0),
+            ):
+                pass
         except Exception:
             pass
-        await self.broadcast({"type": "call.barge_in", "reason": reason})
 
-    async def ingest_mic_pcm16k(self, pcm_bytes: bytes) -> None:
-        """Feed live 16 kHz mono int16 mic PCM (from WebRTC uplink or `/ws/call`)."""
-        events = self.vad.push_pcm(pcm_bytes)
-        for kind, data in events:
-            if kind == "speech_start":
-                # Instant barge-in if avatar is speaking or a turn is in flight
-                speaking = bool(getattr(self.hub, "speaking_hint", False)) if self.hub else False
-                if speaking or (self._turn_task and not self._turn_task.done()):
+    def _cancel_speculative_draft(self, *, reason: str = "cancelled") -> None:
+        draft = self._spec_draft
+        self._spec_draft = None
+        if draft is None:
+            return
+        if self.config.get("conversational") and hasattr(self.hub, "reserve_draft_window"):
+            self.hub.reserve_draft_window(False)
+        draft.cancel_event.set()
+        if draft.stage_task and not draft.stage_task.done():
+            draft.stage_task.cancel()
+        if draft.staged_started and draft.stage_id:
+            self._track_aux(self._cancel_staged_remote(draft.stage_id))
+        if draft.task and not draft.task.done():
+            draft.task.cancel()
+        if draft.tone_task and not draft.tone_task.done():
+            draft.tone_task.cancel()
+        _ = reason
+
+    async def barge_in(self, *, reason: str = "user_interrupt") -> None:
+        """Stop foreground speech & cancel active reply WITHOUT killing background tool tasks.
+
+        Preserves completed Drama 3 acoustic conversation history (`keep_history=True`) so the
+        entity resumes speaking in the exact same established voice after the interruption, while
+        immediately halting audio + talking video and transitioning into attentive listening.
+        """
+        self._barge_epoch += 1
+        self.embodiment.clear_delivery()
+        self._cancel_speculative_draft(reason=reason)
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        prev_task = self._turn_task
+        if prev_task and not prev_task.done():
+            prev_task.cancel()
+        self._speaking_live = False
+        if self.hub is not None:
+            # Synchronized <1 ms A/V interrupt (drops stale talking frames + arms listening crossfade)
+            if hasattr(self.hub, "silence_audio_queues"):
+                self.hub.silence_audio_queues()
+            elif hasattr(self.hub, "flush_media_queues"):
+                self.hub.flush_media_queues()
+        # Let any cancelled in-flight `_turn_task` unwind briefly so a racing `/v1/live/speak`
+        # cannot land on Glitter AFTER `/v1/live/barge_in`.
+        if prev_task and not prev_task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(prev_task), timeout=0.12)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+        await self.adapter.notify_barge_in()
+        try:
+            http = await self._session()
+            await http.post(
+                f"{self.engine_url}/v1/live/barge_in",
+                json={"keep_history": True},
+                timeout=aiohttp.ClientTimeout(total=2.0),
+            )
+        except Exception:
+            pass
+        print(
+            f"[call] barge_in reason={reason} keep_history=1 has_hist={int(self._drama_has_history)}",
+            flush=True,
+        )
+        await self.broadcast(
+            {
+                "type": "call.barge_in",
+                "reason": reason,
+                "background_tasks_kept": len(self.tool_manager.running_tasks()),
+            }
+        )
+
+    def _should_run_sparkscore_before_llm(self) -> bool:
+        """Only race SparkScore ahead of LLM when the LLM is external (free during cloud RTT),
+        or when explicitly forced via `sparkscore_tone_mode='always'`. For local Glitter on a
+        single GB10, defer SparkScore until after the critical LLM/speak path so non-preemptible
+        SparkScore never ambushes Q4 prefill."""
+        if not self.config.get("enable_sparkscore_tone", True):
+            return False
+        mode = str(self.config.get("sparkscore_tone_mode") or "auto").strip().lower()
+        if mode in ("off", "false", "0", "none"):
+            return False
+        if mode == "always":
+            return True
+        return not bool(getattr(self.adapter, "is_local_glitter", False))
+
+    def _should_run_sparkscore_post_turn(self) -> bool:
+        if not self.config.get("enable_sparkscore_tone", True):
+            return False
+        mode = str(self.config.get("sparkscore_tone_mode") or "auto").strip().lower()
+        return mode == "auto" and bool(getattr(self.adapter, "is_local_glitter", False))
+
+    def _split_prompt_context(
+        self, *, identity: str, social_note: str, bg_ctx: str
+    ) -> tuple[str, dict[str, Any]]:
+        """Keep `system_hint` static (preserving Bank-0 KV cache) and route volatile context to `turn_context`."""
+        if getattr(self.adapter, "is_lite", False):
+            # The Runtime owns the stable spoken style and tool context.
+            return social_note, {}
+        pace = ""
+        if self.config.get("conversational") and getattr(self.adapter, "is_local_glitter", False):
+            pace = (
+                "We're talking back and forth. In casual chat, answer in ONE short sentence, "
+                "under 18 words. Give one specific thought and leave space. No recap or list. "
+                "A natural [laughs], [sighs] or [whispering] is fine when it fits. "
+                "Go longer only if the person asks for detail."
+            )
+        volatile = "\n\n".join(part for part in (social_note, bg_ctx, pace) if part)
+        if getattr(self.adapter, "supports_turn_context", False):
+            return identity, ({"turn_context": volatile} if volatile else {})
+        combined = "\n\n".join(part for part in (identity, volatile) if part)
+        return combined, {}
+
+    def _adapter_stream_kwargs(
+        self,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        extra_headers: dict[str, str] | None = None,
+        turn_context: str = "",
+    ) -> dict[str, Any]:
+        kw: dict[str, Any] = {}
+        if getattr(self.adapter, "supports_tools", False):
+            if tools:
+                kw["tools"] = tools
+            if extra_headers:
+                kw["extra_headers"] = extra_headers
+        if turn_context and getattr(self.adapter, "supports_turn_context", False):
+            kw["turn_context"] = turn_context
+        return kw
+
+    def _first_clause_chars(self) -> int:
+        try:
+            return max(0, int(self.config.get("first_clause_chars", 44)))
+        except Exception:
+            return 44
+
+    def _casual_lite(self) -> bool:
+        return bool(getattr(self.adapter, "is_lite", False) and getattr(self.adapter, "casual", False) is True)
+
+    def _autonomic_lite(self) -> bool:
+        return self._casual_lite() and getattr(self.adapter, "autonomic", False) is True
+
+    def _direction_enabled(self, entity: str) -> bool:
+        if getattr(self.adapter, "is_lite", False):
+            if self._autonomic_lite() or "SPARKLIVE_LITE_DELIVERY" in os.environ:
+                return self._autonomic_lite()
+        return entity in self.voice_profiles and self._voice_consistency_mode() == "anchored"
+
+    def _voice_policy(self, entity: str):
+        if not self._direction_enabled(entity):
+            return (), ()
+        if getattr(self.adapter, "is_lite", False) and ("SPARKLIVE_LITE_REGISTERS" in os.environ or entity not in self.voice_profiles):
+            return getattr(self.adapter, "expressive_registers", ()), ()
+        return self.voice_profiles[entity]
+
+    def _can_direct_draft(self, entity: str) -> bool:
+        # Use existing telemetry only. Smaller installations can still direct from the reply itself.
+        caps = (getattr(self.hub, "telemetry", None) or {}).get("capabilities") or {}
+        return (self._direction_enabled(entity) and self._should_run_sparkscore_post_turn()
+                and caps.get("scorer_backend", "qwen4-bank2") == "qwen4-bank2")
+
+    def _can_score_draft(self, draft: SpeculativeDraft, entity: str = "") -> bool:
+        # A single Q4 Bank-2 decision shares the foreground queue with Bank 0.
+        # Skip it when STT left too little time for drafting and Drama prefill.
+        window = (self.fast_vad.commit_hangover_frames - self.fast_vad.eager_hangover_frames) * 0.020
+        return (self._can_direct_draft(entity)
+                and not draft.promoted and not draft.cancel_event.is_set()
+                and not self._is_assistant_playing()
+                and window - (time.monotonic() - draft.started_at) >= 0.400)
+
+    async def _classify_draft(self, user_text: str, hint: str, delivery: DraftTone) -> str:
+        """Run alongside Lite. No dependency from the text or audio path to this task."""
+        started = time.monotonic()
+        try:
+            http = await self._session()
+            # Only carry a recent, committed delivery across a follow-up.
+            # Lite owns the conversation. Keep no transcript in the director.
+            previous = delivery.prior
+            state = f"Previous mood: {previous}\n" if previous else ""
+            if hint:
+                state += f"Delivery: {hint[:80]}\n"
+            state += f"Caller now: {user_text[:240]}"
+            payload = {
+                "priority": "interactive", "model": "qwen4-bank2",
+                "state": state, "remember": False,
+                "questions": {"voiceTone": {
+                    "type": "choice",
+                    "instructions": "How should a close friend sound responding to the caller now?",
+                    "criteria": {"warm": "ordinary conversation or facts",
+                                 "playful": "humor, teasing or a funny image",
+                                 "excited": "joy or celebration",
+                                 "soft": "gentle sympathy or nostalgia",
+                                 "thoughtful": "reflection or weighing a difficult choice",
+                                 "curious": "genuine interest or surprise"},
+                }},
+            }
+            async with http.post(f"{self.engine_url}/v1/systemone", json=payload,
+                                 timeout=aiohttp.ClientTimeout(total=0.200)) as r:
+                if r.status != 200:
+                    if delivery.selected is None:
+                        delivery.status = "busy" if r.status == 503 else "unavailable"
+                    return ""
+                data = await r.json()
+            if delivery.selected is None:
+                delivery.backend = str(data.get("backend") or "")
+                vt = data["answers"]["voiceTone"]
+                choice = str(vt["choice"])
+                delivery.confidence = round(float(vt["confidence"]), 4)
+                delivery.choice = choice if choice in VOICE_TONE_CRITERIA else ""
+                delivery.status = "ready" if delivery.backend == "qwen4-bank2" else "unavailable"
+        except Exception:
+            if delivery.selected is None:
+                delivery.status = "unavailable"
+        finally:
+            if delivery.selected is None:
+                delivery.elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+        return ""
+
+    def _sentence_splitter(self) -> StreamingSentenceSplitter:
+        limit = self._first_clause_chars()
+        # Lite finishes most replies inside the eager window. Keep a brief thought
+        # on one breath instead of resetting the cadence at its first comma.
+        if self._casual_lite() and limit:
+            # Keep a short answer in one acoustic context. A second prefill
+            # after only a few words can starve the following video block.
+            return StreamingSentenceSplitter(first_min_chars=42, first_clause_chars=max(88, limit),
+                                             min_clause_tail=18, join_short=True)
+        if getattr(self.adapter, "is_lite", False) and limit:
+            return StreamingSentenceSplitter(first_min_chars=16, first_clause_chars=max(48, limit), min_clause_tail=12)
+        return StreamingSentenceSplitter(
+            first_min_chars=16 if 0 < limit <= 32 else 24, first_clause_chars=limit
+        )
+
+    def _trim_history(self) -> None:
+        """Trim conversation history in hysteresis batches (`>28` -> keep `18`) instead of sliding
+        by 2 messages per turn, preserving Q4 Bank-0 KV prefix cache hits across long calls."""
+        if len(self.history) > 28:
+            self.history = self.history[-18:]
+
+    def _reset_drama_voice_history(self) -> None:
+        self._drama_has_history = False
+        self._drama_last_entity = ""
+        self._drama_last_register = ""
+
+    def _voice_consistency_mode(self) -> str:
+        return str(self.config.get("voice_consistency_mode") or "anchored").strip().lower()
+
+    def _max_history_frames(self) -> int:
+        try:
+            return max(64, int(self.config.get("max_history_frames", 180)))
+        except Exception:
+            return 180
+
+    def _finalize_speech_plan(self, plan: SpeechSegmentPlan, *, entity: str) -> SpeechSegmentPlan:
+        """Anchor voice register + sampling and wire Drama 3 acoustic continuation so speaker
+        identity stays steady line-to-line while preserving whispers, laughs, and FlashHead mood."""
+        if not plan.text:
+            return plan
+        clean_start = False
+        if self._voice_consistency_mode() == "anchored" and plan.voice_register != "whisper":
+            approved, warm_cues = self._voice_policy(entity)
+            clean_start = plan.voice_register in approved or plan.voice_register in warm_cues
+            if clean_start and plan.source == "held-register":
+                # A new prefix drops the previous line's acoustic history. Repeat
+                # its tone once, never the preceding laugh, sigh or other action.
+                cue = REGISTER_PROFILES[plan.voice_register]["cue"]
+                plan.text = f"{cue} {plan.text}".strip()
+            # Keep inline direction even when the policy requests the main voice.
+            inflect = not self._casual_lite() and getattr(self.adapter, "is_lite", False) and plan.source in {
+                "pragmatic_playful", "pragmatic_soft", "pragmatic_excited"
+            }
+            if self._direction_enabled(entity):
+                # The director has already resolved the spoken cue. Anchoring
+                # the speaker must not strip questions or other vocal intent.
+                inflect = True
+            if not inflect and (
+                plan.source.startswith("pragmatic_")
+                or plan.source.startswith("mirror-")
+                or plan.source == "sparkscore-tone"
+            ):
+                stripped = _AUTO_SYNTH_CUE_PREFIX_RE.sub("", plan.text).strip()
+                if stripped:
+                    plan.text = stripped
+            warm = REGISTER_PROFILES["warm"]
+            if plan.voice_register not in approved:
+                plan.voice_register = "warm"
+            plan.temperature = warm["temperature"]
+            plan.top_p = warm["top_p"]
+            plan.top_k = warm["top_k"]
+            plan.tower_temperature = warm["tower_temperature"]
+            plan.tower_top_p = warm["tower_top_p"]
+            plan.cfg_gamma = self._anchored_cfg
+            if self._casual_lite() or self._direction_enabled(entity):
+                from studio.delivery import SAMPLER
+
+                for key, value in SAMPLER.items():
+                    if key != "cfg_gamma" or "SPARKLIVE_ANCHORED_CFG" not in os.environ:
+                        setattr(plan, key, value)
+
+        max_hist = self._max_history_frames()
+        if plan.voice_register == "whisper" or clean_start:
+            # Even a cue over warm needs the clean start it won its audition with.
+            plan.reset_conversation = True
+            plan.continue_conversation = False
+            plan.record_history = False
+            plan.max_history_frames = max_hist
+        elif (
+            self._drama_has_history
+            and self._drama_last_entity == entity
+            and self._drama_last_register == plan.voice_register
+        ):
+            plan.reset_conversation = False
+            plan.continue_conversation = True
+            plan.record_history = True
+            plan.max_history_frames = max_hist
+        else:
+            plan.reset_conversation = True
+            plan.continue_conversation = False
+            plan.record_history = True
+            plan.max_history_frames = max_hist
+        return plan
+
+    @staticmethod
+    def _voice_receipt(response: aiohttp.ClientResponse) -> tuple[str, bool | None]:
+        """Report only confirmed engine choices, without waiting on trace data."""
+        if response.content.is_eof():
+            try:
+                data = json.loads(response.content.read_nowait())
+                if isinstance(data, dict):
+                    return data.get("voice_key", ""), data.get("prefix_cache_hit")
+            except (ValueError, RuntimeError, aiohttp.ClientError):
+                pass
+        return "", None
+
+    def _note_drama_spoken(self, entity: str, plan: SpeechSegmentPlan) -> None:
+        if plan.record_history and plan.voice_register != "whisper":
+            self._drama_has_history = True
+            self._drama_last_entity = entity
+            self._drama_last_register = plan.voice_register
+        else:
+            self._reset_drama_voice_history()
+
+    async def warm_call_session(self) -> dict[str, Any]:
+        """Pre-warm Drama 3 voice registers (~980 ms Turn-1 win) and Bank-0 LLM KV prefix."""
+        self._session_warmed = True
+        warmed_voice = False
+        warmed_kv = False
+        entity = await self._resolve_entity()
+        await self._sync_mind(entity)
+        try:
+            http = await self._session()
+            async with http.post(
+                f"{self.engine_url}/v1/live/warm_voice_registers",
+                json={"entity": entity},
+                timeout=aiohttp.ClientTimeout(total=15.0),
+            ) as r:
+                warmed_voice = r.status == 200
+        except Exception:
+            pass
+        if self.config.get("enable_kv_warm", True) and getattr(self.adapter, "supports_warm", False):
+            identity = str(self.config.get("identity") or "") if self.adapter is self.agent_ws else ""
+            tools_snap = self.tool_manager.openai_tools()
+            warmed_kv = await self.adapter.warm_prefix(
+                system_hint=identity,
+                history=list(self.history),
+                tools=tools_snap or None,
+                kv_bank=0,
+            )
+        if (self._can_direct_draft(entity)
+                and not self._is_user_speaking() and not self._is_assistant_playing()
+                and self._spec_draft is None):
+            # Prime the classifier prefix in the idle connection window. No
+            # history, energy update, reply or wait for the first microphone turn.
+            self._track_aux(self._classify_draft("Hello.", "", DraftTone()))
+        return {"ok": True, "entity": entity, "warmed_voice": warmed_voice, "warmed_kv": warmed_kv}
+
+    def _start_speculative_draft(self, wav_bytes: bytes) -> None:
+        """Kick off STT + tone + LLM streaming speculatively at `eager_end`, holding TTS & tools."""
+        self._cancel_speculative_draft(reason="superseded")
+        if not self.config.get("enable_eager_drafting", True):
+            return
+        cancel_ev = asyncio.Event()
+        draft = SpeculativeDraft(cancel_event=cancel_ev)
+        self._spec_draft = draft
+        if self.config.get("conversational") and hasattr(self.hub, "reserve_draft_window"):
+            self.hub.reserve_draft_window(True)
+
+        async def _run_draft() -> None:
+            try:
+                http = await self._session()
+                async with http.post(
+                    f"{self.engine_url}/v1/audio/transcriptions",
+                    data=wav_bytes,
+                    headers={"Content-Type": "audio/wav"},
+                    timeout=aiohttp.ClientTimeout(total=15.0),
+                ) as r:
+                    if r.status != 200:
+                        draft.stt_error = f"stt_http_{r.status}"
+                        draft.ready_evt.set()
+                        await draft.queue.put(None)
+                        return
+                    stt = await r.json()
+                if cancel_ev.is_set():
+                    draft.ready_evt.set()
+                    await draft.queue.put(None)
+                    return
+                draft.stt_done_at = time.monotonic()
+                draft.stt_engine_ms = stt.get("total_ms")
+                draft.user_text = str(stt.get("text") or "").strip()
+                if isinstance(stt.get("prosody"), dict):
+                    draft.prosody_raw = dict(stt["prosody"])
+                    draft.prosody_obs = self.embodiment.prosody.observe(
+                        draft.prosody_raw, text=draft.user_text, update_baseline=False
+                    )
+                if not draft.user_text:
+                    draft.ready_evt.set()
+                    await draft.queue.put(None)
+                    return
+
+                draft.delivery_hint = self.embodiment.format_delivery_hint(draft.prosody_obs)
+                draft.social_note = self.embodiment.format_bot_context_note(draft.prosody_obs)
+                draft.mirror_reg = self.embodiment.mirror_register_bias(draft.prosody_obs)
+
+                entity = await self._resolve_entity()
+                await self._sync_mind(entity)
+                draft.entity = entity
+                stage_role = "reply" if self._direction_enabled(entity) else ""
+                if stage_role:
+                    draft.recent_tone = self.embodiment.recent_delivery(entity, draft.user_text)
+                if self._can_score_draft(draft, entity):
+                    draft.delivery = DraftTone(prior=draft.recent_tone)
+                    draft.tone_task = self._track_aux(self._classify_draft(
+                        draft.user_text, draft.delivery_hint, draft.delivery
+                    ))
+                elif self._should_run_sparkscore_before_llm():
+                    draft.tone_task = asyncio.create_task(
+                        self._ask_sparkscore_voice_tone(draft.user_text, draft.delivery_hint)
+                    )
+
+                identity = str(self.config.get("identity") or "") if self.adapter is self.agent_ws else ""
+                bg_ctx, pending_ids = self.tool_manager.format_context_block(include_pending_results=True)
+                draft.included_pending_ids = pending_ids
+                tools = self.tool_manager.openai_tools()
+                sys_hint, ctx_kw = self._split_prompt_context(
+                    identity=identity, social_note=draft.social_note, bg_ctx=bg_ctx
+                )
+                draft.ready_evt.set()
+
+                extra_kw = self._adapter_stream_kwargs(
+                    tools=tools,
+                    extra_headers={"x-lloom-request-class": "foreground", "x-sparklive-bank": "0"},
+                    **ctx_kw,
+                )
+                if getattr(self.adapter, "is_lite", False):
+                    extra_kw.update(commit_event=draft.confirmed, profile=self._lite_profile)
+                elif self.adapter.name == "enntity-runtime":
+                    # Legacy ACP prompts may have effects and cannot be drafted.
+                    await draft.confirmed.wait()
+                stage_splitter = self._sentence_splitter()
+                stage_explicit_tone = ""
+                stage_aborted_for_tool = False
+
+                stage_barge_epoch = self._barge_epoch
+
+                def _maybe_stage_seg0(seg0: str) -> None:
+                    # The foreground now owns segment zero. Never race its live speak.
+                    if draft.promoted:
+                        return
+                    if (
+                        draft.staged_started
+                        or cancel_ev.is_set()
+                        or self._barge_epoch != stage_barge_epoch
+                        or not seg0.strip()
+                        or not self.config.get("enable_staged_tts", True)
+                        or self._is_assistant_playing()
+                    ):
+                        return
+                    done_knee = ""
+                    if draft.delivery is not None:
+                        done_knee = draft.delivery.freeze()
+                    elif draft.tone_task is not None and draft.tone_task.done() and not draft.tone_task.cancelled():
+                        try:
+                            done_knee = draft.tone_task.result() or ""
+                        except Exception:
+                            done_knee = ""
+                    plan0 = self.embodiment.plan_segment(
+                        seg0,
+                        explicit_tone=stage_explicit_tone,
+                        knee_tone=done_knee,
+                        directed=draft.delivery is not None,
+                        reply_role=stage_role,
+                        recent_tone=draft.delivery.prior if draft.delivery else draft.recent_tone,
+                        caller_text=draft.user_text,
+                        mirror_register=draft.mirror_reg,
+                        previous=None,
+                    )
+                    if stage_role and draft.delivery is not None:
+                        # Q4 and the caller snapshot are frozen for this draft. Keep
+                        # the decision separate from mutable voice and history policy.
+                        draft.staged_direction = ((seg0, stage_explicit_tone, stage_role), plan0)
+                        plan0 = replace(plan0)
+                    plan0 = self._finalize_speech_plan(plan0, entity=entity)
+                    if not plan0.text:
+                        return
+                    self._stage_counter += 1
+                    stage_id = f"stg_{self._stage_counter}_{int(time.monotonic() * 1000)}"
+                    draft.stage_id = stage_id
+                    draft.staged_text = plan0.text
+                    draft.staged_register = plan0.voice_register
+                    draft.stage_started_at = time.monotonic()
+                    draft.stage_outcome = "in_flight"
+                    draft.staged_started = True
+                    payload0 = plan0.to_speak_payload(entity, queue=False)
+                    payload0["stage_id"] = stage_id
+                    payload0["notify_prefill"] = True
+
+                    async def _post_stage() -> None:
+                        try:
+                            async with http.post(
+                                f"{self.engine_url}/v1/live/stage_speak",
+                                json=payload0,
+                                timeout=aiohttp.ClientTimeout(total=10.0),
+                            ) as response:
+                                # New engines acknowledge prefill before generating the full
+                                # first chunk. Older engines only return the final JSON.
+                                if response.status == 200 and response.headers.get("X-SparkLive-Stage") == "ready":
+                                    draft.stage_outcome = "ready"
+                                    draft.stage_ack.set()
+                                data = await response.json() if response.status == 200 else {}
+                                if draft.stage_outcome != "in_flight":
+                                    return
+                                if data.get("staged"):
+                                    draft.stage_outcome = "ready"
+                                else:
+                                    draft.stage_outcome = data.get("reason") or f"http_{response.status}"
+                        except Exception:
+                            if draft.stage_outcome == "in_flight":
+                                draft.stage_outcome = "stage_error"
+                        finally:
+                            draft.stage_ack.set()
+
+                    draft.stage_task = self._track_aux(_post_stage())
+
+                snap_b64 = self._fresh_camera_b64()
+                async for ev in self.adapter.stream_turn(
+                    draft.user_text,
+                    system_hint=sys_hint,
+                    history=self.history,
+                    snapshot_b64=snap_b64,
+                    cancel_event=cancel_ev,
+                    **extra_kw,
+                ):
+                    if cancel_ev.is_set():
+                        break
+                    if draft.first_token_at <= 0.0 and ev.kind in ("text_delta", "tool_call"):
+                        draft.first_token_at = time.monotonic()
+                    await draft.queue.put(ev)
+                    if ev.kind == "text_delta" and ev.text and not draft.staged_started and not stage_aborted_for_tool:
+                        if stage_role and ev.meta.get("opening"):
+                            stage_role = ev.meta["opening"]
+                        if ev.tone:
+                            stage_explicit_tone = ev.tone
+                        for seg0 in stage_splitter.push(ev.text):
+                            _maybe_stage_seg0(seg0)
+                            break
+                    elif ev.kind == "tool_call":
+                        if not draft.staged_started:
+                            for seg0 in stage_splitter.flush():
+                                _maybe_stage_seg0(seg0)
+                                break
+                        stage_aborted_for_tool = True
+                    elif ev.kind in ("speech_complete", "turn_end"):
+                        # Speech can be fully drafted before the user confirms a short turn.
+                        if not draft.staged_started and not stage_aborted_for_tool:
+                            for seg0 in stage_splitter.flush():
+                                _maybe_stage_seg0(seg0)
+                                break
+                        if ev.kind == "turn_end":
+                            break
+                    elif ev.kind == "error":
+                        break
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                draft.stt_error = str(exc)
+            finally:
+                draft.ready_evt.set()
+                await draft.queue.put(None)
+
+        draft.task = asyncio.create_task(_run_draft(), name="sparklive-spec-draft")
+
+    async def _handle_turn_events(self, events: list[TurnEvent]) -> None:
+        for ev in events:
+            if ev.kind == "speech_start":
+                self._cancel_speculative_draft(reason="speech_start")
+                if self._is_assistant_playing() or (self._turn_task and not self._turn_task.done()):
                     await self.barge_in(reason="mic_barge_in")
                 else:
-                    await self.broadcast({"type": "user.speech_start"})
-            elif kind == "utterance":
-                wav_bytes = pcm16k_to_wav(data, 16000)
-                self._launch_turn(audio_wav=wav_bytes)
+                    await self.broadcast({"type": "user.speech_start", "source": ev.source, **ev.meta})
+            elif ev.kind == "backchannel":
+                # Explicitly tolerate backchannels during playback without interrupting!
+                await self.broadcast({"type": "user.backchannel", "source": ev.source, **ev.meta})
+            elif ev.kind == "eager_end":
+                await self.broadcast({"type": "turn.eager_end", "source": ev.source, **ev.meta})
+                if ev.pcm_bytes and self.config.get("enable_eager_drafting", True):
+                    self._start_speculative_draft(pcm16k_to_wav(ev.pcm_bytes, 16000))
+            elif ev.kind == "turn_resumed":
+                self._cancel_speculative_draft(reason="turn_resumed")
+                await self.broadcast({"type": "turn.resumed", "source": ev.source, **ev.meta})
+            elif ev.kind == "turn_end":
+                draft = self._spec_draft
+                if draft is not None and not draft.cancel_event.is_set() and ev.same_speech_as_eager:
+                    self._spec_draft = None
+                    draft.promoted = True
+                    draft.confirmed.set()
+                    if not draft.staged_started:
+                        draft.stage_outcome = "no_lead"
+                    self._launch_turn(speculative_draft=draft)
+                else:
+                    self._cancel_speculative_draft(reason="commit_new_audio")
+                    if ev.pcm_bytes:
+                        self._launch_turn(
+                            audio_wav=pcm16k_to_wav(ev.pcm_bytes, 16000),
+                            attach_camera=self._camera_active,
+                        )
+
+    async def ingest_mic_pcm16k(self, pcm_bytes: bytes, *, owner: Any = None) -> None:
+        """Feed live 16 kHz mono int16 mic PCM (from WebRTC uplink or `/ws/call`)."""
+        if getattr(self.adapter, "on_job", None) and owner is not self._lite_owner:
+            return
+        mode = str(self.config.get("turn_detector") or "auto").strip().lower()
+        if mode == "energy_vad":
+            # Legacy pure EnergyVAD path if explicitly requested
+            raw_events = self.vad.push_pcm(pcm_bytes)
+            converted: list[TurnEvent] = []
+            for kind, data in raw_events:
+                if kind == "speech_start":
+                    converted.append(TurnEvent(kind="speech_start", source="energy_vad"))
+                elif kind == "utterance":
+                    converted.append(TurnEvent(kind="turn_end", pcm_bytes=data, source="energy_vad"))
+            await self._handle_turn_events(converted)
+            return
+
+        playing = self._is_assistant_playing()
+        if await self._use_atd():
+            http = await self._session()
+            events, ok = await self.atd.push_pcm(pcm_bytes, playing=playing, http=http)
+            if ok:
+                await self._handle_turn_events(events)
+                return
+            # Transparent fallback to HybridFastVAD if ATD Sparkle isn't available
+            if mode == "auto":
+                self._atd_available = False
+                self._atd_checked_at = time.monotonic()
+
+        events = self.fast_vad.push_pcm(pcm_bytes, playing=playing)
+        await self._handle_turn_events(events)
+
+    def _on_external_agent_event(self, msg: dict[str, Any]) -> None:
+        """Handle proactive speech or background tool updates pushed over `/ws/agent`."""
+        mtype = str(msg.get("type") or "")
+        if getattr(self.adapter, "is_lite", False):
+            return
+        if mtype == "assistant.proactive":
+            text = str(msg.get("text") or "").strip()
+            tone = str(msg.get("tone") or "")
+            if text:
+                self._track_aux(self._speak_proactive_text(text, tone=tone))
+        else:
+            self._track_aux(self.broadcast(msg))
+
+    async def _lite_phone_glance(self, ws: web.WebSocketResponse) -> bool:
+        """Only use ready phone clips from the current avatar. Motion is best effort."""
+        if ws is not self._lite_owner or ws.closed:
+            return False
+        avatar = (self.config.get("presentation") or {}).get("avatar") or {}
+        ready = avatar.get("gestures") or ()
+        choices = [g for g in ("lookup-phone", "lookup-scroll") if g in ready]
+        if not choices:
+            return False
+        gesture = choices[self._lite_motion % len(choices)]
+        self._lite_motion += 1
+        try:
+            http = await self._session()
+            async with http.post(f"{self.engine_url}/v1/live/direct",
+                                 json={"source": "bot", "gesture": gesture},
+                                 timeout=aiohttp.ClientTimeout(total=3)) as r:
+                if r.status != 200:
+                    return False
+                if hasattr(self.hub, "trim_idle_for_gesture"):
+                    self.hub.trim_idle_for_gesture()
+            return True
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return False
+
+    # A phone clip is nearly four seconds. Skip ordinary single-command
+    # waits so speech does not cut straight from a raised phone to talking.
+    _SHELL_GLANCE_DELAYS = (5.0, 8.5)
+
+    async def _lite_shell_glances(
+        self, ws: web.WebSocketResponse, epoch: int, cancel: asyncio.Event,
+        *, settling: Callable[[], bool] | None = None,
+    ) -> None:
+        """Shell work runs within the committed turn and has no background job events."""
+        for delay in self._SHELL_GLANCE_DELAYS:
+            await asyncio.sleep(delay)
+            # _speaking_live spans the entire turn, even the silent tool wait.
+            # The hub tracks actual speech, including a queued opening line.
+            while True:
+                if (self._barge_epoch != epoch or cancel.is_set() or ws is not self._lite_owner
+                        or ws.closed or self._is_user_speaking()):
+                    return
+                if not getattr(self.hub, "speaking_hint", False) and not (settling and settling()):
+                    break
+                await asyncio.sleep(0.08)
+            if not await self._lite_phone_glance(ws):
+                return
+
+    async def _lite_job(self, ws: web.WebSocketResponse, job: dict[str, Any]) -> None:
+        """Only the initiating call can receive results. Keep the microphone free."""
+        if ws is not self._lite_owner or ws.closed:
+            return
+        jid, stage = job["id"], job["stage"]
+        first = self._lite_job_id != jid
+        self._lite_job_id = "" if stage == "answered" else jid
+        if first:
+            self._lite_job_started = time.monotonic()
+        await ws.send_json({"type": "lite.job", "job": job})
+        if stage == "progress" and first and job.get("name") in ("research", "generate_image"):
+            await self._lite_phone_glance(ws)
+        if stage not in ("done", "error") or not job.get("message"):
+            return
+        quiet = time.monotonic()
+        # The hub finishes a little before playout. Leave room to interject
+        # after an opening line and let the queued glance begin before speech.
+        opening = quiet - self._lite_job_started < 4.5 and job.get("name") in ("research", "generate_image")
+        pause = 1.55 if opening else 0.36
+        while ws is self._lite_owner and not ws.closed and self._lite_job_id == jid:
+            if (self._is_user_speaking() or self._is_assistant_playing() or self._turn_lock.locked()
+                    or (self._turn_task and not self._turn_task.done())):
+                quiet = time.monotonic()
+                if self._is_user_speaking():
+                    pause = 0.42
+            elif time.monotonic() - quiet > pause:
+                async def deliver() -> None:
+                    await self._speak_proactive_text(job["message"][:350], requested=True)
+                    if ws is self._lite_owner and not ws.closed:
+                        await self.adapter.control_job("spoken", {"id": jid})
+                self._turn_task = self._track_aux(deliver())
+                return
+            await asyncio.sleep(0.06)
+
+    async def _speak_proactive_text(self, text: str, *, tone: str = "", requested: bool = False) -> None:
+        if self._is_user_speaking() or self._turn_lock.locked():
+            return
+        cancel_ev = asyncio.Event()
+        self._cancel_event = cancel_ev
+        async with self._turn_lock:
+            if self._is_user_speaking() or cancel_ev.is_set():
+                return
+            entity = await self._resolve_entity()
+            http = await self._session()
+            plan = self.embodiment.plan_segment(
+                text, explicit_tone=tone, reply_role="result" if requested and self._direction_enabled(entity) else ""
+            )
+            plan = self._finalize_speech_plan(plan, entity=entity)
+            if not plan.text:
+                return
+            self._speaking_live = True
+            try:
+                async with http.post(
+                    f"{self.engine_url}/v1/live/speak",
+                    json=plan.to_speak_payload(entity, queue=False),
+                    timeout=aiohttp.ClientTimeout(total=30.0),
+                ) as sr:
+                    if requested and (sr.status != 200 or cancel_ev.is_set()):
+                        return
+                    if sr.status == 200:
+                        self.embodiment.clear_delivery()
+                        self._note_drama_spoken(entity, plan)
+                        if requested:
+                            voice_key, cache_hit = self._voice_receipt(sr)
+                        if requested and hasattr(self.hub, "trim_idle_for_speech_onset"):
+                            self.hub.trim_idle_for_speech_onset()
+                if requested:
+                    await self.broadcast({
+                        "type": "assistant.speak_segment", "text": plan.text, "source": "lite_job",
+                        "direction_source": plan.source, "voice_register": plan.voice_register,
+                        "voice_key": voice_key, "prefix_cache_hit": cache_hit,
+                        "continue_conversation": plan.continue_conversation,
+                    })
+                self.history.append({"role": "assistant", "content": plan.text})
+                self._trim_history()
+                await self.broadcast({"type": "assistant.proactive", "text": plan.text})
+            finally:
+                self._speaking_live = False
+
+    async def _on_background_task_finished(self, _task: BackgroundTask) -> None:
+        """When a background tool finishes, speak results once the channel is quiet."""
+        self._schedule_pending_delivery()
+
+    def _schedule_pending_delivery(self) -> None:
+        if getattr(self.adapter, "is_lite", False) or not self.tool_manager.pending_deliveries():
+            return
+        if self._is_user_speaking() or self._turn_lock.locked() or (self._turn_task and not self._turn_task.done()):
+            # Channel busy or user speaking: defer without interrupting and re-check once quiet
+            # so a finished tool result is never stranded after a silent pause or backchannel.
+            if self._pending_delivery_timer is None or self._pending_delivery_timer.done():
+                async def _recheck() -> None:
+                    await asyncio.sleep(0.35)
+                    self._schedule_pending_delivery()
+
+                self._pending_delivery_timer = self._track_aux(_recheck())
+            return
+        cancel_ev = asyncio.Event()
+        self._cancel_event = cancel_ev
+        self._turn_task = asyncio.create_task(
+            self._deliver_pending_tool_results(cancel_event=cancel_ev),
+            name="sparklive-tool-delivery",
+        )
+
+    async def _deliver_pending_tool_results(self, *, cancel_event: asyncio.Event) -> dict[str, Any]:
+        async with self._turn_lock:
+            if cancel_event.is_set() or self._is_user_speaking():
+                return {"ok": True, "deferred": True}
+            pending = self.tool_manager.pending_deliveries()
+            if not pending:
+                return {"ok": True, "skipped": "no_pending_tasks"}
+
+            summary_lines = []
+            for t in pending:
+                if t.status == "completed":
+                    summary_lines.append(f"- {t.task_id} ({t.name}): COMPLETED -> {t.result_text}")
+                else:
+                    summary_lines.append(f"- {t.task_id} ({t.name}): FAILED -> {t.error}")
+            trigger_prompt = (
+                "The following background task(s) just finished. Briefly and naturally report the "
+                "outcome to the user in 1-2 spoken sentences (no markdown or raw JSON):\n"
+                + "\n".join(summary_lines)
+            )
+            entity = await self._resolve_entity()
+            await self._sync_mind(entity)
+            if getattr(self.adapter, "is_lite", False):
+                return {"ok": True, "skipped": "turn_only"}
+            http = await self._session()
+            splitter = self._sentence_splitter()
+            full_reply_parts: list[str] = []
+            seg_idx = 0
+            said: SpeechSegmentPlan | None = None
+            spoken_any = False
+            # If the avatar is still finishing a previous sentence, queue seamlessly instead of cutting off!
+            queue_first_seg = self._is_assistant_playing()
+
+            async def _speak(seg_text: str) -> None:
+                nonlocal seg_idx, said, spoken_any
+                if cancel_event.is_set() or not seg_text.strip():
+                    return
+                plan = self.embodiment.plan_segment(
+                    seg_text, previous=said, reply_role="result" if self._direction_enabled(entity) else ""
+                )
+                said = plan
+                plan = self._finalize_speech_plan(plan, entity=entity)
+                if not plan.text:
+                    return
+                self._speaking_live = True
+                spoken_any = True
+                async with http.post(
+                    f"{self.engine_url}/v1/live/speak",
+                    json=plan.to_speak_payload(entity, queue=(seg_idx > 0 or queue_first_seg)),
+                    timeout=aiohttp.ClientTimeout(total=30.0),
+                ) as sr:
+                    if sr.status == 200:
+                        self.embodiment.clear_delivery()
+                        self._note_drama_spoken(entity, plan)
+                await self.broadcast(
+                    {
+                        "type": "assistant.speak_segment",
+                        "index": seg_idx,
+                        "text": plan.text,
+                        "voice_register": plan.voice_register,
+                        "source": "background_tool_delivery",
+                    }
+                )
+                seg_idx += 1
+
+            try:
+                identity = str(self.config.get("identity") or "") if self.adapter is self.agent_ws else ""
+                bg_ctx, _ = self.tool_manager.format_context_block(include_pending_results=False)
+                sys_hint, ctx_kw = self._split_prompt_context(
+                    identity=identity, social_note="", bg_ctx=bg_ctx
+                )
+                extra_kw = self._adapter_stream_kwargs(
+                    extra_headers={"x-lloom-request-class": "foreground", "x-sparklive-bank": "0"},
+                    **ctx_kw,
+                )
+                async for ev in self.adapter.stream_turn(
+                    trigger_prompt,
+                    system_hint=sys_hint,
+                    history=self.history,
+                    cancel_event=cancel_event,
+                    **extra_kw,
+                ):
+                    if cancel_event.is_set():
+                        break
+                    if ev.kind == "text_delta" and ev.text:
+                        full_reply_parts.append(ev.text)
+                        await self.broadcast({"type": "assistant.text_delta", "text": ev.text})
+                        for seg in splitter.push(ev.text):
+                            await _speak(seg)
+                    elif ev.kind == "turn_end":
+                        break
+                if not cancel_event.is_set():
+                    for seg in splitter.flush():
+                        await _speak(seg)
+            except asyncio.CancelledError:
+                return {"ok": True, "cancelled": True}
+            finally:
+                self._speaking_live = False
+
+            reply_text = "".join(full_reply_parts).strip()
+            if spoken_any or (reply_text and not cancel_event.is_set()):
+                self.tool_manager.mark_delivered([t.task_id for t in pending])
+            if reply_text and not cancel_event.is_set():
+                compact = "; ".join(
+                    f"{t.name}={t.result_text if t.status == 'completed' else t.error}" for t in pending
+                )
+                self.history.append({"role": "user", "content": f"[Background result: {compact}]"})
+                self.history.append({"role": "assistant", "content": reply_text})
+                self._trim_history()
+                await self.broadcast(
+                    {
+                        "type": "assistant.turn_end",
+                        "text": reply_text,
+                        "segments": seg_idx,
+                        "source": "background_tool_delivery",
+                        "task_ids": [t.task_id for t in pending],
+                    }
+                )
+                self._fire_kv_warm()
+            return {"ok": True, "delivered_tasks": [t.task_id for t in pending], "reply_text": reply_text}
+
+    async def _on_playback_drained(self, user_text: str, delivery_hint: str, score: bool) -> None:
+        # The model usually finishes long before the renderer. Glitter rejects
+        # background work while speech is active. Abandon stale turns on barge-in.
+        epoch, owner = self._barge_epoch, self._turn_task
+        for _ in range(600):
+            if epoch != self._barge_epoch or owner is not self._turn_task or self._is_user_speaking():
+                return
+            if not self._is_assistant_playing():
+                break
+            await asyncio.sleep(0.05)
+        else:
+            return
+        if score:
+            await self._ask_sparkscore_voice_tone(user_text, delivery_hint)
+        if epoch == self._barge_epoch and owner is self._turn_task:
+            self._fire_kv_warm()
+
+    def _fire_kv_warm(self) -> None:
+        if not self.config.get("enable_kv_warm", True):
+            return
+        if not getattr(self.adapter, "supports_warm", False):
+            return
+        if self._is_user_speaking() or self._is_assistant_playing():
+            return
+        history_snap = list(self.history)
+        tools_snap = self.tool_manager.openai_tools()
+        # Keep warmed Bank-0 prefix strictly aligned with the static system prompt + history + tools!
+        identity = str(self.config.get("identity") or "") if self.adapter is self.agent_ws else ""
+        self._track_aux(
+            self.adapter.warm_prefix(
+                system_hint=identity,
+                history=history_snap,
+                tools=tools_snap or None,
+                kv_bank=0,
+            )
+        )
+
+    def _fresh_camera_b64(self, max_age_s: float = 15.0) -> str | None:
+        if not self._camera_active or not self._latest_cam_b64:
+            return None
+        if (time.time() - self._latest_cam_at) > max_age_s:
+            return None
+        return self._latest_cam_b64
+
+    def clear_camera(self) -> None:
+        was_active = self._camera_active or bool(self._latest_cam_b64)
+        self._camera_active = False
+        self._latest_cam_b64 = ""
+        self._latest_cam_at = 0.0
+        self.embodiment.last_vision = None
+        if was_active:
+            print("[call] camera stopped", flush=True)
 
     async def ingest_camera_frame(self, jpeg_b64: str, *, motion_score: float = 0.0) -> None:
         clean = jpeg_b64.split(",", 1)[1] if jpeg_b64.startswith("data:") and "," in jpeg_b64 else jpeg_b64
         if not clean or len(clean) > 1_500_000:
             return
         now = time.time()
+        if not self._camera_active:
+            print(f"[call] camera active (frame={len(clean)} b64 bytes)", flush=True)
+        self._camera_active = True
         self._latest_cam_b64 = clean
         self._latest_cam_at = now
         if not self.config.get("enable_vision_perception", True):
@@ -377,8 +1546,11 @@ class VoiceCallBridge:
         try:
             http = await self._session()
             payload = {
-                "model": "sparkscore-d3",
-                "priority": "opportunistic",
+                # Use `background` priority (not `opportunistic` try-lock): Glitter STILL bails immediately
+                # with 503 `fg_busy` whenever speech or FG LLM is active/waiting AND yields between ViT and
+                # question passes to Hard-RT ATD/STT, while waiting cleanly ~100-250 ms for passive idle
+                # FlashHead chunks instead of silently dropping 1/3+ of camera frames!
+                "priority": "background",
                 "images": [f"data:image/jpeg;base64,{jpeg_b64}"],
                 "state": "Live webcam frame from a video call. Classify presence, facial expression, and attention accurately.",
                 "questions": {
@@ -402,9 +1574,12 @@ class VoiceCallBridge:
                 "remember": False,
             }
             async with http.post(
-                f"{self.engine_url}/v1/systemone", json=payload, timeout=aiohttp.ClientTimeout(total=1.5)
+                f"{self.engine_url}/v1/systemone", json=payload, timeout=aiohttp.ClientTimeout(total=2.5)
             ) as r:
                 if r.status != 200:
+                    if r.status != 503:
+                        err_txt = (await r.text())[:160]
+                        print(f"[call] vision systemone http={r.status}: {err_txt}", flush=True)
                     return
                 data = await r.json()
             ans = data.get("answers") or {}
@@ -425,8 +1600,7 @@ class VoiceCallBridge:
             self._tell_engine_energy(
                 self.embodiment.observe_energy(ans.get("energy"), level=None if present else ENERGY_WHEN_ALONE)
             )
-            # Subtle non-sticky listening smile mirror when avatar is idle
-            speaking = bool(getattr(self.hub, "speaking_hint", False)) if self.hub else False
+            speaking = self._is_assistant_playing()
             if mirror_mood and not speaking and not (self._turn_task and not self._turn_task.done()):
                 await http.post(
                     f"{self.engine_url}/v1/live/direct",
@@ -434,13 +1608,12 @@ class VoiceCallBridge:
                     timeout=aiohttp.ClientTimeout(total=1.5),
                 )
                 await self.broadcast({"type": "vision.mirror", "human_emotion": emo, "avatar_mood": mirror_mood})
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[call] vision systemone err: {exc}", flush=True)
         finally:
             self._vision_in_flight = False
 
     def _tell_engine_energy(self, energy: float | None) -> None:
-        """Posted on its own: what the reading came with (a turn's voice tone) does not wait on it."""
         if energy is None:
             return
 
@@ -453,7 +1626,7 @@ class VoiceCallBridge:
                     timeout=aiohttp.ClientTimeout(total=1.5),
                 )
             except Exception:
-                pass  # the next reading that moves is sent again
+                pass
 
         task = asyncio.create_task(post())
         self._energy_posts.add(task)
@@ -470,7 +1643,6 @@ class VoiceCallBridge:
                 else f"The person just said: {user_text[:600]}"
             )
             payload = {
-                "model": "sparkscore-d3",
                 "priority": "opportunistic",
                 "state": line,
                 "questions": {
@@ -484,7 +1656,7 @@ class VoiceCallBridge:
                 "remember": False,
             }
             async with http.post(
-                f"{self.engine_url}/v1/systemone", json=payload, timeout=aiohttp.ClientTimeout(total=0.35)
+                f"{self.engine_url}/v1/systemone", json=payload, timeout=aiohttp.ClientTimeout(total=0.55)
             ) as r:
                 if r.status != 200:
                     return ""
@@ -499,7 +1671,14 @@ class VoiceCallBridge:
             pass
         return ""
 
-    def _launch_turn(self, *, text: str = "", audio_wav: bytes | None = None, attach_camera: bool = False) -> asyncio.Task:
+    def _launch_turn(
+        self,
+        *,
+        text: str = "",
+        audio_wav: bytes | None = None,
+        attach_camera: bool = False,
+        speculative_draft: SpeculativeDraft | None = None,
+    ) -> asyncio.Task[Any]:
         if self._cancel_event is not None:
             self._cancel_event.set()
         if self._turn_task and not self._turn_task.done():
@@ -507,7 +1686,13 @@ class VoiceCallBridge:
         cancel_ev = asyncio.Event()
         self._cancel_event = cancel_ev
         task = asyncio.create_task(
-            self.run_turn(text=text, audio_wav=audio_wav, attach_camera=attach_camera, cancel_event=cancel_ev)
+            self.run_turn(
+                text=text,
+                audio_wav=audio_wav,
+                attach_camera=attach_camera,
+                cancel_event=cancel_ev,
+                speculative_draft=speculative_draft,
+            )
         )
         self._turn_task = task
         return task
@@ -519,16 +1704,55 @@ class VoiceCallBridge:
         audio_wav: bytes | None = None,
         attach_camera: bool = False,
         cancel_event: asyncio.Event | None = None,
+        speculative_draft: SpeculativeDraft | None = None,
     ) -> dict[str, Any]:
         cancel_ev = cancel_event or asyncio.Event()
         async with self._turn_lock:
             t0 = time.monotonic()
+            turn_barge_epoch = self._barge_epoch
+            t_stt_ms: float | None = None
+            t_llm_ttft_ms: float | None = None
+            t_first_seg_ms: float | None = None
+            t_first_speak_ack_ms: float | None = None
+            speculative_headstart_ms: float = 0.0
+            staged_tts_hit: bool = False
+            staged_pcm_ms: float = 0.0
+            staged_frames = 0
             http = await self._session()
             prosody_obs = None
             user_text = text.strip()
+            speculative_hit = False
+            included_pending_ids: list[str] = []
+            tone_task: asyncio.Task[str] | None = None
+            delivery_hint = ""
+            social_note = ""
+            mirror_reg = ""
 
-            if audio_wav and not user_text:
+            if speculative_draft is not None:
+                # Link foreground cancel_ev to the promoted speculative draft so barge-in stops it
+                await speculative_draft.ready_evt.wait()
+                if speculative_draft.stt_error:
+                    await self.broadcast({"type": "call.error", "error": f"STT failed: {speculative_draft.stt_error[:160]}"})
+                    return {"ok": False, "error": speculative_draft.stt_error}
+                user_text = speculative_draft.user_text
+                if speculative_draft.prosody_raw is not None:
+                    prosody_obs = self.embodiment.prosody.observe(
+                        speculative_draft.prosody_raw, text=user_text, update_baseline=True
+                    )
+                else:
+                    prosody_obs = speculative_draft.prosody_obs
+                delivery_hint = speculative_draft.delivery_hint
+                social_note = speculative_draft.social_note
+                mirror_reg = speculative_draft.mirror_reg
+                tone_task = speculative_draft.tone_task
+                included_pending_ids = list(speculative_draft.included_pending_ids)
+                speculative_hit = True
+                speculative_headstart_ms = round(max(0.0, (t0 - speculative_draft.started_at) * 1000.0), 1)
+                if speculative_draft.stt_done_at > 0.0:
+                    t_stt_ms = round((speculative_draft.stt_done_at - speculative_draft.started_at) * 1000.0, 1)
+            elif audio_wav and not user_text:
                 try:
+                    t_stt0 = time.monotonic()
                     async with http.post(
                         f"{self.engine_url}/v1/audio/transcriptions",
                         data=audio_wav,
@@ -540,6 +1764,7 @@ class VoiceCallBridge:
                             await self.broadcast({"type": "call.error", "error": f"STT failed: {err[:160]}"})
                             return {"ok": False, "error": f"stt_http_{r.status}"}
                         stt = await r.json()
+                    t_stt_ms = round((time.monotonic() - t_stt0) * 1000.0, 1)
                     user_text = str(stt.get("text") or "").strip()
                     if isinstance(stt.get("prosody"), dict):
                         prosody_obs = self.embodiment.prosody.observe(stt["prosody"], text=user_text, update_baseline=True)
@@ -548,69 +1773,192 @@ class VoiceCallBridge:
                     return {"ok": False, "error": str(exc)}
 
             if not user_text or cancel_ev.is_set():
+                if speculative_draft is not None:
+                    speculative_draft.cancel_event.set()
+                    if speculative_draft.stage_task and not speculative_draft.stage_task.done():
+                        speculative_draft.stage_task.cancel()
+                    if speculative_draft.staged_started and speculative_draft.stage_id:
+                        self._track_aux(self._cancel_staged_remote(speculative_draft.stage_id))
                 return {"ok": True, "skipped": "empty_or_cancelled"}
 
-            delivery_hint = self.embodiment.format_delivery_hint(prosody_obs)
-            social_note = self.embodiment.format_bot_context_note(prosody_obs)
-            mirror_reg = self.embodiment.mirror_register_bias(prosody_obs)
+            entity = await self._resolve_entity()
+            await self._sync_mind(entity)
+
+            if not speculative_hit:
+                delivery_hint = self.embodiment.format_delivery_hint(prosody_obs)
+                social_note = self.embodiment.format_bot_context_note(prosody_obs)
+                mirror_reg = self.embodiment.mirror_register_bias(prosody_obs)
+                if self._should_run_sparkscore_before_llm():
+                    tone_task = asyncio.create_task(self._ask_sparkscore_voice_tone(user_text, delivery_hint))
+
             await self.broadcast(
                 {
                     "type": "user.transcript",
                     "text": user_text,
                     "delivery_hint": delivery_hint,
                     "prosody": prosody_obs.metrics if prosody_obs else None,
+                    "speculative_hit": speculative_hit,
                 }
             )
 
-            # Opportunistic SparkScore voiceTone in parallel with bot startup
-            tone_task = asyncio.create_task(self._ask_sparkscore_voice_tone(user_text, delivery_hint))
-            entity = await self._resolve_entity()
-            await self._sync_mind(entity)
+            snap_b64 = self._fresh_camera_b64() if attach_camera else None
 
-            snap_b64 = None
-            if attach_camera and self._latest_cam_b64 and (time.time() - self._latest_cam_at) <= 15.0:
-                snap_b64 = self._latest_cam_b64
-
-            splitter = StreamingSentenceSplitter()
+            splitter = self._sentence_splitter()
             full_reply_parts: list[str] = []
+            spawned_tasks: list[BackgroundTask] = []
+            spoken_regs: list[str] = []
             seg_idx = 0
-            said: SpeechSegmentPlan | None = None  # the segment before this one: the reply keeps its tone
+            said: SpeechSegmentPlan | None = None
             knee_tone = ""
             explicit_tone = ""
+            delivery = speculative_draft.delivery if speculative_draft is not None else None
+            role = "reply" if self._direction_enabled(entity) else ""
+            # One snapshot for both the private stage and its commit, even at the expiry boundary.
+            same_avatar = speculative_draft is None or speculative_draft.entity == entity
+            recent = ""
+            if role and same_avatar:
+                recent = (speculative_draft.recent_tone if speculative_draft else
+                          self.embodiment.recent_delivery(entity, user_text))
+            after_opening = False
+            next_direction = ""
 
             async def _speak_segment(seg_text: str, *, tone_override: str = "") -> None:
-                nonlocal seg_idx, knee_tone, said
-                if cancel_ev.is_set() or not seg_text.strip():
+                nonlocal seg_idx, knee_tone, said, t_first_seg_ms, t_first_speak_ack_ms
+                nonlocal staged_tts_hit, staged_pcm_ms, staged_frames
+                nonlocal role, after_opening, next_direction, recent
+                if cancel_ev.is_set() or self._barge_epoch != turn_barge_epoch or not seg_text.strip():
                     return
-                if seg_idx == 0 and not knee_tone:
+                if seg_idx == 0 and t_first_seg_ms is None:
+                    t_first_seg_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                if seg_idx == 0 and delivery is not None:
+                    # Reuse the exact decision that produced the staged audio.
+                    # A late classifier must never invalidate a ready utterance.
+                    knee_tone = delivery.freeze()
+                    recent = delivery.prior if same_avatar else ""
+                elif seg_idx == 0 and not knee_tone and tone_task is not None:
                     try:
-                        knee_tone = await asyncio.wait_for(tone_task, timeout=0.18)
+                        wait_s = 0.06 if speculative_hit else 0.14
+                        knee_tone = await asyncio.wait_for(tone_task, timeout=wait_s)
                     except Exception:
                         knee_tone = ""
-                plan = self.embodiment.plan_segment(
-                    seg_text,
-                    explicit_tone=tone_override,
-                    knee_tone=knee_tone,
-                    mirror_register=mirror_reg,
-                    previous=said,
-                )
+                staged = speculative_draft.staged_direction if speculative_draft and seg_idx == 0 else None
+                if staged and same_avatar and staged[0] == (seg_text, tone_override, role):
+                    # Reuse the exact first decision and reapply current pack policy below.
+                    plan = staged[1]
+                else:
+                    plan = self.embodiment.plan_segment(
+                        seg_text,
+                        explicit_tone=tone_override,
+                        knee_tone="" if after_opening else knee_tone,
+                        directed=delivery is not None,
+                        reply_role=role,
+                        recent_tone=recent,
+                        caller_text=user_text,
+                        mirror_register=None if after_opening else mirror_reg,
+                        previous=None if after_opening else said,
+                    )
                 said = plan
+                plan = self._finalize_speech_plan(plan, entity=entity)
                 if not plan.text:
                     return
+                conversational = role == "reply"
+                if role:
+                    # A completed tool result is a new thought. Do not make
+                    # it inherit the preamble's register or the caller's tone.
+                    if seg_idx == 0 or after_opening:
+                        chosen = plan.holds[0] if plan.holds else plan.voice_register
+                        level = {"playful": .76, "excited": .94, "soft": .18, "curious": .64}.get(chosen, .5)
+                        self._tell_engine_energy(self.embodiment.observe_energy(None, level=level))
+                    after_opening = role not in ("reply", "result")
+                    role = "result" if after_opening else "reply"
                 payload = plan.to_speak_payload(entity, queue=(seg_idx > 0))
+                cache_hit = None
+                voice_key = ""
+                accepted = False
+                self._speaking_live = True
                 if seg_idx == 0 and self.hub is not None and hasattr(self.hub, "begin_speech_prefill"):
                     self.hub.begin_speech_prefill()
                 try:
-                    async with http.post(
-                        f"{self.engine_url}/v1/live/speak",
-                        json=payload,
-                        timeout=aiohttp.ClientTimeout(total=30.0),
-                    ) as sr:
-                        if sr.status == 200 and seg_idx == 0 and self.hub is not None and hasattr(self.hub, "trim_idle_for_speech_onset"):
-                            self.hub.trim_idle_for_speech_onset()
+                    committed_staged = False
+                    matching_stage = (
+                        seg_idx == 0
+                        and speculative_draft is not None
+                        and same_avatar
+                        and speculative_draft.stage_id
+                        and plan.text == speculative_draft.staged_text
+                        and plan.voice_register == speculative_draft.staged_register
+                    )
+                    if matching_stage and not speculative_draft.stage_ack.is_set():
+                        try:
+                            await asyncio.wait_for(speculative_draft.stage_ack.wait(), timeout=0.9)
+                        except asyncio.TimeoutError:
+                            speculative_draft.stage_outcome = "stage_timeout"
+                        if cancel_ev.is_set() or self._barge_epoch != turn_barge_epoch:
+                            return
+                    if matching_stage and speculative_draft.stage_outcome == "ready":
+                        try:
+                            async with http.post(
+                                f"{self.engine_url}/v1/live/commit_staged",
+                                json={
+                                    "stage_id": speculative_draft.stage_id,
+                                    "text": plan.text,
+                                    "mood": plan.mood,
+                                },
+                                timeout=aiohttp.ClientTimeout(total=5.0),
+                            ) as cr:
+                                if cr.status == 200:
+                                    cdata = await cr.json()
+                                    if cdata.get("committed"):
+                                        speculative_draft.stage_outcome = "committed"
+                                        committed_staged = True
+                                        accepted = True
+                                        staged_tts_hit = True
+                                        cache_hit = cdata.get("prefix_cache_hit")
+                                        voice_key = cdata.get("voice_key", "")
+                                        staged_frames = int(cdata.get("staged_frames") or 0)
+                                        staged_pcm_ms = round(float(cdata.get("staged_pcm_ms") or 0.0), 1)
+                                        self._note_drama_spoken(entity, plan)
+                                        if t_first_speak_ack_ms is None:
+                                            t_first_speak_ack_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                                        if self.hub is not None and hasattr(self.hub, "trim_idle_for_speech_onset"):
+                                            self.hub.trim_idle_for_speech_onset()
+                        except Exception:
+                            committed_staged = False
+                        if not committed_staged:
+                            speculative_draft.stage_outcome = "commit_failed"
+
+                    if not committed_staged:
+                        if seg_idx == 0 and speculative_draft and speculative_draft.stage_id:
+                            if speculative_draft.stage_outcome in ("ready", "in_flight"):
+                                speculative_draft.stage_outcome = "plan_changed"
+                            if speculative_draft.stage_task and not speculative_draft.stage_task.done():
+                                speculative_draft.stage_task.cancel()
+                            await self._cancel_staged_remote(speculative_draft.stage_id)
+                        if cancel_ev.is_set() or self._barge_epoch != turn_barge_epoch:
+                            return
+                        async with http.post(
+                            f"{self.engine_url}/v1/live/speak",
+                            json=payload,
+                            timeout=aiohttp.ClientTimeout(total=30.0),
+                        ) as sr:
+                            if seg_idx == 0 and t_first_speak_ack_ms is None:
+                                t_first_speak_ack_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                            if sr.status == 200 and not cancel_ev.is_set() and self._barge_epoch == turn_barge_epoch:
+                                accepted = True
+                                self._note_drama_spoken(entity, plan)
+                                if role:
+                                    voice_key, cache_hit = self._voice_receipt(sr)
+                                if seg_idx == 0 and self.hub is not None and hasattr(self.hub, "trim_idle_for_speech_onset"):
+                                    self.hub.trim_idle_for_speech_onset()
                 finally:
                     if seg_idx == 0 and self.hub is not None and hasattr(self.hub, "end_speech_prefill"):
                         self.hub.end_speech_prefill()
+                # Only a fresh, accepted conversational delivery can seed another turn.
+                # A held segment belongs to the same thought, so it never renews a carry.
+                if accepted and plan.source not in ("held-register", "held-cue"):
+                    next_direction = (plan.holds[0] if conversational and plan.holds
+                                      and plan.source != "reply-followup" else "")
+                spoken_regs.append(plan.voice_register)
                 await self.broadcast(
                     {
                         "type": "assistant.speak_segment",
@@ -618,29 +1966,121 @@ class VoiceCallBridge:
                         "text": plan.text,
                         "voice_register": plan.voice_register,
                         "source": plan.source,
+                        **({"delivery": delivery.trace()} if delivery is not None and seg_idx == 0 else {}),
+                        "staged_tts_hit": staged_tts_hit if seg_idx == 0 else False,
+                        **({"continue_conversation": plan.continue_conversation,
+                            "prefix_cache_hit": cache_hit, "voice_key": voice_key} if role else {}),
                     }
                 )
                 seg_idx += 1
 
+            async def _iter_events():
+                if speculative_draft is not None:
+                    while True:
+                        if cancel_ev.is_set():
+                            speculative_draft.cancel_event.set()
+                            return
+                        ev = await speculative_draft.queue.get()
+                        if ev is None:
+                            return
+                        yield ev
+                else:
+                    nonlocal included_pending_ids
+                    identity = str(self.config.get("identity") or "") if self.adapter is self.agent_ws else ""
+                    bg_ctx, included_pending_ids = self.tool_manager.format_context_block(
+                        include_pending_results=True
+                    )
+                    tools = self.tool_manager.openai_tools()
+                    sys_hint, ctx_kw = self._split_prompt_context(
+                        identity=identity, social_note=social_note, bg_ctx=bg_ctx
+                    )
+                    extra_kw = self._adapter_stream_kwargs(
+                        tools=tools,
+                        extra_headers={"x-lloom-request-class": "foreground", "x-sparklive-bank": "0"},
+                        **ctx_kw,
+                    )
+                    if getattr(self.adapter, "is_lite", False):
+                        extra_kw["profile"] = self._lite_profile
+                    async for ev in self.adapter.stream_turn(
+                        user_text,
+                        system_hint=sys_hint,
+                        history=self.history,
+                        snapshot_b64=snap_b64,
+                        cancel_event=cancel_ev,
+                        **extra_kw,
+                    ):
+                        yield ev
+
+            # Never arm during speculative drafting. A single timer belongs to
+            # the whole shell turn, even if the agent runs several commands.
+            shell_motion: asyncio.Task[Any] | None = None
+            shell_settle_until = 0.0
+
+            def start_shell_motion() -> None:
+                nonlocal shell_motion
+                owner = self._lite_owner
+                if shell_motion is None and owner is not None and getattr(self.adapter, "is_lite", False):
+                    shell_motion = self._track_aux(self._lite_shell_glances(
+                        owner, turn_barge_epoch, cancel_ev,
+                        settling=lambda: time.monotonic() < shell_settle_until,
+                    ))
+
             try:
-                # an agent of your own is told each turn who it speaks as: the same session may serve other avatars
-                identity = self.config.get("identity") if self.adapter is self.agent_ws else ""
-                async for ev in self.adapter.stream_turn(
-                    user_text,
-                    system_hint="\n\n".join(part for part in (identity, social_note) if part),
-                    history=self.history,
-                    snapshot_b64=snap_b64,
-                    cancel_event=cancel_ev,
-                ):
+                async for ev in _iter_events():
                     if cancel_ev.is_set():
+                        if speculative_draft is not None:
+                            speculative_draft.cancel_event.set()
                         break
+                    if t_llm_ttft_ms is None and ev.kind in ("text_delta", "tool_call"):
+                        t_llm_ttft_ms = round((time.monotonic() - t0) * 1000.0, 1)
                     if ev.kind == "text_delta" and ev.text:
+                        if ev.meta.get("opening") == "workspace_shell":
+                            start_shell_motion()
+                        elif shell_motion is not None:
+                            shell_motion.cancel()
                         full_reply_parts.append(ev.text)
+                        if role and ev.meta.get("opening"):
+                            role = ev.meta["opening"]
                         if ev.tone:
                             explicit_tone = ev.tone
                         await self.broadcast({"type": "assistant.text_delta", "text": ev.text})
                         for seg in splitter.push(ev.text):
                             await _speak_segment(seg, tone_override=explicit_tone)
+                    elif ev.kind == "tool_call" and ev.tool_calls:
+                        # Flush any spoken acknowledgment buffered before the tool call immediately
+                        for seg in splitter.flush():
+                            await _speak_segment(seg, tone_override=explicit_tone)
+                        for tc in ev.tool_calls:
+                            task = await self.tool_manager.spawn(
+                                str(tc.get("id") or ""),
+                                str(tc.get("name") or ""),
+                                tc.get("arguments") or {},
+                                origin_user_text=user_text,
+                            )
+                            spawned_tasks.append(task)
+                        # If the model emitted a bare background tool call with zero spoken text,
+                        # give a brief natural cue so the caller never sits in dead silence.
+                        if not full_reply_parts and any(t.background and t.status == "running" for t in spawned_tasks):
+                            ack = str(self.config.get("tool_ack_phrase") or "").strip()
+                            if ack:
+                                full_reply_parts.append(ack)
+                                await self.broadcast({"type": "assistant.text_delta", "text": ack})
+                                await _speak_segment(ack, tone_override=explicit_tone)
+                    elif ev.kind == "speech_complete" and getattr(self.adapter, "is_lite", False):
+                        # The user has committed this turn. A short prepared
+                        # opening can play while the model finishes arguments.
+                        for seg in splitter.flush():
+                            await _speak_segment(seg, tone_override=explicit_tone)
+                    elif ev.kind == "lite_tool":
+                        if ev.meta.get("name") == "workspace_shell":
+                            # A display or spoken answer often follows the receipt.
+                            # Give it priority over starting a new movement.
+                            shell_settle_until = time.monotonic() + 1.5
+                            # Non-autonomic adapters may omit the opening metadata.
+                            start_shell_motion()
+                        elif shell_motion is not None and ev.meta.get("name") == "show_palette":
+                            shell_motion.cancel()
+                        await self.broadcast({"type": "lite.tool", "tool": ev.meta})
                     elif ev.kind == "direct":
                         dpayload: dict[str, Any] = {"source": "bot"}
                         if ev.mood:
@@ -670,7 +2110,7 @@ class VoiceCallBridge:
                             await http.post(f"{self.engine_url}/v1/live/overlay/clear", json={})
                     elif ev.kind == "error":
                         error = ev.error
-                        if "Chat LLM Sparkle not loaded" in error:  # the engine's words; say what to do instead
+                        if "Chat LLM Sparkle not loaded" in error:
                             error = (
                                 "This box runs no language model, so this avatar has nothing to think with. "
                                 "Open the Mind panel and choose a provider, or install the single-box profile."
@@ -684,34 +2124,110 @@ class VoiceCallBridge:
                     for seg in splitter.flush():
                         await _speak_segment(seg, tone_override=explicit_tone)
             except asyncio.CancelledError:
+                if speculative_draft is not None:
+                    speculative_draft.cancel_event.set()
+                    if speculative_draft.stage_task and not speculative_draft.stage_task.done():
+                        speculative_draft.stage_task.cancel()
+                    if speculative_draft.staged_started and speculative_draft.stage_id:
+                        self._track_aux(self._cancel_staged_remote(speculative_draft.stage_id))
+                    if speculative_draft.task and not speculative_draft.task.done():
+                        speculative_draft.task.cancel()
                 return {"ok": True, "cancelled": True}
             finally:
-                if not tone_task.done():
+                if shell_motion is not None:
+                    shell_motion.cancel()
+                self._speaking_live = False
+                if tone_task is not None and not tone_task.done():
                     tone_task.cancel()
 
             reply_text = "".join(full_reply_parts).strip()
-            if reply_text and not cancel_ev.is_set():
-                self.history.append({"role": "user", "content": user_text})
-                self.history.append({"role": "assistant", "content": reply_text})
-                if len(self.history) > 24:
-                    self.history = self.history[-24:]
-                await self.broadcast(
-                    {
-                        "type": "assistant.turn_end",
-                        "text": reply_text,
-                        "segments": seg_idx,
+            stage_lead_ms = (
+                round((t0 - speculative_draft.stage_started_at) * 1000, 1)
+                if speculative_draft and speculative_draft.stage_started_at else None
+            )
+            if not cancel_ev.is_set():
+                if included_pending_ids:
+                    self.tool_manager.mark_delivered(included_pending_ids)
+                if reply_text:
+                    # Lite owns a private, erasable working set for the duration of this call.
+                    if not getattr(self.adapter, "is_lite", False):
+                        self.history.append({"role": "user", "content": user_text})
+                        self.history.append({"role": "assistant", "content": reply_text})
+                        self._trim_history()
+                    if role and seg_idx and self._barge_epoch == turn_barge_epoch:
+                        self.embodiment.remember_delivery(entity, next_direction)
+                    timing_payload = {
+                        "stt_ms": t_stt_ms,
+                        "llm_ttft_ms": t_llm_ttft_ms,
+                        "first_segment_ms": t_first_seg_ms,
+                        "first_speak_ack_ms": t_first_speak_ack_ms,
+                        "speculative_headstart_ms": speculative_headstart_ms,
+                        "stage_outcome": speculative_draft.stage_outcome if speculative_draft else "no_draft",
+                        "stage_lead_ms": stage_lead_ms,
+                        "stt_engine_ms": speculative_draft.stt_engine_ms if speculative_draft else None,
+                        "staged_tts_hit": staged_tts_hit,
+                        "staged_pcm_ms": staged_pcm_ms,
+                        "staged_frames": staged_frames,
                         "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
                     }
-                )
-            return {
+                    await self.broadcast(
+                        {
+                            "type": "assistant.turn_end",
+                            "text": reply_text,
+                            "segments": seg_idx,
+                            "speculative_hit": speculative_hit,
+                            "spawned_tasks": [t.public_dict() for t in spawned_tasks],
+                            "timing": timing_payload,
+                            "elapsed_ms": timing_payload["elapsed_ms"],
+                        }
+                    )
+                    regs_s = ",".join(spoken_regs) if spoken_regs else "none"
+                    print(
+                        f"[call] entity={entity} mode={self._voice_consistency_mode()} "
+                        f"segs={seg_idx} regs={regs_s} spec={int(speculative_hit)} staged={int(staged_tts_hit)} "
+                        f"stt={t_stt_ms}ms ttft={t_llm_ttft_ms}ms ack={t_first_speak_ack_ms}ms "
+                        + ("" if getattr(self.adapter, "is_lite", False) else f"user={user_text[:80]!r} reply={reply_text[:100]!r}"),
+                        flush=True,
+                    )
+                score = self._should_run_sparkscore_post_turn() and tone_task is None
+                if score or (reply_text and self.config.get("enable_kv_warm", True)):
+                    self._track_aux(self._on_playback_drained(user_text, delivery_hint, score))
+
+            timing_out = {
+                "stt_ms": t_stt_ms,
+                "llm_ttft_ms": t_llm_ttft_ms,
+                "first_segment_ms": t_first_seg_ms,
+                "first_speak_ack_ms": t_first_speak_ack_ms,
+                "speculative_headstart_ms": speculative_headstart_ms,
+                "stage_outcome": speculative_draft.stage_outcome if speculative_draft else "no_draft",
+                "stage_lead_ms": stage_lead_ms,
+                "stt_engine_ms": speculative_draft.stt_engine_ms if speculative_draft else None,
+                "staged_tts_hit": staged_tts_hit,
+                "staged_pcm_ms": staged_pcm_ms,
+                "staged_frames": staged_frames,
+                "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+            }
+            result: dict[str, Any] = {
                 "ok": True,
                 "user_text": user_text,
                 "reply_text": reply_text,
                 "segments": seg_idx,
                 "voice_tone": knee_tone or None,
                 "delivery_hint": delivery_hint,
-                "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+                "speculative_hit": speculative_hit,
+                "staged_tts_hit": staged_tts_hit,
+                "staged_pcm_ms": staged_pcm_ms,
+                "staged_frames": staged_frames,
+                "spawned_tasks": [t.public_dict() for t in spawned_tasks],
+                "timing": timing_out,
+                "elapsed_ms": timing_out["elapsed_ms"],
             }
+
+        # Outside `_turn_lock`: if any background tool completed while this turn was running,
+        # schedule quiet-channel delivery right away!
+        if not cancel_ev.is_set() and self.tool_manager.pending_deliveries():
+            self._schedule_pending_delivery()
+        return result
 
 
 VOICE_BRIDGE_KEY: Any = (
@@ -744,8 +2260,6 @@ def mount_bridge_routes(
             return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
         if not isinstance(patch, dict):
             return web.json_response({"ok": False, "error": "config must be an object"}, status=400)
-        # Which program a CLI adapter runs, and which of the box's environment variables is its key,
-        # are the box owner's choice (startup config), never a caller's.
         local_only = sorted(k for k in ("binary", "cwd", "extra_args", "api_key_env") if k in patch)
         if local_only:
             return web.json_response(
@@ -758,6 +2272,8 @@ def mount_bridge_routes(
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
     async def post_turn(req: web.Request) -> web.Response:
+        if bridge._lite_owner is not None:
+            raise web.HTTPConflict(text="A private call is in progress")
         ctype = (req.content_type or "").lower()
         if "audio/" in ctype:
             raw = await req.read()
@@ -773,43 +2289,143 @@ def mount_bridge_routes(
         )
         return web.json_response(res, status=200 if res.get("ok") else 500)
 
+    async def get_tasks(_req: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "ok": True,
+                "tasks": [t.public_dict() for t in bridge.tool_manager.list_tasks()],
+                "tools": [t["function"]["name"] for t in bridge.tool_manager.openai_tools()],
+            }
+        )
+
+    async def post_cancel_task(req: web.Request) -> web.Response:
+        tid = req.match_info["task_id"]
+        if tid == "all":
+            n = await bridge.tool_manager.cancel_all(reason="http_cancel")
+            return web.json_response({"ok": True, "cancelled_count": n})
+        ok = await bridge.tool_manager.cancel(tid, reason="http_cancel")
+        return web.json_response({"ok": ok, "task_id": tid}, status=200 if ok else 404)
+
+    async def post_reset_turn(_req: web.Request) -> web.Response:
+        bridge._cancel_speculative_draft(reason="manual_reset")
+        bridge.vad.reset()
+        bridge.fast_vad.reset()
+        http = await bridge._session()
+        await bridge.atd.reset_remote(http)
+        return web.json_response({"ok": True})
+
+    async def post_warm(_req: web.Request) -> web.Response:
+        res = await bridge.warm_call_session()
+        return web.json_response(res)
+
     async def ws_call(req: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=8 * 1024 * 1024)
-        await ws.prepare(req)
-        bridge.call_clients.add(ws)
-        await ws.send_json({"type": "bridge.hello", "config": bridge.public_config()})
+        if os.environ.get("SPARKLIVE_LITE_CMD"):
+            await bridge._sync_mind(await bridge._resolve_entity())
+        lite = getattr(bridge.adapter, "is_lite", False)
+        if bridge._lite_owner is not None or (lite and bridge.call_clients):
+            raise web.HTTPConflict(text="Runtime Lite supports one call at a time")
+        if lite:
+            bridge._lite_owner = ws
         try:
+            await ws.prepare(req)
+        except BaseException:
+            if lite:
+                bridge._lite_owner = None
+            raise
+        bridge.call_clients.add(ws)
+        allow_profile = lite
+        async def authorize() -> bool:
+            if lite and local_lite_owner(req) and os.environ.get("LITE_TOOLS") == "1":
+                return await bridge.adapter.authorize(lambda job: bridge._track_aux(bridge._lite_job(ws, job)))
+            return False
+
+        try:
+            tools_enabled = await authorize()
+            if not bridge._session_warmed:
+                bridge._track_aux(bridge.warm_call_session())
+            await ws.send_json({"type": "bridge.hello", "config": bridge.public_config(), "lite": lite,
+                                "lite_tools": tools_enabled})
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.BINARY:
-                    # Binary frames carry raw 16 kHz mono int16 PCM mic audio
-                    await bridge.ingest_mic_pcm16k(bytes(msg.data))
+                    await bridge.ingest_mic_pcm16k(bytes(msg.data), owner=ws)
                 elif msg.type == aiohttp.WSMsgType.TEXT:
                     try:
                         data = json.loads(msg.data)
                     except json.JSONDecodeError:
                         continue
                     mtype = str(data.get("type") or "")
-                    if mtype == "user.text":
+                    if mtype == "lite.profile" and allow_profile:
+                        key = data.get("key")
+                        if isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key):
+                            bridge._lite_profile = key
+                        allow_profile = False
+                    elif tools_enabled and mtype in ("lite.cancel", "lite.upload", "lite.displayed"):
+                        op = mtype.split(".")[1] if mtype != "lite.cancel" else "cancel_job"
+                        result = await bridge.adapter.control_job(op, data)
+                        await ws.send_json({"type": "lite.receipt", "op": op, **result})
+                    elif mtype == "user.text":
+                        allow_profile = False
                         bridge._launch_turn(
                             text=str(data.get("text") or ""),
-                            attach_camera=bool(data.get("attach_camera", False)),
+                            attach_camera=bool(
+                                data["attach_camera"] if "attach_camera" in data else bridge._camera_active
+                            ),
                         )
                     elif mtype == "user.audio_wav" and data.get("wav_b64"):
+                        allow_profile = False
                         wav_bytes = base64.b64decode(str(data["wav_b64"]))
-                        bridge._launch_turn(audio_wav=wav_bytes)
+                        bridge._launch_turn(
+                            audio_wav=wav_bytes,
+                            attach_camera=bool(
+                                data["attach_camera"] if "attach_camera" in data else bridge._camera_active
+                            ),
+                        )
                     elif mtype == "user.barge_in":
                         await bridge.barge_in(reason="client_barge_in")
+                    elif mtype == "tool.cancel" and data.get("task_id"):
+                        tid = str(data["task_id"])
+                        if tid == "all":
+                            await bridge.tool_manager.cancel_all(reason="ws_cancel")
+                        else:
+                            await bridge.tool_manager.cancel(tid, reason="ws_cancel")
                     elif mtype == "camera.frame" and data.get("jpeg_b64"):
                         await bridge.ingest_camera_frame(
                             str(data["jpeg_b64"]),
                             motion_score=float(data.get("motion_score", 0.0) or 0.0),
                         )
+                    elif mtype == "camera.stop":
+                        bridge.clear_camera()
                     elif mtype == "bridge.clear_history":
+                        if lite:
+                            await bridge.barge_in(reason="history_clear")
+                            bridge._lite_job_id = ""
+                            await bridge.adapter.close()
+                            tools_enabled = await authorize()
                         bridge.history.clear()
                         bridge.embodiment.reset()
+                        bridge._reset_drama_voice_history()
                         await ws.send_json({"type": "bridge.history_cleared"})
         finally:
             bridge.call_clients.discard(ws)
+            if not bridge.call_clients:
+                bridge.embodiment.clear_delivery()
+                bridge.clear_camera()
+            if lite:
+                bridge._lite_job_id = ""
+                bridge._lite_profile = None
+                try:
+                    await bridge.barge_in(reason="call_closed")
+                    await bridge.adapter.close()
+                    bridge.history.clear()
+                    bridge.embodiment.reset()
+                    bridge._reset_drama_voice_history()
+                    bridge._session_warmed = False
+                    bridge.vad.reset()
+                    bridge.fast_vad.reset()
+                    bridge.atd.reset_local()
+                finally:
+                    bridge._lite_owner = None
         return ws
 
     async def ws_agent(req: web.Request) -> web.WebSocketResponse:
@@ -839,6 +2455,10 @@ def mount_bridge_routes(
     app.router.add_get("/v1/bridge/config", get_config)
     app.router.add_post("/v1/bridge/config", post_config)
     app.router.add_post("/v1/bridge/turn", post_turn)
+    app.router.add_get("/v1/bridge/tasks", get_tasks)
+    app.router.add_post("/v1/bridge/tasks/{task_id}/cancel", post_cancel_task)
+    app.router.add_post("/v1/bridge/turn/reset", post_reset_turn)
+    app.router.add_post("/v1/bridge/warm", post_warm)
     app.router.add_get("/ws/call", ws_call)
     app.router.add_get("/ws/agent", ws_agent)
     return bridge

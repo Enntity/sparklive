@@ -12,6 +12,17 @@ from bridge.embodiment import (
 
 
 class EmbodimentTests(unittest.TestCase):
+    def test_whisper_keeps_opening_clause_and_normalizes_cue(self):
+        sp = StreamingSentenceSplitter(first_min_chars=16, first_clause_chars=28)
+        self.assertEqual(sp.push("[hushed whis"), [])
+        self.assertEqual(sp.push("per] That's genius, honestly — "), [])
+        self.assertEqual(sp.push("let them sweat for a few more minutes."), [])
+        self.assertEqual(sp.flush(), ["[whispering] That's genius, honestly — let them sweat for a few more minutes."])
+
+    def test_cue_length_does_not_trigger_an_early_split(self):
+        sp = StreamingSentenceSplitter(first_min_chars=16, first_clause_chars=28)
+        self.assertEqual(sp.push("[deep dramatic voice] In a world where "), [])
+
     def test_streaming_splitter_handles_abbreviations_and_whisper_isolation(self):
         sp = StreamingSentenceSplitter(first_min_chars=18)
         out = []

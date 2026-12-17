@@ -1,0 +1,190 @@
+{
+  "schema": "sparklive.realtime_optimization_receipt.v2",
+  "date": "2026-12-16",
+  "hardware": "NVIDIA RTX Spark N1X (6144-core Blackwell SM121, 262.8 GB/s measured LPDDR5X)",
+  "runtime": "glitter-sm121-sparkles",
+  "resident_sparkles": [
+    {
+      "name": "drama3-nvfp4",
+      "arch": "drama3",
+      "role": "tts"
+    },
+    {
+      "name": "flashhead-nvfp4",
+      "arch": "flashhead",
+      "role": "video_512x512_25fps"
+    },
+    {
+      "name": "parakeet-0.6b",
+      "arch": "parakeet",
+      "role": "stt_trt_10_13"
+    },
+    {
+      "name": "realtime1-mini-atd-nvfp4",
+      "arch": "atd",
+      "role": "neural_turn_detector"
+    },
+    {
+      "name": "qwen4-35b-a3b",
+      "arch": "sparkqwen",
+      "role": "llm_dflash2_resident_ple"
+    }
+  ],
+  "memory": {
+    "weight_arena_gib": 40.68,
+    "boot_load_s": 22.0
+  },
+  "capabilities": {
+    "tts": true,
+    "staged_tts": true,
+    "voice_encode": true,
+    "video": true,
+    "stt": true,
+    "atd": true,
+    "llm": true
+  },
+  "text_turn_matrix": {
+    "baseline_think_low_cold_kv": {
+      "median_ttft_ms": 314.6,
+      "median_first_speak_ack_ms": 406.9,
+      "turn1_ttft_ms": 333.3,
+      "turn1_first_segment_ms": 646.1,
+      "turn1_first_speak_ack_ms": 749.6,
+      "turns": [
+        {
+          "turn": 1,
+          "llm_ttft_ms": 333.3,
+          "first_segment_ms": 646.1,
+          "first_speak_ack_ms": 749.6,
+          "speech_chunk0_ms": 736.5
+        },
+        {
+          "turn": 2,
+          "answer_correct": true,
+          "llm_ttft_ms": 259.3,
+          "first_segment_ms": 303.4,
+          "first_speak_ack_ms": 365.8,
+          "speech_chunk0_ms": 762.6
+        },
+        {
+          "turn": 3,
+          "llm_ttft_ms": 309.4,
+          "first_segment_ms": 337.7,
+          "first_speak_ack_ms": 398.7,
+          "speech_chunk0_ms": 535.1
+        },
+        {
+          "turn": 4,
+          "recall_correct": true,
+          "llm_ttft_ms": 319.9,
+          "first_segment_ms": 344.2,
+          "first_speak_ack_ms": 415.1,
+          "speech_chunk0_ms": 705.4
+        }
+      ]
+    },
+    "optimized_no_think_warm_kv": {
+      "median_ttft_ms": 75.1,
+      "median_first_speak_ack_ms": 181.1,
+      "turn1_ttft_ms": 48.9,
+      "turn1_first_segment_ms": 188.4,
+      "turn1_first_speak_ack_ms": 287.4,
+      "turns": [
+        {
+          "turn": 1,
+          "llm_ttft_ms": 48.9,
+          "first_segment_ms": 188.4,
+          "first_speak_ack_ms": 287.4,
+          "speech_chunk0_ms": 730.9
+        },
+        {
+          "turn": 2,
+          "answer_correct": true,
+          "llm_ttft_ms": 107.0,
+          "first_segment_ms": 130.1,
+          "first_speak_ack_ms": 199.1,
+          "speech_chunk0_ms": 739.5
+        },
+        {
+          "turn": 3,
+          "llm_ttft_ms": 79.5,
+          "first_segment_ms": 100.5,
+          "first_speak_ack_ms": 162.4,
+          "speech_chunk0_ms": 526.4
+        },
+        {
+          "turn": 4,
+          "recall_correct": true,
+          "llm_ttft_ms": 70.7,
+          "first_segment_ms": 95.3,
+          "first_speak_ack_ms": 163.2,
+          "speech_chunk0_ms": 682.8
+        }
+      ]
+    }
+  },
+  "atd_eager_staged_speech": {
+    "voice_only": {
+      "ok": true,
+      "speculative_hit": true,
+      "staged_tts_hit": true,
+      "staged_pcm_ms": 975.2,
+      "eager_to_commit_ms": 703.2,
+      "stt_ms": 67.6,
+      "llm_ttft_from_commit_ms": 1.7,
+      "first_segment_from_commit_ms": 1.7,
+      "first_speak_ack_ms": 21.5,
+      "speech_chunk0_ms": 20.8,
+      "commit_to_first_audio_ms": 42.7,
+      "chunk0_pcm_bytes": 84672
+    },
+    "paired_512x512_25fps_av": {
+      "ok": true,
+      "speculative_hit": true,
+      "staged_tts_hit": true,
+      "staged_pcm_ms": 975.2,
+      "eager_to_commit_ms": 748.2,
+      "stt_ms": 77.3,
+      "llm_ttft_from_commit_ms": 1.5,
+      "first_segment_from_commit_ms": 1.7,
+      "first_speak_ack_ms": 33.8,
+      "speech_chunk0_ms": 318.5,
+      "commit_to_first_audio_ms": 352.6,
+      "chunk0_rgb_bytes": 18874368,
+      "chunk0_pcm_bytes": 84672
+    }
+  },
+  "staged_cancel_zero_leak": {
+    "ok": true,
+    "stage_wall_ms": 446.2,
+    "staged_pcm_ms": 975.2,
+    "health_state_during_stage": "idle",
+    "leaked_pcm_during_stage": 0,
+    "cancel_ms": 0.88,
+    "cancelled": true,
+    "leaked_pcm_after_cancel": 0
+  },
+  "barge_in_and_background_tools": {
+    "ok": true,
+    "spawned_count": 1,
+    "tool_invoked_by_q4": true,
+    "barge_in_ms": 1.07,
+    "zero_freeze_silence_used": true,
+    "background_tasks_survived_barge_in": 1,
+    "concurrent_math_correct": true,
+    "proactive_delivered_when_quiet": true
+  },
+  "concurrent_stress_10s": {
+    "duration_s": 10.0,
+    "av_chunks_pulled": 18,
+    "av_chunk_p50_ms": 673.5,
+    "av_chunk_max_ms": 792.7,
+    "atd_chunks_run": 14,
+    "atd_p50_ms": 15.48,
+    "atd_p95_ms": 16.71,
+    "concurrent_q4_wall_ms": 887.3,
+    "concurrent_q4_correct": true,
+    "health_audio_underruns": 0
+  },
+  "reproduce_command": "python tools/bench_realtime_stack.py --glitter-url http://127.0.0.1:8791 --speech-wav /path/to/sample_speech.wav --stress-secs 10"
+}

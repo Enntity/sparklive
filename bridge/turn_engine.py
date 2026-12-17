@@ -1,0 +1,469 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Full-duplex turn-detection engine for SparkLive.
+
+Provides two interchangeable turn detectors behind one event stream (`TurnEvent`):
+  1. `AtdTurnDetector`: streams 320 ms 16 kHz PCM chunks (5360 samples chunk 0, 5120 thereafter)
+     to Glitter's native `POST /v1/turn/step` (Fish Audio Realtime1-Mini-ATD Sparkle) for neural
+     barge-in, backchannel rejection, eager end-of-turn drafting, and turn resumption.
+  2. `HybridFastVAD`: zero-dependency adaptive RMS VAD with backchannel-tolerant sustained barge-in
+     during playback and two-stage end-of-utterance (`eager_end` at ~240 ms silence ->
+     `turn_resumed` if speech continues -> `turn_end` at ~520 ms silence), shaving 250-350 ms off
+     every turn even without the ATD Sparkle loaded.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+import math
+import struct
+from typing import Any
+
+try:
+    import aiohttp  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    aiohttp = None  # type: ignore[assignment]
+
+ATD_SAMPLE_RATE = 16000
+ATD_CHUNK_SAMPLES = 5120           # 320 ms at 16 kHz
+ATD_OVERHANG_SAMPLES = 240         # 15 ms STFT overhang
+ATD_FIRST_CHUNK_SAMPLES = ATD_CHUNK_SAMPLES + ATD_OVERHANG_SAMPLES  # 5360
+ATD_CHUNK_BYTES = ATD_CHUNK_SAMPLES * 2
+ATD_FIRST_CHUNK_BYTES = ATD_FIRST_CHUNK_SAMPLES * 2
+
+BG_SILENT = "<|background_user_silent|>"
+BG_SPEAK = "<|background_user_speak|>"
+BG_THIRD_PARTY = "<|background_third_party|>"
+EV_TAKEN = "<|user_turn_taken|>"
+EV_BACKCHANNEL = "<|user_backchannel|>"
+EV_EAGER = "<|user_turn_end_eager|>"
+EV_RESUMED = "<|user_turn_resumed|>"
+EV_TURN_END = "<|user_turn_end|>"
+
+
+@dataclass
+class TurnEvent:
+    """Normalized turn-taking event emitted by either `AtdTurnDetector` or `HybridFastVAD`."""
+
+    kind: str  # "speech_start" | "backchannel" | "eager_end" | "turn_resumed" | "turn_end"
+    pcm_bytes: bytes = b""
+    source: str = "hybrid_vad"
+    same_speech_as_eager: bool = False
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+class HybridFastVAD:
+    """Adaptive 16 kHz mono int16 VAD with backchannel-tolerant barge-in and eager end-of-turn.
+
+    - While `playing=False`: fast onset (80 ms) so short utterances are never clipped.
+    - While `playing=True`: requires sustained speech (default 200 ms at elevated RMS) to trigger
+      barge-in (`speech_start`). Brief acknowledgments ("uh-huh", "yeah", 80-180 ms) emit
+      `backchannel` instead of interrupting the avatar.
+    - Once in a user turn: fires `eager_end` at `eager_hangover_frames` (default 240 ms) so the
+      bridge can speculatively run STT + LLM prefill/drafting, `turn_resumed` if speech restarts
+      before commit, and `turn_end` at `commit_hangover_frames` (default 520 ms).
+    """
+
+    def __init__(
+        self,
+        *,
+        sample_rate: int = 16000,
+        frame_ms: int = 20,
+        rms_threshold: float = 420.0,
+        onset_frames: int = 4,
+        barge_in_onset_frames: int = 10,
+        barge_in_rms_ratio: float = 1.35,
+        backchannel_min_frames: int = 3,
+        eager_hangover_frames: int = 12,
+        commit_hangover_frames: int = 26,
+        resume_onset_frames: int = 2,
+        pre_roll_frames: int = 14,
+        max_utterance_s: float = 20.0,
+        adaptive_floor: bool = True,
+        noise_floor_ratio: float = 2.6,
+    ) -> None:
+        self.sample_rate = sample_rate
+        self.frame_ms = frame_ms
+        self.frame_bytes = int(sample_rate * frame_ms / 1000) * 2
+        self.rms_threshold = rms_threshold
+        self.onset_frames = max(1, int(onset_frames))
+        self.barge_in_onset_frames = max(self.onset_frames, int(barge_in_onset_frames))
+        self.barge_in_rms_ratio = max(1.0, float(barge_in_rms_ratio))
+        self.backchannel_min_frames = max(1, int(backchannel_min_frames))
+        self.eager_hangover_frames = max(2, int(eager_hangover_frames))
+        self.commit_hangover_frames = max(self.eager_hangover_frames + 2, int(commit_hangover_frames))
+        self.resume_onset_frames = max(1, int(resume_onset_frames))
+        self.max_frames = int(max_utterance_s * 1000 / frame_ms)
+        self.adaptive_floor = adaptive_floor
+        self.noise_floor_ratio = noise_floor_ratio
+
+        self._residual = bytearray()
+        self._pre_roll: deque[bytes] = deque(maxlen=max(pre_roll_frames, self.barge_in_onset_frames + 4))
+        self._noise_floor: float = 0.0
+        self._active = False
+        self._eager_pending = False
+        self._speech_since_eager = False
+        self._speech_run = 0
+        self._silence_run = 0
+        self._resume_run = 0
+        self._barge_in_burst_frames = 0
+        self._utt_frames: list[bytes] = []
+
+    @property
+    def in_turn(self) -> bool:
+        return self._active
+
+    @property
+    def eager_pending(self) -> bool:
+        return self._eager_pending
+
+    @property
+    def noise_floor(self) -> float:
+        return self._noise_floor
+
+    def reset(self) -> None:
+        self._residual.clear()
+        self._pre_roll.clear()
+        self._active = False
+        self._eager_pending = False
+        self._speech_since_eager = False
+        self._speech_run = 0
+        self._silence_run = 0
+        self._resume_run = 0
+        self._barge_in_burst_frames = 0
+        self._utt_frames.clear()
+
+    @staticmethod
+    def _frame_rms(frame: bytes) -> float:
+        n = len(frame) // 2
+        if n <= 0:
+            return 0.0
+        samples = struct.unpack(f"<{n}h", frame)
+        acc = 0.0
+        for s in samples:
+            acc += s * s
+        return math.sqrt(acc / n)
+
+    def _effective_threshold(self, *, playing: bool) -> float:
+        base = self.rms_threshold
+        if self.adaptive_floor and self._noise_floor > 0.0:
+            base = max(base, self._noise_floor * self.noise_floor_ratio)
+        return base * self.barge_in_rms_ratio if playing else base
+
+    def push_pcm(self, pcm_bytes: bytes, *, playing: bool = False) -> list[TurnEvent]:
+        """Feed arbitrary-size 16 kHz mono int16 PCM and return normalized `TurnEvent`s."""
+        events: list[TurnEvent] = []
+        self._residual.extend(pcm_bytes)
+        while len(self._residual) >= self.frame_bytes:
+            frame = bytes(self._residual[: self.frame_bytes])
+            del self._residual[: self.frame_bytes]
+            rms = self._frame_rms(frame)
+            thresh = self._effective_threshold(playing=playing and not self._active)
+            voiced = rms >= thresh
+
+            if not self._active:
+                self._pre_roll.append(frame)
+                if not voiced and self.adaptive_floor:
+                    # Track ambient room noise slowly when clearly quiet
+                    if self._noise_floor <= 0.0:
+                        self._noise_floor = rms
+                    else:
+                        self._noise_floor = 0.95 * self._noise_floor + 0.05 * rms
+
+                if voiced:
+                    self._speech_run += 1
+                    if playing:
+                        self._barge_in_burst_frames += 1
+                    needed = self.barge_in_onset_frames if playing else self.onset_frames
+                    if self._speech_run >= needed:
+                        self._active = True
+                        self._eager_pending = False
+                        self._speech_since_eager = False
+                        self._silence_run = 0
+                        self._resume_run = 0
+                        self._barge_in_burst_frames = 0
+                        self._utt_frames = list(self._pre_roll)
+                        events.append(
+                            TurnEvent(
+                                kind="speech_start",
+                                source="hybrid_vad",
+                                meta={"rms": round(rms, 1), "threshold": round(thresh, 1), "playing": playing},
+                            )
+                        )
+                else:
+                    if playing and self._barge_in_burst_frames >= self.backchannel_min_frames:
+                        events.append(
+                            TurnEvent(
+                                kind="backchannel",
+                                source="hybrid_vad",
+                                meta={
+                                    "burst_ms": self._barge_in_burst_frames * self.frame_ms,
+                                    "playing": True,
+                                },
+                            )
+                        )
+                    self._speech_run = 0
+                    self._barge_in_burst_frames = 0
+            else:
+                self._utt_frames.append(frame)
+                if voiced:
+                    self._silence_run = 0
+                    if self._eager_pending:
+                        self._resume_run += 1
+                        if self._resume_run >= self.resume_onset_frames:
+                            self._eager_pending = False
+                            self._speech_since_eager = True
+                            self._resume_run = 0
+                            events.append(
+                                TurnEvent(
+                                    kind="turn_resumed",
+                                    source="hybrid_vad",
+                                    meta={"rms": round(rms, 1)},
+                                )
+                            )
+                else:
+                    self._resume_run = 0
+                    self._silence_run += 1
+                    if not self._eager_pending and self._silence_run == self.eager_hangover_frames:
+                        self._eager_pending = True
+                        self._speech_since_eager = False
+                        events.append(
+                            TurnEvent(
+                                kind="eager_end",
+                                pcm_bytes=b"".join(self._utt_frames),
+                                source="hybrid_vad",
+                                meta={
+                                    "silence_ms": self._silence_run * self.frame_ms,
+                                    "utt_ms": len(self._utt_frames) * self.frame_ms,
+                                },
+                            )
+                        )
+
+                if self._silence_run >= self.commit_hangover_frames or len(self._utt_frames) >= self.max_frames:
+                    raw = b"".join(self._utt_frames)
+                    same_as_eager = self._eager_pending and not self._speech_since_eager
+                    self._active = False
+                    self._eager_pending = False
+                    self._speech_since_eager = False
+                    self._speech_run = 0
+                    self._silence_run = 0
+                    self._resume_run = 0
+                    self._barge_in_burst_frames = 0
+                    self._utt_frames = []
+                    self._pre_roll.clear()
+                    events.append(
+                        TurnEvent(
+                            kind="turn_end",
+                            pcm_bytes=raw,
+                            source="hybrid_vad",
+                            same_speech_as_eager=same_as_eager,
+                            meta={"utt_bytes": len(raw)},
+                        )
+                    )
+        return events
+
+
+class AtdTurnDetector:
+    """Streaming 320 ms neural turn detector backed by Glitter `POST /v1/turn/step`.
+
+    Automatically handles ATD's exact `5360`-sample chunk-0 overhang followed by `5120`-sample
+    320 ms chunks, keeps a pre-roll buffer of raw PCM for Parakeet STT, and translates ATD's
+    8-token stream into normalized `TurnEvent`s (`speech_start`, `backchannel`, `eager_end`,
+    `turn_resumed`, `turn_end`).
+    """
+
+    def __init__(
+        self,
+        engine_url: str,
+        *,
+        preroll_chunks: int = 3,
+        max_utterance_chunks: int = 64,
+        http_timeout_s: float = 1.5,
+    ) -> None:
+        self.engine_url = engine_url.rstrip("/")
+        self.max_utterance_chunks = max_utterance_chunks
+        self.http_timeout_s = http_timeout_s
+        self._residual = bytearray()
+        self._pre_roll: deque[bytes] = deque(maxlen=max(1, preroll_chunks))
+        self._utt_chunks: list[bytes] = []
+        self._sent_first_chunk = False
+        self._in_turn = False
+        self._eager_pending = False
+        self._speech_since_eager = False
+        self.last_token: str = BG_SILENT
+        self.last_step_ms: float = 0.0
+        self.consecutive_errors: int = 0
+
+    @property
+    def in_turn(self) -> bool:
+        return self._in_turn
+
+    @property
+    def eager_pending(self) -> bool:
+        return self._eager_pending
+
+    def reset_local(self) -> None:
+        self._residual.clear()
+        self._pre_roll.clear()
+        self._utt_chunks.clear()
+        self._sent_first_chunk = False
+        self._in_turn = False
+        self._eager_pending = False
+        self._speech_since_eager = False
+        self.last_token = BG_SILENT
+        self.consecutive_errors = 0
+
+    async def reset_remote(self, http: Any) -> None:
+        self.reset_local()
+        try:
+            async with http.post(
+                f"{self.engine_url}/v1/turn/reset",
+                json={},
+                timeout=aiohttp.ClientTimeout(total=self.http_timeout_s) if aiohttp else None,
+            ):
+                pass
+        except Exception:
+            pass
+
+    def _apply_decoded_token(self, decoded: str, chunk_pcm: bytes, *, playing: bool, meta: dict[str, Any]) -> list[TurnEvent]:
+        """Translate one ATD decoded token + chunk PCM into normalized `TurnEvent`s."""
+        self.last_token = decoded
+        events: list[TurnEvent] = []
+
+        if decoded == EV_TAKEN or (decoded == EV_BACKCHANNEL and not playing):
+            self._utt_chunks = [*self._pre_roll, chunk_pcm]
+            self._pre_roll.clear()
+            self._in_turn = True
+            self._eager_pending = False
+            self._speech_since_eager = False
+            events.append(TurnEvent(kind="speech_start", source="atd", meta=meta))
+            return events
+
+        if decoded == EV_BACKCHANNEL and playing:
+            self._pre_roll.append(chunk_pcm)
+            events.append(TurnEvent(kind="backchannel", source="atd", meta=meta))
+            return events
+
+        if decoded == EV_RESUMED:
+            if not self._in_turn:
+                self._utt_chunks = [*self._pre_roll, chunk_pcm]
+                self._pre_roll.clear()
+                self._in_turn = True
+            else:
+                self._utt_chunks.append(chunk_pcm)
+            was_eager = self._eager_pending
+            self._eager_pending = False
+            self._speech_since_eager = True
+            if was_eager:
+                events.append(TurnEvent(kind="turn_resumed", source="atd", meta=meta))
+            return events
+
+        if decoded == EV_EAGER:
+            if not self._in_turn:
+                self._utt_chunks = [*self._pre_roll, chunk_pcm]
+                self._pre_roll.clear()
+                self._in_turn = True
+            else:
+                self._utt_chunks.append(chunk_pcm)
+            self._eager_pending = True
+            self._speech_since_eager = False
+            events.append(
+                TurnEvent(
+                    kind="eager_end",
+                    pcm_bytes=b"".join(self._utt_chunks),
+                    source="atd",
+                    meta=meta,
+                )
+            )
+            return events
+
+        if decoded == EV_TURN_END:
+            if not self._in_turn:
+                self._utt_chunks = [*self._pre_roll, chunk_pcm]
+            else:
+                self._utt_chunks.append(chunk_pcm)
+            raw = b"".join(self._utt_chunks)
+            same_as_eager = self._eager_pending and not self._speech_since_eager
+            self._utt_chunks.clear()
+            self._pre_roll.clear()
+            self._in_turn = False
+            self._eager_pending = False
+            self._speech_since_eager = False
+            events.append(
+                TurnEvent(
+                    kind="turn_end",
+                    pcm_bytes=raw,
+                    source="atd",
+                    same_speech_as_eager=same_as_eager,
+                    meta=meta,
+                )
+            )
+            return events
+
+        # Background tokens (BgSilent, BgSpeak, BgThirdParty)
+        if self._in_turn:
+            self._utt_chunks.append(chunk_pcm)
+            if len(self._utt_chunks) >= self.max_utterance_chunks:
+                raw = b"".join(self._utt_chunks)
+                self._utt_chunks.clear()
+                self._pre_roll.clear()
+                self._in_turn = False
+                self._eager_pending = False
+                self._speech_since_eager = False
+                events.append(
+                    TurnEvent(
+                        kind="turn_end",
+                        pcm_bytes=raw,
+                        source="atd",
+                        same_speech_as_eager=False,
+                        meta={**meta, "reason": "max_utterance_chunks"},
+                    )
+                )
+        else:
+            self._pre_roll.append(chunk_pcm)
+        return events
+
+    async def push_pcm(self, pcm_bytes: bytes, *, playing: bool, http: Any) -> tuple[list[TurnEvent], bool]:
+        """Feed 16 kHz mono int16 PCM; returns `(events, ok)`. `ok=False` triggers VAD fallback."""
+        self._residual.extend(pcm_bytes)
+        events: list[TurnEvent] = []
+        while True:
+            need = ATD_CHUNK_BYTES if self._sent_first_chunk else ATD_FIRST_CHUNK_BYTES
+            if len(self._residual) < need:
+                break
+            chunk_pcm = bytes(self._residual[:need])
+            del self._residual[:need]
+            try:
+                async with http.post(
+                    f"{self.engine_url}/v1/turn/step",
+                    data=chunk_pcm,
+                    headers={
+                        "Content-Type": "audio/pcm",
+                        "X-Atd-Playing": "1" if playing else "0",
+                    },
+                    timeout=aiohttp.ClientTimeout(total=self.http_timeout_s) if aiohttp else None,
+                ) as r:
+                    if r.status != 200:
+                        self.consecutive_errors += 1
+                        return events, False
+                    data = await r.json()
+            except Exception:
+                self.consecutive_errors += 1
+                return events, False
+
+            self._sent_first_chunk = True
+            self.consecutive_errors = 0
+            decoded = str(data.get("decoded_token") or BG_SILENT)
+            self.last_step_ms = float(data.get("step_ms") or 0.0)
+            # For STT capture on chunk 0, drop the leading 15 ms overhang bytes (only 480 B) if desired;
+            # keeping the full chunk is harmless and preserves exact onset audio.
+            meta = {
+                "chunk": data.get("chunk"),
+                "raw_token": data.get("raw_token"),
+                "decoded_token": decoded,
+                "step_ms": self.last_step_ms,
+                "playing": playing,
+                "probs": data.get("probs"),
+            }
+            events.extend(self._apply_decoded_token(decoded, chunk_pcm, playing=playing, meta=meta))
+        return events, True

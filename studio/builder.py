@@ -6,7 +6,7 @@ Supports a 3-tier cold-start ladder from zero assets to live 25 fps voice + vide
       * Face: upload any portrait photo (PNG/JPG) OR generate locally via on-demand `flux2` Sparkle
       * Voice: upload/record a 5-15 s WAV OR roll a fresh synthetic voice via Drama 3
       * Expressive Voice Bank: optionally mint all 6 emotional registers
-        (`warm`, `curious`, `playful`, `excited`, `soft`, `thoughtful`) in one 1st-gen Drama 3 pass
+        (`warm`, `curious`, `playful`, `excited`, `soft`, `thoughtful`) with listening tests on fresh lines
       * Compile via `tools/compile_entity_pack.py` and hot-register via `/v1/live/register_entity`
   - Tier 1 (Local Motion, ~3-5 min):
       * Optionally synthesize short subtle idle/reaction clips via local `wan_motion` Sparkle
@@ -96,7 +96,7 @@ VOICE_STYLE_PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 
-# The moods an avatar speaks in besides its main voice. Each is spoken `REGISTER_TAKES` times in the
+# Legacy export for engines without a local reference bank. Each mood is spoken `REGISTER_TAKES` times in the
 # avatar's voice and the best take is kept as that mood's reference (see `_fit`). `lift` is how many
 # semitones above the main voice the mood naturally sits. The mood is in the wording and the cue:
 # a script written to be acted out is acted out, in every line the avatar later says in that mood.
@@ -554,9 +554,10 @@ def bank_takes_clips(banks_dir: Path, slug: str) -> bool:
     return _studio_bank_manifest(banks_dir, slug) is not None
 
 
-def bank_clip_ids(banks_dir: Path, slug: str) -> set[str]:
+def bank_clip_ids(banks_dir: Path, slug: str, *, gestures_only: bool = False) -> set[str]:
     """The clips in a bank the studio built: the ones it may take out again."""
-    return {str(c.get("id")) for c in (_studio_bank_manifest(banks_dir, slug) or {}).get("clips") or []}
+    return {str(c.get("id")) for c in (_studio_bank_manifest(banks_dir, slug) or {}).get("clips") or []
+            if not gestures_only or c.get("one_shot")}
 
 
 def _save_bank(banks_dir: Path, slug: str, tensors: dict[str, Any], manifest: dict[str, Any], clips: dict[str, Any]) -> None:
@@ -648,7 +649,7 @@ def register_forgotten_avatars(base: str, avatars: list[dict[str, Any]], banks_d
 
 
 def _synth_drama3_with_codes(
-    base_url: str, payload: dict[str, Any], *, timeout: float = 120.0
+    base_url: str, payload: dict[str, Any], *, timeout: float = 120.0, expected_key: str = ""
 ) -> tuple[bytes, list[list[int]] | None]:
     """Call Glitter `/v1/audio/speech` requesting both WAV + 10-codebook tokens (falls back to raw WAV)."""
     req_payload = dict(payload)
@@ -665,9 +666,13 @@ def _synth_drama3_with_codes(
         raw = resp.read()
     if "application/json" in ctype or raw.lstrip().startswith(b"{"):
         data = json.loads(raw.decode("utf-8"))
+        if expected_key and data.get("voice_key") != expected_key:
+            raise ValueError(f"Engine did not use the requested reference {expected_key}")
         wav_bytes = base64.b64decode(data["wav_b64"]) if data.get("wav_b64") else b""
         codes = data.get("codes") if isinstance(data.get("codes"), list) else None
         return wav_bytes, codes
+    if expected_key:
+        raise ValueError("Engine did not confirm the requested reference")
     return raw, None
 
 
@@ -828,20 +833,26 @@ def _said(script: str, heard: str) -> float:
     return sum(block.size for block in same) / len(want) if want else 1.0
 
 
-def _measure(base_url: str, wav_bytes: bytes, script: str) -> dict[str, float]:
+def _measure(base_url: str, wav_bytes: bytes, script: str, *, require_words: bool = False) -> dict[str, float]:
     """A take in the numbers `_fit` judges it by. What cannot be told is 0."""
     try:
         dur_s, rms_db = _wav_stats(wav_bytes)
     except (wave.Error, EOFError, struct.error):  # a voice someone uploaded need not be a PCM WAV
         dur_s, rms_db = 0.0, 0.0
     heard = _hears(base_url, wav_bytes)
+    if require_words and not heard:
+        raise RuntimeError("Voice calibration needs the speech recognizer")
+    said = _said(script, heard["text"]) if heard else 1.0
+    if require_words and heard:
+        # Reject both missing words and unwanted additions, including spoken stage directions.
+        said = min(said, _said(heard["text"], script))
     return {
         "dur": dur_s,
         "rms": rms_db,
         "pitch": float(heard.get("f0_median_hz") or 0.0),
         "range": float(heard.get("f0_range_st") or 0.0),
         "pace": float(heard.get("words_per_sec") or 0.0),
-        "said": _said(script, heard["text"]) if heard else 1.0,
+        "said": said,
     }
 
 
@@ -988,13 +999,25 @@ def mint_expressive_voice_registers(
     seed_codes: list[list[int]] | None = None,
     on_register_done: Callable[[str, int, int], None] | None = None,
     takes: int = REGISTER_TAKES,
+    bank_path: Path | None = None,
 ) -> dict[str, Any]:
     """Give a registered seed voice its moods (`REGISTER_SCRIPTS`; the seed itself is `warm`).
 
-    Each mood is spoken `takes` times in the seed's voice and the take `_fit` rates best against the
+    With a bank, run the Studio recipe. For a WAV-only export without a local bank,
+    each mood is spoken `takes` times in the seed's voice and the take `_fit` rates best against the
     seed is kept, levelled (`_levelled`), as a WAV and as its codebook tokens.
     """
     base = glitter_url.rstrip("/")
+    if bank_path is None:
+        root = Path(os.environ.get("SPARKLIVE_BANKS_DIR") or Path(__file__).resolve().parents[1] / "banks")
+        candidate = root / f"{entity_slug}_voice_ref.json"
+        if candidate.is_file():
+            bank_path = candidate
+    if bank_path is not None:
+        from .calibration import calibrate, save_voice
+
+        bank, audio, report = calibrate(base, entity_slug, bank_path, seed_wav, on_done=on_register_done)
+        return save_voice(bank, audio, report, seed_wav, out_dir, out_dir / bank_path.name)
     out_dir.mkdir(parents=True, exist_ok=True)
     registers: dict[str, dict[str, Any]] = {
         "warm": {
@@ -1274,6 +1297,7 @@ def build_avatar_pack(
     flux2_pack_path: str = "",
     wan_pack_path: str = "",
     mint_registers: bool = True,
+    calibration_guard: Callable[[], None] | None = None,
     generate_motion: bool = False,
     compile_bank: bool = True,
     register_live: bool = True,
@@ -1459,61 +1483,40 @@ def build_avatar_pack(
             except Exception as exc:
                 warnings.append(f"live register of the re-read voice skipped: {exc}")
 
-    # 7. Optional 6-register expressive voice bank minting (100% native via Drama 3 `return_codes`!)
+    # 7. Calibrate off the call path, after the main voice is final.
     voice_registers = ["warm"]
-    if mint_registers and registered_live:
-        _emit("mint", "Minting 6 expressive emotional voice registers…", 42)
+    if mint_registers and registered_live and voice_ref_file.is_file():
+        from .calibration import mint_bank
+
+        _emit("mint", "Testing delivery on new lines…", 42)
         try:
-            mres = mint_expressive_voice_registers(
-                base,
-                slug,
-                ref_wav,
-                effective_ref_text,
-                pack_dir / "voice" / "registers",
-                seed_codes=effective_codes,
-                on_register_done=lambda rn, idx, tot: _emit(
-                    "mint", f"Minted '{rn}' register ({idx}/{tot})", 42 + int((idx / max(1, tot)) * 44)
+            mres = mint_bank(
+                base, slug, voice_ref_file, ref_wav, pack_dir / "voice" / "registers",
+                guard=calibration_guard,
+                on_done=lambda rn, idx, tot: _emit(
+                    "mint", f"Compared {rn} takes ({idx}/{tot})", 42 + int(idx / tot * 44)
                 ),
             )
-            regs_dict = mres.get("registers") or {}
-            voice_registers = sorted(regs_dict.keys())
-            warnings.extend(mres.get("warnings") or [])
-            if effective_codes is not None and any(r.get("codes") for r in regs_dict.values()):
-                _write_voice_ref_json(
-                    voice_ref_file,
-                    entity=slug,
-                    transcript=effective_ref_text,
-                    codes=effective_codes,
-                    registers=regs_dict,
-                )
-            elif compile_bank and compiler.is_file():
-                subprocess.run(
-                    [
-                        sys.executable,
-                        str(compiler),
-                        "--pack",
-                        str(pack_dir),
-                        "--entity",
-                        slug,
-                        "--out-dir",
-                        str(banks_dir),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                )
-            register_avatar_live(base, slug, banks_dir, switch_to=activate)
-            _emit("warm", "Warming Drama 3 prefix cache & live video…", 92)
-            try:
-                _http_json(f"{base}/v1/live/warm_voice_registers", {"entity": slug}, timeout=60.0)
-            except Exception:
-                pass
-            if activate:
-                activated_live = True
+            voice_registers = sorted(mres["registers"])
+            warnings.extend(mres["warnings"])
         except Exception as exc:
-            warnings.append(f"voice register minting skipped: {exc}")
-    elif activate and registered_live and not activated_live:
-        _emit("activate", "Activating avatar on live stage…", 92)
+            warnings.append(f"Calibration unavailable. Using the main voice. {exc}")
+            # Older engines may lack voice-key receipts, pitch or transcription support.
+            # Preserve the six-key contract without enabling any untested reference.
+            if effective_codes:
+                aliases = {key: {"codes": effective_codes, "text": effective_ref_text}
+                           for key in ("warm", *REGISTER_SCRIPTS)}
+                _write_voice_ref_json(voice_ref_file, entity=slug, transcript=effective_ref_text,
+                                      codes=effective_codes, registers=aliases)
+                voice_registers = sorted(aliases)
+        _emit("warm", "Warming the voice and live video…", 92)
+        try:
+            reg_res = register_avatar_live(base, slug, banks_dir, switch_to=activate) or {}
+            activated_live = activate and bool(reg_res.get("ok"))
+            _http_json(f"{base}/v1/live/warm_voice_registers", {"entity": slug}, timeout=60.0)
+        except Exception as exc:
+            warnings.append(f"voice warmup skipped: {exc}")
+    if activate and registered_live and not activated_live:
         try:
             _http_json(f"{base}/v1/live/switch", {"entity": slug, "mood": "warm"}, timeout=15.0)
             activated_live = True

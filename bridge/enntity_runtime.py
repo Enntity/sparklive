@@ -111,6 +111,10 @@ class EnntityRuntimeAdapter(BotAdapter):
                     return
                 yield raw.decode("utf-8", errors="replace")
 
+    def _session_update(self, update: dict[str, Any]) -> None:
+        if self._updates is not None:
+            self._updates.put_nowait(update)
+
     async def _read_loop(self) -> None:
         try:
             async for line in self._frames():
@@ -123,8 +127,9 @@ class EnntityRuntimeAdapter(BotAdapter):
                 if "method" in msg and "id" in msg:
                     await self._answer_request(msg)
                 elif "method" in msg:
-                    if msg["method"] == "session/update" and self._updates is not None:
-                        self._updates.put_nowait((msg.get("params") or {}).get("update") or {})
+                    if msg["method"] == "session/update":
+                        update = (msg.get("params") or {}).get("update") or {}
+                        self._session_update(update)
                 elif msg.get("id") in self._pending:
                     fut = self._pending.pop(msg["id"])
                     if not fut.done():
@@ -165,6 +170,7 @@ class EnntityRuntimeAdapter(BotAdapter):
             elif self.command:
                 self._proc = await asyncio.create_subprocess_exec(
                     *self.command,
+                    env=getattr(self, "child_env", None),
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,

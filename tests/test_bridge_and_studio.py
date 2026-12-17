@@ -302,13 +302,16 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         self.assertTrue(data["ok"])
         self.assertEqual(data["segments"], 2)
         self.assertEqual(len(self.spoken_calls), 2)
-        # The first segment is a punchy exclamation: excited. The question after it is spoken in the
-        # same voice, with no cue of its own: a reply keeps the voice it began in.
-        self.assertEqual(self.spoken_calls[0]["voice_register"], "excited")
-        self.assertEqual(self.spoken_calls[1]["voice_register"], "excited")
+        # Anchored voice consistency keeps Drama 3 on one steady voice ("warm") with acoustic
+        # continuation across segments while still steering FlashHead's facial mood ("smile").
+        self.assertEqual(self.spoken_calls[0]["voice_register"], "warm")
+        self.assertEqual(self.spoken_calls[1]["voice_register"], "warm")
+        self.assertEqual(self.spoken_calls[0]["mood"], "smile")
         self.assertNotIn("[", self.spoken_calls[1]["text"])
         self.assertTrue(self.spoken_calls[0]["reset_conversation"])
         self.assertFalse(self.spoken_calls[0]["continue_conversation"])
+        self.assertFalse(self.spoken_calls[1]["reset_conversation"])
+        self.assertTrue(self.spoken_calls[1]["continue_conversation"])
 
     async def test_a_lively_turn_tells_the_engine_so(self):
         async with self.client.post("/v1/bridge/turn", json={"text": "We won! I can't believe it!"}) as r:

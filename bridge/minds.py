@@ -287,6 +287,12 @@ def adapter_config_for(mind: dict[str, Any], store: MindStore, motions: dict[str
     """Translate a mind into the Voice-Call Bridge's adapter config."""
     brain = mind.get("brain") or {}
     if brain.get("mode") == "runtime":
+        from .runtime_lite import enabled
+
+        if not brain.get("runtime_url") and enabled(mind["slug"]):
+            presentation = presentation_for(mind, motions)
+            presentation["avatar"]["continuousPresence"] = False
+            return {"kind": "enntity-runtime-lite", "presentation": presentation, "api_key": "", "runtime_url": ""}
         # Reach out to a Runtime when told where one is; otherwise wait for one to call in on /ws/agent.
         if brain.get("runtime_url") or runtime_command_from_env():
             return {"kind": "enntity-runtime", "runtime_url": brain.get("runtime_url") or "",
@@ -376,7 +382,7 @@ def mount_mind_routes(app: web.Application, *, bridge: Any, store: MindStore) ->
             "entity": info.get("entity", ""),
             "features": info.get("features", []),
             "has_token": store.has_key(RUNTIME_KEY),
-            "command_configured": bool(runtime_command_from_env()),
+            "command_configured": bool(runtime_command_from_env()) or info.get("runtime") == "lite",
             "connect_path": "/ws/agent",
         }
 

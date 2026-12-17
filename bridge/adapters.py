@@ -38,7 +38,7 @@ DEFAULT_VOICE_SYSTEM_PROMPT = (
 
 @dataclass
 class BotEvent:
-    kind: str  # "text_delta" | "direct" | "overlay" | "clear_overlay" | "turn_end" | "error"
+    kind: str  # "text_delta" | "tool_call" | "direct" | "overlay" | "clear_overlay" | "turn_end" | "error"
     text: str = ""
     tone: str = ""
     mood: str = ""
@@ -46,23 +46,42 @@ class BotEvent:
     image_b64: str = ""
     caption: str = ""
     error: str = ""
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
     meta: dict[str, Any] = field(default_factory=dict)
 
 
 class BotAdapter:
     name: str = "base"
+    supports_tools: bool = False
+    supports_warm: bool = False
+    supports_turn_context: bool = False
 
     async def stream_turn(
         self,
         user_text: str,
         *,
         system_hint: str = "",
+        turn_context: str = "",
         history: list[dict[str, str]] | None = None,
         snapshot_b64: str | None = None,
         cancel_event: asyncio.Event | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        extra_body: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> AsyncIterator[BotEvent]:
         raise NotImplementedError
         yield  # pragma: no cover
+
+    async def warm_prefix(
+        self,
+        *,
+        system_hint: str = "",
+        history: list[dict[str, str]] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        kv_bank: int = 0,
+    ) -> bool:
+        return False
 
     async def notify_barge_in(self) -> None:
         return None
@@ -84,6 +103,7 @@ class EchoAdapter(BotAdapter):
         history: list[dict[str, str]] | None = None,
         snapshot_b64: str | None = None,
         cancel_event: asyncio.Event | None = None,
+        **_extra: Any,
     ) -> AsyncIterator[BotEvent]:
         reply = f"I heard you say: {user_text}"
         for tok in reply.split(" "):
@@ -95,9 +115,11 @@ class EchoAdapter(BotAdapter):
 
 
 class OpenAISSEAdapter(BotAdapter):
-    """Streaming OpenAI-compatible `/v1/chat/completions` SSE backend."""
+    """Streaming OpenAI-compatible `/v1/chat/completions` SSE backend with tool calls & Glitter KV warm."""
 
     name = "openai"
+    supports_tools = True
+    supports_turn_context = True
 
     def __init__(
         self,
@@ -108,6 +130,8 @@ class OpenAISSEAdapter(BotAdapter):
         temperature: float = 0.7,
         max_tokens: int = 256,
         extra_headers: dict[str, str] | None = None,
+        is_local_glitter: bool = False,
+        reasoning_effort: str = "",
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -116,6 +140,11 @@ class OpenAISSEAdapter(BotAdapter):
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.extra_headers = dict(extra_headers or {})
+        self.is_local_glitter = is_local_glitter
+        self.supports_warm = is_local_glitter
+        # For local Glitter Q4 voice calls, default to `reasoning_effort="off"` unless explicitly
+        # overridden, eliminating 300-600 ms of silent `<think>` tokens before speech onset.
+        self.reasoning_effort = reasoning_effort or ("off" if is_local_glitter else "")
         self._session: aiohttp.ClientSession | None = None
 
     async def _http(self) -> aiohttp.ClientSession:
@@ -135,48 +164,155 @@ class OpenAISSEAdapter(BotAdapter):
             return f"{self.base_url}/chat/completions"
         return f"{self.base_url}/v1/chat/completions"
 
+    def _warm_endpoint(self) -> str:
+        if self.base_url.endswith("/chat/completions"):
+            return self.base_url[: -len("/completions")] + "/warm"
+        if self.base_url.endswith("/v1"):
+            return f"{self.base_url}/chat/warm"
+        return f"{self.base_url}/v1/chat/warm"
+
+    def _build_messages(
+        self,
+        user_text: str,
+        *,
+        system_hint: str = "",
+        turn_context: str = "",
+        history: list[dict[str, str]] | None = None,
+        snapshot_b64: str | None = None,
+    ) -> list[dict[str, Any]]:
+        sys_text = self.system_prompt
+        if system_hint:
+            sys_text = f"{sys_text}\n\n{system_hint}"
+        messages: list[dict[str, Any]] = [{"role": "system", "content": sys_text}]
+        # Preserve a wide suffix window (history batch-trimming lives in CallSession) so
+        # Q4 Bank-0 KV prefix cache does NOT invalidate on every single turn after Turn 6!
+        for turn in (history or [])[-32:]:
+            role = turn.get("role")
+            content = turn.get("content")
+            if role in ("user", "assistant") and content:
+                messages.append({"role": role, "content": content})
+        if user_text:
+            effective_user = f"[Live context]\n{turn_context}\n\n{user_text}" if turn_context else user_text
+            if snapshot_b64:
+                url = snapshot_b64 if snapshot_b64.startswith("data:") else f"data:image/jpeg;base64,{snapshot_b64}"
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": effective_user},
+                            {"type": "image_url", "image_url": {"url": url}},
+                        ],
+                    }
+                )
+            else:
+                messages.append({"role": "user", "content": effective_user})
+        return messages
+
+    async def warm_prefix(
+        self,
+        *,
+        system_hint: str = "",
+        history: list[dict[str, str]] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        kv_bank: int = 0,
+    ) -> bool:
+        if not self.is_local_glitter:
+            return False
+        messages = self._build_messages("", system_hint=system_hint, history=history)
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "kv_bank": kv_bank,
+        }
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
+        if tools:
+            payload["tools"] = tools
+        headers = {
+            "Content-Type": "application/json",
+            "x-lloom-request-class": "foreground" if kv_bank == 0 else "background",
+            "x-sparklive-bank": str(kv_bank),
+            **self.extra_headers,
+        }
+        try:
+            http = await self._http()
+            async with http.post(
+                self._warm_endpoint(),
+                json=payload,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=3.0),
+            ) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    @staticmethod
+    def _normalize_tool_calls(acc: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for idx in sorted(acc.keys()):
+            item = acc[idx]
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            raw_args = str(item.get("arguments") or "")
+            try:
+                parsed = json.loads(raw_args) if raw_args.strip() else {}
+                if not isinstance(parsed, dict):
+                    parsed = {"value": parsed}
+            except json.JSONDecodeError:
+                parsed = {"raw": raw_args}
+            out.append(
+                {
+                    "id": str(item.get("id") or f"call_{idx + 1}"),
+                    "name": name,
+                    "arguments": parsed,
+                    "raw_arguments": raw_args,
+                }
+            )
+        return out
+
     async def stream_turn(
         self,
         user_text: str,
         *,
         system_hint: str = "",
+        turn_context: str = "",
         history: list[dict[str, str]] | None = None,
         snapshot_b64: str | None = None,
         cancel_event: asyncio.Event | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        extra_body: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> AsyncIterator[BotEvent]:
-        sys_text = self.system_prompt
-        if system_hint:
-            sys_text = f"{sys_text}\n\n{system_hint}"
-        messages: list[dict[str, Any]] = [{"role": "system", "content": sys_text}]
-        for turn in (history or [])[-12:]:
-            role = turn.get("role")
-            content = turn.get("content")
-            if role in ("user", "assistant") and content:
-                messages.append({"role": role, "content": content})
-        if snapshot_b64:
-            url = snapshot_b64 if snapshot_b64.startswith("data:") else f"data:image/jpeg;base64,{snapshot_b64}"
-            messages.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": user_text},
-                        {"type": "image_url", "image_url": {"url": url}},
-                    ],
-                }
-            )
-        else:
-            messages.append({"role": "user", "content": user_text})
-
-        headers = {"Content-Type": "application/json", **self.extra_headers}
+        messages = self._build_messages(
+            user_text,
+            system_hint=system_hint,
+            turn_context=turn_context,
+            history=history,
+            snapshot_b64=snapshot_b64,
+        )
+        headers = {"Content-Type": "application/json", **self.extra_headers, **(extra_headers or {})}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
             "stream": True,
         }
+        if self.reasoning_effort and self.is_local_glitter:
+            payload["reasoning_effort"] = self.reasoning_effort
+            if self.reasoning_effort == "off":
+                payload["skip_thinking"] = True
+        if tools:
+            payload["tools"] = tools
+            if tool_choice is not None:
+                payload["tool_choice"] = tool_choice
+        if extra_body:
+            payload.update(extra_body)
+
         http = await self._http()
         try:
             async with http.post(self._endpoint(), json=payload, headers=headers) as resp:
@@ -186,13 +322,28 @@ class OpenAISSEAdapter(BotAdapter):
                     return
                 ctype = (resp.content_type or "").lower()
                 if "event-stream" not in ctype:
-                    # Graceful fallback for non-streaming endpoints
                     data = await resp.json()
-                    txt = (((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
+                    msg = ((data.get("choices") or [{}])[0].get("message")) or {}
+                    txt = msg.get("content") or ""
                     if txt:
                         yield BotEvent(kind="text_delta", text=txt)
+                    raw_tcs = msg.get("tool_calls") or []
+                    if raw_tcs:
+                        acc_ns: dict[int, dict[str, Any]] = {}
+                        for i, tc in enumerate(raw_tcs):
+                            fn = tc.get("function") or tc
+                            acc_ns[i] = {
+                                "id": tc.get("id") or f"call_{i + 1}",
+                                "name": fn.get("name") or "",
+                                "arguments": fn.get("arguments") or "",
+                            }
+                        norm = self._normalize_tool_calls(acc_ns)
+                        if norm:
+                            yield BotEvent(kind="tool_call", tool_calls=norm)
                     yield BotEvent(kind="turn_end")
                     return
+
+                tc_acc: dict[int, dict[str, Any]] = {}
                 async for raw_line in resp.content:
                     if cancel_event and cancel_event.is_set():
                         return
@@ -213,6 +364,25 @@ class OpenAISSEAdapter(BotAdapter):
                     content = delta.get("content")
                     if isinstance(content, str) and content:
                         yield BotEvent(kind="text_delta", text=content)
+                    delta_tcs = delta.get("tool_calls")
+                    if isinstance(delta_tcs, list):
+                        for tc in delta_tcs:
+                            if not isinstance(tc, dict):
+                                continue
+                            idx = int(tc.get("index", 0) or 0)
+                            slot = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                            if tc.get("id"):
+                                slot["id"] = str(tc["id"])
+                            fn = tc.get("function") or {}
+                            if isinstance(fn, dict):
+                                if fn.get("name"):
+                                    slot["name"] += str(fn["name"])
+                                if fn.get("arguments"):
+                                    slot["arguments"] += str(fn["arguments"])
+                if tc_acc:
+                    norm = self._normalize_tool_calls(tc_acc)
+                    if norm:
+                        yield BotEvent(kind="tool_call", tool_calls=norm)
             yield BotEvent(kind="turn_end")
         except asyncio.CancelledError:
             raise
@@ -221,9 +391,11 @@ class OpenAISSEAdapter(BotAdapter):
 
 
 class AnthropicSSEAdapter(BotAdapter):
-    """Direct Anthropic `/v1/messages` SSE streaming adapter."""
+    """Direct Anthropic `/v1/messages` SSE streaming adapter with tool_use support."""
 
     name = "anthropic"
+    supports_tools = True
+    supports_turn_context = True
 
     def __init__(
         self,
@@ -267,9 +439,12 @@ class AnthropicSSEAdapter(BotAdapter):
         user_text: str,
         *,
         system_hint: str = "",
+        turn_context: str = "",
         history: list[dict[str, str]] | None = None,
         snapshot_b64: str | None = None,
         cancel_event: asyncio.Event | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        **_extra: Any,
     ) -> AsyncIterator[BotEvent]:
         sys_text = self.system_prompt
         if system_hint:
@@ -280,6 +455,7 @@ class AnthropicSSEAdapter(BotAdapter):
             content = turn.get("content")
             if role in ("user", "assistant") and content:
                 messages.append({"role": role, "content": content})
+        effective_user = f"[Live context]\n{turn_context}\n\n{user_text}" if turn_context else user_text
         if snapshot_b64:
             raw_b64 = snapshot_b64.split(",", 1)[1] if snapshot_b64.startswith("data:") and "," in snapshot_b64 else snapshot_b64
             messages.append(
@@ -287,19 +463,19 @@ class AnthropicSSEAdapter(BotAdapter):
                     "role": "user",
                     "content": [
                         {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": raw_b64}},
-                        {"type": "text", "text": user_text},
+                        {"type": "text", "text": effective_user},
                     ],
                 }
             )
         else:
-            messages.append({"role": "user", "content": user_text})
+            messages.append({"role": "user", "content": effective_user})
 
         headers = {
             "Content-Type": "application/json",
             "x-api-key": self.api_key,
             "anthropic-version": "2023-06-01",
         }
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.model,
             "system": sys_text,
             "messages": messages,
@@ -307,6 +483,20 @@ class AnthropicSSEAdapter(BotAdapter):
             "stream": True,
             **self._spoken_reply_settings(),
         }
+        if tools:
+            anth_tools = []
+            for t in tools:
+                fn = t.get("function") or t
+                if fn.get("name"):
+                    anth_tools.append(
+                        {
+                            "name": fn["name"],
+                            "description": fn.get("description") or "",
+                            "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
+                        }
+                    )
+            if anth_tools:
+                payload["tools"] = anth_tools
         http = await self._http()
         try:
             async with http.post(f"{self.base_url}/v1/messages", json=payload, headers=headers) as resp:
@@ -314,6 +504,7 @@ class AnthropicSSEAdapter(BotAdapter):
                     err_body = (await resp.text())[:300]
                     yield BotEvent(kind="error", error=f"anthropic HTTP {resp.status}: {err_body}")
                     return
+                active_tools: dict[int, dict[str, Any]] = {}
                 async for raw_line in resp.content:
                     if cancel_event and cancel_event.is_set():
                         return
@@ -324,12 +515,31 @@ class AnthropicSSEAdapter(BotAdapter):
                         evt = json.loads(line[5:].strip())
                     except json.JSONDecodeError:
                         continue
-                    if evt.get("type") == "content_block_delta":
+                    etype = evt.get("type")
+                    if etype == "content_block_start":
+                        blk = evt.get("content_block") or {}
+                        if blk.get("type") == "tool_use":
+                            idx = int(evt.get("index", 0) or 0)
+                            active_tools[idx] = {
+                                "id": str(blk.get("id") or f"toolu_{idx}"),
+                                "name": str(blk.get("name") or ""),
+                                "arguments": "",
+                            }
+                    elif etype == "content_block_delta":
                         delta = evt.get("delta") or {}
-                        if delta.get("type") == "text_delta" and delta.get("text"):
+                        dtype = delta.get("type")
+                        if dtype == "text_delta" and delta.get("text"):
                             yield BotEvent(kind="text_delta", text=str(delta["text"]))
-                    elif evt.get("type") == "message_stop":
+                        elif dtype == "input_json_delta" and delta.get("partial_json"):
+                            idx = int(evt.get("index", 0) or 0)
+                            if idx in active_tools:
+                                active_tools[idx]["arguments"] += str(delta["partial_json"])
+                    elif etype == "message_stop":
                         break
+                if active_tools:
+                    norm = OpenAISSEAdapter._normalize_tool_calls(active_tools)
+                    if norm:
+                        yield BotEvent(kind="tool_call", tool_calls=norm)
             yield BotEvent(kind="turn_end")
         except asyncio.CancelledError:
             raise
@@ -632,6 +842,7 @@ class AgentWSAdapter(BotAdapter):
         self._connected_evt = asyncio.Event()
         self.agent_info: dict[str, Any] = {}
         self.avatar: str = ""  # the avatar on the call, told to the bot with each turn
+        self.on_agent_event: Any = None  # optional callable(msg) for proactive/background events
 
     @property
     def connected(self) -> bool:
@@ -654,6 +865,10 @@ class AgentWSAdapter(BotAdapter):
         turn_id = str(msg.get("turn_id") or "")
         if mtype == "agent.hello":
             self.agent_info.update({k: v for k, v in msg.items() if k != "type"})
+            return
+        if mtype in ("assistant.proactive", "tool.started", "tool.progress", "tool.completed", "tool.failed", "tool.cancelled"):
+            if callable(self.on_agent_event):
+                self.on_agent_event(msg)
             return
         target_q = self._turn_queues.get(turn_id)
         if target_q is None and self._turn_queues:
@@ -746,6 +961,8 @@ def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http:/
             system_prompt=sys_prompt,
             temperature=float(cfg.get("temperature", 0.7)),
             max_tokens=int(cfg.get("max_tokens", 256)),
+            is_local_glitter=True,
+            reasoning_effort=str(cfg.get("reasoning_effort") or "off"),
         )
     if kind in ("openai", "openai-sse", "openai_sse", "hermes", "openclaw", "ollama", "vllm"):
         api_key = _configured_key(cfg, "OPENAI_API_KEY")
@@ -788,6 +1005,10 @@ def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http:/
         )
     if kind in ("agent-ws", "agent_ws", "agent", "ws"):
         return agent_ws if agent_ws is not None else AgentWSAdapter()
+    if kind == "enntity-runtime-lite":
+        from .runtime_lite import LiteAdapter
+
+        return LiteAdapter(cfg["presentation"], engine_url)
     if kind in ("enntity-runtime", "enntity_runtime", "enntity"):
         from .enntity_runtime import TOKEN_ENV, EnntityRuntimeAdapter, runtime_command_from_env
 

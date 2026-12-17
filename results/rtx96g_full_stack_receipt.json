@@ -1,0 +1,72 @@
+{
+  "schema": "enntity.sparklive.receipt.v3",
+  "date": "2026-12-16",
+  "hardware": "NVIDIA RTX Spark N1X (6144-core Blackwell SM121, 96 GiB dedicated VRAM + 30.5 GiB Windows RAM / 14.85 GiB WSL2 RAM)",
+  "profile": "rtx-96g",
+  "runtime": "glitter-sm121-sparkles",
+  "resident_sparkles": [
+    "drama3-nvfp4",
+    "flashhead-nvfp4",
+    "parakeet-0.6b",
+    "atd-nvfp4",
+    "qwen3-embedding-4b",
+    "qwen4-35b-a3b",
+    "ltx25_enc (0-GiB staged Gemma-4-12B)"
+  ],
+  "on_demand_sparkles": [
+    "qwen-image-2.1-turbo-nvfp4",
+    "ltx25-22b-nvfp4"
+  ],
+  "memory_gib": {
+    "gpu_dedicated_total": 96.0,
+    "weight_arena_used": 43.31,
+    "weight_arena_cap": 43.94,
+    "at_rest_nvidia_smi_resident_ple": 75.35,
+    "after_image21_nvidia_smi_resident_ple": 77.46,
+    "after_ltx25_demote_nvidia_smi_mmap_ple": 57.88,
+    "ple_demote_ms": 215.4,
+    "ple_auto_repromote_ms": 3016.8
+  },
+  "q4_bank2_systemone_vs_sparkscore_d3": {
+    "vram_saved_gib": 18.2,
+    "voice_tone_7case_accuracy": {
+      "sparkscore_d3": "6/7",
+      "qwen4_bank2": "7/7"
+    },
+    "avg_energy_diff_out_of_4": 0.21,
+    "text_2q_avg_ms": {
+      "sparkscore_d3": 175.1,
+      "qwen4_bank2_sequential": 209.0,
+      "qwen4_bank2_packed_cached": 119.8
+    },
+    "vision_4q_exact_match": true,
+    "vision_4q_ms": {
+      "sparkscore_d3_portrait": 396.8,
+      "qwen4_bank2_sequential_portrait": 362.6,
+      "qwen4_bank2_packed_webcam_320x240": 157.7,
+      "qwen4_bank2_packed_portrait_658tok": 258.4,
+      "qwen4_bank2_packed_repeat_cache_hit_engine_ms": 84.1,
+      "qwen4_bank2_vision_encode_320x240_ms": 10.7,
+      "qwen4_bank2_vision_encode_portrait_ms": 48.9
+    },
+    "bank0_kv_cached_tokens_preserved": "142/142"
+  },
+  "parallel_ple_mmap_gather_16t_vs_1t_ms": {
+    "cold_4tok_dflash2": { "t1": 15.88, "t16": 3.36, "speedup": 4.73 },
+    "cold_30tok_voice_turn": { "t1": 129.97, "t16": 33.35, "speedup": 3.90 },
+    "cold_256tok_prompt_rag": { "t1": 1197.05, "t16": 62.79, "speedup": 19.06 },
+    "hot_4tok": { "t1": 0.02, "t16": 0.16 }
+  },
+  "live_96g_capabilities_verified": {
+    "boot_s": 23.0,
+    "embeddings_2560d_3texts_ms": 328.0,
+    "embeddings_cos_related": 0.784,
+    "embeddings_cos_unrelated": 0.373,
+    "image21_512x512_s": 5.15,
+    "image21_kept_resident_ple": true,
+    "ltx25_25f_forge_s": 9.54,
+    "ltx25_auto_ple_demote_and_repromote": true,
+    "staged_tts_cfg15_pcm_ms": 975.2,
+    "audio_underruns": 0
+  }
+}

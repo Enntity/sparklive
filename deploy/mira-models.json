@@ -1,0 +1,27 @@
+{
+  "drama3": {
+    "source": "hf:Enntity/Drama-3-NVFP4-Sparkle@cdc7b3b717a5827ec2516308c3eacbe4ca376261",
+    "folder": "drama3-nvfp4",
+    "manifest_sha256": "8eef9bc3f9466b78a555a854a16ff69d5d3cdd0716ebbedf8a870f1c510e18a6"
+  },
+  "flashhead": {
+    "source": "hf:Enntity/SoulX-FlashHead-Lite-NVFP4-Sparkle@2b705586d7687bea353c7740670c2dbb2a1fc956",
+    "folder": "flashhead-nvfp4",
+    "manifest_sha256": "5fc6e83a058fa9be364ef64700140b77ccc5a7926c5b6129637a103754c57b9b"
+  },
+  "parakeet": {
+    "source": "hf:Enntity/Parakeet-0.6B-Sparkle@109672353ad032a9d94982cfadd87feec68ecce2",
+    "folder": "parakeet-0.6b",
+    "manifest_sha256": "48ea3b7dbf466f5c2ef153d20dc8bb1d989099d1b57ecf5d11f6208a1c0230eb"
+  },
+  "qwen4": {
+    "source": "hf:Enntity/Qwen4-35B-A3B-NVFP4-Sparkle@6166d2e5eb12fa78358426ee084405328f9fcdb6",
+    "folder": "qwen4-35b-a3b",
+    "manifest_sha256": "57e4680f3ae24921666a77ea9dee86c0abd469da4bb29fbb2944739e6b0966e5"
+  },
+  "qwen-image": {
+    "source": "hf:Enntity/Image-2.1-Turbo-NVFP4-Sparkle@9bf3edbc235f0ba9b6847b08f1b55802afd4a00c",
+    "folder": "qwen-image-2.1-turbo-nvfp4",
+    "manifest_sha256": "fb61528d3e8fc7eef5c1c7618e6bf6db3142313904011798a2260223fa1ae9ba"
+  }
+}

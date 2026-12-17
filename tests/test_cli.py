@@ -42,7 +42,7 @@ class SparkLiveCli(unittest.TestCase):
 
     def test_every_profile_can_be_installed_and_started(self):
         listed = sparklive("profiles").stdout
-        for profile in ("presence", "compact", "single-box", "avatar-only"):
+        for profile in ("presence", "compact", "single-box", "rtx-96g", "rtx-64g", "rtx-32g", "avatar-only"):
             self.assertIn(f"bundle=sparklive-{profile}.json", listed)
             self.assertIn(f" install sparklive-{profile}", sparklive("install", "--profile", profile, "--dry-run").stdout)
             self.assertIn(f"SPARKLIVE_BUNDLE=sparklive-{profile}.json", sparklive("up", "--profile", profile, "--dry-run").stdout)
@@ -91,8 +91,12 @@ class SparkLiveCli(unittest.TestCase):
             self.assertIn("http://localhost:8790", plain)
             self.assertNotIn("https://", plain)
             self.assertIn("SPARKLIVE_HTTPS_PORT=8443", plain)  # how to get the microphone from another computer
-            self.assertIn("needs a mind", plain)  # the default profile runs no language model
+            self.assertNotIn("needs a mind", plain)  # the default `presence` profile runs Qwen4 locally
+            self.assertIn("needs a mind", sparklive("up", "--profile", "compact", env=env).stdout)
             self.assertNotIn("needs a mind", sparklive("up", "--profile", "single-box", env=env).stdout)
+            self.assertNotIn("needs a mind", sparklive("up", "--profile", "rtx-96g", env=env).stdout)
+            self.assertNotIn("needs a mind", sparklive("up", "--profile", "rtx-64g", env=env).stdout)
+            self.assertIn("needs a mind", sparklive("up", "--profile", "rtx-32g", env=env).stdout)
             self.assertNotIn("needs a mind", sparklive("up", "--bot-kind", "claude-code", env=env).stdout)  # it has one
 
     def test_up_gives_the_https_address_the_gateway_really_opened(self):

@@ -30,7 +30,7 @@ Gateway default port: **`:8790`** (proxies engine endpoints to Glitter on **`:87
 ## Speech, Prosody, Vision & LLM
 - `POST /v1/audio/transcriptions` — Parakeet 0.6B STT (raw WAV or OpenAI multipart); returns `text`, timings, AND zero-latency CPU `prosody` (`rms_db`, `peak_db`, `dynamic_range_db`, `brightness_db`, `f0_median_hz`, `f0_range_st`, `f0_end_rise_st`, `voicing_pct`, `speech_ratio`, `active_secs`, `words_per_sec`).
 - `POST /v1/audio/speech` — OpenAI-compatible 44.1 kHz WAV/PCM Drama 3 TTS. `response_format: "json"` answers `{wav_b64, …}` instead, and with `return_codes: true` also `codes` (the 10 codebooks just spoken): how the studio keeps a rolled voice.
-- `POST /v1/systemone` — SparkScore typed multi-question text/vision scoring (`priority: "opportunistic" | "pause"`).
+- `POST /v1/systemone` — Typed multi-question text/vision autonomic scoring (`priority: "opportunistic" | "pause"`), served by Qwen4 Bank-2 (`qwen4-bank2`) by default (with automatic fallback to legacy `sparkscore-d3` when loaded).
 - `POST /v1/chat/completions` — Local Glitter LLM SSE endpoint (when running `single-box` profile).
 - `POST /v1/embeddings` — Local Qwen3-Embedding endpoint.
 
@@ -55,7 +55,7 @@ A mind belongs to one avatar slug. The Voice-Call Bridge uses the mind of whiche
 - `POST /v1/studio/generate-portrait` — On-demand portrait generation with the engine's image model.
 - `POST /v1/studio/roll-voice` — Drama 3 synthetic voice seed generation. Send `portrait_b64` (or `kind`: `man` / `woman`) for a voice that suits the face.
 - `POST /v1/studio/build` — Build, compile, mint 6 voice registers, and hot-register a new avatar. A recording (`voice_wav_b64` with no `voice_codes`) is made into the avatar's voice by the engine's audio encoder, and refused before anything is built on a box whose voice pack has none; `GET /v1/studio/avatars` says which in `can_record_voice`.
-- `POST /v1/studio/mint-voices` — Mint 6 expressive registers for an existing avatar.
+- `POST /v1/studio/mint-voices` — Calibrate an idle registered avatar using its installed voice bank. Send `{"entity":"nova"}` for all five moods or add `"registers":["curious","soft"]` to update only those moods. The main voice stays fixed. The response includes `delivery` for calibrated banks. With no local bank the legacy WAV export remains available.
 - `GET /v1/studio/motions/{slug}` — An avatar's clips, each with its `status` (`ready`, `missing`, `queued` or `generating`) and whether it can be deleted (`removable`).
 - `DELETE /v1/studio/motions/{slug}/{clip_id}` — Delete a clip the listing marks `removable`. A standard clip goes back to `missing`; the clips an avatar rests on stay (`409`).
 - `POST /v1/studio/motions/generate-stream` — Film clips (`clips`, `custom_clips`, or a `tier` with `only_missing`). `directions` (`{clip_id: words}`) films a clip from your own sentence in place of the standard one; empty words, or the standard ones, film the standard clip. The listing gives each clip's `direction` and `default_direction`. Progress comes over SSE: `start`, then for each clip `clip_start`, a `clip_take` for every take (its number `take`, how many there may be `of`, and what the take before it never did, `missed`) and `clip_done` (`ok`, or `error` saying why no take was kept), then `done`.

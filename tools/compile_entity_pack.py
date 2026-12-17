@@ -128,11 +128,16 @@ def encode_voice_ref(
         regs_out = {}
         for rname, rinfo in (reg_meta.get("registers") or {}).items():
             rwav = Path(str(rinfo.get("wav") or ""))
+            if not rwav.is_absolute():
+                rwav = registers_manifest.parent / rwav
             rtxt = str(rinfo.get("text") or transcript)
             if rwav.is_file():
                 regs_out[str(rname).lower()] = _encode_single_wav(dac, rwav, rtxt)
         if regs_out:
             spec["registers"] = regs_out
+            delivery = (reg_meta.get("calibration") or {}).get("delivery")
+            if delivery:
+                spec["delivery"] = delivery
     out_path.write_text(json.dumps(spec))
     os.chmod(out_path, 0o644)
     n_frames = int(spec["num_frames"])

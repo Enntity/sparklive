@@ -228,6 +228,12 @@ h2 { margin: 0 0 18px; font-size: 23px; font-weight: 500; letter-spacing: -.01em
   font-size: clamp(20px, 2.5vw, 31px); line-height: 1.3; opacity: 0; transition: opacity .35s ease, bottom .4s var(--ease);
   pointer-events: none; z-index: 15; }
 #caption.on { opacity: 1; }
+#swatches:not([hidden]) { position: fixed; left: max(18px, 4vw); top: 19vh; display: flex;
+  flex-direction: column; overflow: hidden; border-radius: 16px; border: 2px solid #fff9;
+  box-shadow: 0 6px 28px #0003; pointer-events: none; animation: revealPalette .3s ease-out; }
+#swatches span { display: grid; align-items: center; height: min(10vh,76px);
+  padding: 0 clamp(8px, 1.8vw, 28px); font: 600 clamp(10px,1.2vw,15px) ui-monospace, monospace; }
+@keyframes revealPalette { from { opacity: 0; transform: translateY(8px); } }
 #caption.you { font-size: clamp(16px, 1.7vw, 20px); color: var(--soft); }
 body.nocc #caption { display: none; }
 body.typing #caption { bottom: 28vh; }
@@ -327,6 +333,31 @@ body.dragging #veil { display: grid; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+body[data-scene=call].with-result:not(.drawer) { --fx:-23vw; }
+#job, #result { position:fixed; right:4vw; z-index:6; color:#edf9f9; background:#102129;
+  border:1px solid #ffffff23; box-shadow:0 18px 60px #0004; }
+#job { top:9vh; display:flex; align-items:center; gap:12px; padding:10px 18px; font-size:14px; border-radius:30px; }
+#job i { width:9px; height:9px; background:#64e4cb; border-radius:50%; animation:breathe 1.3s ease infinite alternate; }
+@keyframes resultEnter { from { opacity:0; transform:translate(22%,-50%); } to { opacity:1; transform:translate(0,-50%); } }
+@media(min-width:741px) and (prefers-reduced-motion:no-preference) {
+ #result { animation:resultEnter .65s var(--ease) both; }
+}
+#result { top:47%; transform:translateY(-50%); width:min(46vw,79vh); overflow:auto; max-height:74vh; border-radius:22px; }
+#result img { display:block; width:100%; max-height:57vh; object-fit:contain; }
+#result nav { display:flex; gap:14px; flex-wrap:wrap; padding:16px 6%; border-top:1px solid #ffffff17; }
+#result a { text-decoration:none; color:#aec3d0; font-size:13px; font-weight:550; }
+#result a:hover { text-decoration:underline; }
+#result a[download] { color:#72e8d1; }
+#result button { position:absolute; right:12px; top:10px; background:#142933cd; border-radius:50%; width:30px; height:30px; }
+#job button, #result button { font-size:20px; }
+#job button { line-height:1; }
+body.drawer #result, body.drawer #job { display:none; }
+@media(max-width:740px){
+ body[data-scene=call].with-result:not(.drawer){--fx:0vw;--fs:.78;--fy:-37vh}
+ #result { width:92vw; max-height:43vh; top:auto; bottom:13vh; transform:none; }
+ #result img { max-height:32vh; }
+ #result nav { gap:9px; padding:8px 14px; }
+}
 </style>
 </head>
 <body data-scene="home">
@@ -393,7 +424,11 @@ body.dragging #veil { display: grid; }
   <div id="tag"></div>
   <div id="pip" hidden><video id="selfCam" playsinline autoplay muted></video></div>
   <input id="say" autocomplete="off" maxlength="2000" placeholder="Write to them" aria-label="Write a message" />
+  <div id="job" role="status" hidden><i></i><span id="jobLabel"></span><button id="jobStop" aria-label="Cancel work">×</button></div>
+  <aside id="result" aria-label="Shared result" hidden></aside>
+  <input id="upload" type="file" accept=".txt,.md,.csv,.js,.py,.json,.png,.jpg,.jpeg,.pdf" hidden>
   <div id="dock">
+    <button class="db" id="bUpload" aria-label="Add project file" title="Add project file" hidden>＋</button>
     <button class="db" id="bMic" aria-label="Microphone" title="Microphone"></button>
     <button class="db" id="bCam" aria-label="Camera" title="Let them see you"></button>
     <button class="db on" id="bCc" aria-label="Captions" title="Captions"></button>
@@ -403,6 +438,7 @@ body.dragging #veil { display: grid; }
   </div>
 </section>
 <div id="caption" aria-live="polite"></div>
+<div id="swatches" aria-live="polite" aria-label="Color palette" hidden></div>
 
 <aside class="glass" id="drawer">
   <div class="tabs" id="tabs">
@@ -1310,7 +1346,84 @@ function setLive(kind, text) {
   $("liveDot").className = `dot ${kind}`;
   $("liveText").textContent = text;
 }
+let paletteTimer;
+function showPalette(colors) {
+  const el = $("swatches");
+  if (!Array.isArray(colors) || colors.length < 3 || colors.length > 5 ||
+      colors.some(c => !/^#[a-f0-9]{6}$/i.test(c))) return;
+  el.replaceChildren(...colors.map(color => {
+    const chip = document.createElement("span");
+    chip.textContent = color.toUpperCase();
+    chip.style.backgroundColor = color;
+    const [r,g,b] = color.slice(1).match(/../g).map(x => parseInt(x,16));
+    chip.style.color = (299*r+587*g+114*b) > 140000 ? "#151515" : "white";
+    return chip;
+  }));
+  el.hidden = false;
+  clearTimeout(paletteTimer);
+  paletteTimer = setTimeout(() => { el.hidden = true; }, 8500);
+}
+function hideResult() {
+  $("result").hidden = true;
+  $("result").replaceChildren();
+  document.body.classList.remove("with-result");
+}
+function resetJobs() {
+  hideResult();
+  $("job").hidden = $("bUpload").hidden = true;
+}
+async function showJob(client, job) {
+  $("job").hidden = job.stage !== "progress";
+  if (job.stage === "progress") {
+    $("jobLabel").textContent = job.label;
+    return;
+  }
+  if (!["done", "display"].includes(job.stage)) return;
+  const card = $("result"), links = document.createElement("nav");
+  hideResult();
+  const close = document.createElement("button");
+  close.textContent = "×"; close.ariaLabel = "Close result"; close.onclick = hideResult;
+  card.append(close);
+  for (const source of job.sources || []) {
+    const url = new URL(source.url);
+    if (!["https:", "http:"].includes(url.protocol)) continue;
+    const link = document.createElement("a");
+    link.href = url.href; link.rel = "noopener noreferrer"; link.target = "_blank";
+    link.textContent = (source.title || url.hostname).slice(0, 36) + " ↗";
+    links.append(link);
+  }
+  let preview;
+  for (const item of job.artifacts || []) {
+    if (!/^(image\/(png|jpeg)|text\/(csv|plain)|application\/(json|pdf))$/.test(item.mime)) continue;
+    const link = document.createElement("a");
+    link.href = "data:" + item.mime + ";base64," + item.b64;
+    link.download = item.name; link.textContent = item.name + " ↓"; links.append(link);
+    if (!preview && item.mime.startsWith("image/")) {
+      preview = new Image(); preview.src = link.href; preview.alt = item.name;
+      card.append(preview);
+    }
+  }
+  if (!links.childElementCount) return;
+  card.append(links);
+  card.hidden = false;
+  document.body.classList.add("with-result");
+  if (preview) await preview.decode();
+  requestAnimationFrame(() => {
+    if (card.contains(close) && !card.hidden && card.getClientRects().length)
+      client.callWs?.send(JSON.stringify({type:"lite.displayed", id:job.id}));
+  });
+}
 function wire(client) {
+  $("jobStop").onclick = () => client.callWs?.send(JSON.stringify({type:"lite.cancel"}));
+  $("bUpload").onclick = () => $("upload").click();
+  $("upload").onchange = async () => {
+    const file = $("upload").files[0]; $("upload").value = "";
+    if (!file) return;
+    if (file.size > 3700000) return toast("Choose a file under 3.7 MB");
+    const reader = new FileReader();
+    reader.onload = () => client.callWs?.send(JSON.stringify({type:"lite.upload",name:file.name,b64:reader.result.split(",")[1]}));
+    reader.readAsDataURL(file);
+  };
   let said = "";
   client.addEventListener("telemetry", (e) => {
     const t = e.detail || {};
@@ -1327,6 +1440,11 @@ function wire(client) {
     else if (ev.type === "user.transcript" && ev.text) { said = ""; setCaption(ev.text, { you: true }); }
     else if (ev.type === "assistant.text_delta" && ev.text) { said += ev.text; setCaption(spoken(said)); }
     else if (ev.type === "assistant.turn_end") { if (ev.text) setCaption(spoken(ev.text), { fade: 7000 }); said = ""; }
+    else if (ev.type === "bridge.hello") $("bUpload").hidden = !ev.lite_tools;
+    else if (ev.type === "lite.job") showJob(client, ev.job).catch(() => toast("Couldn’t display result"));
+    else if (ev.type === "lite.receipt" && ev.op === "upload") toast(ev.ok ? "Added " + ev.path : "Couldn’t add file");
+    else if (ev.type === "assistant.proactive") setCaption(spoken(ev.text), {fade:7000});
+    else if (ev.type === "lite.tool" && ev.tool?.name === "show_palette" && ev.tool.ok) showPalette(ev.tool.colors);
     else if (ev.type === "call.error") toast(ev.error);
     else if (ev.type === "bridge.agent_connected" || ev.type === "bridge.agent_disconnected") refreshRuntime();
   });
@@ -1400,15 +1518,21 @@ async function startCall(slug) {
     : "Browsers allow the microphone only over https or on localhost. Here you can type.");
 }
 async function endCall() {
+  $("swatches").hidden = true;
   const client = S.client;
   S.client = null;
+  S.cam = false;
+  $("selfCam").srcObject = null;
+  $("pip").hidden = true;
   closeSay();
   setCaption("");
   document.body.classList.remove("speaking");
   $("live").classList.remove("on");
+  resetJobs();
   await client?.disconnect().catch(() => {});
   $("live").srcObject = null;
   S.slug = "";
+  drawDock();
   await goHome();
 }
 function openSay() { document.body.classList.add("typing"); $("bKey").classList.add("on"); $("say").focus(); }
@@ -1436,30 +1560,46 @@ $("bMic").addEventListener("click", async () => {
   }
   drawDock();
 });
+let camBusy = false;
 $("bCam").addEventListener("click", async () => {
   const c = S.client;
-  if (!c) return;
+  if (!c || camBusy) return;
+  camBusy = true;
   try {
-    if (S.cam) await c.stopCamera();
-    else {
+    if (S.cam) {
+      await c.stopCamera();
+      S.cam = false;
+      $("selfCam").srcObject = null;
+    } else {
       if (!navigator.mediaDevices?.getUserMedia) throw new Error("the camera needs https or localhost");
-      await c.startCamera({ intervalMs: 1500, width: 320, height: 240 });
+      // Unhide #pip BEFORE binding/playing #selfCam so WebKit/Safari & Chrome decode live frames immediately.
+      $("pip").hidden = false;
+      await c.startCamera({ intervalMs: 1500, width: 320, height: 240, previewEl: $("selfCam") });
+      S.cam = Boolean(c.localCamStream);
+      if (S.cam) {
+        if ($("selfCam").srcObject !== c.localCamStream) $("selfCam").srcObject = c.localCamStream;
+        await $("selfCam").play().catch(() => {});
+      }
     }
-    S.cam = Boolean(c.localCamStream);
-    $("selfCam").srcObject = c.localCamStream || null;
-  } catch (err) { S.cam = false; toast(`Camera unavailable: ${err.message}`); }
-  drawDock();
+  } catch (err) {
+    S.cam = false;
+    $("selfCam").srcObject = null;
+    toast(`Camera unavailable: ${err?.message || err}`);
+  } finally {
+    camBusy = false;
+    drawDock();
+  }
 });
 $("bCc").addEventListener("click", () => $("bCc").classList.toggle("on", !document.body.classList.toggle("nocc")));
 $("bKey").addEventListener("click", () => (document.body.classList.contains("typing") ? closeSay() : openSay()));
 $("bEnd").addEventListener("click", endCall);
-$("say").addEventListener("keydown", (e) => {
+$("say").addEventListener("keydown", async (e) => {
   if (e.key !== "Enter") return;
   const text = $("say").value.trim();
   if (!text || !S.client) return;
   $("say").value = "";
   $("live").muted = false;
-  S.client.bargeIn().catch(() => {});
+  await S.client.bargeIn().catch(() => {});
   S.client.sendText(text, { attachCamera: S.cam });
   setCaption(text, { you: true });
 });

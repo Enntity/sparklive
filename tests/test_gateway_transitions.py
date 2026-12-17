@@ -100,3 +100,216 @@ def test_begin_scene_transition_dedups_already_pulled_scene_gen():
     assert hub._trans_pending_cut is True
     assert hub._force_scene_pull is True
     assert hub._live_world_mode is False
+
+
+def test_barge_in_flushes_av_queues_in_lockstep_and_arms_listening_crossfade():
+    from collections import deque
+
+    hub = GlitterMediaHub("http://127.0.0.1:8791")
+    talk_rgb = _solid_rgb(200, 120, 60)
+    hub.last_rgb = talk_rgb
+    hub.last_jpeg = encode_jpeg_rgb(talk_rgb)
+    hub.has_live_rgb = True
+    hub.has_live_frame = True
+    hub.speaking_hint = True
+
+    z48 = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
+    for _ in range(12):
+        hub.frame_q.append(
+            PreparedFrame(
+                rgb=talk_rgb,
+                jpeg=hub.last_jpeg,
+                pcm44=b"\x01\x00" * 1764,
+                pcm48_pkts=(z48, z48),
+                is_speaking=True,
+            )
+        )
+    vq: deque[np.ndarray] = deque([talk_rgb, talk_rgb], maxlen=6)
+    aq: deque[np.ndarray] = deque([z48, z48, z48, z48], maxlen=12)
+    hub.video_subscribers[1] = vq
+    hub.audio_subscribers[1] = aq
+
+    hub.silence_audio_queues()
+
+    # All queued pre-barge-in talking video & audio dropped together (0 A/V skew, 0 silent mouth flaps!)
+    assert len(hub.frame_q) == 0
+    assert len(vq) == 0
+    assert len(aq) == 0
+    # Last displayed frame preserved (zero black screen) and 160 ms attentive listening crossfade armed!
+    assert hub.has_live_frame is True
+    assert len(hub.last_jpeg) > 0
+    assert hub.speaking_hint is False
+    assert hub._trans_pending_barge is True
+    assert hub._barge_trans_ms == 160
+
+
+def test_history_batch_trimming_preserves_kv_prefix_past_turn_six():
+    from bridge.adapters import OpenAISSEAdapter
+    from bridge.call_session import VoiceCallBridge
+
+    bridge = VoiceCallBridge("http://127.0.0.1:8791")
+    adapter = OpenAISSEAdapter("http://127.0.0.1:8791", is_local_glitter=True)
+
+    # 14 turns (28 messages): must NOT drop Turn 1 or shift prefix on Turns 7..14!
+    for i in range(14):
+        bridge.history.append({"role": "user", "content": f"u{i}"})
+        bridge.history.append({"role": "assistant", "content": f"a{i}"})
+        bridge._trim_history()
+    assert len(bridge.history) == 28
+    assert bridge.history[0]["content"] == "u0"
+    msgs = adapter._build_messages("u14", history=bridge.history)
+    # System + all 28 history messages + current user = 30
+    assert len(msgs) == 30
+    assert msgs[1]["content"] == "u0"
+
+    # Turn 15 (30 > 28): batch-trims down to 18 (9 turns) in one step so next 5 turns hit KV cache!
+    bridge.history.append({"role": "user", "content": "u14"})
+    bridge.history.append({"role": "assistant", "content": "a14"})
+    bridge._trim_history()
+    assert len(bridge.history) == 18
+    assert bridge.history[0]["content"] == "u6"
+
+
+def test_voice_turns_attach_live_camera_and_clear_on_stop():
+    import asyncio
+    from bridge.adapters import BotAdapter, BotEvent
+    from bridge.call_session import VoiceCallBridge
+    from bridge.turn_engine import TurnEvent
+
+    seen_snapshots: list[str | None] = []
+
+    class CaptureAdapter(BotAdapter):
+        name = "capture"
+
+        async def stream_turn(
+            self,
+            user_text: str,
+            *,
+            system_hint: str = "",
+            history=None,
+            snapshot_b64: str | None = None,
+            cancel_event=None,
+            **kwargs,
+        ):
+            seen_snapshots.append(snapshot_b64)
+            yield BotEvent(kind="text_delta", text="I can see you clearly.")
+            yield BotEvent(kind="turn_end")
+
+    async def _run():
+        bridge = VoiceCallBridge("http://127.0.0.1:8791")
+        bridge.config["enable_vision_perception"] = False
+        bridge.config["enable_sparkscore_tone"] = False
+        bridge.config["enable_kv_warm"] = False
+        bridge.adapter = CaptureAdapter()
+
+        # Simulate live webcam frame arriving over /ws/call
+        await bridge.ingest_camera_frame("data:image/jpeg;base64,ZmFrZWpwZWc=", motion_score=0.2)
+        assert bridge._camera_active is True
+        assert bridge._fresh_camera_b64() == "ZmFrZWpwZWc="
+
+        # Direct run_turn with attach_camera=True (how voice turn_end launches) receives snapshot
+        async def _fake_resolve():
+            return "mira"
+
+        async def _fake_sync(_ent):
+            return None
+
+        bridge._resolve_entity = _fake_resolve  # type: ignore[method-assign]
+        bridge._sync_mind = _fake_sync  # type: ignore[method-assign]
+
+        # Verify _handle_turn_events attaches camera on voice turn_end
+        launched: list[dict] = []
+        orig_launch = bridge._launch_turn
+
+        def _spy_launch(**kw):
+            launched.append(kw)
+            return asyncio.create_task(asyncio.sleep(0))
+
+        bridge._launch_turn = _spy_launch  # type: ignore[method-assign]
+        await bridge._handle_turn_events([TurnEvent(kind="turn_end", pcm_bytes=b"\x00\x00" * 1600, source="test")])
+        assert len(launched) == 1
+        assert launched[0]["attach_camera"] is True
+        bridge._launch_turn = orig_launch  # type: ignore[method-assign]
+
+        # Turning off camera clears cached frame immediately so next turn gets no image
+        bridge.clear_camera()
+        assert bridge._camera_active is False
+        assert bridge._fresh_camera_b64() is None
+
+        launched.clear()
+        bridge._launch_turn = _spy_launch  # type: ignore[method-assign]
+        await bridge._handle_turn_events([TurnEvent(kind="turn_end", pcm_bytes=b"\x00\x00" * 1600, source="test")])
+        assert len(launched) == 1
+        assert launched[0]["attach_camera"] is False
+
+    asyncio.run(_run())
+
+
+def test_media_pacing_uses_unslewed_time_and_has_a_portable_fallback(monkeypatch):
+    from types import SimpleNamespace
+    from gateway import webrtc_gateway as gateway
+
+    clock = SimpleNamespace(monotonic=lambda: 17.0)
+    monkeypatch.setattr(gateway, "time", clock)
+    assert gateway._select_media_clock()() == 17.0
+    clock.CLOCK_MONOTONIC_RAW = 4
+    clock.clock_gettime = lambda c: 17.29 if c == 4 else 17.0
+    assert gateway._select_media_clock()() == 17.29
+
+    def denied(_clock):
+        raise OSError("not supported")
+
+    clock.clock_gettime = denied
+    assert gateway._select_media_clock()() == 17.0
+
+
+def test_immediate_onset_trims_only_idle_pairs(monkeypatch):
+    from types import SimpleNamespace
+
+    for option, expected in (("0", [0, 2, 3]), ("1", [2, 3])):
+        monkeypatch.setenv("SPARKLIVE_IMMEDIATE_SPEECH", option)
+        hub = GlitterMediaHub("http://127.0.0.1:1")
+        hub._active_chunk_frames = 24
+        hub._reserve_draft_frames = True
+        assert hub._idle_low_water() == (24 if option == "1" else 18)
+        frames = [SimpleNamespace(is_speaking=i in (2, 3), seq=i) for i in range(5)]
+        hub.frame_q.extend(frames)
+        hub.trim_idle_for_speech_onset()
+        assert len(hub.frame_q) == 5  # keep moving until speech arrives
+        assert hub._trim_speech_queue() == 5 - len(expected)
+        assert [f.seq for f in hub.frame_q] == expected
+        assert hub.frame_q.maxlen == 180
+
+
+def test_unconnected_peer_cancels_blocked_microphone_and_ignores_late_tracks():
+    import asyncio
+
+    async def scenario():
+        hub = GlitterMediaHub("http://127.0.0.1:1")
+        first, other = object(), object()
+        hub._peer_tasks = {first: set(), other: set()}
+        stopped = []
+
+        async def blocked():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.append(asyncio.current_task().get_name())
+
+        async def timeout():
+            await hub._stop_peer_tasks(first)
+
+        hub._start_peer_task(first, blocked, "blocked-mic")
+        hub._start_peer_task(other, blocked, "other-mic")
+        hub._start_peer_task(first, timeout, "timeout")
+        timer = next(t for t in hub._peer_tasks[first] if t.get_name() == "timeout")
+        await asyncio.wait_for(timer, 1)
+        assert stopped == ["blocked-mic"]
+        await hub._stop_peer_tasks(first)
+        hub._start_peer_task(first, blocked, "too-late")
+        assert first not in hub._peer_tasks
+        await hub.stop()
+        assert stopped == ["blocked-mic", "other-mic"]
+        assert not hub._peer_tasks
+
+    asyncio.run(scenario())

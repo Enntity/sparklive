@@ -9,6 +9,11 @@
  *   - Drop-in `<spark-live url="http://localhost:8790" entity="mybot"></spark-live>` element
  */
 
+// Two video frames plus a small Web Audio render margin. In a live tool call
+// a 116 ms interval was followed by two packets within 14 ms. Absorb that
+// burst once at onset so adjacent speech samples stay on the same timeline.
+const PAIRED_AUDIO_LEAD_S = 2 / 25 + 0.008;
+
 export class SparkLiveClient extends EventTarget {
   constructor({ url = "", entity = "", mic = false, camera = false } = {}) {
     super();
@@ -19,13 +24,45 @@ export class SparkLiveClient extends EventTarget {
     this.pc = null;
     this.dc = null;
     this.callWs = null;
+    this.streamWs = null;
+    this.transport = "webrtc";
     this.mediaStream = null;
     this.localMicStream = null;
     this.localCamStream = null;
     this._camTimer = null;
     this._camCanvas = null;
     this._camVideo = null;
+    this._camVideoOwned = false;
     this._prevLuma = null;
+    this._videoEl = null;
+    this._iceWatchdog = null;
+    this._callWsReconnectTimer = null;
+    this._disconnected = false;
+    this._wsCanvas = null;
+    this._wsCtx = null;
+    this._wsDecoding = false;
+    this._wsGotFirstFrame = false;
+    this._wsFrameQueue = [];
+    this._wsPumpRaf = 0;
+    this._wsDecodeSeq = 0;
+    this._wsMediaEpoch = 0;
+    this._wsLastVideoPlayAt = 0;
+    this._wsDropSpeakingUntilIdle = false;
+    this._wsDropGuardUntil = 0;
+    this._audioCtx = null;
+    this._audioGain = null;
+    this._audioSources = new Set();
+    this._nextAudioTime = 0;
+    this._wsAudioLead = PAIRED_AUDIO_LEAD_S;
+    this._volSyncHandler = null;
+    this._micCtx = null;
+    this._micSource = null;
+    this._micNode = null;
+    this._micZeroGain = null;
+    this._micPhase = 0;
+    this._micPrevSample = 0;
+    this._lastCamSentAt = 0;
+    this._resumeAudioHandler = null;
     this.connected = false;
   }
 
@@ -44,55 +81,16 @@ export class SparkLiveClient extends EventTarget {
 
   async connect(videoEl = null, { mic = this.micEnabled, camera = this.cameraEnabled } = {}) {
     await this.disconnect();
+    this._disconnected = false;
+    this._videoEl = videoEl;
     this.micEnabled = Boolean(mic);
     this.cameraEnabled = Boolean(camera);
+    this.transport = "webrtc";
 
     // 1. Open interactive `/ws/call` control & event channel
     this._openCallWs();
 
-    // 2. Establish bidirectional WebRTC connection (gives native browser AEC when mic=true!)
-    const pc = new RTCPeerConnection({ iceServers: [] });
-    this.pc = pc;
-    this.mediaStream = new MediaStream();
-    if (videoEl) {
-      videoEl.srcObject = this.mediaStream;
-      videoEl.playsInline = true;
-      videoEl.autoplay = true;
-    }
-
-    pc.ontrack = (ev) => {
-      if (ev.streams && ev.streams[0]) {
-        ev.streams[0].getTracks().forEach((t) => {
-          if (!this.mediaStream.getTracks().some((x) => x.id === t.id)) {
-            this.mediaStream.addTrack(t);
-          }
-        });
-      } else if (ev.track) {
-        this.mediaStream.addTrack(ev.track);
-      }
-      if (videoEl) {
-        videoEl.play?.().catch(() => {});
-      }
-      this._emit("track", { kind: ev.track?.kind });
-    };
-
-    pc.onconnectionstatechange = () => {
-      this.connected = pc.connectionState === "connected";
-      this._emit("state", { state: pc.connectionState });
-    };
-
-    const dc = pc.createDataChannel("director");
-    this.dc = dc;
-    dc.onmessage = (ev) => {
-      try {
-        this._emit("telemetry", JSON.parse(ev.data));
-      } catch {
-        // ignore non-JSON datachannel message
-      }
-    };
-
-    pc.addTransceiver("video", { direction: "recvonly" });
-
+    // 2. Acquire microphone once (shared by WebRTC uplink OR WebSocket PCM fallback)
     if (this.micEnabled && navigator.mediaDevices?.getUserMedia) {
       this.localMicStream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -103,28 +101,117 @@ export class SparkLiveClient extends EventTarget {
         },
         video: false,
       });
-      const micTrack = this.localMicStream.getAudioTracks()[0];
+    }
+
+    // 3. Establish bidirectional WebRTC connection (gives native browser AEC when mic=true!),
+    //    with automatic fallback to paired `/ws/stream?paired=1` + `/ws/call` PCM when NAT/proxy
+    //    blocks WebRTC UDP (e.g., remote browser -> Tailscale HTTPS -> WSL2 NAT).
+    let webrtcSignalled = false;
+    try {
+      const pc = new RTCPeerConnection({ iceServers: [] });
+      this.pc = pc;
+      this.mediaStream = new MediaStream();
+      if (videoEl) {
+        videoEl.srcObject = this.mediaStream;
+        videoEl.playsInline = true;
+        videoEl.autoplay = true;
+      }
+
+      pc.ontrack = (ev) => {
+        if (this.pc !== pc) return;
+        if (ev.streams && ev.streams[0]) {
+          ev.streams[0].getTracks().forEach((t) => {
+            if (!this.mediaStream.getTracks().some((x) => x.id === t.id)) {
+              this.mediaStream.addTrack(t);
+            }
+          });
+        } else if (ev.track) {
+          this.mediaStream.addTrack(ev.track);
+        }
+        if (videoEl) {
+          videoEl.play?.().catch(() => {});
+        }
+        this._emit("track", { kind: ev.track?.kind });
+      };
+
+      const checkState = () => {
+        if (this.pc !== pc || this._disconnected) return;
+        const st = pc.connectionState;
+        const ice = pc.iceConnectionState;
+        if (st === "connected" || ice === "connected" || ice === "completed") {
+          if (this._iceWatchdog) {
+            clearTimeout(this._iceWatchdog);
+            this._iceWatchdog = null;
+          }
+          this.connected = true;
+          this.transport = "webrtc";
+          if (this._liteOwnerUplink) this._startWsMicUplink();
+          this._emit("state", { state: "connected", transport: "webrtc" });
+          return;
+        }
+        if (st === "failed" || ice === "failed") {
+          void this._startWsMediaFallback(videoEl);
+          return;
+        }
+        this.connected = st === "connected";
+        this._emit("state", { state: st, transport: "webrtc" });
+      };
+      pc.onconnectionstatechange = checkState;
+      pc.oniceconnectionstatechange = checkState;
+
+      const dc = pc.createDataChannel("director");
+      this.dc = dc;
+      dc.onmessage = (ev) => {
+        try {
+          this._emit("telemetry", JSON.parse(ev.data));
+        } catch {
+          // ignore non-JSON datachannel message
+        }
+      };
+
+      pc.addTransceiver("video", { direction: "recvonly" });
+      const micTrack = this.localMicStream?.getAudioTracks()[0] || null;
       if (micTrack) {
         pc.addTrack(micTrack, this.localMicStream);
       } else {
         pc.addTransceiver("audio", { direction: "recvonly" });
       }
-    } else {
-      pc.addTransceiver("audio", { direction: "recvonly" });
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      const res = await fetch(`${this.url}/offer`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sdp: pc.localDescription.sdp, type: pc.localDescription.type }),
+      });
+      if (!res.ok) {
+        throw new Error(`WebRTC /offer failed (HTTP ${res.status})`);
+      }
+      const ans = await res.json();
+      await pc.setRemoteDescription(ans);
+      webrtcSignalled = true;
+
+      // If WebRTC ICE cannot pierce NAT/proxy within 1.2s (LAN/localhost connects in <80 ms),
+      // switch cleanly to paired WebSocket A/V without making remote callers wait 2.5s!
+      this._iceWatchdog = setTimeout(() => {
+        this._iceWatchdog = null;
+        if (
+          !this._disconnected &&
+          this.pc === pc &&
+          pc.connectionState !== "connected" &&
+          pc.iceConnectionState !== "connected" &&
+          pc.iceConnectionState !== "completed"
+        ) {
+          void this._startWsMediaFallback(videoEl);
+        }
+      }, 1200);
+    } catch {
+      webrtcSignalled = false;
     }
 
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    const res = await fetch(`${this.url}/offer`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sdp: pc.localDescription.sdp, type: pc.localDescription.type }),
-    });
-    if (!res.ok) {
-      throw new Error(`WebRTC /offer failed (HTTP ${res.status})`);
+    if (!webrtcSignalled && !this._disconnected) {
+      await this._startWsMediaFallback(videoEl);
     }
-    const ans = await res.json();
-    await pc.setRemoteDescription(ans);
 
     if (this.entity) {
       await this.switchEntity(this.entity).catch(() => {});
@@ -133,16 +220,421 @@ export class SparkLiveClient extends EventTarget {
       await this.startCamera().catch((err) => this._emit("error", { error: String(err) }));
     }
     this.connected = true;
-    this._emit("connected", { entity: this.entity, mic: this.micEnabled, camera: this.cameraEnabled });
+    this._emit("connected", {
+      entity: this.entity,
+      mic: this.micEnabled,
+      camera: this.cameraEnabled,
+      transport: this.transport,
+    });
+  }
+
+  _clearWsVideoQueue() {
+    if (this._wsFrameQueue && this._wsFrameQueue.length) {
+      for (const item of this._wsFrameQueue) {
+        try { item.bmp?.close?.(); } catch {}
+      }
+      this._wsFrameQueue.length = 0;
+    }
+    this._wsLastVideoPlayAt = 0;
+  }
+
+  _flushWsAudio({ dropStaleSpeaking = false } = {}) {
+    this._wsMediaEpoch += 1;
+    for (const src of this._audioSources) {
+      try {
+        src.stop();
+        src.disconnect();
+      } catch {
+        // ignore already stopped source
+      }
+    }
+    this._audioSources.clear();
+    this._clearWsVideoQueue();
+    if (this._audioCtx) {
+      this._nextAudioTime = 0;
+    }
+    if (dropStaleSpeaking) {
+      this._wsDropSpeakingUntilIdle = true;
+      this._wsDropGuardUntil = performance.now() + 400;
+    }
+  }
+
+  _schedulePairedAudio(now, duration) {
+    if (this._nextAudioTime > now + 0.360) this._flushWsAudio();
+    let at = this._nextAudioTime;
+    if (!at) {
+      at = now + this._wsAudioLead;
+    } else if (at < now + 0.012) {
+      // Add headroom at the next speech onset only. Moving a still-playable
+      // packet forward here cuts a hole in a word even if no PCM was lost.
+      this._wsAudioLead = Math.min(0.120, this._wsAudioLead + 0.006);
+      if (at < now) {
+        this._emit("audio.underrun", { lateMs: (now - at) * 1000 });
+        at = now + 0.004;
+      }
+    }
+    this._nextAudioTime = at + duration;
+    return at;
+  }
+
+  _startWsVideoPump(ws) {
+    if (this._wsPumpRaf) return;
+    const step = () => {
+      if (this.streamWs !== ws || !this._wsCtx) {
+        this._wsPumpRaf = 0;
+        return;
+      }
+      const q = this._wsFrameQueue;
+      if (q.length > 0) {
+        const ctxRunning = Boolean(this._audioCtx && this._audioCtx.state === "running");
+        const now = ctxRunning ? this._audioCtx.currentTime : performance.now() / 1000;
+        // Draw the most recent frame whose AudioContext presentation timestamp has arrived
+        // so video stays tightly lip-locked to the exact audio buffer playing right now!
+        let drawIdx = -1;
+        for (let i = 0; i < q.length; i++) {
+          if (q[i].playAt <= now + 0.008) {
+            drawIdx = i;
+          } else {
+            break;
+          }
+        }
+        // Safety clamp: never let the queue stall if AudioContext is suspended or just switched clock domains
+        if (drawIdx < 0 && (!ctxRunning || q.length > 10 || q[0].playAt > now + 1.0)) {
+          drawIdx = q.length - 1;
+        }
+        // Preserve every 25 fps frame through minor jitter bursts (only skip ahead if > 60 ms late)
+        if (drawIdx > 0 && now - q[0].playAt < 0.060) {
+          drawIdx = 0;
+        }
+        if (drawIdx >= 0) {
+          for (let i = 0; i < drawIdx; i++) {
+            try { q[i].bmp?.close?.(); } catch {}
+          }
+          const chosen = q[drawIdx];
+          q.splice(0, drawIdx + 1);
+          try {
+            this._wsCtx.drawImage(chosen.bmp, 0, 0, 512, 512);
+          } catch {}
+          try { chosen.bmp?.close?.(); } catch {}
+          if (!this._wsGotFirstFrame) {
+            this._wsGotFirstFrame = true;
+            this._emit("track", { kind: "video", transport: "ws-paired" });
+            if (this._videoEl) {
+              this._videoEl.play?.().catch(() => {});
+            }
+          }
+        }
+      }
+      this._wsPumpRaf = globalThis.requestAnimationFrame
+        ? globalThis.requestAnimationFrame(step)
+        : setTimeout(step, 16);
+    };
+    this._wsPumpRaf = globalThis.requestAnimationFrame
+      ? globalThis.requestAnimationFrame(step)
+      : setTimeout(step, 16);
+  }
+
+  _stopWsVideoPump() {
+    if (this._wsPumpRaf) {
+      if (globalThis.cancelAnimationFrame) {
+        globalThis.cancelAnimationFrame(this._wsPumpRaf);
+      } else {
+        clearTimeout(this._wsPumpRaf);
+      }
+      this._wsPumpRaf = 0;
+    }
+    this._clearWsVideoQueue();
+  }
+
+  async _startWsMediaFallback(videoEl = this._videoEl) {
+    if (this._disconnected || this.streamWs) return;
+    if (this._iceWatchdog) {
+      clearTimeout(this._iceWatchdog);
+      this._iceWatchdog = null;
+    }
+    if (this.dc) {
+      try { this.dc.close(); } catch {}
+      this.dc = null;
+    }
+    if (this.pc) {
+      try { this.pc.close(); } catch {}
+      this.pc = null;
+    }
+    this.transport = "ws-paired";
+
+    // Canvas-backed MediaStream so `<video>` keeps native onplaying/requestVideoFrameCallback!
+    const canvas = document.createElement("canvas");
+    canvas.width = 512;
+    canvas.height = 512;
+    this._wsCanvas = canvas;
+    this._wsCtx = canvas.getContext("2d");
+    this._wsDecoding = false;
+    this._wsGotFirstFrame = false;
+    this._wsDecodeSeq = 0;
+    this._wsDropSpeakingUntilIdle = false;
+    this._wsDropGuardUntil = 0;
+    this._clearWsVideoQueue();
+
+    // Omit frameRequestRate so `captureStream()` captures EVERY canvas paint immediately without
+    // Chromium/WebKit's 40 ms cap dropping every 33.3 ms 60 Hz rAF tick down to 15 fps!
+    const stream = canvas.captureStream ? canvas.captureStream() : new MediaStream();
+    const AudioCtx = globalThis.AudioContext || globalThis.webkitAudioContext;
+    if (AudioCtx) {
+      const ctx = new AudioCtx({ sampleRate: 44100 });
+      const gain = ctx.createGain();
+      const syncGain = () => {
+        if (!this._audioGain) return;
+        const muted = Boolean(this._videoEl && this._videoEl.muted);
+        const vol = this._videoEl && typeof this._videoEl.volume === "number" ? this._videoEl.volume : 1.0;
+        this._audioGain.gain.value = muted ? 0.0 : vol;
+      };
+      // Route WebAudio directly to `ctx.destination` in ws-paired mode (avoids Chrome's hidden
+      // 60-120 ms `createMediaStreamDestination -> <video>` audio delay that caused A/V desync!).
+      gain.connect(ctx.destination);
+      this._audioCtx = ctx;
+      this._audioGain = gain;
+      this._nextAudioTime = 0;
+      syncGain();
+      if (videoEl) {
+        this._volSyncHandler = syncGain;
+        videoEl.addEventListener("volumechange", syncGain);
+      }
+      ctx.resume?.().catch(() => {});
+      this._resumeAudioHandler = () => {
+        if (this._audioCtx && this._audioCtx.state === "suspended") {
+          this._audioCtx.resume().catch(() => {});
+        }
+      };
+      globalThis.addEventListener?.("pointerdown", this._resumeAudioHandler);
+      globalThis.addEventListener?.("keydown", this._resumeAudioHandler);
+    }
+
+    this.mediaStream = stream;
+    if (videoEl) {
+      videoEl.srcObject = stream;
+      videoEl.playsInline = true;
+      videoEl.autoplay = true;
+    }
+
+    const entQ = this.entity ? `&entity=${encodeURIComponent(this.entity)}` : "";
+    const ws = new WebSocket(this._wsUrl(`/ws/stream?paired=1&pcm_rate=44100${entQ}`));
+    ws.binaryType = "arraybuffer";
+    this.streamWs = ws;
+    this._startWsVideoPump(ws);
+
+    ws.onopen = () => {
+      if (this.streamWs !== ws) return;
+      this.connected = true;
+      this._emit("state", { state: "connected", transport: "ws-paired" });
+      if (this.micEnabled && this.localMicStream) {
+        this._startWsMicUplink();
+      }
+    };
+
+    this._wsAudioLead = PAIRED_AUDIO_LEAD_S;
+
+    ws.onmessage = (ev) => {
+      if (this.streamWs !== ws || !(ev.data instanceof ArrayBuffer)) return;
+      const buf = ev.data;
+      if (buf.byteLength < 10) return;
+      const view = new DataView(buf);
+      if (view.getUint8(0) !== 0x03) return;
+      const flags = view.getUint8(5);
+      const isSpeaking = Boolean(flags & 1);
+      const pcmLen = view.getUint32(6, true);
+      if (10 + pcmLen > buf.byteLength) return;
+
+      // Drop any residual in-flight pre-barge-in speaking packets still draining from the TCP socket
+      if (this._wsDropSpeakingUntilIdle) {
+        if (!isSpeaking || performance.now() > this._wsDropGuardUntil) {
+          this._wsDropSpeakingUntilIdle = false;
+        } else {
+          return;
+        }
+      }
+
+      const ctx = this._audioCtx;
+      const ctxRunning = Boolean(ctx && ctx.state === "running");
+      if (pcmLen > 0 && ctx && ctx.state === "suspended") {
+        ctx.resume?.().catch(() => {});
+      }
+      const now = ctxRunning ? ctx.currentTime : performance.now() / 1000;
+      let playAt = now;
+
+      if (pcmLen > 0 && ctx && this._audioGain) {
+        const muted = Boolean(this._videoEl && this._videoEl.muted);
+        const vol = this._videoEl && typeof this._videoEl.volume === "number" ? this._videoEl.volume : 1.0;
+        this._audioGain.gain.value = muted ? 0.0 : vol;
+        const nSamples = pcmLen >> 1;
+        const i16 = new Int16Array(buf, 10, nSamples);
+        const ab = ctx.createBuffer(1, nSamples, 44100);
+        const ch = ab.getChannelData(0);
+        for (let i = 0; i < nSamples; i++) ch[i] = i16[i] / 32768.0;
+        const src = ctx.createBufferSource();
+        src.buffer = ab;
+        src.connect(this._audioGain);
+        playAt = this._schedulePairedAudio(ctx.currentTime, ab.duration);
+        src.start(playAt);
+        this._audioSources.add(src);
+        src.onended = () => this._audioSources.delete(src);
+      } else {
+        // Non-speaking (idle/listening) frame: pace smoothly on a 40 ms grid with a tiny 40 ms
+        // jitter cushion so pairs arriving 17-25 ms apart over Wi-Fi/Tailscale never collapse
+        // onto the same rAF tick, while immediately snapping right after barge-in!
+        if (this._nextAudioTime > now + 0.004) {
+          playAt = this._nextAudioTime;
+        } else if (this._wsLastVideoPlayAt > now - 0.025 && this._wsLastVideoPlayAt < now + 0.16) {
+          playAt = this._wsLastVideoPlayAt + 0.04;
+        } else if (this._wsLastVideoPlayAt === 0) {
+          playAt = now;
+        } else {
+          playAt = now + 0.04;
+        }
+        this._nextAudioTime = 0;
+      }
+      this._wsLastVideoPlayAt = playAt;
+
+      const jpgBytes = new Uint8Array(buf, 10 + pcmLen);
+      if (jpgBytes.byteLength > 0 && this._wsCtx) {
+        const mySeq = ++this._wsDecodeSeq;
+        const myEpoch = this._wsMediaEpoch;
+        const blob = new Blob([jpgBytes], { type: "image/jpeg" });
+        createImageBitmap(blob)
+          .then((bmp) => {
+            if (
+              !this._wsCtx ||
+              this.streamWs !== ws ||
+              this._wsMediaEpoch !== myEpoch ||
+              (this._wsDropSpeakingUntilIdle && isSpeaking)
+            ) {
+              bmp.close?.();
+              return;
+            }
+            const q = this._wsFrameQueue;
+            // Insert ordered by decode sequence so fast/slow JPEG decodes never reorder frames
+            let pos = q.length;
+            while (pos > 0 && q[pos - 1].seq > mySeq) pos--;
+            q.splice(pos, 0, { seq: mySeq, playAt, bmp });
+            while (q.length > 16) {
+              const old = q.shift();
+              try { old?.bmp?.close?.(); } catch {}
+            }
+          })
+          .catch(() => {});
+      }
+    };
+
+    ws.onclose = () => {
+      if (this.streamWs === ws) {
+        this.streamWs = null;
+        this.connected = false;
+        this._emit("state", { state: "disconnected", transport: "ws-paired" });
+      }
+    };
+  }
+
+  _startWsMicUplink() {
+    if (this._micCtx || !this.localMicStream) return;
+    const AudioCtx = globalThis.AudioContext || globalThis.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const src = ctx.createMediaStreamSource(this.localMicStream);
+    const node = ctx.createScriptProcessor(512, 1, 1);
+    const zero = ctx.createGain();
+    zero.gain.value = 0.0;
+    const inRate = ctx.sampleRate || 48000;
+    const outRate = 16000;
+    const ratio = inRate / outRate;
+    this._micPhase = 0;
+    this._micPrevSample = 0;
+    node.onaudioprocess = (ev) => {
+      if (!this.callWs || this.callWs.readyState !== WebSocket.OPEN) return;
+      const track = this.localMicStream?.getAudioTracks()[0];
+      if (!track || !track.enabled) return;
+      const inp = ev.inputBuffer.getChannelData(0);
+      const nIn = inp.length;
+      if (nIn <= 0) return;
+      // Continuous fractional phase accumulator prevents dropping samples per 10.67 ms buffer
+      // (512 / 3 = 170.67 @ 48 kHz -> 16 kHz) and eliminates periodic micro-clicks into ATD/STT.
+      let pos = this._micPhase;
+      const maxOut = Math.ceil((nIn - pos) / ratio) + 1;
+      const out = new Int16Array(maxOut);
+      let written = 0;
+      while (pos < nIn) {
+        const idx = Math.floor(pos);
+        const frac = pos - idx;
+        const s0 = idx < 0 ? this._micPrevSample : inp[idx];
+        const s1 = idx + 1 < nIn ? inp[idx + 1] : inp[nIn - 1];
+        const v = s0 + (s1 - s0) * frac;
+        out[written++] = Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
+        pos += ratio;
+      }
+      this._micPhase = pos - nIn;
+      this._micPrevSample = inp[nIn - 1];
+      if (written > 0) {
+        this.callWs.send(written === out.length ? out.buffer : out.subarray(0, written).slice().buffer);
+      }
+    };
+    src.connect(node);
+    node.connect(zero);
+    zero.connect(ctx.destination);
+    ctx.resume?.().catch(() => {});
+    this._micCtx = ctx;
+    this._micSource = src;
+    this._micNode = node;
+    this._micZeroGain = zero;
+  }
+
+  _stopWsMicUplink() {
+    try { this._micNode?.disconnect(); } catch {}
+    try { this._micSource?.disconnect(); } catch {}
+    try { this._micZeroGain?.disconnect(); } catch {}
+    try { this._micCtx?.close(); } catch {}
+    this._micNode = null;
+    this._micSource = null;
+    this._micZeroGain = null;
+    this._micCtx = null;
   }
 
   _openCallWs() {
+    if (this._callWsReconnectTimer) {
+      clearTimeout(this._callWsReconnectTimer);
+      this._callWsReconnectTimer = null;
+    }
     const ws = new WebSocket(this._wsUrl("/ws/call"));
     this.callWs = ws;
     ws.onmessage = (ev) => {
       if (typeof ev.data !== "string") return;
       try {
         const msg = JSON.parse(ev.data);
+        // Tool calls accept input only over the owner's socket. This also
+        // binds the microphone when the return stream uses WebRTC.
+        if (msg.type === "bridge.hello" && ws === this.callWs) {
+          this._liteOwnerUplink = msg.lite_tools === true;
+          if (this.connected && this.transport === "webrtc") {
+            if (this._liteOwnerUplink) this._startWsMicUplink();
+            else this._stopWsMicUplink();
+          }
+        }
+        if (msg.type === "bridge.hello" && msg.lite && globalThis.isSecureContext &&
+            new URL(ws.url).host === location.host) {
+          // An origin-local capability, never in a URL, config, transcript or log.
+          try {
+            const slot = "sparklive.lite.profile.v1";
+            let key = localStorage.getItem(slot);
+            if (!/^[a-f0-9]{64}$/.test(key)) {
+              const bytes = crypto.getRandomValues(new Uint8Array(32));
+              key = Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
+              localStorage.setItem(slot, key);
+            }
+            ws.send(JSON.stringify({type:"lite.profile", key}));
+          } catch { /* Storage disabled. Keep notes in memory for this call only. */ }
+        }
+        if (msg.type === "call.barge_in") {
+          this._flushWsAudio({ dropStaleSpeaking: true });
+        } else if (msg.type === "assistant.speak_segment") {
+          this._wsDropSpeakingUntilIdle = false;
+        }
         this._emit("event", msg);
         if (msg.type) this._emit(msg.type, msg);
       } catch {
@@ -151,72 +643,207 @@ export class SparkLiveClient extends EventTarget {
     };
     ws.onclose = () => {
       if (this.callWs === ws) this.callWs = null;
+      if (!this._disconnected && this.connected && !this._callWsReconnectTimer) {
+        this._callWsReconnectTimer = setTimeout(() => {
+          this._callWsReconnectTimer = null;
+          if (!this._disconnected && !this.callWs) this._openCallWs();
+        }, 600);
+      }
     };
   }
 
-  async startCamera({ intervalMs = 1500, width = 320, height = 240 } = {}) {
-    if (!navigator.mediaDevices?.getUserMedia) return;
+  async startCamera({ intervalMs = 1500, width = 320, height = 240, previewEl = null } = {}) {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error("the camera needs https or localhost");
+    }
     await this.stopCamera();
-    this.localCamStream = await navigator.mediaDevices.getUserMedia({
-      video: { width: { ideal: width }, height: { ideal: height }, facingMode: "user" },
-      audio: false,
-    });
-    const vid = document.createElement("video");
-    vid.muted = true;
-    vid.playsInline = true;
-    vid.srcObject = this.localCamStream;
-    await vid.play();
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    this._camVideo = vid;
-    this._camCanvas = canvas;
-    this.cameraEnabled = true;
-
-    const pushFrame = () => {
-      if (!this.cameraEnabled || !this.callWs || this.callWs.readyState !== WebSocket.OPEN) return;
-      ctx.drawImage(vid, 0, 0, width, height);
-      const data = ctx.getImageData(0, 0, width, height).data;
-      let sumDiff = 0;
-      let count = 0;
-      const luma = new Uint8Array((width * height) >> 4);
-      let li = 0;
-      for (let i = 0; i < data.length && li < luma.length; i += 64) {
-        const y = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
-        luma[li] = y;
-        if (this._prevLuma) {
-          sumDiff += Math.abs(y - this._prevLuma[li]);
-          count += 1;
+    // Desktop / Continuity / external USB webcams can reject `facingMode: "user"` with
+    // OverconstrainedError, so fall back gracefully to generic video constraints.
+    const constraintsList = [
+      { video: { width: { ideal: width }, height: { ideal: height }, facingMode: "user" }, audio: false },
+      { video: { width: { ideal: width }, height: { ideal: height } }, audio: false },
+      { video: true, audio: false },
+    ];
+    let stream = null;
+    let lastErr = null;
+    for (const constraints of constraintsList) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (err?.name !== "OverconstrainedError" && err?.name !== "ConstraintNotSatisfiedError") {
+          throw err;
         }
-        li += 1;
       }
-      const motion = count > 0 ? sumDiff / (count * 255) : 0.1;
-      this._prevLuma = luma;
-      const jpeg = canvas.toDataURL("image/jpeg", 0.72);
-      this.callWs.send(JSON.stringify({ type: "camera.frame", jpeg_b64: jpeg, motion_score: Number(motion.toFixed(4)) }));
-    };
+    }
+    if (!stream) throw lastErr || new Error("could not open camera");
 
-    this._camTimer = setInterval(pushFrame, intervalMs);
-    this._emit("camera", { enabled: true });
+    this.localCamStream = stream;
+    try {
+      let vid = previewEl || null;
+      let ownHiddenVid = false;
+      if (!vid) {
+        vid = document.createElement("video");
+        // Keep the capture video attached in the DOM (1x1 transparent) rather than detached or
+        // `display:none`, because Safari/WebKit & some Chrome builds refuse to decode frames from
+        // off-DOM/display:none video elements (yielding black 0x0 frames or play() failures).
+        vid.style.cssText =
+          "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0.01;pointer-events:none;";
+        document.body?.appendChild(vid);
+        ownHiddenVid = true;
+      }
+      vid.muted = true;
+      vid.playsInline = true;
+      vid.autoplay = true;
+      vid.srcObject = stream;
+      this._camVideo = vid;
+      this._camVideoOwned = ownHiddenVid;
+
+      // Wait for metadata/first frame (bounded) and explicitly play()
+      await new Promise((resolve) => {
+        if (vid.readyState >= 2 && vid.videoWidth > 0) return resolve();
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(t);
+          vid.removeEventListener("loadeddata", finish);
+          vid.removeEventListener("loadedmetadata", finish);
+          resolve();
+        };
+        const t = setTimeout(finish, 1500);
+        vid.addEventListener("loadeddata", finish, { once: true });
+        vid.addEventListener("loadedmetadata", finish, { once: true });
+        vid.play().catch(() => {});
+      });
+      await vid.play().catch(() => {});
+
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      this._camCanvas = canvas;
+      this._prevLuma = null;
+      this._lastCamSentAt = 0;
+      this.cameraEnabled = true;
+
+      const pushFrame = (force = false) => {
+        if (!this.cameraEnabled || !this.callWs || this.callWs.readyState !== WebSocket.OPEN) return;
+        const vw = vid.videoWidth || 0;
+        const vh = vid.videoHeight || 0;
+        if (vid.readyState < 2 || vw === 0 || vh === 0) return;
+        // Center-crop to preserve camera aspect ratio without squishing 16:9 webcams into 4:3
+        const targetAspect = width / height;
+        const srcAspect = vw / vh;
+        let sx = 0, sy = 0, sw = vw, sh = vh;
+        if (srcAspect > targetAspect) {
+          sw = Math.round(vh * targetAspect);
+          sx = Math.round((vw - sw) / 2);
+        } else if (srcAspect < targetAspect) {
+          sh = Math.round(vw / targetAspect);
+          sy = Math.round((vh - sh) / 2);
+        }
+        ctx.drawImage(vid, sx, sy, sw, sh, 0, 0, width, height);
+        const data = ctx.getImageData(0, 0, width, height).data;
+        let sumDiff = 0;
+        let count = 0;
+        const luma = new Uint8Array((width * height) >> 4);
+        let li = 0;
+        for (let i = 0; i < data.length && li < luma.length; i += 64) {
+          const y = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
+          luma[li] = y;
+          if (this._prevLuma) {
+            sumDiff += Math.abs(y - this._prevLuma[li]);
+            count += 1;
+          }
+          li += 1;
+        }
+        const motion = count > 0 ? sumDiff / (count * 255) : 0.1;
+        this._prevLuma = luma;
+        // Avoid uploading redundant unchanged low-motion frames faster than server vision cadence (3.5s)
+        const nowMs = performance.now();
+        if (!force && motion < 0.045 && this._lastCamSentAt > 0 && nowMs - this._lastCamSentAt < 3400) {
+          return;
+        }
+        this._lastCamSentAt = nowMs;
+        const jpeg = canvas.toDataURL("image/jpeg", 0.78);
+        this.callWs.send(JSON.stringify({ type: "camera.frame", jpeg_b64: jpeg, motion_score: Number(motion.toFixed(4)) }));
+      };
+
+      // Send an immediate first frame as soon as the camera is live (don't wait 1.5s)
+      pushFrame(true);
+      this._camTimer = setInterval(() => pushFrame(false), intervalMs);
+      this._emit("camera", { enabled: true });
+    } catch (err) {
+      // Never leak an open camera track if video setup fails!
+      await this.stopCamera();
+      throw err;
+    }
   }
 
   async stopCamera() {
+    const wasEnabled = this.cameraEnabled || Boolean(this.localCamStream);
     this.cameraEnabled = false;
     if (this._camTimer) {
       clearInterval(this._camTimer);
       this._camTimer = null;
+    }
+    if (this._camVideo) {
+      try { this._camVideo.srcObject = null; } catch {}
+      if (this._camVideoOwned) {
+        try { this._camVideo.remove(); } catch {}
+      }
+      this._camVideo = null;
+      this._camVideoOwned = false;
     }
     if (this.localCamStream) {
       this.localCamStream.getTracks().forEach((t) => t.stop());
       this.localCamStream = null;
     }
     this._prevLuma = null;
+    this._lastCamSentAt = 0;
+    if (wasEnabled && this.callWs && this.callWs.readyState === WebSocket.OPEN) {
+      try { this.callWs.send(JSON.stringify({ type: "camera.stop" })); } catch {}
+    }
     this._emit("camera", { enabled: false });
   }
 
   async disconnect() {
+    this._disconnected = true;
+    this._liteOwnerUplink = false;
+    if (this._callWsReconnectTimer) {
+      clearTimeout(this._callWsReconnectTimer);
+      this._callWsReconnectTimer = null;
+    }
+    if (this._iceWatchdog) {
+      clearTimeout(this._iceWatchdog);
+      this._iceWatchdog = null;
+    }
     await this.stopCamera();
+    this._stopWsMicUplink();
+    this._stopWsVideoPump();
+    this._flushWsAudio();
+    if (this._volSyncHandler && this._videoEl) {
+      this._videoEl.removeEventListener("volumechange", this._volSyncHandler);
+      this._volSyncHandler = null;
+    }
+    if (this._resumeAudioHandler) {
+      globalThis.removeEventListener?.("pointerdown", this._resumeAudioHandler);
+      globalThis.removeEventListener?.("keydown", this._resumeAudioHandler);
+      this._resumeAudioHandler = null;
+    }
+    if (this._audioCtx) {
+      try { await this._audioCtx.close(); } catch {}
+      this._audioCtx = null;
+      this._audioGain = null;
+    }
+    if (this.streamWs) {
+      try { this.streamWs.close(); } catch {}
+      this.streamWs = null;
+    }
+    this._wsCanvas = null;
+    this._wsCtx = null;
     if (this.localMicStream) {
       this.localMicStream.getTracks().forEach((t) => t.stop());
       this.localMicStream = null;
@@ -280,6 +907,7 @@ export class SparkLiveClient extends EventTarget {
   }
 
   async bargeIn() {
+    this._flushWsAudio({ dropStaleSpeaking: true });
     if (this.callWs && this.callWs.readyState === WebSocket.OPEN) {
       this.callWs.send(JSON.stringify({ type: "user.barge_in" }));
       return { ok: true };
