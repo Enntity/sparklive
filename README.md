@@ -9,9 +9,9 @@ SparkLive gives any AI a face and a voice you can call from a browser. Make an a
 
 ## Try Mira with Runtime Lite
 
-[Download the complete Linux ARM64 preview](https://github.com/Enntity/sparklive/releases/download/v0.5.0-rc.1/sparklive-mira-0.5.0-rc.1-linux-arm64.tar.gz) · [Setup and conversation prompts](docs/MIRA_DEMO.md) · [Standalone Lite](https://github.com/Enntity/enntity-runtime-lite/releases/tag/v0.4.0)
+[Download the complete Linux ARM64 preview](https://github.com/Enntity/sparklive/releases/download/v0.5.0-rc.1/sparklive-mira-0.5.0-rc.1-linux-arm64.tar.gz) · [Setup and conversation prompts](docs/MIRA_DEMO.md) · [Standalone Lite](https://github.com/Enntity/enntity-runtime-lite/releases/tag/v0.4.1)
 
-Talk to Mira while she makes a poster. Ask her to change one detail, then have her use Python to sample the colors. This research preview ships with the matching native Glitter build, a calibrated Mira pack and Runtime Lite 0.4.0. Five model packs download separately (about 81 GB). It targets a 128 GB RTX Spark with a 96 GiB GPU allocation. Use the release archive for this call. The standard Compose profiles below have different dependencies.
+Talk to Mira while she makes a poster. Ask her to change one detail, then have her use Python to sample the colors. This research preview ships with the matching native Glitter build, a calibrated Mira pack and Runtime Lite 0.4.1. Five model packs download separately (about 81 GB). It targets a 128 GB RTX Spark with a 96 GiB GPU allocation. Use the release archive for this call. The standard Compose profiles below have different dependencies.
 
 ## What you get
 

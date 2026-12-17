@@ -1,6 +1,6 @@
 # Make a poster with Mira
 
-This is the local research preview of SparkLive 0.5.0-rc.1. It uses a single RTX Spark, a browser microphone and Runtime Lite 0.4.0. The caller in the recording uses synthetic speech through the microphone input. You can speak normally. No hosted account, provider key, private avatar files or other Enntity checkout is required.
+This is the local research preview of SparkLive 0.5.0-rc.1. It uses a single RTX Spark, a browser microphone and Runtime Lite 0.4.1. The caller in the recording uses synthetic speech through the microphone input. You can speak normally. No hosted account, provider key, private avatar files or other Enntity checkout is required.
 
 ## Before you download
 
@@ -44,6 +44,6 @@ The model chooses its words and calls the tools live. Images, timing, motion and
 
 ## What is running
 
-The package contains SparkLive, a native Linux ARM64 Glitter build with staged Drama speech and Q4 Bank 2, [Runtime Lite 0.4.0](https://github.com/Enntity/enntity-runtime-lite/releases/tag/v0.4.0), the Docker sandbox recipe and Mira's sealed pack. Parakeet, Drama, FlashHead and Qwen4 stay loaded. The image model loads on demand. Audio uses hybrid voice activity detection and the paired WebSocket browser transport. This profile omits avatar filming and optional embedding and ATD models. The regular Compose instructions serve the other profiles.
+The package contains SparkLive, a native Linux ARM64 Glitter build with staged Drama speech and Q4 Bank 2, [Runtime Lite 0.4.1](https://github.com/Enntity/enntity-runtime-lite/releases/tag/v0.4.1), the Docker sandbox recipe and Mira's sealed pack. Parakeet, Drama, FlashHead and Qwen4 stay loaded. The image model loads on demand. Audio uses hybrid voice activity detection and the paired WebSocket browser transport. This profile omits avatar filming and optional embedding and ATD models. The regular Compose instructions serve the other profiles.
 
 A connection uses a single call-scoped Lite process. Lite has no continuous autonomy loop. The model can keep talking while image work runs. When a foreground command takes more than five seconds, the gateway can start a phone gesture. It gives speech and incoming results priority. A fast command can finish without any gesture at all.

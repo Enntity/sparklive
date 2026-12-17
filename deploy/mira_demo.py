@@ -21,7 +21,7 @@ DIST = ROOT / 'release'
 ENGINE = DIST / 'engine'
 LITE = DIST / 'lite'
 MIRA = DIST / 'mira-avatar'
-IMAGE = 'enntity-lite-workspace:0.4.0'
+IMAGE = 'enntity-lite-workspace:0.4.1'
 MODEL_LOCK = json.loads((ROOT / 'deploy/mira-models.json').read_text())
 LOCAL = '127.0.0.1'
 
@@ -54,7 +54,7 @@ def check_release():
         expected, name = line.split('  ', 1)
         p = DIST / name
         require(p.is_file() and digest(p) == expected, f'Damaged or incomplete release file: {name}')
-    require(json.loads((LITE / 'package.json').read_text())['version'] == '0.4.0', 'Incorrect Lite version')
+    require(json.loads((LITE / 'package.json').read_text())['version'] == '0.4.1', 'Incorrect Lite version')
 
 
 def check_pack(folder, spec, *, full):
