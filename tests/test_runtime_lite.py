@@ -211,6 +211,11 @@ class AutonomicSpeech(unittest.TestCase):
         b.fast_vad.eager_hangover_frames = 5
         b.fast_vad.commit_hangover_frames = 18
         self.assertEqual(b._can_score_draft(draft), 0)
+        b.fast_vad.commit_hangover_frames = 27
+        draft.started_at -= 0.130
+        self.assertTrue(b._can_score_draft(draft))
+        draft.started_at -= 0.100
+        self.assertFalse(b._can_score_draft(draft))
         b.fast_vad.commit_hangover_frames = 32
         self.assertGreater(b._can_score_draft(draft), 0)
         draft.confirmed.set()

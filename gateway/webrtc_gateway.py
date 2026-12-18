@@ -440,6 +440,8 @@ class GlitterMediaHub:
         self._drop_silent_on_next_speech: bool = False
         self._immediate_speech = os.environ.get("SPARKLIVE_IMMEDIATE_SPEECH") == "1"
         self._last_broadcast_was_speaking: bool = False
+        self._empty_after_speech = 0
+        self.speech_gap_frames_total = 0
         self._used_idle_pingpong: bool = False
         self._idle_loop_frames: list[PreparedFrame] = []
         self._idle_ping_idx: int = 0
@@ -845,6 +847,7 @@ class GlitterMediaHub:
         self._pull_wake.set()
 
     def _reset_ws_playout(self):
+        self._empty_after_speech = 0
         self._broadcast_wake.set()
         # Drain any queued binary media packets from WS send queues while preserving JSON telemetry.
         for client in list(self.ws_clients.values()):
@@ -1206,6 +1209,18 @@ class GlitterMediaHub:
                 return None
         return None
 
+    def _observe_speech_gap(self, frame: PreparedFrame | None) -> None:
+        # A stall may emit consecutive sequence numbers with invented silent
+        # pairs. Count them only if more real speech follows before any idle
+        # render. Genuine silence inside a speaking frame is part of the voice.
+        if frame is None:
+            if self._last_broadcast_was_speaking or self._empty_after_speech:
+                self._empty_after_speech += 1
+            return
+        if frame.is_speaking:
+            self.speech_gap_frames_total += self._empty_after_speech
+        self._empty_after_speech = 0
+
     async def _broadcast_loop(self):
         t0 = _media_time()
         v_idx = 0
@@ -1213,6 +1228,8 @@ class GlitterMediaHub:
         zero48 = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
         while True:
             if not self.has_active_viewers():
+                self._empty_after_speech = 0
+                self._last_broadcast_was_speaking = False
                 await asyncio.sleep(0.08)
                 t0 = _media_time() - v_idx / VIDEO_FPS
                 continue
@@ -1242,6 +1259,7 @@ class GlitterMediaHub:
                 continue
 
             frame = self.frame_q.popleft() if self.frame_q else None
+            self._observe_speech_gap(frame)
             wake_thresh = self._speak_target_frames() if self.speaking_hint else self._idle_target_frames()
             if len(self.frame_q) <= wake_thresh:
                 self._pull_wake.set()
@@ -1626,6 +1644,7 @@ class GlitterMediaHub:
                         self.telemetry["ws_viewers"] = len(self.ws_clients)
                         self.telemetry["video_active"] = self.has_active_viewers()
                         self.telemetry["pull_chunks_total"] = self.pull_chunks_total
+                        self.telemetry["speech_gap_frames_total"] = self.speech_gap_frames_total
                         tel_cf = int(self.telemetry.get("chunk_frames") or 0)
                         if tel_cf > 0 and tel_cf != self._active_chunk_frames:
                             tel_lw = self.telemetry.get("live_world")
@@ -2582,6 +2601,7 @@ def create_app(
                 data["video_active"] = hub.has_active_viewers()
                 data["overlay"] = hub.overlay_status()
                 data["pull_chunks_total"] = hub.pull_chunks_total
+                data["speech_gap_frames_total"] = hub.speech_gap_frames_total
                 data["webrtc_enabled"] = ENABLE_WEBRTC
                 data["auth_enabled"] = auth_manager.enabled
                 data["https_port"] = req.app[HTTPS_KEY]["port"]  # where a page on plain http can find the microphone

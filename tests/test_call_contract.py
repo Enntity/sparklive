@@ -99,3 +99,73 @@ class RegisteredCalls(unittest.TestCase):
         pin = json.loads((folder / "core.lock.json").read_text())
         self.assertEqual(hashlib.sha256((folder / "call-contract.json").read_bytes()).hexdigest(),
                          pin["files"]["contract.json"])
+
+
+class CallScheduling(unittest.IsolatedAsyncioTestCase):
+    async def test_registered_preview_window_and_explicit_overrides(self):
+        from types import SimpleNamespace
+        from bridge.call_session import VoiceCallBridge
+        for owner in ("persistent", "session"):
+            with patch.dict(os.environ, {}, clear=True):
+                bridge = VoiceCallBridge("http://127.0.0.1:1")
+                bridge.config["_registration"] = object()
+                bridge.adapter = SimpleNamespace(policy=CONTRACT["policy"][owner])
+                bridge._set_draft_window()
+                self.assertEqual(bridge.fast_vad.eager_hangover_frames, 4)
+                self.assertEqual(bridge.fast_vad.commit_hangover_frames, 26)
+                self.assertFalse(await bridge._use_atd())
+                self.assertTrue(bridge._reserve_for_preview())
+                bridge.config["turn_detector"] = "atd"
+                self.assertTrue(await bridge._use_atd())
+            with patch.dict(os.environ, SPARKLIVE_VAD_EAGER_MS="160", SPARKLIVE_TURN_DETECTOR="atd",
+                            SPARKLIVE_CONVERSATIONAL="0"):
+                bridge = VoiceCallBridge("http://127.0.0.1:1")
+                bridge.config["_registration"] = object()
+                bridge.adapter = SimpleNamespace(policy=CONTRACT["policy"][owner])
+                bridge._set_draft_window()
+                self.assertEqual(bridge.fast_vad.eager_hangover_frames, 8)
+                self.assertFalse(bridge._reserve_for_preview())
+                self.assertTrue(await bridge._use_atd())
+
+    async def test_short_hybrid_pause_preserves_recognizer_context_only(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from bridge.call_session import VoiceCallBridge, pcm16k_to_wav
+        from bridge.turn_engine import TurnEvent
+        bridge = VoiceCallBridge("http://127.0.0.1:1")
+        bridge.config["_registration"] = object()
+        bridge.adapter = SimpleNamespace(policy=CONTRACT["policy"]["persistent"])
+        bridge._start_speculative_draft = Mock()
+        for source, silence, pad in [("hybrid_vad", 80, 160), ("hybrid_vad", 240, 0), ("atd", 80, 0)]:
+            raw = bytes([12, 17]) * 320 + bytes(32 * silence)
+            pause = TurnEvent(kind="eager_end", source=source, pcm_bytes=raw, meta={"silence_ms": silence})
+            await bridge._handle_turn_events([pause])
+            bridge._start_speculative_draft.assert_called_with(pcm16k_to_wav(raw + bytes(32 * pad)))
+            self.assertEqual(pause.pcm_bytes, raw)
+
+    async def test_directed_anchor_does_not_authorize_an_alternate_reference(self):
+        from types import SimpleNamespace
+        from bridge.call_session import VoiceCallBridge
+        b = VoiceCallBridge("http://127.0.0.1:1")
+        b.adapter = SimpleNamespace(policy=CONTRACT["policy"]["persistent"],
+                                    info={"features": ["directedSpeech", "shortSpokenTurns"]})
+        self.assertTrue(b._direction_enabled("sample"))
+        self.assertEqual(b._voice_policy("sample"), ((), ()))
+        self.assertEqual(b._sentence_splitter().push("Oh wow! "), [])
+        opening = "Head of security who's scared of doorbells?"
+        second = " That's a promotion in title only."
+        for chunks in [[opening + second], [opening, second], list(opening + second)]:
+            splitter = b._sentence_splitter()
+            self.assertEqual([line for chunk in chunks for line in splitter.push(chunk)], [])
+            self.assertEqual(splitter.flush(), [opening + second])
+        splitter = b._sentence_splitter()
+        splitter.push(opening)
+        self.assertEqual(splitter.flush(), [opening])
+        long = "That walk took us past the bakery and the playground all the way to the river."
+        self.assertEqual(b._sentence_splitter().push(long + " Then"), [long])
+        plan = b.embodiment.plan_segment("No way!", directed=True, reply_role="reply", knee_tone="excited")
+        spoken = b._finalize_speech_plan(plan, entity="sample")
+        self.assertEqual(spoken.voice_register, "warm")
+        self.assertTrue(spoken.text.startswith("["))
+        b.adapter.info = {}
+        self.assertFalse(b._direction_enabled("sample"))

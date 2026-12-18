@@ -1,12 +1,14 @@
 {
   "name": "@enntity/runtime-core",
-  "version": "0.1.0",
-  "sha256": "88b23ecb1e35c517b342276b93c882a4566f008f0841a8801289e929b20b325f",
+  "version": "0.2.0",
+  "sha256": "5d02bf5299f689e0604a1487f69417ce2de994f5b1d48d2034cc998a6a060b03",
   "files": {
     "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
-    "package.json": "d4f6fab85f18c80f03b88ec4306d8d064710c7a7c9f382d434acfc7a4abd0ebd",
+    "package.json": "03f6099709a593e5239c2e4c6bd078c6062e89762406ec66fa65da579e3aeb5e",
     "call.js": "a2802d23bb60628a4dcfebf70522dabc9472bef7b566a5fc2880430843d18476",
     "contract.json": "8da82aa97521099d0fba3bf828cb8b9571d025c3dad1e0814d3136563d91ccfe",
-    "turn.js": "068fe32d2a3a25c541d67e593c96876e9b2e9b11b904a2db472b2ee3468d62e3"
+    "turn.js": "068fe32d2a3a25c541d67e593c96876e9b2e9b11b904a2db472b2ee3468d62e3",
+    "providers.js": "a772df1ac0f84d7cdc3d3fa1bd51b5aa8834b015bc0ad55854d7234c658eb002",
+    "tools.js": "5f19bfbd6ac2a5b4bb5d87213d4d6ebf462f95d127fd4c58dba4219aa8c675ff"
   }
 }

@@ -737,6 +737,8 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         await self.bridge.ingest_mic_pcm16k(make_sine(220.0, 0.20, amp=0.25) + make_silence(0.36))
         result = await asyncio.wait_for(self.bridge._turn_task, timeout=2)
         self.assertEqual(result["timing"]["stage_outcome"], "no_lead")
+        self.assertEqual(result["timing"]["stage_waiting_for"], "transcript")
+        self.assertIsNotNone(result["timing"]["draft_token_ms"])
         self.assertEqual(self.stage_calls, [])
         self.assertEqual(self.commit_staged_calls, [])
         self.assertEqual(len(self.spoken_calls), 1)
@@ -760,6 +762,28 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertEqual(result["timing"]["stage_outcome"], "committed")
         self.assertEqual(len(self.commit_staged_calls), 1)
         self.assertEqual(self.spoken_calls, [])
+
+    async def test_stalled_stage_falls_back_once_without_a_second_deadline(self):
+        self.staged_enabled = True
+        self.stage_gate.clear()
+        self.stt_text_queue = ["Did you hear me?"]
+        self.chat_script = [{"text_chunks": ["That was quite a surprise. "]}]
+        await self.bridge.ingest_mic_pcm16k(make_sine(220., 0.20, amp=0.25) + make_silence(.14))
+        for _ in range(100):
+            if self.stage_calls:
+                break
+            await asyncio.sleep(.01)
+        self.assertEqual(len(self.stage_calls), 1)
+        # The prefill budget elapsed before the caller finished speaking.
+        self.bridge._spec_draft.stage_started_at -= 1
+        await self.bridge.ingest_mic_pcm16k(make_silence(.22))
+        try:
+            result = await asyncio.wait_for(self.bridge._turn_task, .65)
+        finally:
+            self.stage_gate.set()
+        self.assertEqual(result["timing"]["stage_outcome"], "stage_timeout")
+        self.assertEqual(self.commit_staged_calls, [])
+        self.assertEqual(len(self.spoken_calls), 1)
 
     async def test_prefill_header_allows_commit_before_stage_body(self):
         self.staged_enabled = self.early_headers = True

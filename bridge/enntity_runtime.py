@@ -281,13 +281,14 @@ class EnntityRuntimeAdapter(BotAdapter):
 
     # ---- turns -------------------------------------------------------------------------------
 
-    async def preview(self, text: str) -> dict:
+    async def preview(self, text: str, *, turn_id: str = "") -> dict:
         """A private projection, never a prompt. Old runtimes stay commit-only."""
         await self._connect()
         if self.policy["preview"] != "readonly" or "voicePreview" not in self.info.get("features", ()):
             return {}
         response = await asyncio.wait_for(await self._rpc(
-            "enntity/voice/preview", {"sessionId": self._session_id, "text": text}), timeout=1.6)
+            CONTRACT["preview"], {"sessionId": self._session_id, "text": text,
+                                  **({"_meta": {CONTRACT["turn"]: turn_id}} if turn_id else {})}), timeout=1.6)
         return response.get("opening") or {}
 
     async def _ready(self):
@@ -299,6 +300,10 @@ class EnntityRuntimeAdapter(BotAdapter):
             if turn_id:
                 params["_meta"] = {CONTRACT["turn"]: turn_id}
             await self._send({"method": "session/" + op, "params": params})
+
+    async def cancel_preview(self, turn_id: str) -> None:
+        if self.registration and self.policy.get("preview") == "readonly" and turn_id:
+            await self._control("cancel", turn_id)
 
     async def notify_barge_in(self) -> None:
         try:
@@ -312,7 +317,7 @@ class EnntityRuntimeAdapter(BotAdapter):
     ) -> AsyncIterator[BotEvent]:
         tasks = []
         done = None
-        turn_id = uuid.uuid4().hex
+        turn_id = kwargs.get("preview_turn_id") or uuid.uuid4().hex
         updates = asyncio.Queue()
 
         async def control(event, op):

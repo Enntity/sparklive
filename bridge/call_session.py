@@ -29,6 +29,7 @@ import os
 import re
 import struct
 import time
+import uuid
 import wave
 from typing import Any, Callable
 
@@ -213,6 +214,10 @@ class SpeculativeDraft:
     stt_done_at: float = 0.0
     stt_engine_ms: float | None = None
     first_token_at: float = 0.0
+    first_segment_at: float = 0.0
+    preview_state: str = "none"
+    preview_turn_id: str = ""
+    missing_at_commit: str = ""
     stage_id: str = ""
     staged_text: str = ""
     staged_register: str = ""
@@ -297,10 +302,15 @@ class VoiceCallBridge:
         self._anchored_cfg = float(os.environ.get("SPARKLIVE_ANCHORED_CFG", REGISTER_PROFILES["warm"]["cfg_gamma"]))
         if not 1.0 <= self._anchored_cfg <= 3.0:
             raise ValueError("SPARKLIVE_ANCHORED_CFG must be between 1 and 3")
+        self._default_reservation = (
+            "SPARKLIVE_CONVERSATIONAL" not in os.environ and "conversational" not in (initial_config or {})
+        )
+        self._default_vad = not (initial_config and "turn_detector" in initial_config) and "SPARKLIVE_TURN_DETECTOR" not in os.environ
         self.fast_vad = HybridFastVAD(
             eager_hangover_frames=int(os.environ.get("SPARKLIVE_VAD_EAGER_MS", "240")) // 20,
             commit_hangover_frames=int(os.environ.get("SPARKLIVE_VAD_COMMIT_MS", "520")) // 20,
         )
+        self._initial_eager_frames = self.fast_vad.eager_hangover_frames
         self.atd = AtdTurnDetector(self.engine_url)
         self._atd_available: bool | None = None
         self._atd_checked_at: float = 0.0
@@ -382,8 +392,27 @@ class VoiceCallBridge:
         """Whether the engine on this box runs a language model."""
         return bool((await self._engine_capabilities()).get("llm"))
 
-    async def _use_atd(self) -> bool:
+    def _early_call(self) -> bool:
+        return bool(self.config.get("_registration") and self.config.get("enable_eager_drafting", True)
+                    and policy(self.adapter).get("preview") in ("draft", "readonly"))
+
+    def _reserve_for_preview(self) -> bool:
+        return bool(self.config.get("conversational") or (self._default_reservation and self._early_call()))
+
+    def _turn_detector(self) -> str:
         mode = str(self.config.get("turn_detector") or "auto").strip().lower()
+        # Explicit ATD/auto selections still win. Registered preview-capable
+        # calls use the same two-phase detector as the conversational launcher.
+        return "hybrid_vad" if mode == "auto" and self._default_vad and self._early_call() else mode
+
+    def _set_draft_window(self) -> None:
+        if "SPARKLIVE_VAD_EAGER_MS" not in os.environ:
+            self.fast_vad.eager_hangover_frames = (
+                min(4, self._initial_eager_frames) if self._early_call() else self._initial_eager_frames
+            )
+
+    async def _use_atd(self) -> bool:
+        mode = self._turn_detector()
         if mode in ("hybrid_vad", "energy_vad", "vad"):
             return False
         if mode == "atd":
@@ -413,7 +442,8 @@ class VoiceCallBridge:
             active, cues = self._voice_policy(entity)
             safe["voice_delivery"] = {"entity": entity, "registers": sorted(active), "warm_cues": sorted(cues)}
         safe["call_clients"] = len(self.call_clients)
-        safe["active_turn_detector"] = "atd" if self._atd_available else str(self.config.get("turn_detector") or "hybrid_vad")
+        detector = self._turn_detector()
+        safe["active_turn_detector"] = "atd" if detector == "auto" and self._atd_available else detector
         safe["running_background_tasks"] = len(self.tool_manager.running_tasks())
         return safe
 
@@ -423,6 +453,8 @@ class VoiceCallBridge:
             raise web.HTTPConflict(text="Bound runtime settings are private")
         await self.barge_in(reason="config_change")
         clean = {k: v for k, v in patch.items() if v is not None}
+        if "turn_detector" in clean:
+            self._default_vad = False
         if ("base_url" in clean or "runtime_url" in clean) and "api_key" not in clean:
             clean["api_key"] = ""
         if self._config_without_mind is not None:
@@ -461,6 +493,7 @@ class VoiceCallBridge:
             candidate.pop("_registration", None)
         adapter = create_adapter_from_config(candidate, engine_url=self.engine_url, agent_ws=self.agent_ws)
         self.config, self.adapter = candidate, adapter
+        self._set_draft_window()
         if old_adapter is not self.agent_ws and old_adapter is not self.adapter:
             await old_adapter.close()
 
@@ -551,9 +584,11 @@ class VoiceCallBridge:
         self._spec_draft = None
         if draft is None:
             return
-        if self.config.get("conversational") and hasattr(self.hub, "reserve_draft_window"):
+        if self._reserve_for_preview() and hasattr(self.hub, "reserve_draft_window"):
             self.hub.reserve_draft_window(False)
         draft.cancel_event.set()
+        if draft.preview_turn_id:
+            self._track_aux(self.adapter.cancel_preview(draft.preview_turn_id))
         if draft.stage_task and not draft.stage_task.done():
             draft.stage_task.cancel()
         if draft.staged_started and draft.stage_id:
@@ -693,18 +728,24 @@ class VoiceCallBridge:
     def _direct_delivery(self) -> bool:
         return self._casual_delivery() and getattr(self.adapter, "autonomic", False) is True
 
+    def _feature(self, key: str) -> bool:
+        info = getattr(self.adapter, "info", None)
+        return isinstance(info, dict) and key in (info.get("features") or ())
+
     def _direction_enabled(self, entity: str) -> bool:
         if policy(self.adapter).get("preview") == "draft":
             if self._direct_delivery() or delivery_override():
                 return self._direct_delivery()
-        return entity in self.voice_profiles and self._voice_consistency_mode() == "anchored"
+        # Opted-in bridge synthesis may direct the anchor on uncalibrated
+        # packs. Alternative references still require the Studio allowlist.
+        return (entity in self.voice_profiles or self._feature("directedSpeech")) and self._voice_consistency_mode() == "anchored"
 
     def _voice_policy(self, entity: str):
         if not self._direction_enabled(entity):
             return (), ()
         if policy(self.adapter).get("preview") == "draft" and (register_override() or entity not in self.voice_profiles):
             return getattr(self.adapter, "expressive_registers", ()), ()
-        return self.voice_profiles[entity]
+        return self.voice_profiles.get(entity, ((), ()))
 
     def _can_direct_draft(self, entity: str) -> bool:
         # Use existing telemetry only. Smaller installations can still direct from the reply itself.
@@ -713,13 +754,13 @@ class VoiceCallBridge:
                 and caps.get("scorer_backend", "qwen4-bank2") == "qwen4-bank2")
 
     def _can_score_draft(self, draft: SpeculativeDraft, entity: str = "") -> bool:
-        # A single Q4 Bank-2 decision shares the foreground queue with Bank 0.
-        # Skip it when STT left too little time for drafting and Drama prefill.
+        # One Q4 Bank-2 decision overlaps Bank 0. Allow a slow STT slice,
+        # but skip very short windows and never block on classification.
         window = (self.fast_vad.commit_hangover_frames - self.fast_vad.eager_hangover_frames) * 0.020
         return (self._can_direct_draft(entity)
                 and not draft.promoted and not draft.cancel_event.is_set()
                 and not self._is_assistant_playing()
-                and window - (time.monotonic() - draft.started_at) >= 0.400)
+                and window - (time.monotonic() - draft.started_at) >= 0.270)
 
     async def _classify_draft(self, user_text: str, hint: str, delivery: DraftTone) -> str:
         """Run alongside speech. No dependency from the text or audio path to this task."""
@@ -773,10 +814,14 @@ class VoiceCallBridge:
         limit = self._first_clause_chars()
         # A compact agent finishes most replies inside the eager window. Keep a brief thought
         # on one breath instead of resetting the cadence at its first comma.
-        if self._casual_delivery() and limit:
+        if (self._casual_delivery() or self._feature("shortSpokenTurns")) and limit:
             # Keep a short answer in one acoustic context. A second prefill
             # after only a few words can starve the following video block.
-            return StreamingSentenceSplitter(first_min_chars=42, first_clause_chars=max(88, limit),
+            # A streaming Say can reach punctuation before its text argument
+            # closes. Give a short second sentence room to arrive. The
+            # speech_complete event still flushes a one-sentence Say at once.
+            minimum = 64 if self._feature("shortSpokenTurns") else 42
+            return StreamingSentenceSplitter(first_min_chars=minimum, first_clause_chars=max(88, limit),
                                              min_clause_tail=18, join_short=True)
         if policy(self.adapter).get("preview") == "draft" and limit:
             return StreamingSentenceSplitter(first_min_chars=16, first_clause_chars=max(48, limit), min_clause_tail=12)
@@ -919,7 +964,7 @@ class VoiceCallBridge:
                 tools=tools_snap or None,
                 kv_bank=0,
             )
-        if (self._can_direct_draft(entity)
+        if ((self._can_direct_draft(entity) or self._runtime_classifier() == "qwen4-bank2")
                 and not self._is_user_speaking() and not self._is_assistant_playing()
                 and self._spec_draft is None):
             # Prime the classifier prefix in the idle connection window. No
@@ -935,7 +980,7 @@ class VoiceCallBridge:
         cancel_ev = asyncio.Event()
         draft = SpeculativeDraft(cancel_event=cancel_ev)
         self._spec_draft = draft
-        if self.config.get("conversational") and hasattr(self.hub, "reserve_draft_window"):
+        if self._reserve_for_preview() and hasattr(self.hub, "reserve_draft_window"):
             self.hub.reserve_draft_window(True)
 
         async def _run_draft() -> None:
@@ -1014,6 +1059,8 @@ class VoiceCallBridge:
                 stage_barge_epoch = self._barge_epoch
 
                 def _maybe_stage_seg0(seg0: str) -> None:
+                    if not draft.first_segment_at and seg0.strip():
+                        draft.first_segment_at = time.monotonic()
                     # The foreground now owns segment zero. Never race its live speak.
                     if draft.promoted:
                         return
@@ -1075,7 +1122,8 @@ class VoiceCallBridge:
                             ) as response:
                                 # New engines acknowledge prefill before generating the full
                                 # first chunk. Older engines only return the final JSON.
-                                if response.status == 200 and response.headers.get("X-SparkLive-Stage") == "ready":
+                                if (draft.stage_outcome == "in_flight" and response.status == 200
+                                        and response.headers.get("X-SparkLive-Stage") == "ready"):
                                     draft.stage_outcome = "ready"
                                     draft.stage_ack.set()
                                 data = await response.json() if response.status == 200 else {}
@@ -1098,12 +1146,19 @@ class VoiceCallBridge:
                     # endpoint. Do not feed its text to the UI, history or turn queue.
                     preview = getattr(self.adapter, "preview", None)
                     if preview and not draft.confirmed.is_set():
-                        prediction = asyncio.create_task(preview(draft.user_text))
+                        draft.preview_state = "pending"
+                        opts = {}
+                        if getattr(self.adapter, "registration", None):
+                            draft.preview_turn_id = uuid.uuid4().hex
+                            extra_kw["preview_turn_id"] = draft.preview_turn_id
+                            opts["turn_id"] = extra_kw["preview_turn_id"]
+                        prediction = asyncio.create_task(preview(draft.user_text, **opts))
                         confirmation = asyncio.create_task(draft.confirmed.wait())
                         try:
                             await asyncio.wait((prediction, confirmation), return_when=asyncio.FIRST_COMPLETED)
                             if prediction.done() and not draft.confirmed.is_set():
                                 line = prediction.result()
+                                draft.preview_state = "text" if line.get("text") else "empty"
                                 if line.get("text"):
                                     stage_explicit_tone = line.get("tone", "")
                                     splitter = self._sentence_splitter()
@@ -1112,7 +1167,7 @@ class VoiceCallBridge:
                                         _maybe_stage_seg0(parts[0])
                                     stage_explicit_tone = ""
                         except Exception:
-                            pass  # Optional prefill, the confirmed prompt remains authoritative.
+                            draft.preview_state = "error"
                         finally:
                             prediction.cancel()
                             confirmation.cancel()
@@ -1182,7 +1237,14 @@ class VoiceCallBridge:
             elif ev.kind == "eager_end":
                 await self.broadcast({"type": "turn.eager_end", "source": ev.source, **ev.meta})
                 if ev.pcm_bytes and self.config.get("enable_eager_drafting", True):
-                    self._start_speculative_draft(pcm16k_to_wav(ev.pcm_bytes, 16000))
+                    pcm = ev.pcm_bytes
+                    if ev.source == "hybrid_vad" and self._early_call():
+                        # Preserve the recognizer's normal trailing context without
+                        # waiting for more microphone frames. The VAD continues to
+                        # listen to real audio and cancels on resumed speech.
+                        silence = int(ev.meta.get("silence_ms", 240))
+                        pcm += bytes(32 * max(0, 240 - max(0, silence)))
+                    self._start_speculative_draft(pcm16k_to_wav(pcm, 16000))
             elif ev.kind == "turn_resumed":
                 self._cancel_speculative_draft(reason="turn_resumed")
                 await self.broadcast({"type": "turn.resumed", "source": ev.source, **ev.meta})
@@ -1194,6 +1256,12 @@ class VoiceCallBridge:
                     draft.confirmed.set()
                     if not draft.staged_started:
                         draft.stage_outcome = "no_lead"
+                        draft.missing_at_commit = (
+                            "transcript" if not draft.stt_done_at else
+                            "preview_" + draft.preview_state if draft.preview_state != "none" else
+                            "first_token" if not draft.first_token_at else
+                            "complete_phrase" if not draft.first_segment_at else "ineligible"
+                        )
                     self._launch_turn(speculative_draft=draft)
                 else:
                     self._cancel_speculative_draft(reason="commit_new_audio")
@@ -1941,9 +2009,11 @@ class VoiceCallBridge:
                              or speculative_draft.staged_payload == plan.to_speak_payload(entity, queue=False))
                     )
                     if matching_stage and not speculative_draft.stage_ack.is_set():
+                        # Only an exact match can finish the prefill already underway.
+                        # Bound it from launch, never add a fresh timeout at confirmation.
+                        remaining = speculative_draft.stage_started_at + 0.230 - time.monotonic()
                         try:
-                            await asyncio.wait_for(speculative_draft.stage_ack.wait(),
-                                                   timeout=0 if policy(self.adapter).get("disconnect") == "detach" else 0.9)
+                            await asyncio.wait_for(speculative_draft.stage_ack.wait(), timeout=max(0., remaining))
                         except asyncio.TimeoutError:
                             speculative_draft.stage_outcome = "stage_timeout"
                         if cancel_ev.is_set() or self._barge_epoch != turn_barge_epoch:
@@ -2202,6 +2272,19 @@ class VoiceCallBridge:
                     tone_task.cancel()
 
             reply_text = "".join(full_reply_parts).strip()
+
+            def draft_ms(at):
+                return round((at - speculative_draft.started_at) * 1000, 1) if at else None
+
+            draft_timing = {} if not speculative_draft else {
+                "draft_token_ms": draft_ms(speculative_draft.first_token_at),
+                "draft_phrase_ms": draft_ms(speculative_draft.first_segment_at),
+                "stage_waiting_for": speculative_draft.missing_at_commit or None,
+                "tone_status": delivery.status if delivery else None,
+                "tone_backend": delivery.backend if delivery else None,
+                "tone_ms": delivery.elapsed_ms if delivery else None,
+                "directed": self._direction_enabled(entity),
+            }
             stage_lead_ms = (
                 round((t0 - speculative_draft.stage_started_at) * 1000, 1)
                 if speculative_draft and speculative_draft.stage_started_at else None
@@ -2225,6 +2308,7 @@ class VoiceCallBridge:
                         "speculative_headstart_ms": speculative_headstart_ms,
                         "stage_outcome": speculative_draft.stage_outcome if speculative_draft else "no_draft",
                         "stage_lead_ms": stage_lead_ms,
+                        **draft_timing,
                         "stt_engine_ms": speculative_draft.stt_engine_ms if speculative_draft else None,
                         "staged_tts_hit": staged_tts_hit,
                         "staged_pcm_ms": staged_pcm_ms,
@@ -2262,6 +2346,7 @@ class VoiceCallBridge:
                 "speculative_headstart_ms": speculative_headstart_ms,
                 "stage_outcome": speculative_draft.stage_outcome if speculative_draft else "no_draft",
                 "stage_lead_ms": stage_lead_ms,
+                **draft_timing,
                 "stt_engine_ms": speculative_draft.stt_engine_ms if speculative_draft else None,
                 "staged_tts_hit": staged_tts_hit,
                 "staged_pcm_ms": staged_pcm_ms,
@@ -2417,6 +2502,8 @@ def mount_bridge_routes(
         try:
             if bridge.config.get("_registration"):
                 await bridge.adapter._ready()
+                capabilities = policy(bridge.adapter)
+                bridge._set_draft_window()
             await ws.prepare(req)
         except BaseException:
             if exclusive:

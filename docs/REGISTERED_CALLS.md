@@ -26,6 +26,16 @@ The negotiated capabilities control preview, caller notes, tools, transcript ret
 
 One registered WebSocket owns a call. A standalone HTTP turn owns a transient session. Closing the call clears the bridge's context. Only the runtime controls its own durable state. Tool grants require separate authorization.
 
+## Timing and delivery
+
+A registered adapter offering a draft or read-only preview defaults to two-phase hybrid VAD. After 80 ms of quiet the bridge can transcribe and prepare speech. The caller still has 520 ms of quiet before confirmation. Speech resumption invalidates the draft. Early hybrid transcription pads the recognizer input to 240 ms of trailing silence without changing the microphone stream or the endpoint. Explicit detector and VAD settings take precedence. A short idle render reservation protects prefill unless disabled with `SPARKLIVE_CONVERSATIONAL=0`.
+
+Read-only previews use a provisional turn ID. Confirmation reuses it only for unchanged audio. A directed reply can use native cues with the anchor when there is no calibrated alternate voice. A short reply may be kept in one breath. For a matching prefill, the acknowledgement deadline is measured from the start of staging, with a maximum of 230 ms. A timeout falls back to fresh synthesis. Ambiguous commits must never be spoken twice.
+
+Inspect `stage_outcome`, `stage_lead_ms`, `stage_waiting_for`, `draft_token_ms`, `draft_phrase_ms`, `tone_backend`, `tone_status`, `tone_ms` and `directed` on turn receipts. Draft times start at the eager pause. For a read-only preview, a complete predicted phrase can arrive before the first confirmed text delta. Measure actual response time at the client using the microphone end and first speaking pair. Compare the gateway health counter `speech_gap_frames_total` before and after the call. It counts silent pairs inserted because the render queue emptied between speaking frames. It excludes genuine pauses inside rendered audio. A sequence check alone misses these gaps.
+
+For a dedicated DFlash2 host, set `GLITTER_SPARKQWEN_LIVE_GRAPHS=1` on the engine to exercise the decoder before the first call. The Mira demo enables it. It uses extra startup time and GPU memory. Set it to zero to skip this preparation. Keep the pack and classifier resident for the duration of the call.
+
 ## Updating the contract
 
 The source is `packages/runtime-core` in the public Lite checkout. There, run `node scripts/sync-core.mjs --check /path/to/sparklive`. Use `--write` for an intentional upgrade, review the schema and pin, then run both suites with `TEST_LITE_CLI` pointing at the matching Lite CLI. The gateway uses only the JSON contract. The Studio audition and live delivery paths share its sampling recipe.

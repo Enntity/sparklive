@@ -315,6 +315,25 @@ def test_unconnected_peer_cancels_blocked_microphone_and_ignores_late_tracks():
     asyncio.run(scenario())
 
 
+def test_empty_queue_gaps_count_only_between_speaking_frames():
+    from types import SimpleNamespace
+
+    hub = GlitterMediaHub("http://127.0.0.1:1")
+
+    def deliver(spoken):
+        frame = None if spoken is None else SimpleNamespace(is_speaking=spoken)
+        hub._observe_speech_gap(frame)
+        hub._last_broadcast_was_speaking = spoken is True
+
+    for flag in [None, True, True, None, False, True, None, None, True]:
+        deliver(flag)
+    assert hub.speech_gap_frames_total == 2
+    deliver(None)
+    hub.flush_media_queues()
+    deliver(True)
+    assert hub.speech_gap_frames_total == 2
+
+
 def test_early_pairs_wait_for_all_viewers_and_stop_at_scene_boundaries():
     from types import SimpleNamespace
 
