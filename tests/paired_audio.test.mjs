@@ -63,3 +63,23 @@ test("paired audio reports device playout and ignores a cancelled onset", () => 
   client._reportPlayout(ctx, 1, 1000, 4);
   assert.deepEqual(events, [["audio.playout", { packetToOutputMs: 70 }]]);
 });
+
+test("a three-second catch-up burst preserves speech and keeps lip frames bounded", () => {
+  const client = new SparkLiveClient();
+  client._audioCtx = { state: "running", currentTime: 1 };
+  const starts = [];
+  let closed = 0;
+  for (let i = 0; i < 96; i++) {
+    const playAt = client._schedulePairedAudio(1 + i * .018, .04);
+    if (i) assert.equal(playAt, starts[i - 1] + .04);
+    starts.push(playAt);
+    client._queuePairedFrame({ seq: i, playAt, bmp: { close: () => closed++ } });
+  }
+  assert.equal(closed, 80);
+  assert.equal(client._wsFrameQueue[0].seq, 0);
+  assert.equal(client._wsFrameQueue.at(-1).seq, 95);
+  client._flushWsAudio({ dropStaleSpeaking: true });
+  assert.equal(closed, 96);
+  assert.equal(client._nextAudioTime, 0);
+  assert.equal(client._wsDropSpeakingUntilIdle, true);
+});

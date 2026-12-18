@@ -277,7 +277,12 @@ export class SparkLiveClient extends EventTarget {
   }
 
   _schedulePairedAudio(now, duration) {
-    if (this._nextAudioTime > now + 0.360) this._flushWsAudio();
+    // TCP can deliver seconds of contiguous audio in a burst after a stall.
+    // Keep those samples. Only a runaway stream should force a clock reset.
+    if (this._nextAudioTime > now + 5) {
+      this._emit("audio.overflow", { queuedMs: Math.round((this._nextAudioTime - now) * 1000) });
+      this._flushWsAudio();
+    }
     let at = this._nextAudioTime;
     if (!at) {
       at = now + this._wsAudioLead;
@@ -292,6 +297,22 @@ export class SparkLiveClient extends EventTarget {
     }
     this._nextAudioTime = at + duration;
     return at;
+  }
+
+  _queuePairedFrame(frame) {
+    const q = this._wsFrameQueue;
+    let pos = q.length;
+    while (pos > 0 && q[pos - 1].seq > frame.seq) pos--;
+    q.splice(pos, 0, frame);
+    // Bound decoded memory even when TCP catches up. Thin the densest
+    // interval, keeping both the imminent mouth shape and the latest frame.
+    if (q.length > 16) {
+      let remove = 1;
+      for (let i = 2; i < q.length - 1; i++) {
+        if (q[i + 1].playAt - q[i - 1].playAt <= q[remove + 1].playAt - q[remove - 1].playAt) remove = i;
+      }
+      try { q.splice(remove, 1)[0].bmp.close?.(); } catch {}
+    }
   }
 
   _startWsVideoPump(ws) {
@@ -316,7 +337,7 @@ export class SparkLiveClient extends EventTarget {
           }
         }
         // Safety clamp: never let the queue stall if AudioContext is suspended or just switched clock domains
-        if (drawIdx < 0 && (!ctxRunning || q.length > 10 || q[0].playAt > now + 1.0)) {
+        if (drawIdx < 0 && !ctxRunning) {
           drawIdx = q.length - 1;
         }
         // Preserve every 25 fps frame through minor jitter bursts (only skip ahead if > 60 ms late)
@@ -513,7 +534,9 @@ export class SparkLiveClient extends EventTarget {
         } else {
           playAt = now + 0.04;
         }
-        this._nextAudioTime = 0;
+        // An idle packet can arrive before scheduled audio finishes.
+        // Subsequent speech must never overlap that audible tail.
+        if (this._nextAudioTime <= now) this._nextAudioTime = 0;
       }
       this._wsLastVideoPlayAt = playAt;
 
@@ -533,15 +556,7 @@ export class SparkLiveClient extends EventTarget {
               bmp.close?.();
               return;
             }
-            const q = this._wsFrameQueue;
-            // Insert ordered by decode sequence so fast/slow JPEG decodes never reorder frames
-            let pos = q.length;
-            while (pos > 0 && q[pos - 1].seq > mySeq) pos--;
-            q.splice(pos, 0, { seq: mySeq, playAt, bmp });
-            while (q.length > 16) {
-              const old = q.shift();
-              try { old?.bmp?.close?.(); } catch {}
-            }
+            this._queuePairedFrame({ seq: mySeq, playAt, bmp });
           })
           .catch(() => {});
       }
