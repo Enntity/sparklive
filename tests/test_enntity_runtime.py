@@ -222,7 +222,7 @@ class RuntimeMindHttpTests(AioHTTPTestCase):
             app, engine_url=str(self.engine.make_url("")).rstrip("/"),
             initial_config={"kind": "echo", "enable_sparkscore_tone": False},
         )
-        self.store = MindStore(Path(self._tmp.name))
+        self.store = MindStore(Path(self._tmp.name), legacy_runtime=True)
         mount_mind_routes(app, bridge=self.bridge, store=self.store)
         return app
 
@@ -279,7 +279,7 @@ class RuntimeMindHttpTests(AioHTTPTestCase):
         self.assertEqual((local.token, remote.token), ("tok-env", ""))
 
     def test_command_comes_from_the_environment_never_the_request(self):
-        store = MindStore(Path(self._tmp.name) / "x")
+        store = MindStore(Path(self._tmp.name) / "x", legacy_runtime=True)
         with mock.patch.dict(os.environ, {COMMAND_ENV: ""}):
             waiting = adapter_config_for(store.put("a", {"brain": {"mode": "runtime", "runtime_command": "rm -rf /"}}), store)
             self.assertEqual(waiting, {"kind": "agent-ws", "identity": ""})

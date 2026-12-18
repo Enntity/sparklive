@@ -1,0 +1,31 @@
+# Registered runtime calls
+
+The current gateway requires an installation record for runtime minds. Keep the original 0.5.0-rc.1 preview archive paired with its bundled runtime. Run this source build with the matching call contract.
+
+## Provisioning
+
+Keep the gateway beside Glitter and send compressed paired packets to viewers. Fetching raw render chunks across a slower network can starve playback even when the WebSocket sequence is intact.
+
+Use separate accounts, storage roots, credentials and tool workspaces. The operator, registration directory, executable and model endpoints are trusted. Give the tool sandbox no access to the ledger or other runtime homes. The shipped demo setup verifies the approved avatar before registering it. For a manual setup choose an immutable subject ID, a pack ID and its approved digest. Compute the digest with `gateway.pack_sync.compute_pack_digest` on the trusted unpacked pack. Built-in engine avatars without a file pack omit the digest. Verify those bundles at installation time.
+
+```sh
+python -m bridge.call_contract --state "$SPARKLIVE_STATE_DIR" \
+  --pack "$AVATAR" --subject "$SUBJECT" --kind lite \
+  --pack-sha256 "$PACK_DIGEST" --command "$SPARKLIVE_LITE_CMD"
+```
+
+Set `SPARKLIVE_LITE_AVATAR` to the registered pack ID. The local command must include the `acp` argument. For an existing durable runtime use its protected ID, `--kind full` and either a command matching `SPARKLIVE_ENNTITY_RUNTIME_CMD` or a fixed `--url wss://…`. Prefer a hosted endpoint for a long-running process. Local children receive the record path from the gateway. A remote operator privately installs just that subject's JSON with mode 0600 and sets `ENNTITY_CALL_BINDING` to its path. Ordinary human login remains required. Never put a credential in a URL, mind, pack or repository.
+
+Back up the credential and its pin together, separately from the editable mind. By default the directory is `$SPARKLIVE_STATE_DIR/runtime-identities`. An operator can override it with `SPARKLIVE_RUNTIME_BINDINGS` pointing at a protected directory. Preserve it on recovery. A missing half, wrong digest or unverified pack requires operator recovery. Never recreate a missing identity from a name. The local ledger cannot prevent an administrator replacing an entire installation. There is no conversion, automatic host succession or online pack upgrade.
+
+## Call lifecycle
+
+ACP initialization carries a fresh timestamp, nonce and HMAC for the protocol version, role, subject, product and pack. The runtime rejects stale and repeated nonces during the validity window in that process. The response proves the other role. The bridge checks each reconnect before opening a session. This adds no round trip to a prompt.
+
+The negotiated capabilities control preview, caller notes, tools, transcript retention and disconnect behavior. Drafts require matching confirmation. A read-only preview cannot run a prompt. A cancelled operation ID cannot be reused. Speech, actions, tools and job receipts share an event vocabulary. Older browsers receive translated names. Synthetic tests can opt in to a legacy transport. A registered installation cannot downgrade on failure.
+
+One registered WebSocket owns a call. A standalone HTTP turn owns a transient session. Closing the call clears the bridge's context. Only the runtime controls its own durable state. Tool grants require separate authorization.
+
+## Updating the contract
+
+The source is `packages/runtime-core` in the public Lite checkout. There, run `node scripts/sync-core.mjs --check /path/to/sparklive`. Use `--write` for an intentional upgrade, review the schema and pin, then run both suites with `TEST_LITE_CLI` pointing at the matching Lite CLI. The gateway uses only the JSON contract. The Studio audition and live delivery paths share its sampling recipe.

@@ -79,7 +79,7 @@ class MindStoreUnitTests(unittest.TestCase):
             self.assertFalse(MindStore(self.dir).has_key("anthropic"))
 
     def test_a_saved_key_is_only_ever_sent_to_the_address_it_was_saved_for(self):
-        store = MindStore(self.dir)
+        store = MindStore(self.dir, legacy_runtime=True)
         store.set_key("anthropic", "sk-cloud")
         cloud = store.put("nova", {"brain": {"provider": "anthropic", "base_url": "http://elsewhere.example/v1"}})
         self.assertEqual(cloud["brain"]["base_url"], "")
@@ -133,7 +133,7 @@ class MindStoreUnitTests(unittest.TestCase):
         self.assertNotIn("Your name is .", bare)
 
     def test_adapter_config_per_provider(self):
-        store = MindStore(self.dir)
+        store = MindStore(self.dir, legacy_runtime=True)
         store.set_key("anthropic", "sk-a")
         a = adapter_config_for(store.put("a", {"name": "A", "brain": {"provider": "anthropic", "model": "claude-x"}}), store)
         self.assertEqual((a["kind"], a["model"], a["api_key"]), ("anthropic", "claude-x", "sk-a"))
@@ -244,7 +244,7 @@ class MindHttpTests(AioHTTPTestCase):
         self.bridge = mount_bridge_routes(
             app, engine_url=self.mock_base, initial_config={"kind": "echo", "enable_sparkscore_tone": False}
         )
-        self.store = MindStore(self.state)
+        self.store = MindStore(self.state, legacy_runtime=True)
         mount_mind_routes(app, bridge=self.bridge, store=self.store)
         return app
 

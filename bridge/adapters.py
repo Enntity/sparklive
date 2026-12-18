@@ -1008,12 +1008,12 @@ def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http:/
     if kind == "enntity-runtime-lite":
         from .runtime_lite import LiteAdapter
 
-        return LiteAdapter(cfg["presentation"], engine_url)
+        return LiteAdapter(cfg["presentation"], engine_url, registration=cfg.get("_registration"))
     if kind in ("enntity-runtime", "enntity_runtime", "enntity"):
         from .enntity_runtime import TOKEN_ENV, EnntityRuntimeAdapter, runtime_command_from_env
 
         return EnntityRuntimeAdapter(
-            command=runtime_command_from_env(),
+            command=runtime_command_from_env(), registration=cfg.get("_registration"),
             url=str(cfg.get("runtime_url") or ""),
             # the environment's token is for the local Runtime only, never an address a caller supplies
             token=str(cfg.get("api_key") or ("" if cfg.get("runtime_url") else os.environ.get(TOKEN_ENV, ""))),

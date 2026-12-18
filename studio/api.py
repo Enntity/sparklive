@@ -84,6 +84,7 @@ def mount_studio_routes(
     packs_root: Path | None = None,
     banks_dir: Path | None = None,
     is_live_active: Callable[[], bool] | None = None,
+    protected_packs=frozenset(),
 ) -> None:
     repo_root = Path(__file__).resolve().parent.parent
     eff_packs = Path(packs_root or os.environ.get("SPARKLIVE_PACKS_DIR") or (repo_root / "avatars")).resolve()
@@ -100,6 +101,10 @@ def mount_studio_routes(
     from .delivery import profile
 
     profiles = app[DELIVERY_KEY] = {}
+
+    def require_editable(slug):
+        if slug in protected_packs:
+            raise web.HTTPConflict(text="Registered avatar. Install an approved pack release")
 
     def refresh_voice(slug):
         policy = profile(eff_banks / f"{slug}_voice_ref.json")
@@ -180,12 +185,14 @@ def mount_studio_routes(
     async def api_delete_avatar(req: web.Request) -> web.Response:
         """Delete an avatar the studio built or installed, with everything it keeps on this box."""
         slug = slugify_avatar(req.match_info["slug"])
+        require_editable(slug)
         status, answer = await asyncio.get_running_loop().run_in_executor(None, delete_avatar, slug)
         return web.json_response(answer, status=status)
 
     async def api_delete_motion(req: web.Request) -> web.Response:
         """Delete one clip of an avatar. A standard clip can be made again."""
         slug = slugify_avatar(req.match_info["slug"])
+        require_editable(slug)
         answer = await asyncio.get_running_loop().run_in_executor(
             None, motion_mgr.remove_clip, slug, req.match_info["clip_id"]
         )
@@ -485,6 +492,7 @@ def mount_studio_routes(
         except Exception:
             return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
         name = str(body.get("name") or "").strip()
+        require_editable(slugify_avatar(name))
         if not name:
             return web.json_response({"ok": False, "error": "name is required"}, status=400)
         portrait_bytes = _decode_b64_payload(body["portrait_b64"]) if body.get("portrait_b64") else None
@@ -510,6 +518,7 @@ def mount_studio_routes(
         except Exception:
             return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
         name = str(body.get("name") or "").strip()
+        require_editable(slugify_avatar(name))
         if not name:
             return web.json_response({"ok": False, "error": "name is required"}, status=400)
 
@@ -564,6 +573,7 @@ def mount_studio_routes(
         except Exception:
             return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
         slug = slugify_avatar(str(body.get("entity") or body.get("slug") or ""))
+        require_editable(slug)
         if not slug:
             return web.json_response({"ok": False, "error": "entity slug is required"}, status=400)
         pack_dir = eff_packs / f"{slug}-avatar"
@@ -631,6 +641,7 @@ def mount_studio_routes(
         except Exception:
             body = {}
         slug = slugify_avatar(str(body.get("entity") or body.get("slug") or ""))
+        require_editable(slug)
         if not slug:
             return web.json_response({"ok": False, "error": "entity slug is required"}, status=400)
         tier = str(body.get("tier") or "core").strip().lower()
@@ -712,6 +723,7 @@ def mount_studio_routes(
         except Exception:
             return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
         slug = slugify_avatar(str(body.get("entity") or body.get("slug") or ""))
+        require_editable(slug)
         if not slug:
             return web.json_response({"ok": False, "error": "entity slug is required"}, status=400)
         clip_ids = body.get("clips") if isinstance(body.get("clips"), list) else None

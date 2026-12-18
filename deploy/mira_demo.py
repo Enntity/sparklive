@@ -54,7 +54,11 @@ def check_release():
         expected, name = line.split('  ', 1)
         p = DIST / name
         require(p.is_file() and digest(p) == expected, f'Damaged or incomplete release file: {name}')
-    require(json.loads((LITE / 'package.json').read_text())['version'] == '0.4.1', 'Incorrect Lite version')
+    require(json.loads((LITE / 'package.json').read_text())['version'] == '0.5.0-rc.1', 'Incorrect Lite version')
+    lock = json.loads((ROOT / 'bridge/core.lock.json').read_text())
+    core = LITE / 'packages/runtime-core'
+    require(all(digest(core / name) == sha for name, sha in lock['files'].items()),
+            'This SparkLive build requires the matching Runtime core')
 
 
 def check_pack(folder, spec, *, full):
@@ -107,8 +111,17 @@ def init_state(data):
     dest = state / 'avatars/mira-avatar'
     if not dest.exists():
         shutil.copytree(MIRA, dest)
+    from gateway.pack_sync import compute_pack_digest
+    from bridge.call_contract import Registry
+    records = Registry(state)
+    if 'mira' not in records.bound:
+        require(compute_pack_digest(dest) == compute_pack_digest(MIRA), 'Unverified existing avatar pack')
+        records.enroll('mira', 'lite', 'mira', shlex.split(os.environ['SPARKLIVE_LITE_CMD']),
+                       digest=compute_pack_digest(dest)[0])
+    store = MindStore(state, avatars_root=dest.parent)
+    require(store.registry.bound['mira'].kind == 'lite', 'Incompatible runtime installation')
+    store.binding_for('mira', {'mode': 'runtime'})
     adopt_shipped_avatars(dest.parent, banks)
-    store = MindStore(state)
     if not store.get('mira'):
         store.put('mira', {'name': 'Mira', 'brain': {'mode': 'runtime'}})
     brain = store.get('mira')['brain']
@@ -234,7 +247,8 @@ def main(args):
                         data], check=True, env=env, cwd=ROOT)
         print('Ready. Run ./bin/sparklive demo run with the same options.')
     else:
-        require((data / 'state/avatars/mira-avatar').is_dir(), 'Run demo setup first')
+        require((data / 'state/runtime-identities/mira.pin').is_file() and
+                (data / 'state/avatars/mira-avatar').is_dir(), 'Run demo setup first')
         write_bundle(data / 'bundle.json', packs)
         run(args, data, env, python)
     return 0

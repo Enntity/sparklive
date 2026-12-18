@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-RECIPE = "conversational-v1"
-SAMPLER = dict(temperature=0.84, top_p=0.90, top_k=30, tower_temperature=0.83,
-               tower_top_p=0.87, cfg_gamma=1.0)
+_delivery = json.loads((Path(__file__).resolve().parents[1] / "bridge" / "call-contract.json").read_bytes())["delivery"]
+RECIPE = _delivery["recipe"]
+SAMPLER = _delivery["sampler"]
 MOODS = frozenset({"playful", "curious", "soft", "thoughtful", "excited"})
 
 

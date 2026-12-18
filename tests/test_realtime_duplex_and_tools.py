@@ -813,8 +813,8 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self._enable_autonomic_lite()
         self.bridge.config["presentation"] = {"avatar": {"gestures": ["lookup-note", "lookup-scroll", "lookup-phone"]}}
         self.bridge._SHELL_GLANCE_DELAYS = (.02, .04)
-        self.bridge._lite_owner = SimpleNamespace(closed=False, send_json=self._ignore_job)
-        return self.bridge._lite_owner
+        self.bridge._call_owner = SimpleNamespace(closed=False, send_json=self._ignore_job)
+        return self.bridge._call_owner
 
     async def _ignore_job(self, event):
         pass
@@ -823,13 +823,13 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         ws = self._enable_phone_clips()
         for i, name in enumerate(("research", "generate_image", "research")):
             job = dict(stage="progress", id=str(i), name=name)
-            await self.bridge._lite_job(ws, job)
-            await self.bridge._lite_job(ws, job)  # multiple progress events, one glance
+            await self.bridge._call_job(ws, job)
+            await self.bridge._call_job(ws, job)  # multiple progress events, one glance
         self.assertEqual(self.motion_calls, ["lookup-phone", "lookup-scroll", "lookup-phone"])
         self.bridge.config["presentation"]["avatar"]["gestures"] = ["lookup-note"]
-        self.assertFalse(await self.bridge._lite_phone_glance(ws))
+        self.assertFalse(await self.bridge._call_phone_glance(ws))
         self.bridge.config["presentation"]["avatar"]["gestures"] = ["lookup-phone"]
-        self.assertTrue(await self.bridge._lite_phone_glance(ws))
+        self.assertTrue(await self.bridge._call_phone_glance(ws))
         self.assertEqual(self.motion_calls[-1], "lookup-phone")
         self.assertNotIn("lookup-note", self.motion_calls)
 
@@ -849,7 +849,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             entered.set()
             await finish.wait()
             for _ in range(6):
-                yield BotEvent(kind="lite_tool", meta={"name": "workspace_shell", "ok": True})
+                yield BotEvent(kind="call_tool", meta={"name": "workspace_shell", "ok": True})
             yield BotEvent(kind="text_delta", text="I hit my limit for that one.")
             yield BotEvent(kind="turn_end")
 
@@ -880,9 +880,9 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         async def sample(_text, **kw):
             yield BotEvent(kind="text_delta", text="Let me see.", meta={"opening": "workspace_shell"})
             yield BotEvent(kind="speech_complete")
-            yield BotEvent(kind="lite_tool", meta={"name": "workspace_shell", "ok": True})
+            yield BotEvent(kind="call_tool", meta={"name": "workspace_shell", "ok": True})
             await asyncio.sleep(.06)
-            yield BotEvent(kind="lite_tool", meta={"name": "show_palette", "ok": True})
+            yield BotEvent(kind="call_tool", meta={"name": "show_palette", "ok": True})
             yield BotEvent(kind="text_delta", text="There you go.")
             yield BotEvent(kind="turn_end")
 
@@ -897,7 +897,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         async def quick(_text, **kw):
             yield BotEvent(kind="text_delta", text="Let me see.", meta={"opening": "workspace_shell"})
             yield BotEvent(kind="speech_complete")
-            yield BotEvent(kind="lite_tool", meta={"name": "workspace_shell", "ok": True})
+            yield BotEvent(kind="call_tool", meta={"name": "workspace_shell", "ok": True})
             yield BotEvent(kind="text_delta", text="Done.")
             await asyncio.sleep(.06)
             yield BotEvent(kind="turn_end")
@@ -906,11 +906,11 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         await self.bridge.run_turn(text="Quick calculation")
         ev = asyncio.Event()
         epoch = self.bridge._barge_epoch
-        await self.bridge._lite_shell_glances(ws, epoch - 1, ev)
+        await self.bridge._call_shell_glances(ws, epoch - 1, ev)
         ev.set()
-        await self.bridge._lite_shell_glances(ws, epoch, ev)
+        await self.bridge._call_shell_glances(ws, epoch, ev)
         ws.closed = True
-        await self.bridge._lite_shell_glances(ws, epoch, asyncio.Event())
+        await self.bridge._call_shell_glances(ws, epoch, asyncio.Event())
         self.assertEqual(self.motion_calls, [])
 
     async def test_uncommitted_workspace_draft_never_moves_avatar(self):
@@ -1025,7 +1025,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             yield BotEvent(kind="text_delta", text="Let me try.", meta={"opening": "generate_image"})
             yield BotEvent(kind="speech_complete")
             await commit_event.wait()
-            yield BotEvent(kind="lite_tool", meta={"name": "generate_image", "ok": True})
+            yield BotEvent(kind="call_tool", meta={"name": "generate_image", "ok": True})
             yield BotEvent(kind="text_delta", text="Is that closer?")
             yield BotEvent(kind="speech_complete")
             yield BotEvent(kind="turn_end")

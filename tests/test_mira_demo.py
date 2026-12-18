@@ -58,6 +58,7 @@ class Demo(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, 'different model'):
                 demo.check_pack(root, spec, full=False)
 
+    @patch.dict(os.environ, SPARKLIVE_LITE_CMD='node cli.js acp', SPARKLIVE_LITE_AVATAR='mira')
     def test_repeated_setup_preserves_mira_and_notes(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp)
@@ -65,12 +66,20 @@ class Demo(unittest.TestCase):
             avatar.mkdir(parents=True)
             custom = avatar / 'personal.txt'
             custom.write_text('keep')
+            shipped = data / 'shipped'
+            shipped.mkdir()
+            (shipped / 'personal.txt').write_text('keep')
+            self.enterContext(patch.object(demo, 'MIRA', shipped))
             demo.init_state(data)
             notes = data / 'state/lite/notes.sqlite'
             notes.write_bytes(b'keep')
             demo.init_state(data)
             self.assertEqual(notes.read_bytes(), b'keep')
             self.assertEqual(custom.read_text(), 'keep')
+            custom.write_text('changed')
+            with self.assertRaises(ValueError):
+                demo.init_state(data)
+            self.assertEqual(notes.read_bytes(), b'keep')
             minds = json.loads((data / 'state/minds.json').read_text())
             self.assertEqual(minds['mira']['brain']['mode'], 'runtime')
 

@@ -13,6 +13,8 @@ SparkLive gives any AI a face and a voice you can call from a browser. Make an a
 
 Talk to Mira while she makes a poster. Ask her to change one detail, then have her use Python to sample the colors. This research preview ships with the matching native Glitter build, a calibrated Mira pack and Runtime Lite 0.4.1. Five model packs download separately (about 81 GB). It targets a 128 GB RTX Spark with a 96 GiB GPU allocation. Use the release archive for this call. The standard Compose profiles below have different dependencies.
 
+Current source builds require [registered runtime calls](docs/REGISTERED_CALLS.md). The preview archive above includes its original matching runtime.
+
 ## What you get
 
 - **Engine ([Glitter](https://github.com/Enntity/glitter), `:8791`)**: one process holds every model.

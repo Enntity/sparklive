@@ -1926,6 +1926,22 @@ def create_app(
     hub = GlitterMediaHub(engine_url)
     engine_url = engine_url.rstrip("/")
     voice_bridge_key = None
+    from bridge.minds import MindStore
+    # Outside optional route handling: a damaged registration must fail closed at startup.
+    mind_store = MindStore(resolved_state_dir, avatars_root=resolved_avatars_root)
+    managed = mind_store.registry.bound
+
+    def stage_allowed(slug, *, replace=False):
+        if not managed:
+            return True
+        current = hub.telemetry.get("entity")
+        if replace and slug in managed:
+            return False
+        if current == slug or not (current in managed or slug in managed):
+            return True
+        session = app.get(voice_bridge_key) if voice_bridge_key is not None else None
+        return not (session and (session.call_clients or session._http_active or session._call_owner or session._turn_lock.locked()))
+
 
     motion_manager_key = None
     avatar_restore_key: Any = "sparklive_avatar_restore"
@@ -2114,6 +2130,8 @@ def create_app(
     async def ws_switch(app_ref: web.Application, payload: dict) -> None:
         """A native client's switch, with the same care the web page's gets."""
         slug = str(payload.get("entity") or "")
+        if not stage_allowed(slug):
+            return
         async with hub._http.post(f"{engine_url}/v1/live/switch", json=payload) as r:
             took = r.status == 200
         if not took:
@@ -2195,6 +2213,16 @@ def create_app(
 
     async def proxy_post(req: web.Request, target_path: str):
         body = await req.read()
+        if managed and target_path == "/v1/live/register_entity":
+            raise web.HTTPConflict(text="Use an authorized pack installation")
+        if managed and target_path in ("/v1/live/switch", "/v1/live/entity"):
+            try:
+                switch = json.loads(body)
+                slug = switch.get("entity")
+            except (ValueError, AttributeError):
+                raise web.HTTPBadRequest()
+            if not isinstance(slug, str) or not stage_allowed(slug):
+                raise web.HTTPConflict(text="End the active call before switching")
         if target_path == "/v1/live/barge_in":
             hub.silence_audio_queues()
             if not hub.has_active_viewers():
@@ -2730,6 +2758,7 @@ def create_app(
     mount_pack_sync_routes(
         app,
         avatars_root=resolved_avatars_root,
+        stage_allowed=stage_allowed,
         engine_url=engine_url,
         get_http_session=lambda: hub._http,
         on_pack_updated=refresh_pack,
@@ -2835,6 +2864,7 @@ def create_app(
             engine_url=engine_url,
             web_root=Path(web_root),
             is_live_active=hub.has_active_viewers,
+            protected_packs=frozenset(managed),
         )
         voice_profiles = app[DELIVERY_KEY]
         for bank in resolved_avatars_root.glob("*/voice_ref.json"):
@@ -2848,13 +2878,15 @@ def create_app(
 
         voice_bridge_key = VOICE_BRIDGE_KEY
         bridge = mount_bridge_routes(app, engine_url=engine_url, hub=hub)
-        from bridge.minds import MindStore, mount_mind_routes
+        from bridge.minds import mount_mind_routes
 
-        mount_mind_routes(app, bridge=bridge, store=MindStore(resolved_state_dir))
+        mount_mind_routes(app, bridge=bridge, store=mind_store)
         if motion_manager_key is not None and motion_manager_key in app:
             bridge.motions_for = app[motion_manager_key].inspect_entity_motions
             bridge.voice_profiles = app[DELIVERY_KEY]
     except Exception as exc:
+        if managed:
+            raise
         print(f"[gateway] bridge routes skipped: {exc}", flush=True)
 
     return app

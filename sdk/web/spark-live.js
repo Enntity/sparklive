@@ -146,7 +146,7 @@ export class SparkLiveClient extends EventTarget {
           }
           this.connected = true;
           this.transport = "webrtc";
-          if (this._liteOwnerUplink) this._startWsMicUplink();
+          if (this._sessionOwnerUplink) this._startWsMicUplink();
           this._emit("state", { state: "connected", transport: "webrtc" });
           return;
         }
@@ -650,7 +650,7 @@ export class SparkLiveClient extends EventTarget {
       clearTimeout(this._callWsReconnectTimer);
       this._callWsReconnectTimer = null;
     }
-    const ws = new WebSocket(this._wsUrl("/ws/call"));
+    const ws = new WebSocket(this._wsUrl("/ws/call?call_protocol=1"));
     this.callWs = ws;
     ws.onmessage = (ev) => {
       if (typeof ev.data !== "string") return;
@@ -659,13 +659,13 @@ export class SparkLiveClient extends EventTarget {
         // Tool calls accept input only over the owner's socket. This also
         // binds the microphone when the return stream uses WebRTC.
         if (msg.type === "bridge.hello" && ws === this.callWs) {
-          this._liteOwnerUplink = msg.lite_tools === true;
+          this._sessionOwnerUplink = (msg.sessionTools ?? msg.lite_tools) === true;
           if (this.connected && this.transport === "webrtc") {
-            if (this._liteOwnerUplink) this._startWsMicUplink();
+            if (this._sessionOwnerUplink) this._startWsMicUplink();
             else this._stopWsMicUplink();
           }
         }
-        if (msg.type === "bridge.hello" && msg.lite && globalThis.isSecureContext &&
+        if (msg.type === "bridge.hello" && (msg.callerNotes ?? msg.lite) && globalThis.isSecureContext &&
             new URL(ws.url).host === location.host) {
           // An origin-local capability, never in a URL, config, transcript or log.
           try {
@@ -676,7 +676,7 @@ export class SparkLiveClient extends EventTarget {
               key = Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
               localStorage.setItem(slot, key);
             }
-            ws.send(JSON.stringify({type:"lite.profile", key}));
+            ws.send(JSON.stringify({type:msg.callerNotes ? "call.profile" : "lite.profile", key}));
           } catch { /* Storage disabled. Keep notes in memory for this call only. */ }
         }
         if (msg.type === "call.barge_in") {
@@ -684,6 +684,11 @@ export class SparkLiveClient extends EventTarget {
         } else if (msg.type === "assistant.speak_segment") {
           this._wsDropSpeakingUntilIdle = false;
         }
+        if (msg.type === "bridge.hello") {
+          this.callProtocol = "sessionTools" in msg;
+          msg.sessionTools ??= !!msg.lite_tools;
+        }
+        if (["lite.job", "lite.tool", "lite.receipt"].includes(msg.type)) msg.type = msg.type.replace("lite.", "call.");
         this._emit("event", msg);
         if (msg.type) this._emit(msg.type, msg);
       } catch {
@@ -860,7 +865,7 @@ export class SparkLiveClient extends EventTarget {
 
   async disconnect() {
     this._disconnected = true;
-    this._liteOwnerUplink = false;
+    this._sessionOwnerUplink = false;
     if (this._callWsReconnectTimer) {
       clearTimeout(this._callWsReconnectTimer);
       this._callWsReconnectTimer = null;
@@ -953,6 +958,11 @@ export class SparkLiveClient extends EventTarget {
       body: JSON.stringify(payload),
     });
     return r.json();
+  }
+
+  sendCallAction(action, data = {}) {
+    if (!["cancel", "upload", "displayed"].includes(action)) throw new Error("Unsupported call action");
+    this.callWs?.send(JSON.stringify({ ...data, type: (this.callProtocol ? "call." : "lite.") + action }));
   }
 
   async bargeIn() {

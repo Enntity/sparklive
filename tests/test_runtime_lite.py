@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from bridge.call_contract import Registry
 from bridge.adapters import create_adapter_from_config
 from bridge.minds import MindStore, adapter_config_for
 from bridge.runtime_lite import LiteAdapter
@@ -23,6 +24,7 @@ class LiteConfig(unittest.TestCase):
             "SPARKLIVE_LITE_AVATAR": "sample", "SPARKLIVE_LITE_CMD": "node sample.js",
             "PRIVATE_TOKEN": "never-forward",
         }):
+            Registry(root).enroll("sample", "lite", "sample", shlex.split(os.environ["SPARKLIVE_LITE_CMD"]))
             store = MindStore(root)
             mind = store.put("sample", {"brain": {"mode": "runtime"}})
             cfg = adapter_config_for(mind, store)
@@ -31,10 +33,11 @@ class LiteConfig(unittest.TestCase):
             self.assertIsInstance(adapter, LiteAdapter)
             self.assertNotIn("PRIVATE_TOKEN", adapter.child_env)
             self.assertFalse(adapter.token)
-            foreign = store.put("other", {"brain": {"mode": "runtime"}})
-            self.assertNotEqual(adapter_config_for(foreign, store)["kind"], adapter.name)
+            with self.assertRaises(ValueError):
+                store.put("other", {"brain": {"mode": "runtime"}})
             mind["brain"]["runtime_url"] = "wss://example.org/acp"
-            self.assertEqual(adapter_config_for(mind, store)["kind"], "enntity-runtime")
+            with self.assertRaises(ValueError):
+                adapter_config_for(mind, store)
 
 
 @unittest.skipUnless(CLI.is_file() and shutil.which("node"), "requires a local Runtime Lite checkout and Node 22")
@@ -44,7 +47,10 @@ class LiteStdio(unittest.IsolatedAsyncioTestCase):
             "SPARKLIVE_LITE_AVATAR": "sample", "LITE_MEMORY": str(Path(root) / "test.db"),
             "SPARKLIVE_LITE_CMD": shlex.join([shutil.which("node"), str(CLI), "acp"]),
         }):
-            adapter = LiteAdapter({"avatar": {"packId": "sample", "displayName": "Sam"}}, "http://127.0.0.1:1")
+            Registry(root).enroll("sample", "lite", "sample", shlex.split(os.environ["SPARKLIVE_LITE_CMD"]))
+            store = MindStore(root)
+            mind = store.put("sample", {"brain": {"mode": "runtime"}})
+            adapter = create_adapter_from_config(adapter_config_for(mind, store), engine_url="http://127.0.0.1:1")
             try:
                 await adapter._ready()
                 async def run(text, gate, cancel):
@@ -129,10 +135,10 @@ class LiteDelivery(unittest.TestCase):
 class LiteTrust(unittest.TestCase):
     def test_tool_grant_checks_peer_and_same_origin(self):
         from types import SimpleNamespace
-        from bridge.call_session import local_lite_owner
+        from bridge.call_session import local_session_owner
 
         def allowed(peer, origin, host="127.0.0.1:8080"):
-            return local_lite_owner(SimpleNamespace(remote=peer, headers={"Origin": origin}, host=host))
+            return local_session_owner(SimpleNamespace(remote=peer, headers={"Origin": origin}, host=host))
 
         self.assertTrue(allowed("127.0.0.1", "http://127.0.0.1:8080"))
         self.assertTrue(allowed("::1", "https://localhost", "localhost"))

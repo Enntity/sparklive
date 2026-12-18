@@ -33,6 +33,7 @@ import wave
 from typing import Any, Callable
 
 import aiohttp
+from .call_contract import policy, wire_event, incoming_event, delivery_override, register_override
 from aiohttp import web
 
 from .adapters import (
@@ -227,7 +228,7 @@ class SpeculativeDraft:
     stage_task: asyncio.Task[Any] | None = None
 
 
-def local_lite_owner(req: web.Request) -> bool:
+def local_session_owner(req: web.Request) -> bool:
     """Only a same-origin browser on the loopback listener (including SSH forwarding)."""
     try:
         origin = urlsplit(req.headers.get("Origin", ""))
@@ -283,11 +284,12 @@ class VoiceCallBridge:
         self._energy_posts: set[asyncio.Task[Any]] = set()
         self._aux_tasks: set[asyncio.Task[Any]] = set()
         self.history: list[dict[str, str]] = []
-        self._lite_job_id = ""
-        self._lite_motion = 0
-        self._lite_job_started = 0.0
-        self._lite_profile: str | None = None
-        self._lite_owner: web.WebSocketResponse | None = None
+        self._call_job_id = ""
+        self._call_motion = 0
+        self._call_job_started = 0.0
+        self._call_profile: str | None = None
+        self._call_owner: web.WebSocketResponse | None = None
+        self._http_active = False
         self.call_clients: set[web.WebSocketResponse] = set()
 
         # Turn detection: `vad` kept for legacy compatibility; `fast_vad` & `atd` power full-duplex
@@ -401,7 +403,7 @@ class VoiceCallBridge:
         return self.fast_vad.in_turn or self.atd.in_turn
 
     def public_config(self) -> dict[str, Any]:
-        safe = {k: v for k, v in self.config.items() if k != "api_key"}
+        safe = {k: v for k, v in self.config.items() if k not in ("api_key", "_registration")}
         safe["has_api_key"] = bool(self.config.get("api_key"))
         safe["agent_ws_connected"] = self.agent_ws.connected
         safe["agent_ws_info"] = self.agent_ws.agent_info
@@ -416,6 +418,9 @@ class VoiceCallBridge:
         return safe
 
     async def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        if "_registration" in patch or ((self.config.get("_registration") or (self.minds and self.minds.registry.bound)) and
+                set(patch) - {"turn_detector", "enable_kv_warm", "clear_history"}):
+            raise web.HTTPConflict(text="Bound runtime settings are private")
         await self.barge_in(reason="config_change")
         clean = {k: v for k, v in patch.items() if v is not None}
         if ("base_url" in clean or "runtime_url" in clean) and "api_key" not in clean:
@@ -451,10 +456,11 @@ class VoiceCallBridge:
 
     async def _use_config(self, patch: dict[str, Any]) -> None:
         old_adapter = self.adapter
-        self.config.update(patch)
-        self.adapter = create_adapter_from_config(
-            self.config, engine_url=self.engine_url, agent_ws=self.agent_ws
-        )
+        candidate = {**self.config, **patch}
+        if "kind" in patch and "_registration" not in patch:
+            candidate.pop("_registration", None)
+        adapter = create_adapter_from_config(candidate, engine_url=self.engine_url, agent_ws=self.agent_ws)
+        self.config, self.adapter = candidate, adapter
         if old_adapter is not self.agent_ws and old_adapter is not self.adapter:
             await old_adapter.close()
 
@@ -462,6 +468,10 @@ class VoiceCallBridge:
         """Think as the avatar on the call. An avatar with no saved mind leaves the bridge as configured."""
         if self.minds is None:
             return
+        prior = self.config.get("_registration")
+        if self._mind_sig and self._mind_sig[0] != entity and (
+                prior or entity in self.minds.registry.bound) and (self.call_clients or self._call_owner):
+            raise ValueError("End the active call before changing registered identity")
         self.agent_ws.avatar = entity
         mind = self.minds.get(entity)
         sig = (entity, mind and mind.get("updated_at"), self.minds.keys_version)
@@ -471,7 +481,8 @@ class VoiceCallBridge:
             self.history.clear()
             self.embodiment.reset()
             self._reset_drama_voice_history()
-        self._mind_sig = sig
+        if self.minds.registry.bound.get(entity) and mind is None:
+            raise ValueError("Registered runtime has no active mind")
         if mind is not None:
             from .minds import adapter_config_for
 
@@ -488,6 +499,7 @@ class VoiceCallBridge:
             self.config = {}
             restored, self._config_without_mind = self._config_without_mind, None
             await self._use_config(restored)
+        self._mind_sig = sig
 
     async def broadcast(self, payload: dict[str, Any]) -> None:
         dead: list[web.WebSocketResponse] = []
@@ -496,7 +508,7 @@ class VoiceCallBridge:
                 dead.append(ws)
                 continue
             try:
-                await ws.send_json(payload)
+                await ws.send_json(wire_event(ws, payload))
             except Exception:
                 dead.append(ws)
         for ws in dead:
@@ -504,7 +516,7 @@ class VoiceCallBridge:
 
     async def _resolve_entity(self) -> str:
         ent = str(self.config.get("entity") or "").strip()
-        if ent:
+        if ent and not (self.minds and self.minds.registry.bound):
             return ent
         if self.hub is not None:
             hub_ent = str(getattr(self.hub, "telemetry", {}).get("entity") or "").strip()
@@ -604,7 +616,7 @@ class VoiceCallBridge:
         )
 
     def _runtime_classifier(self):
-        if getattr(self.adapter, "name", "") != "enntity-runtime":
+        if policy(self.adapter).get("preview") != "readonly":
             return None
         if not self.config.get("enable_sparkscore_tone", True) or str(
                 self.config.get("sparkscore_tone_mode", "auto")).lower() in ("off", "false", "0", "none"):
@@ -635,7 +647,7 @@ class VoiceCallBridge:
         self, *, identity: str, social_note: str, bg_ctx: str
     ) -> tuple[str, dict[str, Any]]:
         """Keep `system_hint` static (preserving Bank-0 KV cache) and route volatile context to `turn_context`."""
-        if getattr(self.adapter, "is_lite", False):
+        if policy(self.adapter):
             # The Runtime owns the stable spoken style and tool context.
             return social_note, {}
         pace = ""
@@ -675,22 +687,22 @@ class VoiceCallBridge:
         except Exception:
             return 44
 
-    def _casual_lite(self) -> bool:
-        return bool(getattr(self.adapter, "is_lite", False) and getattr(self.adapter, "casual", False) is True)
+    def _casual_delivery(self) -> bool:
+        return bool(policy(self.adapter).get("preview") == "draft" and getattr(self.adapter, "casual", False) is True)
 
-    def _autonomic_lite(self) -> bool:
-        return self._casual_lite() and getattr(self.adapter, "autonomic", False) is True
+    def _direct_delivery(self) -> bool:
+        return self._casual_delivery() and getattr(self.adapter, "autonomic", False) is True
 
     def _direction_enabled(self, entity: str) -> bool:
-        if getattr(self.adapter, "is_lite", False):
-            if self._autonomic_lite() or "SPARKLIVE_LITE_DELIVERY" in os.environ:
-                return self._autonomic_lite()
+        if policy(self.adapter).get("preview") == "draft":
+            if self._direct_delivery() or delivery_override():
+                return self._direct_delivery()
         return entity in self.voice_profiles and self._voice_consistency_mode() == "anchored"
 
     def _voice_policy(self, entity: str):
         if not self._direction_enabled(entity):
             return (), ()
-        if getattr(self.adapter, "is_lite", False) and ("SPARKLIVE_LITE_REGISTERS" in os.environ or entity not in self.voice_profiles):
+        if policy(self.adapter).get("preview") == "draft" and (register_override() or entity not in self.voice_profiles):
             return getattr(self.adapter, "expressive_registers", ()), ()
         return self.voice_profiles[entity]
 
@@ -710,12 +722,12 @@ class VoiceCallBridge:
                 and window - (time.monotonic() - draft.started_at) >= 0.400)
 
     async def _classify_draft(self, user_text: str, hint: str, delivery: DraftTone) -> str:
-        """Run alongside Lite. No dependency from the text or audio path to this task."""
+        """Run alongside speech. No dependency from the text or audio path to this task."""
         started = time.monotonic()
         try:
             http = await self._session()
             # Only carry a recent, committed delivery across a follow-up.
-            # Lite owns the conversation. Keep no transcript in the director.
+            # The runtime owns the conversation. Keep no transcript in the director.
             previous = delivery.prior
             state = f"Previous mood: {previous}\n" if previous else ""
             if hint:
@@ -759,14 +771,14 @@ class VoiceCallBridge:
 
     def _sentence_splitter(self) -> StreamingSentenceSplitter:
         limit = self._first_clause_chars()
-        # Lite finishes most replies inside the eager window. Keep a brief thought
+        # A compact agent finishes most replies inside the eager window. Keep a brief thought
         # on one breath instead of resetting the cadence at its first comma.
-        if self._casual_lite() and limit:
+        if self._casual_delivery() and limit:
             # Keep a short answer in one acoustic context. A second prefill
             # after only a few words can starve the following video block.
             return StreamingSentenceSplitter(first_min_chars=42, first_clause_chars=max(88, limit),
                                              min_clause_tail=18, join_short=True)
-        if getattr(self.adapter, "is_lite", False) and limit:
+        if policy(self.adapter).get("preview") == "draft" and limit:
             return StreamingSentenceSplitter(first_min_chars=16, first_clause_chars=max(48, limit), min_clause_tail=12)
         return StreamingSentenceSplitter(
             first_min_chars=16 if 0 < limit <= 32 else 24, first_clause_chars=limit
@@ -807,7 +819,7 @@ class VoiceCallBridge:
                 cue = REGISTER_PROFILES[plan.voice_register]["cue"]
                 plan.text = f"{cue} {plan.text}".strip()
             # Keep inline direction even when the policy requests the main voice.
-            inflect = not self._casual_lite() and getattr(self.adapter, "is_lite", False) and plan.source in {
+            inflect = not self._casual_delivery() and policy(self.adapter).get("preview") == "draft" and plan.source in {
                 "pragmatic_playful", "pragmatic_soft", "pragmatic_excited"
             }
             if self._direction_enabled(entity):
@@ -831,7 +843,7 @@ class VoiceCallBridge:
             plan.tower_temperature = warm["tower_temperature"]
             plan.tower_top_p = warm["tower_top_p"]
             plan.cfg_gamma = self._anchored_cfg
-            if self._casual_lite() or self._direction_enabled(entity):
+            if self._casual_delivery() or self._direction_enabled(entity):
                 from studio.delivery import SAMPLER
 
                 for key, value in SAMPLER.items():
@@ -993,8 +1005,8 @@ class VoiceCallBridge:
                     extra_headers={"x-lloom-request-class": "foreground", "x-sparklive-bank": "0"},
                     **ctx_kw,
                 )
-                if getattr(self.adapter, "is_lite", False):
-                    extra_kw.update(commit_event=draft.confirmed, profile=self._lite_profile)
+                if policy(self.adapter).get("preview") == "draft":
+                    extra_kw.update(commit_event=draft.confirmed, profile=self._call_profile)
                 stage_splitter = self._sentence_splitter()
                 stage_explicit_tone = ""
                 stage_aborted_for_tool = False
@@ -1081,7 +1093,7 @@ class VoiceCallBridge:
 
                     draft.stage_task = self._track_aux(_post_stage())
 
-                if self.adapter.name == "enntity-runtime":
+                if policy(self.adapter).get("disconnect") == "detach":
                     # Only a capability-gated, read-only projection may run before
                     # endpoint. Do not feed its text to the UI, history or turn queue.
                     preview = getattr(self.adapter, "preview", None)
@@ -1193,7 +1205,7 @@ class VoiceCallBridge:
 
     async def ingest_mic_pcm16k(self, pcm_bytes: bytes, *, owner: Any = None) -> None:
         """Feed live 16 kHz mono int16 mic PCM (from WebRTC uplink or `/ws/call`)."""
-        if getattr(self.adapter, "on_job", None) and owner is not self._lite_owner:
+        if self._call_owner is not None and getattr(self.adapter, "on_job", None) and owner is not self._call_owner:
             return
         mode = str(self.config.get("turn_detector") or "auto").strip().lower()
         if mode == "energy_vad":
@@ -1226,7 +1238,7 @@ class VoiceCallBridge:
     def _on_external_agent_event(self, msg: dict[str, Any]) -> None:
         """Handle proactive speech or background tool updates pushed over `/ws/agent`."""
         mtype = str(msg.get("type") or "")
-        if getattr(self.adapter, "is_lite", False):
+        if policy(self.adapter):
             return
         if mtype == "assistant.proactive":
             text = str(msg.get("text") or "").strip()
@@ -1236,17 +1248,17 @@ class VoiceCallBridge:
         else:
             self._track_aux(self.broadcast(msg))
 
-    async def _lite_phone_glance(self, ws: web.WebSocketResponse) -> bool:
+    async def _call_phone_glance(self, ws: web.WebSocketResponse) -> bool:
         """Only use ready phone clips from the current avatar. Motion is best effort."""
-        if ws is not self._lite_owner or ws.closed:
+        if ws is not self._call_owner or ws.closed:
             return False
         avatar = (self.config.get("presentation") or {}).get("avatar") or {}
         ready = avatar.get("gestures") or ()
         choices = [g for g in ("lookup-phone", "lookup-scroll") if g in ready]
         if not choices:
             return False
-        gesture = choices[self._lite_motion % len(choices)]
-        self._lite_motion += 1
+        gesture = choices[self._call_motion % len(choices)]
+        self._call_motion += 1
         try:
             http = await self._session()
             async with http.post(f"{self.engine_url}/v1/live/direct",
@@ -1264,7 +1276,7 @@ class VoiceCallBridge:
     # waits so speech does not cut straight from a raised phone to talking.
     _SHELL_GLANCE_DELAYS = (5.0, 8.5)
 
-    async def _lite_shell_glances(
+    async def _call_shell_glances(
         self, ws: web.WebSocketResponse, epoch: int, cancel: asyncio.Event,
         *, settling: Callable[[], bool] | None = None,
     ) -> None:
@@ -1274,35 +1286,35 @@ class VoiceCallBridge:
             # _speaking_live spans the entire turn, even the silent tool wait.
             # The hub tracks actual speech, including a queued opening line.
             while True:
-                if (self._barge_epoch != epoch or cancel.is_set() or ws is not self._lite_owner
+                if (self._barge_epoch != epoch or cancel.is_set() or ws is not self._call_owner
                         or ws.closed or self._is_user_speaking()):
                     return
                 if not getattr(self.hub, "speaking_hint", False) and not (settling and settling()):
                     break
                 await asyncio.sleep(0.08)
-            if not await self._lite_phone_glance(ws):
+            if not await self._call_phone_glance(ws):
                 return
 
-    async def _lite_job(self, ws: web.WebSocketResponse, job: dict[str, Any]) -> None:
+    async def _call_job(self, ws: web.WebSocketResponse, job: dict[str, Any]) -> None:
         """Only the initiating call can receive results. Keep the microphone free."""
-        if ws is not self._lite_owner or ws.closed:
+        if ws is not self._call_owner or ws.closed:
             return
         jid, stage = job["id"], job["stage"]
-        first = self._lite_job_id != jid
-        self._lite_job_id = "" if stage == "answered" else jid
+        first = self._call_job_id != jid
+        self._call_job_id = "" if stage == "answered" else jid
         if first:
-            self._lite_job_started = time.monotonic()
-        await ws.send_json({"type": "lite.job", "job": job})
+            self._call_job_started = time.monotonic()
+        await ws.send_json(wire_event(ws, {"type": "call.job", "job": job}))
         if stage == "progress" and first and job.get("name") in ("research", "generate_image"):
-            await self._lite_phone_glance(ws)
+            await self._call_phone_glance(ws)
         if stage not in ("done", "error") or not job.get("message"):
             return
         quiet = time.monotonic()
         # The hub finishes a little before playout. Leave room to interject
         # after an opening line and let the queued glance begin before speech.
-        opening = quiet - self._lite_job_started < 4.5 and job.get("name") in ("research", "generate_image")
+        opening = quiet - self._call_job_started < 4.5 and job.get("name") in ("research", "generate_image")
         pause = 1.55 if opening else 0.36
-        while ws is self._lite_owner and not ws.closed and self._lite_job_id == jid:
+        while ws is self._call_owner and not ws.closed and self._call_job_id == jid:
             if (self._is_user_speaking() or self._is_assistant_playing() or self._turn_lock.locked()
                     or (self._turn_task and not self._turn_task.done())):
                 quiet = time.monotonic()
@@ -1311,7 +1323,7 @@ class VoiceCallBridge:
             elif time.monotonic() - quiet > pause:
                 async def deliver() -> None:
                     await self._speak_proactive_text(job["message"][:350], requested=True)
-                    if ws is self._lite_owner and not ws.closed:
+                    if ws is self._call_owner and not ws.closed:
                         await self.adapter.control_job("spoken", {"id": jid})
                 self._turn_task = self._track_aux(deliver())
                 return
@@ -1351,7 +1363,7 @@ class VoiceCallBridge:
                             self.hub.trim_idle_for_speech_onset()
                 if requested:
                     await self.broadcast({
-                        "type": "assistant.speak_segment", "text": plan.text, "source": "lite_job",
+                        "type": "assistant.speak_segment", "text": plan.text, "source": "call_job",
                         "direction_source": plan.source, "voice_register": plan.voice_register,
                         "voice_key": voice_key, "prefix_cache_hit": cache_hit,
                         "continue_conversation": plan.continue_conversation,
@@ -1367,7 +1379,7 @@ class VoiceCallBridge:
         self._schedule_pending_delivery()
 
     def _schedule_pending_delivery(self) -> None:
-        if getattr(self.adapter, "is_lite", False) or not self.tool_manager.pending_deliveries():
+        if policy(self.adapter) or not self.tool_manager.pending_deliveries():
             return
         if self._is_user_speaking() or self._turn_lock.locked() or (self._turn_task and not self._turn_task.done()):
             # Channel busy or user speaking: defer without interrupting and re-check once quiet
@@ -1407,7 +1419,7 @@ class VoiceCallBridge:
             )
             entity = await self._resolve_entity()
             await self._sync_mind(entity)
-            if getattr(self.adapter, "is_lite", False):
+            if policy(self.adapter).get("preview") == "draft":
                 return {"ok": True, "skipped": "turn_only"}
             http = await self._session()
             splitter = self._sentence_splitter()
@@ -1931,7 +1943,7 @@ class VoiceCallBridge:
                     if matching_stage and not speculative_draft.stage_ack.is_set():
                         try:
                             await asyncio.wait_for(speculative_draft.stage_ack.wait(),
-                                                   timeout=0 if self.adapter.name == "enntity-runtime" else 0.9)
+                                                   timeout=0 if policy(self.adapter).get("disconnect") == "detach" else 0.9)
                         except asyncio.TimeoutError:
                             speculative_draft.stage_outcome = "stage_timeout"
                         if cancel_ev.is_set() or self._barge_epoch != turn_barge_epoch:
@@ -1967,7 +1979,7 @@ class VoiceCallBridge:
                                     if self.hub is not None and hasattr(self.hub, "trim_idle_for_speech_onset"):
                                         self.hub.trim_idle_for_speech_onset()
                         except Exception:
-                            if self.adapter.name == "enntity-runtime":
+                            if policy(self.adapter).get("disconnect") == "detach":
                                 # The device may already be playing. Never replay on a lost ACK.
                                 speculative_draft.stage_outcome = "commit_unknown"
                                 self._track_aux(self._cancel_staged_remote(speculative_draft.stage_id))
@@ -2048,8 +2060,8 @@ class VoiceCallBridge:
                         extra_headers={"x-lloom-request-class": "foreground", "x-sparklive-bank": "0"},
                         **ctx_kw,
                     )
-                    if getattr(self.adapter, "is_lite", False):
-                        extra_kw["profile"] = self._lite_profile
+                    if policy(self.adapter).get("callerNotes"):
+                        extra_kw["profile"] = self._call_profile
                     async for ev in self.adapter.stream_turn(
                         user_text,
                         system_hint=sys_hint,
@@ -2067,9 +2079,9 @@ class VoiceCallBridge:
 
             def start_shell_motion() -> None:
                 nonlocal shell_motion
-                owner = self._lite_owner
-                if shell_motion is None and owner is not None and getattr(self.adapter, "is_lite", False):
-                    shell_motion = self._track_aux(self._lite_shell_glances(
+                owner = self._call_owner
+                if shell_motion is None and owner is not None and policy(self.adapter).get("preview") == "draft":
+                    shell_motion = self._track_aux(self._call_shell_glances(
                         owner, turn_barge_epoch, cancel_ev,
                         settling=lambda: time.monotonic() < shell_settle_until,
                     ))
@@ -2115,12 +2127,12 @@ class VoiceCallBridge:
                                 full_reply_parts.append(ack)
                                 await self.broadcast({"type": "assistant.text_delta", "text": ack})
                                 await _speak_segment(ack, tone_override=explicit_tone)
-                    elif ev.kind == "speech_complete" and (getattr(self.adapter, "is_lite", False) or self.adapter.name == "enntity-runtime"):
+                    elif ev.kind == "speech_complete" and (policy(self.adapter).get("preview") == "draft" or policy(self.adapter).get("disconnect") == "detach"):
                         # The user has committed this turn. A short prepared
                         # opening can play while the model finishes arguments.
                         for seg in splitter.flush():
                             await _speak_segment(seg, tone_override=explicit_tone)
-                    elif ev.kind == "lite_tool":
+                    elif ev.kind == "call_tool":
                         if ev.meta.get("name") == "workspace_shell":
                             # A display or spoken answer often follows the receipt.
                             # Give it priority over starting a new movement.
@@ -2129,7 +2141,7 @@ class VoiceCallBridge:
                             start_shell_motion()
                         elif shell_motion is not None and ev.meta.get("name") == "show_palette":
                             shell_motion.cancel()
-                        await self.broadcast({"type": "lite.tool", "tool": ev.meta})
+                        await self.broadcast({"type": "call.tool", "tool": ev.meta})
                     elif ev.kind == "direct":
                         dpayload: dict[str, Any] = {"source": "bot"}
                         if ev.mood:
@@ -2199,7 +2211,7 @@ class VoiceCallBridge:
                     self.tool_manager.mark_delivered(included_pending_ids)
                 if reply_text:
                     # Lite owns a private, erasable working set for the duration of this call.
-                    if not getattr(self.adapter, "is_lite", False):
+                    if policy(self.adapter).get("retainTranscript", True):
                         self.history.append({"role": "user", "content": user_text})
                         self.history.append({"role": "assistant", "content": reply_text})
                         self._trim_history()
@@ -2235,7 +2247,7 @@ class VoiceCallBridge:
                         f"[call] entity={entity} mode={self._voice_consistency_mode()} "
                         f"segs={seg_idx} regs={regs_s} spec={int(speculative_hit)} staged={int(staged_tts_hit)} "
                         f"stt={t_stt_ms}ms ttft={t_llm_ttft_ms}ms ack={t_first_speak_ack_ms}ms "
-                        + ("" if getattr(self.adapter, "is_lite", False) else f"user={user_text[:80]!r} reply={reply_text[:100]!r}"),
+                        + ("" if not policy(self.adapter).get("retainTranscript", True) else f"user={user_text[:80]!r} reply={reply_text[:100]!r}"),
                         flush=True,
                     )
                 score = self._should_run_sparkscore_post_turn() and tone_task is None
@@ -2321,8 +2333,29 @@ def mount_bridge_routes(
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
     async def post_turn(req: web.Request) -> web.Response:
-        if bridge._lite_owner is not None:
+        if bridge._call_owner is not None:
             raise web.HTTPConflict(text="A private call is in progress")
+        if bridge.minds and bridge.minds.registry.bound:
+            # A standalone HTTP turn owns a single ephemeral ACP session. Only
+            # a live socket may carry context, callbacks or grants across turns.
+            if bridge._http_active or bridge.call_clients or bridge._turn_lock.locked():
+                raise web.HTTPConflict(text="Another call is in progress")
+            bridge._http_active = True
+            try:
+                return await http_turn(req)
+            finally:
+                try:
+                    if bridge.config.get("_registration"):
+                        await bridge.adapter.close()
+                        bridge.history.clear()
+                        bridge.embodiment.reset()
+                        bridge._reset_drama_voice_history()
+                        bridge._session_warmed = False
+                finally:
+                    bridge._http_active = False
+        return await http_turn(req)
+
+    async def http_turn(req):
         ctype = (req.content_type or "").lower()
         if "audio/" in ctype:
             raw = await req.read()
@@ -2369,32 +2402,46 @@ def mount_bridge_routes(
 
     async def ws_call(req: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=8 * 1024 * 1024)
-        if os.environ.get("SPARKLIVE_LITE_CMD"):
-            await bridge._sync_mind(await bridge._resolve_entity())
-        lite = getattr(bridge.adapter, "is_lite", False)
-        if bridge._lite_owner is not None or (lite and bridge.call_clients):
-            raise web.HTTPConflict(text="Runtime Lite supports one call at a time")
-        if lite:
-            bridge._lite_owner = ws
+        ws.call_protocol = req.query.get("call_protocol") == "1"
+        if bridge.minds is not None:
+            try:
+                await bridge._sync_mind(await bridge._resolve_entity())
+            except (ValueError, OSError) as exc:
+                raise web.HTTPConflict(text="Runtime binding unavailable") from exc
+        capabilities = policy(bridge.adapter)
+        exclusive = bool(capabilities.get("exclusive") or bridge.config.get("_registration"))
+        if bridge._http_active or bridge._call_owner is not None or (exclusive and bridge.call_clients):
+            raise web.HTTPConflict(text="This runtime supports one call at a time")
+        if exclusive:
+            bridge._call_owner = ws
         try:
+            if bridge.config.get("_registration"):
+                await bridge.adapter._ready()
             await ws.prepare(req)
         except BaseException:
-            if lite:
-                bridge._lite_owner = None
+            if exclusive:
+                bridge._call_owner = None
             raise
         bridge.call_clients.add(ws)
-        allow_profile = lite
+        allow_profile = capabilities.get("callerNotes", False)
         async def authorize() -> bool:
-            if lite and local_lite_owner(req) and os.environ.get("LITE_TOOLS") == "1":
-                return await bridge.adapter.authorize(lambda job: bridge._track_aux(bridge._lite_job(ws, job)))
+            if capabilities.get("sessionTools") and local_session_owner(req) and os.environ.get("LITE_TOOLS") == "1":
+                return await bridge.adapter.authorize(lambda job: bridge._track_aux(bridge._call_job(ws, job)))
             return False
 
+        adapter = bridge.adapter
+        async def forward(job):
+            if not ws.closed and bridge.adapter is adapter and ws in bridge.call_clients:
+                await ws.send_json(wire_event(ws, {"type": "call.job", "job": job}))
+
         try:
+            if capabilities and not capabilities.get("sessionTools"):
+                adapter.on_job = lambda job: bridge._track_aux(forward(job))
             tools_enabled = await authorize()
             if not bridge._session_warmed:
                 bridge._track_aux(bridge.warm_call_session())
-            await ws.send_json({"type": "bridge.hello", "config": bridge.public_config(), "lite": lite,
-                                "lite_tools": tools_enabled})
+            await ws.send_json(wire_event(ws, {"type": "bridge.hello", "config": bridge.public_config(),
+                                             "callerNotes": allow_profile, "sessionTools": tools_enabled}))
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.BINARY:
                     await bridge.ingest_mic_pcm16k(bytes(msg.data), owner=ws)
@@ -2403,16 +2450,16 @@ def mount_bridge_routes(
                         data = json.loads(msg.data)
                     except json.JSONDecodeError:
                         continue
-                    mtype = str(data.get("type") or "")
-                    if mtype == "lite.profile" and allow_profile:
+                    mtype = incoming_event(str(data.get("type") or ""))
+                    if mtype == "call.profile" and allow_profile:
                         key = data.get("key")
                         if isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key):
-                            bridge._lite_profile = key
+                            bridge._call_profile = key
                         allow_profile = False
-                    elif tools_enabled and mtype in ("lite.cancel", "lite.upload", "lite.displayed"):
-                        op = mtype.split(".")[1] if mtype != "lite.cancel" else "cancel_job"
+                    elif tools_enabled and mtype in ("call.cancel", "call.upload", "call.displayed"):
+                        op = mtype.split(".")[1] if mtype != "call.cancel" else "cancel_job"
                         result = await bridge.adapter.control_job(op, data)
-                        await ws.send_json({"type": "lite.receipt", "op": op, **result})
+                        await ws.send_json(wire_event(ws, {"type": "call.receipt", "op": op, **result}))
                     elif mtype == "user.text":
                         allow_profile = False
                         bridge._launch_turn(
@@ -2446,9 +2493,9 @@ def mount_bridge_routes(
                     elif mtype == "camera.stop":
                         bridge.clear_camera()
                     elif mtype == "bridge.clear_history":
-                        if lite:
+                        if exclusive:
                             await bridge.barge_in(reason="history_clear")
-                            bridge._lite_job_id = ""
+                            bridge._call_job_id = ""
                             await bridge.adapter.close()
                             tools_enabled = await authorize()
                         bridge.history.clear()
@@ -2458,14 +2505,18 @@ def mount_bridge_routes(
         finally:
             bridge.call_clients.discard(ws)
             if not bridge.call_clients:
+                if capabilities and not exclusive:
+                    adapter.on_job = None
+                    await adapter.close()
                 bridge.embodiment.clear_delivery()
                 bridge.clear_camera()
-            if lite:
-                bridge._lite_job_id = ""
-                bridge._lite_profile = None
+            if exclusive:
+                bridge._call_job_id = ""
+                bridge._call_profile = None
                 try:
                     await bridge.barge_in(reason="call_closed")
-                    await bridge.adapter.close()
+                    adapter.on_job = None
+                    await adapter.close()
                     bridge.history.clear()
                     bridge.embodiment.reset()
                     bridge._reset_drama_voice_history()
@@ -2474,7 +2525,7 @@ def mount_bridge_routes(
                     bridge.fast_vad.reset()
                     bridge.atd.reset_local()
                 finally:
-                    bridge._lite_owner = None
+                    bridge._call_owner = None
         return ws
 
     async def ws_agent(req: web.Request) -> web.WebSocketResponse:

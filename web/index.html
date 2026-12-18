@@ -1410,18 +1410,18 @@ async function showJob(client, job) {
   if (preview) await preview.decode();
   requestAnimationFrame(() => {
     if (card.contains(close) && !card.hidden && card.getClientRects().length)
-      client.callWs?.send(JSON.stringify({type:"lite.displayed", id:job.id}));
+      client.sendCallAction("displayed", { id:job.id});
   });
 }
 function wire(client) {
-  $("jobStop").onclick = () => client.callWs?.send(JSON.stringify({type:"lite.cancel"}));
+  $("jobStop").onclick = () => client.sendCallAction("cancel", {});
   $("bUpload").onclick = () => $("upload").click();
   $("upload").onchange = async () => {
     const file = $("upload").files[0]; $("upload").value = "";
     if (!file) return;
     if (file.size > 3700000) return toast("Choose a file under 3.7 MB");
     const reader = new FileReader();
-    reader.onload = () => client.callWs?.send(JSON.stringify({type:"lite.upload",name:file.name,b64:reader.result.split(",")[1]}));
+    reader.onload = () => client.sendCallAction("upload", {name:file.name,b64:reader.result.split(",")[1]});
     reader.readAsDataURL(file);
   };
   let said = "";
@@ -1440,11 +1440,11 @@ function wire(client) {
     else if (ev.type === "user.transcript" && ev.text) { said = ""; setCaption(ev.text, { you: true }); }
     else if (ev.type === "assistant.text_delta" && ev.text) { said += ev.text; setCaption(spoken(said)); }
     else if (ev.type === "assistant.turn_end") { if (ev.text) setCaption(spoken(ev.text), { fade: 7000 }); said = ""; }
-    else if (ev.type === "bridge.hello") $("bUpload").hidden = !ev.lite_tools;
-    else if (ev.type === "lite.job") showJob(client, ev.job).catch(() => toast("Couldn’t display result"));
-    else if (ev.type === "lite.receipt" && ev.op === "upload") toast(ev.ok ? "Added " + ev.path : "Couldn’t add file");
+    else if (ev.type === "bridge.hello") $("bUpload").hidden = !ev.sessionTools;
+    else if (ev.type === "call.job") showJob(client, ev.job).catch(() => toast("Couldn’t display result"));
+    else if (ev.type === "call.receipt" && ev.op === "upload") toast(ev.ok ? "Added " + ev.path : "Couldn’t add file");
     else if (ev.type === "assistant.proactive") setCaption(spoken(ev.text), {fade:7000});
-    else if (ev.type === "lite.tool" && ev.tool?.name === "show_palette" && ev.tool.ok) showPalette(ev.tool.colors);
+    else if (ev.type === "call.tool" && ev.tool?.name === "show_palette" && ev.tool.ok) showPalette(ev.tool.colors);
     else if (ev.type === "call.error") toast(ev.error);
     else if (ev.type === "bridge.agent_connected" || ev.type === "bridge.agent_disconnected") refreshRuntime();
   });
