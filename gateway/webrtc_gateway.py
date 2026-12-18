@@ -359,6 +359,34 @@ def prepare_frame_slice(
     return out
 
 
+# A peer whose ICE never connects (the browser could not reach any candidate, then gave up and
+# closed its end) gets no "failed" or "closed" state here: no connectivity check ever arrives, so
+# aiortc never decides, and WebRTC has no hang-up message. Such peers stayed in hub.pcs for good,
+# each one still fed audio, and later calls went silent. A peer not connected by this many seconds
+# after its answer is closed.
+PEER_CONNECT_TIMEOUT_S = float(os.environ.get("SPARKLIVE_PEER_CONNECT_TIMEOUT_S", "30"))
+
+# asyncio keeps only weak references to tasks: the watchdogs are held here until they finish.
+_peer_watchdogs: set = set()
+
+
+async def close_if_never_connected(pc, cleanup, timeout_s: float = PEER_CONNECT_TIMEOUT_S) -> bool:
+    """Wait `timeout_s`, then close `pc` through `cleanup` unless it is connected; True when closed."""
+    await asyncio.sleep(timeout_s)
+    if pc.connectionState == "connected":
+        return False
+    await cleanup(f"never connected within {timeout_s:g}s (conn={pc.connectionState}, ice={pc.iceConnectionState})")
+    return True
+
+
+def watch_peer_connects(pc, cleanup, timeout_s: float = PEER_CONNECT_TIMEOUT_S) -> asyncio.Task:
+    """Start close_if_never_connected for a new peer, held until it finishes."""
+    task = asyncio.create_task(close_if_never_connected(pc, cleanup, timeout_s))
+    _peer_watchdogs.add(task)
+    task.add_done_callback(_peer_watchdogs.discard)
+    return task
+
+
 def filter_answer_sdp(sdp: str) -> str:
     """Drop unreachable RoCE/Docker ICE candidates so browsers hit Tailscale/LAN first."""
     lines = sdp.splitlines()
@@ -1864,6 +1892,8 @@ def create_app(
         ans = await pc.createAnswer()
         await pc.setLocalDescription(ans)
         clean_sdp = filter_answer_sdp(pc.localDescription.sdp)
+        # cleanup is idempotent: a peer that failed or closed meanwhile is left as it is
+        watch_peer_connects(pc, cleanup)
         print(f"[WebRTC #{pid}] answered in {(time.monotonic()-t0)*1000:.1f} ms", flush=True)
         return web.json_response({"sdp": clean_sdp, "type": pc.localDescription.type})
 
