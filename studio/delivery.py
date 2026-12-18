@@ -11,11 +11,14 @@ SAMPLER = dict(temperature=0.84, top_p=0.90, top_k=30, tower_temperature=0.83,
 MOODS = frozenset({"playful", "curious", "soft", "thoughtful", "excited"})
 
 
-def profile(file: Path) -> tuple[frozenset[str], frozenset[str]] | None:
+def profile(file: Path, *, pack_entity: str = "") -> tuple[frozenset[str], frozenset[str]] | None:
     """Read once on install. Ignore foreign policies, arbitrary instructions and absent references."""
     try:
         bank = json.loads(file.read_bytes())
-        if file.name != f"{bank['entity']}_voice_ref.json":
+        if pack_entity:
+            if file.name != "voice_ref.json" or bank["entity"] != pack_entity:
+                return None
+        elif file.name != f"{bank['entity']}_voice_ref.json":
             return None
         policy = bank["delivery"]
         if policy["recipe"] != RECIPE:

@@ -207,6 +207,7 @@ class EnntityRuntimeAdapter(BotAdapter):
                 "entity": str(imeta.get("enntity/entityName") or (init.get("agentInfo") or {}).get("title") or ""),
                 "entity_id": str(imeta.get("enntity/entityId") or ""),
                 "release": str(imeta.get("enntity/runtimeRelease") or ""),
+                "classifier": api.get("callClassifier", "qwen4-bank2"),
                 "features": sorted(k for k, v in (api.get("features") or {}).items() if v),
             }
             created = await asyncio.wait_for(
@@ -235,6 +236,15 @@ class EnntityRuntimeAdapter(BotAdapter):
         self._session_id = ""
 
     # ---- turns -------------------------------------------------------------------------------
+
+    async def preview(self, text: str) -> dict:
+        """A private projection, never a prompt. Old runtimes stay commit-only."""
+        await self._connect()
+        if "voicePreview" not in self.info.get("features", ()):
+            return {}
+        response = await asyncio.wait_for(await self._rpc(
+            "enntity/voice/preview", {"sessionId": self._session_id, "text": text}), timeout=1.6)
+        return response.get("opening") or {}
 
     async def notify_barge_in(self) -> None:
         if self.connected:
@@ -271,6 +281,21 @@ class EnntityRuntimeAdapter(BotAdapter):
         except Exception as exc:
             yield BotEvent(kind="error", error=f"Enntity Runtime: {exc}")
             return
+        # Wake immediately on EOF or cancellation even for an empty final chunk.
+        done.add_done_callback(lambda _: updates.put_nowait(None))
+        async def wake_on_cancel():
+            await cancel_event.wait()
+            updates.put_nowait(None)
+        watcher = asyncio.create_task(wake_on_cancel()) if cancel_event else None
+        try:
+            async for event in self._consume(updates, done, cancel_event):
+                yield event
+        finally:
+            if watcher:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+
+    async def _consume(self, updates, done, cancel_event):
         cancelled_at = 0.0
         loop = asyncio.get_running_loop()
         while True:
@@ -280,7 +305,10 @@ class EnntityRuntimeAdapter(BotAdapter):
             if (updates.empty() and done.done()) or (cancelled_at and loop.time() - cancelled_at > CANCEL_GRACE_S):
                 break
             try:
-                update = await asyncio.wait_for(updates.get(), timeout=0.1)
+                update = await asyncio.wait_for(updates.get(), timeout=max(
+                    0.001, CANCEL_GRACE_S - (loop.time() - cancelled_at))) if cancelled_at else await updates.get()
+                if update is None:
+                    continue
             except asyncio.TimeoutError:
                 continue
             if cancelled_at or update.get("sessionUpdate") not in ("agent_message_chunk", "tool_call_update"):
@@ -292,7 +320,10 @@ class EnntityRuntimeAdapter(BotAdapter):
             content = update.get("content")
             text = content.get("text") if isinstance(content, dict) and content.get("type") == "text" else ""
             if update["sessionUpdate"] == "agent_message_chunk" and text and not umeta.get("enntity/replaceText"):
-                yield BotEvent(kind="text_delta", text=text)
+                tone = umeta.get("enntity/voiceTone")
+                yield BotEvent(kind="text_delta", text=text, tone=tone if isinstance(tone, str) else "")
+            if umeta.get("enntity/speechComplete"):
+                yield BotEvent(kind="speech_complete")
         if not cancelled_at and done.exception() is not None:
             yield BotEvent(kind="error", error=f"Enntity Runtime: {done.exception()}")
             return

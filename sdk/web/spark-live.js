@@ -254,9 +254,26 @@ export class SparkLiveClient extends EventTarget {
       this._nextAudioTime = 0;
     }
     if (dropStaleSpeaking) {
+      this._wsSpeechActive = false;
+      this._playoutSerial = (this._playoutSerial || 0) + 1;
       this._wsDropSpeakingUntilIdle = true;
       this._wsDropGuardUntil = performance.now() + 400;
     }
+  }
+
+  _reportPlayout(ctx, at, received, serial) {
+    // Match the output device clock, not the time the source was scheduled.
+    if (!ctx.getOutputTimestamp || this._audioCtx !== ctx || ctx.state !== "running"
+        || this._playoutSerial !== serial || this._wsDropSpeakingUntilIdle) return;
+    const stamp = ctx.getOutputTimestamp();
+    if (stamp.contextTime < at || !stamp.performanceTime) {
+      if (performance.now() - received < 1500) {
+        setTimeout(() => this._reportPlayout(ctx, at, received, serial), 10);
+      }
+      return;
+    }
+    const output = stamp.performanceTime - (stamp.contextTime - at) * 1000;
+    if (output >= received) this._emit("audio.playout", { packetToOutputMs: Math.round(output - received) });
   }
 
   _schedulePairedAudio(now, duration) {
@@ -475,9 +492,15 @@ export class SparkLiveClient extends EventTarget {
         src.connect(this._audioGain);
         playAt = this._schedulePairedAudio(ctx.currentTime, ab.duration);
         src.start(playAt);
+        if (ctxRunning && !muted && vol > 0 && isSpeaking && !this._wsSpeechActive) {
+          this._playoutSerial = (this._playoutSerial || 0) + 1;
+          this._reportPlayout(ctx, playAt, performance.now(), this._playoutSerial);
+        }
+        this._wsSpeechActive = isSpeaking;
         this._audioSources.add(src);
         src.onended = () => this._audioSources.delete(src);
       } else {
+        this._wsSpeechActive = false;
         // Non-speaking (idle/listening) frame: pace smoothly on a 40 ms grid with a tiny 40 ms
         // jitter cushion so pairs arriving 17-25 ms apart over Wi-Fi/Tailscale never collapse
         // onto the same rAF tick, while immediately snapping right after barge-in!

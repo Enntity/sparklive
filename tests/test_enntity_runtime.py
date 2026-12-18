@@ -45,6 +45,8 @@ FAKE_AGENT = textwrap.dedent(
                             "enntity/clientApi": {"version": 1, "features": {"avatarActions": True, "voiceTransport": True}}}}})
         elif method == "session/new":
             send({"id": mid, "result": {"sessionId": "s1"}})
+        elif method == "enntity/voice/preview":
+            send({"id": mid, "result": {"opening": {"text": "Hello."}}})
         elif method == "session/prompt":
             text = params["prompt"][0]["text"]
             if "slow" in text:
@@ -123,6 +125,21 @@ class EnntityRuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("client-side history", json.dumps(got))
         permission = next(m for m in got if m.get("id") == 900)
         self.assertEqual(permission["result"]["outcome"]["outcome"], "cancelled")
+
+    async def test_preview_requires_capability_and_is_not_a_prompt(self):
+        adapter = EnntityRuntimeAdapter(command=self.rt.command, token="tok-1")
+        try:
+            self.assertEqual(await adapter.preview("discard me"), {})
+            self.assertNotIn("discard me", str(self.rt.received()))
+        finally:
+            await adapter.close()
+        self.rt.script.write_text(FAKE_AGENT.replace('"voiceTransport": True', '"voiceTransport": True, "voicePreview": True'))
+        adapter = EnntityRuntimeAdapter(command=self.rt.command, token="tok-1")
+        try:
+            self.assertEqual(await adapter.preview("Hi!"), {"text": "Hello."})
+            self.assertFalse(any(m.get("method") == "session/prompt" for m in self.rt.received()))
+        finally:
+            await adapter.close()
 
     async def test_one_connection_serves_many_turns(self):
         adapter = EnntityRuntimeAdapter(command=self.rt.command, token="tok-1")

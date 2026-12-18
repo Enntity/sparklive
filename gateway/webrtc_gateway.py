@@ -485,6 +485,8 @@ class GlitterMediaHub:
         self._overlay_video_loop: bool = False
         self._overlay_video_has_audio: bool = False
         self._overlay_caption: str = ""
+        self._overlay_revision = 0
+        self._overlay_composited = False
         self._overlay_alpha: float = 0.0
         self._overlay_fade_from: float = 0.0
         self._overlay_fade_to: float = 0.0
@@ -879,6 +881,8 @@ class GlitterMediaHub:
         duration_sec: float = 0.0,
     ) -> None:
         now = time.monotonic()
+        self._overlay_revision += 1
+        self._overlay_composited = False
         cur = self._current_overlay_alpha(now) if self._has_overlay_media() else 0.0
         self._overlay_video_jpeg = None
         self._overlay_video_pcm44 = None
@@ -912,6 +916,8 @@ class GlitterMediaHub:
         if not frames_jpeg:
             return
         now = time.monotonic()
+        self._overlay_revision += 1
+        self._overlay_composited = False
         cur = self._current_overlay_alpha(now) if self._has_overlay_media() else 0.0
         self._overlay_rgb = None
         self._overlay_jpeg = b""
@@ -982,6 +988,8 @@ class GlitterMediaHub:
         alpha = self._current_overlay_alpha(now) if has_media else 0.0
         is_vid = bool(self._overlay_video_jpeg)
         return {
+            "revision": self._overlay_revision,
+            "composited": has_media and self._overlay_composited,
             "active": has_media and (alpha > 0.002 or self._overlay_fade_to > 0.0),
             "kind": "video" if is_vid else ("image" if self._overlay_rgb is not None else "none"),
             "alpha": round(alpha, 3),
@@ -1247,6 +1255,9 @@ class GlitterMediaHub:
                 advance_video=True,
                 need_rgb=bool(self.video_subscribers),
             )
+            # Only a stream tick counts. Snapshot and health probes cannot establish display.
+            if self._has_overlay_media() and self._overlay_alpha >= 0.5:
+                self._overlay_composited = True
             for q in list(self.video_subscribers.values()):
                 q.append(out_rgb)
             for aq in list(self.audio_subscribers.values()):
@@ -2129,6 +2140,7 @@ def create_app(
         fwd_headers = {"Content-Type": req.headers.get("Content-Type", "application/json")}
         for hk in (
             "x-lloom-request-class",
+            "x-sparklive-bank",
             "x-enntity-entity",
             "x-enntity-purpose",
             "x-client-name",
@@ -2136,7 +2148,7 @@ def create_app(
             hv = req.headers.get(hk)
             if hv:
                 fwd_headers[hk] = hv
-        is_speech_onset_post = target_path in ("/v1/live/speak", "/v1/live/play_pcm", "/v1/live/preset", "/v1/presence/turn")
+        is_speech_onset_post = target_path in ("/v1/live/commit_staged", "/v1/live/speak", "/v1/live/play_pcm", "/v1/live/preset", "/v1/presence/turn")
         prefill_marked = hub.begin_speech_prefill() if is_speech_onset_post else False
         try:
             async with hub._http.post(
@@ -2144,6 +2156,15 @@ def create_app(
                 data=body,
                 headers=fwd_headers,
             ) as r:
+                if target_path == "/v1/live/stage_speak" and r.headers.get("X-SparkLive-Stage") == "ready":
+                    # Prefill can be committed while Drama is producing the first block.
+                    reply = web.StreamResponse(status=r.status, headers={
+                        "X-SparkLive-Stage": "ready", "Content-Type": "application/json"})
+                    await reply.prepare(req)
+                    async for block in r.content.iter_any():
+                        await reply.write(block)
+                    await reply.write_eof()
+                    return reply
                 if r.content_type == "text/event-stream":
                     sresp = web.StreamResponse(
                         status=r.status,
@@ -2222,7 +2243,8 @@ def create_app(
                             live_world=live_world_flag,
                             engine_scene_gen=resp_scene_gen,
                         )
-                elif is_speech_onset_post and r.status == 200:
+                elif (is_speech_onset_post and r.status == 200 and
+                      (target_path != "/v1/live/commit_staged" or json.loads(raw).get("committed") is True)):
                     prefill_marked = False
                     hub.trim_idle_for_speech_onset()
                 resp = web.Response(status=status, body=raw, content_type=r.content_type)
@@ -2475,6 +2497,12 @@ def create_app(
                 if gone:  # deleted in the studio; the engine holds an avatar until it restarts
                     data["available_entities"] = [e for e in data.get("available_entities") or [] if e not in gone]
                 active_ent = _sanitize_entity_slug(req.query.get("entity") or str(data.get("entity") or "default"))
+                # Only publish validated register names. Voice samples and transcripts stay local.
+                policy = voice_profiles.get(active_ent)
+                if policy:
+                    from studio.delivery import RECIPE
+                    data["voice_delivery"] = {"entity": active_ent, "recipe": RECIPE,
+                                              "registers": sorted(policy[0]), "warm_cues": sorted(policy[1])}
                 portraits_map = {}
                 for cand_ent in list(data.get("available_entities") or []) + [active_ent]:
                     slug = _sanitize_entity_slug(str(cand_ent))
@@ -2620,13 +2648,27 @@ def create_app(
     app[HTTPS_KEY] = {"port": 0}  # set by serve() once the HTTPS port is up
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
+    voice_profiles = {}
+
+    def refresh_pack(slug):
+        _PORTRAIT_CACHE.pop(slug, None)
+        bank = resolved_avatars_root / slug / "voice_ref.json"
+        if not bank.is_file() or not bank.resolve().is_relative_to(resolved_avatars_root.resolve()):
+            return
+        from studio.delivery import profile
+        policy = profile(bank, pack_entity=slug)
+        if policy:
+            voice_profiles[slug] = policy
+        else:
+            voice_profiles.pop(slug, None)
+
     mount_session_auth_routes(app, auth_manager)
     mount_pack_sync_routes(
         app,
         avatars_root=resolved_avatars_root,
         engine_url=engine_url,
         get_http_session=lambda: hub._http,
-        on_pack_updated=lambda slug: _PORTRAIT_CACHE.pop(slug, None),
+        on_pack_updated=refresh_pack,
     )
     app.router.add_get("/", index)
     app.router.add_get("/health", health)
@@ -2687,6 +2729,9 @@ def create_app(
         ("/v1/audio/transcriptions", "/v1/audio/transcriptions"),
         ("/v1/audio/encode", "/v1/audio/encode"),
         ("/v1/live/video_chunk", "/v1/live/video_chunk"),
+        ("/v1/live/stage_speak", "/v1/live/stage_speak"),
+        ("/v1/live/commit_staged", "/v1/live/commit_staged"),
+        ("/v1/live/cancel_staged", "/v1/live/cancel_staged"),
         ("/v1/live/speak", "/v1/live/speak"),
         ("/v1/live/play_pcm", "/v1/live/play_pcm"),
         ("/v1/live/barge_in", "/v1/live/barge_in"),
@@ -2727,6 +2772,11 @@ def create_app(
             web_root=Path(web_root),
             is_live_active=hub.has_active_viewers,
         )
+        voice_profiles = app[DELIVERY_KEY]
+        for bank in resolved_avatars_root.glob("*/voice_ref.json"):
+            slug = bank.parent.name
+            if _sanitize_entity_slug(slug) == slug:
+                refresh_pack(slug)
     except Exception as exc:
         print(f"[gateway] studio routes skipped: {exc}", flush=True)
     try:

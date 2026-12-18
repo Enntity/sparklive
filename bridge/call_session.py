@@ -215,6 +215,7 @@ class SpeculativeDraft:
     stage_id: str = ""
     staged_text: str = ""
     staged_register: str = ""
+    staged_payload: dict | None = None
     staged_direction: tuple[tuple[str, str, str], SpeechSegmentPlan] | None = None
     recent_tone: str = ""
     entity: str = ""
@@ -602,6 +603,14 @@ class VoiceCallBridge:
             }
         )
 
+    def _runtime_classifier(self):
+        if getattr(self.adapter, "name", "") != "enntity-runtime":
+            return None
+        if not self.config.get("enable_sparkscore_tone", True) or str(
+                self.config.get("sparkscore_tone_mode", "auto")).lower() in ("off", "false", "0", "none"):
+            return False
+        return (getattr(self.adapter, "info", {}) or {}).get("classifier", "qwen4-bank2")
+
     def _should_run_sparkscore_before_llm(self) -> bool:
         """Only race SparkScore ahead of LLM when the LLM is external (free during cloud RTT),
         or when explicitly forced via `sparkscore_tone_mode='always'`. For local Glitter on a
@@ -959,12 +968,13 @@ class VoiceCallBridge:
                 stage_role = "reply" if self._direction_enabled(entity) else ""
                 if stage_role:
                     draft.recent_tone = self.embodiment.recent_delivery(entity, draft.user_text)
-                if self._can_score_draft(draft, entity):
+                classifier = self._runtime_classifier()
+                if classifier == "qwen4-bank2" or (classifier is None and self._can_score_draft(draft, entity)):
                     draft.delivery = DraftTone(prior=draft.recent_tone)
                     draft.tone_task = self._track_aux(self._classify_draft(
                         draft.user_text, draft.delivery_hint, draft.delivery
                     ))
-                elif self._should_run_sparkscore_before_llm():
+                elif classifier is not False and self._should_run_sparkscore_before_llm():
                     draft.tone_task = asyncio.create_task(
                         self._ask_sparkscore_voice_tone(draft.user_text, draft.delivery_hint)
                     )
@@ -985,9 +995,6 @@ class VoiceCallBridge:
                 )
                 if getattr(self.adapter, "is_lite", False):
                     extra_kw.update(commit_event=draft.confirmed, profile=self._lite_profile)
-                elif self.adapter.name == "enntity-runtime":
-                    # Legacy ACP prompts may have effects and cannot be drafted.
-                    await draft.confirmed.wait()
                 stage_splitter = self._sentence_splitter()
                 stage_explicit_tone = ""
                 stage_aborted_for_tool = False
@@ -1043,6 +1050,7 @@ class VoiceCallBridge:
                     draft.stage_outcome = "in_flight"
                     draft.staged_started = True
                     payload0 = plan0.to_speak_payload(entity, queue=False)
+                    draft.staged_payload = payload0.copy()
                     payload0["stage_id"] = stage_id
                     payload0["notify_prefill"] = True
 
@@ -1073,6 +1081,33 @@ class VoiceCallBridge:
 
                     draft.stage_task = self._track_aux(_post_stage())
 
+                if self.adapter.name == "enntity-runtime":
+                    # Only a capability-gated, read-only projection may run before
+                    # endpoint. Do not feed its text to the UI, history or turn queue.
+                    preview = getattr(self.adapter, "preview", None)
+                    if preview and not draft.confirmed.is_set():
+                        prediction = asyncio.create_task(preview(draft.user_text))
+                        confirmation = asyncio.create_task(draft.confirmed.wait())
+                        try:
+                            await asyncio.wait((prediction, confirmation), return_when=asyncio.FIRST_COMPLETED)
+                            if prediction.done() and not draft.confirmed.is_set():
+                                line = prediction.result()
+                                if line.get("text"):
+                                    stage_explicit_tone = line.get("tone", "")
+                                    splitter = self._sentence_splitter()
+                                    parts = [*splitter.push(line["text"]), *splitter.flush()]
+                                    if parts:
+                                        _maybe_stage_seg0(parts[0])
+                                    stage_explicit_tone = ""
+                        except Exception:
+                            pass  # Optional prefill, the confirmed prompt remains authoritative.
+                        finally:
+                            prediction.cancel()
+                            confirmation.cancel()
+                            await asyncio.gather(prediction, confirmation, return_exceptions=True)
+                    await draft.confirmed.wait()
+                    if cancel_ev.is_set() or self._barge_epoch != stage_barge_epoch:
+                        return
                 snap_b64 = self._fresh_camera_b64()
                 async for ev in self.adapter.stream_turn(
                     draft.user_text,
@@ -1788,7 +1823,7 @@ class VoiceCallBridge:
                 delivery_hint = self.embodiment.format_delivery_hint(prosody_obs)
                 social_note = self.embodiment.format_bot_context_note(prosody_obs)
                 mirror_reg = self.embodiment.mirror_register_bias(prosody_obs)
-                if self._should_run_sparkscore_before_llm():
+                if self._runtime_classifier() in (None, "sparkscore-d3") and self._should_run_sparkscore_before_llm():
                     tone_task = asyncio.create_task(self._ask_sparkscore_voice_tone(user_text, delivery_hint))
 
             await self.broadcast(
@@ -1819,6 +1854,9 @@ class VoiceCallBridge:
             if role and same_avatar:
                 recent = (speculative_draft.recent_tone if speculative_draft else
                           self.embodiment.recent_delivery(entity, user_text))
+            if delivery is None and self._runtime_classifier() == "qwen4-bank2":
+                delivery = DraftTone(prior=recent)
+                tone_task = self._track_aux(self._classify_draft(user_text, delivery_hint, delivery))
             after_opening = False
             next_direction = ""
 
@@ -1837,7 +1875,7 @@ class VoiceCallBridge:
                     recent = delivery.prior if same_avatar else ""
                 elif seg_idx == 0 and not knee_tone and tone_task is not None:
                     try:
-                        wait_s = 0.06 if speculative_hit else 0.14
+                        wait_s = 0 if self._runtime_classifier() else (0.06 if speculative_hit else 0.14)
                         knee_tone = await asyncio.wait_for(tone_task, timeout=wait_s)
                     except Exception:
                         knee_tone = ""
@@ -1887,10 +1925,13 @@ class VoiceCallBridge:
                         and speculative_draft.stage_id
                         and plan.text == speculative_draft.staged_text
                         and plan.voice_register == speculative_draft.staged_register
+                        and (speculative_draft.staged_payload is None
+                             or speculative_draft.staged_payload == plan.to_speak_payload(entity, queue=False))
                     )
                     if matching_stage and not speculative_draft.stage_ack.is_set():
                         try:
-                            await asyncio.wait_for(speculative_draft.stage_ack.wait(), timeout=0.9)
+                            await asyncio.wait_for(speculative_draft.stage_ack.wait(),
+                                                   timeout=0 if self.adapter.name == "enntity-runtime" else 0.9)
                         except asyncio.TimeoutError:
                             speculative_draft.stage_outcome = "stage_timeout"
                         if cancel_ev.is_set() or self._barge_epoch != turn_barge_epoch:
@@ -1906,23 +1947,31 @@ class VoiceCallBridge:
                                 },
                                 timeout=aiohttp.ClientTimeout(total=5.0),
                             ) as cr:
-                                if cr.status == 200:
-                                    cdata = await cr.json()
-                                    if cdata.get("committed"):
-                                        speculative_draft.stage_outcome = "committed"
-                                        committed_staged = True
-                                        accepted = True
-                                        staged_tts_hit = True
-                                        cache_hit = cdata.get("prefix_cache_hit")
-                                        voice_key = cdata.get("voice_key", "")
-                                        staged_frames = int(cdata.get("staged_frames") or 0)
-                                        staged_pcm_ms = round(float(cdata.get("staged_pcm_ms") or 0.0), 1)
-                                        self._note_drama_spoken(entity, plan)
-                                        if t_first_speak_ack_ms is None:
-                                            t_first_speak_ack_ms = round((time.monotonic() - t0) * 1000.0, 1)
-                                        if self.hub is not None and hasattr(self.hub, "trim_idle_for_speech_onset"):
-                                            self.hub.trim_idle_for_speech_onset()
+                                if cr.status != 200:
+                                    raise RuntimeError("Unknown speech commit status")
+                                cdata = await cr.json()
+                                if not isinstance(cdata.get("committed"), bool):
+                                    raise RuntimeError("Missing speech commit status")
+                                if cdata.get("committed"):
+                                    speculative_draft.stage_outcome = "committed"
+                                    committed_staged = True
+                                    accepted = True
+                                    staged_tts_hit = True
+                                    cache_hit = cdata.get("prefix_cache_hit")
+                                    voice_key = cdata.get("voice_key", "")
+                                    staged_frames = int(cdata.get("staged_frames") or 0)
+                                    staged_pcm_ms = round(float(cdata.get("staged_pcm_ms") or 0.0), 1)
+                                    self._note_drama_spoken(entity, plan)
+                                    if t_first_speak_ack_ms is None:
+                                        t_first_speak_ack_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                                    if self.hub is not None and hasattr(self.hub, "trim_idle_for_speech_onset"):
+                                        self.hub.trim_idle_for_speech_onset()
                         except Exception:
+                            if self.adapter.name == "enntity-runtime":
+                                # The device may already be playing. Never replay on a lost ACK.
+                                speculative_draft.stage_outcome = "commit_unknown"
+                                self._track_aux(self._cancel_staged_remote(speculative_draft.stage_id))
+                                return
                             committed_staged = False
                         if not committed_staged:
                             speculative_draft.stage_outcome = "commit_failed"
@@ -2066,7 +2115,7 @@ class VoiceCallBridge:
                                 full_reply_parts.append(ack)
                                 await self.broadcast({"type": "assistant.text_delta", "text": ack})
                                 await _speak_segment(ack, tone_override=explicit_tone)
-                    elif ev.kind == "speech_complete" and getattr(self.adapter, "is_lite", False):
+                    elif ev.kind == "speech_complete" and (getattr(self.adapter, "is_lite", False) or self.adapter.name == "enntity-runtime"):
                         # The user has committed this turn. A short prepared
                         # opening can play while the model finishes arguments.
                         for seg in splitter.flush():

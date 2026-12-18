@@ -20,6 +20,14 @@ class DeliveryContext(unittest.TestCase):
             text, recent_tone=recent, caller_text=caller, reply_role=kw.pop("role", "reply"), **kw,
         )
 
+    def test_full_runtime_defaults_to_bank_two_and_respects_the_classifier_switch(self):
+        bridge = SimpleNamespace(adapter=SimpleNamespace(name="enntity-runtime", info={}), config={})
+        self.assertEqual(VoiceCallBridge._runtime_classifier(bridge), "qwen4-bank2")
+        bridge.adapter.info["classifier"] = False
+        self.assertIs(VoiceCallBridge._runtime_classifier(bridge), False)
+        bridge.adapter.name = "other"
+        self.assertIsNone(VoiceCallBridge._runtime_classifier(bridge))
+
     def test_carry_is_semantic_and_never_repeats_a_sound(self):
         for mood, cue, response in (
             ("playful", "[playful]", "He played everyone. Classic."),

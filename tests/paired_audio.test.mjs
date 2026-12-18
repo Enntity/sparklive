@@ -51,3 +51,15 @@ test("a 116 ms receive interval and catch-up burst keep adjacent samples", () =>
   assert.equal(underruns, 0);
   assert.ok(first - 1 < .100);
 });
+
+test("paired audio reports device playout and ignores a cancelled onset", () => {
+  const client = new SparkLiveClient();
+  const events = [];
+  client._emit = (name, detail) => events.push([name, detail]);
+  client._playoutSerial = 4;
+  const ctx = client._audioCtx = { state: "running",
+    getOutputTimestamp: () => ({ contextTime: 1.01, performanceTime: 1080 }) };
+  client._reportPlayout(ctx, 1, 1000, 3);
+  client._reportPlayout(ctx, 1, 1000, 4);
+  assert.deepEqual(events, [["audio.playout", { packetToOutputMs: 70 }]]);
+});
