@@ -12,6 +12,9 @@ Gateway default port: **`:8790`** (proxies engine endpoints to Glitter on **`:87
 ## Real-Time Media Streams
 - `POST /offer` — Bidirectional WebRTC SDP offer/answer (downlink H.264 video + Opus audio; optional uplink Opus mic automatically resampled to 16 kHz PCM into the Voice-Call Bridge with native browser AEC).
 - `GET /ws/stream?entity=<slug>&pcm_rate=44100&paired=1` — Atomic paired `0x03` binary frames (`[0x03:u8][seq:u32 LE][flags:u8][pcm_len:u32 LE][pcm44_int16][jpeg]`), 25 fps sample-locked.
+  - A receiver that schedules video on the PCM playback clock may append `&ahead=1` to accept up to five already-rendered speaking pairs early. The sequence and sample rate stay the same. Initial speech can leave as soon as the first pair is ready. Idle output, active overlays, mixed audiences and WebRTC keep steady pacing.
+  - This option also accepts an ordered `{"type":"stream.flush"}` text message. Stop queued audio and clear decoded and outstanding video on receipt. The web SDK handles this automatically. Use `pairedAhead: false` in the client options to request the original pacing. Older servers ignore the query option.
+  - For each speech run, compare each arrival time to the first pair plus 40 ms per subsequent frame. Bursts can produce longer inter-packet gaps while every pair still arrives before its deadline.
 
 ## Live Avatar Control
 - `POST /v1/live/speak` — Queue expressive speech + synchronized 25 fps video:

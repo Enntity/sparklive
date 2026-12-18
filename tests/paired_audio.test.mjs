@@ -83,3 +83,52 @@ test("a three-second catch-up burst preserves speech and keeps lip frames bounde
   assert.equal(client._nextAudioTime, 0);
   assert.equal(client._wsDropSpeakingUntilIdle, true);
 });
+
+test("an ordered cut clears early audio, mouth frames and stale decode work", async t => {
+  const browser = {
+    document: { createElement: () => ({ getContext: () => ({}), captureStream: () => ({}) }) },
+    WebSocket: class { constructor(url) { this.url = url; } }
+  };
+  for (const [key, value] of Object.entries(browser)) {
+    const saved = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => {
+      if (saved) Object.defineProperty(globalThis, key, saved);
+      else delete globalThis[key];
+    });
+  }
+  for (const pairedAhead of [true, false]) {
+    const client = new SparkLiveClient({ pairedAhead });
+    client._startWsVideoPump = () => {};
+    await client._startWsMediaFallback();
+    const ws = client.streamWs;
+    assert.equal(new URL(ws.url).searchParams.has("ahead"), pairedAhead);
+    const epoch = client._wsMediaEpoch;
+    const released = [];
+    client._audioCtx = {};
+    client._audioSources.add({ stop: () => released.push("audio"), disconnect() {} });
+    client._nextAudioTime = 1.2;
+    client._wsSpeechActive = true;
+    client._wsFrameQueue.push({ bmp: { close: () => released.push("video") } });
+    ws.onmessage({ data: '{"type":"status"}' });
+    assert.equal(client._nextAudioTime, 1.2);
+    ws.onmessage({ data: '{"type":"stream.flush"}' });
+    assert.equal(client._wsMediaEpoch, epoch + Number(pairedAhead));
+    assert.deepEqual(released, pairedAhead ? ["audio", "video"] : []);
+    assert.equal(client._nextAudioTime, pairedAhead ? 0 : 1.2);
+    assert.equal(client._wsSpeechActive, !pairedAhead);
+  }
+});
+
+test("early pairs absorb a 240 ms pause without delaying first playout", () => {
+  const client = new SparkLiveClient();
+  let underruns = 0;
+  client.addEventListener("audio.underrun", () => underruns++);
+  const first = client._schedulePairedAudio(2, .040);
+  for (let i = 1; i <= 16; i++) {
+    const at = client._schedulePairedAudio(i <= 5 ? 2 : 2 + i * .04, .040);
+    assert.ok(Math.abs(at - (first + i * .04)) < 1e-9);
+  }
+  assert.ok(Math.abs(first - 2.088) < 1e-9);
+  assert.equal(underruns, 0);
+});

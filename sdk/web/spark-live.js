@@ -15,10 +15,11 @@
 const PAIRED_AUDIO_LEAD_S = 2 / 25 + 0.008;
 
 export class SparkLiveClient extends EventTarget {
-  constructor({ url = "", entity = "", mic = false, camera = false } = {}) {
+  constructor({ url = "", entity = "", mic = false, camera = false, pairedAhead = true } = {}) {
     super();
     this.url = String(url || globalThis.location?.origin || "http://127.0.0.1:8790").replace(/\/+$/, "");
     this.entity = String(entity || "").trim();
+    this.pairedAhead = Boolean(pairedAhead);
     this.micEnabled = Boolean(mic);
     this.cameraEnabled = Boolean(camera);
     this.pc = null;
@@ -455,7 +456,8 @@ export class SparkLiveClient extends EventTarget {
     }
 
     const entQ = this.entity ? `&entity=${encodeURIComponent(this.entity)}` : "";
-    const ws = new WebSocket(this._wsUrl(`/ws/stream?paired=1&pcm_rate=44100${entQ}`));
+    const ahead = this.pairedAhead ? "&ahead=1" : "";
+    const ws = new WebSocket(this._wsUrl(`/ws/stream?paired=1&pcm_rate=44100${entQ}${ahead}`));
     ws.binaryType = "arraybuffer";
     this.streamWs = ws;
     this._startWsVideoPump(ws);
@@ -472,7 +474,16 @@ export class SparkLiveClient extends EventTarget {
     this._wsAudioLead = PAIRED_AUDIO_LEAD_S;
 
     ws.onmessage = (ev) => {
-      if (this.streamWs !== ws || !(ev.data instanceof ArrayBuffer)) return;
+      if (this.streamWs !== ws) return;
+      if (this.pairedAhead && ev.data === '{"type":"stream.flush"}') {
+        // The marker follows all stale media on this same socket.
+        this._flushWsAudio();
+        this._wsSpeechActive = false;
+        this._wsDropSpeakingUntilIdle = false;
+        this._playoutSerial = (this._playoutSerial || 0) + 1;
+        return;
+      }
+      if (!(ev.data instanceof ArrayBuffer)) return;
       const buf = ev.data;
       if (buf.byteLength < 10) return;
       const view = new DataView(buf);

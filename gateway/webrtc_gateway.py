@@ -91,6 +91,7 @@ IDLE_TARGET_FRAMES = 10  # 400 ms smooth idle cover (FlashHead VAE is ~107 ms; k
 IDLE_REFILL_LOW_WATER = 8  # 320 ms cushion covers Speech Chunk 0 (~260 ms staged) with 0 freezes and cuts ~400 ms onset lag!
 SPEAK_TARGET_FRAMES = 44  # 1.76 s speech cushion lets Glitter grant 240 ms FG Inkling bursts while keeping >= 32f (1.28 s) floor ahead of long Segment 2 prefills!
 FIRST_BATCH_FRAMES = 3  # Encode & push first 3 frames (~6 ms) before the remaining frames!
+PAIRED_AHEAD_FRAMES = 5  # Bound delivery to 200 ms of already rendered speech.
 WS_CLIENT_QUEUE_MAX = 48  # 1.92 s per-client write buffer; slow/backgrounded clients never stall broadcast clock
 WS_SEND_TIMEOUT_SECS = 12.0
 UNREACHABLE_PREFIXES = ("10.100.", "172.17.", "172.18.", "172.19.")
@@ -114,6 +115,7 @@ class WsClient:
     paired: bool
     send_q: asyncio.Queue
     writer_task: asyncio.Task | None = None
+    ahead: bool = False
 
     def enqueue(self, is_bytes: bool, payload: bytes | str) -> None:
         if self.ws.closed:
@@ -472,6 +474,7 @@ class GlitterMediaHub:
         self._peer_seq = 0
         self._encode_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="sal-jpeg")
         self._pull_wake = asyncio.Event()
+        self._broadcast_wake = asyncio.Event()
         self._http: aiohttp.ClientSession | None = None
         self._task: asyncio.Task | None = None
         self._tel_task: asyncio.Task | None = None
@@ -654,6 +657,7 @@ class GlitterMediaHub:
         if self.has_active_viewers():
             return
         self._flush_gen += 1
+        self._broadcast_wake.set()
         if self._tail_task is not None and not self._tail_task.done():
             self._tail_task.cancel()
         self._tail_task = None
@@ -747,10 +751,36 @@ class GlitterMediaHub:
         self._speech_prefilling = False
         self._pull_wake.set()
 
+    def _paired_clock(self) -> bool:
+        # One presentation timeline. A mixed audience needs steady delivery.
+        return bool(self.ws_clients) and not (self.video_subscribers or self.audio_subscribers) and all(
+            c.paired and c.ahead for c in self.ws_clients.values()
+        )
+
+    def _speech_grace(self) -> float:
+        # A queued sentence can finish prefill a few ms after the next tick.
+        # Within one frame of the browser's existing 88 ms lead, wait for a
+        # real pair instead of inserting a silent, open-mouth placeholder.
+        if (not self.frame_q and self._last_broadcast_was_speaking and self.speaking_hint
+                and self._paired_clock() and not self._has_overlay_media() and not self._live_world_mode):
+            return 1 / VIDEO_FPS
+        return 0.0
+
+    def _ahead_seconds(self) -> float:
+        # Never advance an idle frame, video overlay or scene change.
+        if not self.frame_q or self._has_overlay_media() or self._live_world_mode:
+            return 0.0
+        frame = self.frame_q[0]
+        if not (frame.is_speaking and frame.jpeg and frame.pcm44 and self._paired_clock()):
+            return 0.0
+        if self._trans_pending_cut or self._trans_pending_barge or self._force_scene_pull:
+            return 0.0
+        return PAIRED_AHEAD_FRAMES / VIDEO_FPS
+
     def _trim_speech_queue(self) -> int:
         """Trim only unplayed idle pairs when the first speaking pair is ready."""
         before = len(self.frame_q)
-        keep_idle = self._active_chunk_frames < 32 and not self._immediate_speech
+        keep_idle = self._active_chunk_frames < 32 and not (self._immediate_speech or self._paired_clock())
         kept: deque[PreparedFrame] = deque(maxlen=self.frame_q.maxlen)
         for frame in self.frame_q:
             if frame.is_speaking:
@@ -799,18 +829,7 @@ class GlitterMediaHub:
             vq.clear()
         for aq in list(self.audio_subscribers.values()):
             aq.clear()
-        # Drain any queued binary media packets from WS send queues while preserving JSON telemetry.
-        for client in list(self.ws_clients.values()):
-            kept_text: list[tuple[bool, bytes | str]] = []
-            while True:
-                try:
-                    is_bytes, payload = client.send_q.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-                if not is_bytes:
-                    kept_text.append((is_bytes, payload))
-            for item in kept_text:
-                client.enqueue(*item)
+        self._reset_ws_playout()
         if was_speaking and self.has_live_frame:
             self._trans_pending_barge = True
             self._barge_trans_ms = 160
@@ -825,8 +844,28 @@ class GlitterMediaHub:
         self._idle_ping_dir = -1
         self._pull_wake.set()
 
+    def _reset_ws_playout(self):
+        self._broadcast_wake.set()
+        # Drain any queued binary media packets from WS send queues while preserving JSON telemetry.
+        for client in list(self.ws_clients.values()):
+            kept_text: list[tuple[bool, bytes | str]] = []
+            while True:
+                try:
+                    is_bytes, payload = client.send_q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if not is_bytes:
+                    kept_text.append((is_bytes, payload))
+            for item in kept_text:
+                client.enqueue(*item)
+            # This socket orders the cut after any in-flight pair, even
+            # when a different participant initiated the interruption.
+            if client.ahead:
+                client.enqueue(False, '{"type":"stream.flush"}')
+
     def flush_media_queues(self):
         """Instant clean cut on entity switch."""
+        self._reset_ws_playout()
         self._flush_gen += 1
         if self._tail_task is not None and not self._tail_task.done():
             self._tail_task.cancel()
@@ -1170,26 +1209,45 @@ class GlitterMediaHub:
     async def _broadcast_loop(self):
         t0 = _media_time()
         v_idx = 0
+        generation = (self._flush_gen, self._barge_gen)
         zero48 = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
         while True:
             if not self.has_active_viewers():
                 await asyncio.sleep(0.08)
                 t0 = _media_time() - v_idx / VIDEO_FPS
                 continue
-            target = t0 + v_idx / VIDEO_FPS
-            delay = target - _media_time()
-            if delay > 0:
-                await asyncio.sleep(delay)
-            elif delay < -0.06:
-                # Re-anchor clock after any stall so frames NEVER burst faster than 25 fps
-                t0 = _media_time() - v_idx / VIDEO_FPS
+            # A compatible browser presents each pair on the audio clock.
+            # Advance the sender only while a real pair is ready. An empty
+            # queue waits until its normal deadline, or until a pair lands.
+            now = _media_time()
+            delay = t0 + v_idx / VIDEO_FPS - now
+            ahead = self._ahead_seconds()
+            current = (self._flush_gen, self._barge_gen)
+            if generation != current or delay < -0.06 or (
+                ahead and not self._last_broadcast_was_speaking and 0 < delay <= 1 / VIDEO_FPS
+            ):
+                # A cut invalidates prior lead. Start a new line as soon
+                # as the first pair arrives, without waiting for idle.
+                generation = current
+                t0 = now - v_idx / VIDEO_FPS
+                delay = 0.0
+            wait = delay - ahead + self._speech_grace()
+            if wait > 0:
+                self._broadcast_wake.clear()
+                wake = asyncio.get_running_loop().call_later(wait, self._broadcast_wake.set)
+                try:
+                    await self._broadcast_wake.wait()
+                finally:
+                    wake.cancel()
+                continue
 
             frame = self.frame_q.popleft() if self.frame_q else None
             wake_thresh = self._speak_target_frames() if self.speaking_hint else self._idle_target_frames()
             if len(self.frame_q) <= wake_thresh:
                 self._pull_wake.set()
 
-            now_tick = time.monotonic()
+            # Drive crossfades by presentation time even in a packet burst.
+            now_tick = time.monotonic() + max(0.0, delay)
             if frame is not None:
                 if frame.transition_ms > 0:
                     self._arm_frame_transition(frame, now_tick)
@@ -1217,6 +1275,7 @@ class GlitterMediaHub:
                 pkts48 = (zero48, zero48)
                 pcm44 = b""
                 is_spk = False
+                self._last_broadcast_was_speaking = False
                 # Hold cleanly on the latest broadcast frame if the queue momentarily empties
                 # (never reverse/ping-pong frames backward like a rewinding tape).
 
@@ -1324,6 +1383,8 @@ class GlitterMediaHub:
                     if is_speaking:
                         return
                 self.frame_q.extend(tail)
+                if tail:
+                    self._broadcast_wake.set()
             finally:
                 self._pending_tail_frames = 0
 
@@ -1524,6 +1585,8 @@ class GlitterMediaHub:
                     head[0].clear_overlay_on_show = True
                 if self._flush_gen == flush_gen and not (is_speaking and self._barge_gen != barge_gen):
                     self.frame_q.extend(head)
+                    if head:
+                        self._broadcast_wake.set()
                     if first_n < n_frames:
                         self._pending_tail_frames = n_frames - first_n
                         self._tail_task = asyncio.create_task(
@@ -2083,6 +2146,7 @@ def create_app(
             except Exception:
                 pass
         client = hub.register_ws_client(ws, pcm_rate=rate, paired=paired)
+        client.ahead = paired and req.query.get("ahead") == "1"
         print(
             f"[WS] viewer connected from {req.remote} (rate={rate}, paired={paired}, entity={req_entity or 'current'}); ws_viewers={len(hub.ws_clients)}",
             flush=True,

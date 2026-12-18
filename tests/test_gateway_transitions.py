@@ -313,3 +313,82 @@ def test_unconnected_peer_cancels_blocked_microphone_and_ignores_late_tracks():
         assert not hub._peer_tasks
 
     asyncio.run(scenario())
+
+
+def test_early_pairs_wait_for_all_viewers_and_stop_at_scene_boundaries():
+    from types import SimpleNamespace
+
+    hub = GlitterMediaHub("http://127.0.0.1:1")
+    hub._active_chunk_frames = 24
+    hub.ws_clients[1] = SimpleNamespace(paired=True, ahead=True)
+    line = SimpleNamespace(is_speaking=True, pcm44=b"pcm", jpeg=b"jpeg")
+    hub.frame_q.extend([SimpleNamespace(is_speaking=False), line])
+    assert hub._ahead_seconds() == 0
+    assert hub._trim_speech_queue() == 1
+    assert hub._ahead_seconds() == .2
+    hub.ws_clients[2] = SimpleNamespace(paired=True, ahead=False)
+    assert hub._ahead_seconds() == 0
+    del hub.ws_clients[2]
+    hub.video_subscribers[2] = []
+    assert hub._ahead_seconds() == 0
+    del hub.video_subscribers[2]
+    hub.audio_subscribers[2] = []
+    assert hub._ahead_seconds() == 0
+    del hub.audio_subscribers[2]
+    hub._trans_pending_cut = True
+    assert hub._ahead_seconds() == 0
+    hub._trans_pending_cut = False
+    hub._overlay_rgb = _solid_rgb(4, 5, 6)
+    assert hub._ahead_seconds() == 0
+    hub._overlay_rgb = None
+    line.pcm44 = b""
+    assert hub._ahead_seconds() == 0
+    hub.speaking_hint = hub._last_broadcast_was_speaking = True
+    assert hub._speech_grace() == 0
+    hub.frame_q.clear()
+    assert hub._speech_grace() == .04
+    hub.ws_clients[1].ahead = False
+    assert hub._speech_grace() == 0
+
+
+def test_broadcast_lead_is_bounded_and_barge_or_switch_invalidates_it(monkeypatch):
+    import asyncio
+    import contextlib
+    import struct
+    from gateway import webrtc_gateway as gateway
+
+    async def scenario():
+        monkeypatch.setattr(gateway, "_media_time", lambda: 0.0)
+        hub = GlitterMediaHub("http://127.0.0.1:1")
+        class Socket:
+            closed = False
+
+        ws = Socket()
+        c = gateway.WsClient(ws, 44100, True, asyncio.Queue(), ahead=True)
+        hub.ws_clients[ws] = c
+        z = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
+        for i in range(10):
+            hub.frame_q.append(PreparedFrame(None, b"j" + bytes([i]), bytes([i]) * 3528, (z, z), True))
+        task = asyncio.create_task(hub._broadcast_loop())
+        try:
+            await asyncio.sleep(0)
+            assert c.send_q.qsize() == 6
+            assert len(hub.frame_q) == 4
+            for i in range(6):
+                is_bytes, pair = c.send_q.get_nowait()
+                assert is_bytes and struct.unpack("<BIBI", pair[:10]) == (3, i + 1, 1, 3528)
+                assert pair[10:] == bytes([i]) * 3528 + b"j" + bytes([i])
+            for cut in (hub.silence_audio_queues, hub.flush_media_queues):
+                c.enqueue(False, "info")
+                c.enqueue(True, b"stale media")
+                cut()
+                assert not hub.frame_q
+                assert c.send_q.get_nowait() == (False, "info")
+                assert c.send_q.get_nowait() == (False, '{"type":"stream.flush"}')
+                assert c.send_q.empty()
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())
