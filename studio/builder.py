@@ -147,7 +147,7 @@ REGISTER_SCRIPTS: dict[str, dict[str, Any]] = {
     },
 }
 
-# Both motion engines use the same conversational cue for quiet agreement.
+# The Wan fallback has its own timing and cue for quiet agreement.
 LISTENING_NOD = "The listener nods in understanding."
 
 MOTION_CLIP_SPECS: list[dict[str, Any]] = [

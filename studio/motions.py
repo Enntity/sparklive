@@ -204,8 +204,15 @@ STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
         "is_base_idle": False,
         "decoupled": True,
         "aliases": ["nod_a", "nod-a", "yes", "agree", "confirm", "nods"],
-        "prompt": LISTENING_NOD,
-        "retry_prompt": "The listener nods yes in agreement.",
+        "prompt": (
+            "The person nods yes once in answer to a question. "
+            "The chin dips down clearly and lifts back up, eyes on the viewer, lips closed." + _CAMERA
+        ),
+        "wan_prompt": LISTENING_NOD,
+        "max_takes": 5,
+        # Cut to the separate return early. With a long free pass this
+        # direction often produces a bow. The first pass has no end target.
+        "timing": {"frames": 48, "gesture_frames": 17, "bookend_frame": 31},
     },
     {
         "id": "head-shake",
@@ -821,6 +828,9 @@ class MotionForgeManager:
         one_shot = bool(spec.get("one_shot", category != "idle"))
         decoupled = bool(spec.get("decoupled", True))
         prompt_text = str(spec.get("prompt") or "")
+        standard = _CATALOG_BY_ID.get(cid, {})
+        if prompt_text != standard.get("prompt") or spec.get("direction"):
+            standard = {}  # custom words also keep control of duration and retries
         prompt_key_hint = str(spec.get("prompt_key") or "")
         eff_seed = int(seed) if int(seed or 0) > 0 else random.SystemRandom().randint(1, 2_147_483_646)
 
@@ -898,9 +908,11 @@ class MotionForgeManager:
             # separate return uses the home image as a target. Shorten a long
             # rest after two misses, retaining the same camera and direction.
             history: list[dict[str, Any]] = []
-            standard = _CATALOG_BY_ID.get(cid, {})
-            retry_prompt = standard.get("retry_prompt") if prompt_text == standard.get("prompt") else None
-            most = REST_TAKES if rest else MAX_TAKES
+            timing = standard.get("timing") if decoupled else None
+            if timing:
+                payload.update(timing, bookend_settle=False)
+            retry_prompt = standard.get("retry_prompt")
+            most = REST_TAKES if rest else standard.get("max_takes", MAX_TAKES)
             for take in range(most):
                 previous = history[-1]["missed"] if history else ""
                 if on_take:
@@ -910,6 +922,10 @@ class MotionForgeManager:
                 if rest and take >= 2:
                     request.update(frames=PERFORMANCE_FRAMES, gesture_frames=PERFORMANCE_FREE_FRAMES)
                     request.pop("pass_latents", None)
+                    # A long first pass can turn a breath into a head turn.
+                    # Keep the last two standard retries small and forward.
+                    if standard and take >= 3:
+                        request.update(frames=72, gesture_frames=17, bookend_frame=47)
                 if take and retry_prompt:
                     key = ensure_ltx_prompt(self._base(), retry_prompt)
                     if key:
@@ -927,6 +943,16 @@ class MotionForgeManager:
                     out_mp4.write_bytes(base64.b64decode(res["b64_mp4"]))
                 if decoupled and (res.get("decoupled_return") is False or res.get("return_frames") == 0):
                     raise RuntimeError("The engine did not film a separate return to the portrait.")
+                if "bookend_frame" in request:
+                    expected = {
+                        "total_frames": request["frames"],
+                        "gesture_frames": request["gesture_frames"],
+                        "return_frames": request["frames"] - request["gesture_frames"],
+                        "bookend_frame": request["bookend_frame"],
+                    }
+                    for field, value in expected.items():
+                        if field in res and res[field] != value:
+                            raise RuntimeError(f"The engine changed the requested {field}.")
                 for key in ("prompt", "return_prompt"):
                     if request.get(key) and key in res and res[key] != request[key]:
                         raise RuntimeError(f"The engine substituted the requested {key}.")
@@ -937,6 +963,7 @@ class MotionForgeManager:
                 history.append({
                     "seed": request["seed"], "prompt": request["prompt"], "direction": direction, "missed": missed,
                     "free_frames": res.get("gesture_frames"), "return_frames": res.get("return_frames"),
+                    "bookend_frame": res.get("bookend_frame"),
                     "quality": quality,
                 })
                 if not missed:
@@ -1004,7 +1031,10 @@ class MotionForgeManager:
                     "first_frame_path": eng_img,
                     "last_frame_path": eng_img,
                     "output_path": eng_out,
-                    "prompt": prompt_text or f"Natural {cid.replace('-', ' ')} animation returning to rest pose.",
+                    "prompt": (
+                        standard.get("wan_prompt") or prompt_text
+                        or f"Natural {cid.replace('-', ' ')} animation returning to rest pose."
+                    ),
                     "fps": 25,
                     "duration_secs": 5,
                     "size": 720,

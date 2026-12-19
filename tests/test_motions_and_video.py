@@ -28,6 +28,7 @@ from studio.motions import STANDARD_MOTION_CATALOG, canon_motion_id  # noqa: E40
 # separately below. Only this fixture gets a simulated good verdict.
 GOOD_TAKE = {
     "frames": 96, "motion": 0.017, "reach": 0.2, "zoom": 0.01, "residual": 0.08,
+    "tilt": 0.01, "landing_offset": 0.01,
     "held": False, "head_travel": 0.01, "seam_db": 44, "posture": 0.02, "dip": 0.035, "sway": 0.03, "turn": 0.03, "vertical": 0.04,
 }
 TINY_MP4 = bytes.fromhex("00000018667479706d703432") + b"\x00" * 2048
@@ -186,6 +187,8 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
                     "ok": True,
                     "id": cid,
                     "total_frames": frames,
+                    "gesture_frames": body.get("gesture_frames"),
+                    "bookend_frame": body.get("bookend_frame"),
                     "duration_s": frames / 25,
                     "bookend_psnr_db": 46.2,
                     "mp4_path": mp4_out or "",
@@ -320,14 +323,17 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertEqual([p for p, _ in self.glitter_requests if p == "/v1/images/edits"], [])
         # each idle is directed in its own words; the camera is described, never a zoom to avoid
         directions = [t for t in encoded if "Static camera" in t]
-        self.assertEqual(len(directions), 2)
-        self.assertIn("The listener nods in understanding.", encoded)
+        self.assertEqual(len(directions), 3)
+        self.assertTrue(any("nods yes once" in t for t in directions))
         self.assertFalse(any("zoom" in t.lower() for t in directions))
         self.assertNotEqual(filmed["idle-warm"]["prompt"], filmed["idle-curious"]["prompt"])
         self.assertTrue(filmed["idle-warm"]["prompt"].startswith("dyn_"))
-        # a gesture keeps the engine's own length, and lands on the portrait as an idle does
+        # The listening nod has a short free beat and a dedicated return.
         self.assertTrue(filmed["nod"]["bookend_home"])
-        self.assertNotIn("frames", filmed["nod"])
+        nod = filmed["nod"]
+        self.assertEqual((nod["frames"], nod["gesture_frames"], nod["bookend_frame"]), (48, 17, 31))
+        self.assertTrue(nod["decoupled_return"])
+        self.assertFalse(nod["bookend_settle"])
         self.assertEqual(filmed["nod"]["tail_blend_frames"], 10)
         # every clip is brought onto the portrait's tones, so the light does not change between clips
         self.assertTrue(all(body["match_portrait_tone"] for body in filmed.values()))
@@ -376,7 +382,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertEqual(tensors["anchor.curious"][2], tensors["anchor.neutral"][2])
         self.assertEqual(tensors["clip.idle-warm"], ("BF16", [128, 40, 16, 16], _clip_latents("idle-warm", 192)))
         self.assertEqual(tensors["clip.idle-breath"], ("BF16", [128, 25, 16, 16], _clip_latents("idle-breath", 120)))
-        self.assertEqual(tensors["clip.nod"], ("BF16", [128, 15, 16, 16], _clip_latents("nod", 72)))
+        self.assertEqual(tensors["clip.nod"], ("BF16", [128, 10, 16, 16], _clip_latents("nod", 48)))
         meta = json.loads(manifest.read_text())
         clips = {c["id"]: c for c in meta["clips"]}
         self.assertEqual({k for k in tensors if k.startswith("clip.")}, {f"clip.{cid}" for cid in clips})
@@ -495,11 +501,15 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         await self._build_nova_bank()
         await self._film_idle_with_takes([(0.30, 0.015)] * 3 + [(0.08, 0.003), (0.08, 0.012)])
         takes = [b for path, b in self.glitter_requests if path == "/v1/live/forge_gesture"]
-        self.assertEqual([b["frames"] for b in takes], [192, 192, 120, 120, 120])
+        self.assertEqual([b["frames"] for b in takes], [192, 192, 120, 72, 72])
         self.assertTrue(all(s["decoupled"] for s in STANDARD_MOTION_CATALOG))
         for take in takes:
             self.assertTrue(take["decoupled_return"] and take["bookend_home"])
-            self.assertNotIn("bookend_frame", take)
+            if take["frames"] == 72:
+                self.assertEqual((take["gesture_frames"], take["bookend_frame"]), (17, 47))
+                self.assertNotIn("pass_latents", take)
+            else:
+                self.assertNotIn("bookend_frame", take)
             self.assertTrue(take["return_prompt"])
             self.assertLess(take["gesture_frames"], take["frames"])
 
@@ -588,12 +598,14 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         first, second = event["review"]["takes"]
         self.assertIn("chin", first["missed"])
         self.assertEqual(second["missed"], "")
-        self.assertNotEqual(first["prompt"], second["prompt"])
-        self.assertEqual(first["direction"], "The listener nods in understanding.")
-        self.assertEqual(second["direction"], "The listener nods yes in agreement.")
+        self.assertEqual(first["prompt"], second["prompt"])
+        self.assertEqual(first["direction"], second["direction"])
+        self.assertIn("nods yes once", first["direction"])
         encoded = [b["prompt"] for path, b in self.glitter_requests if path == "/v1/live/encode_prompt"]
-        self.assertEqual(encoded, [first["direction"], second["direction"]])
+        self.assertEqual(encoded, [first["direction"]])
         self.assertEqual(second["seed"], first["seed"] + 1)
+        for take in (first, second):
+            self.assertEqual((take["free_frames"], take["bookend_frame"]), (17, 31))
         manifest = json.loads((self.packs_dir / "nova-avatar/manifest.json").read_text())
         stored = next(c for c in manifest["clips"] if c["id"] == "nod")
         self.assertEqual(stored["review"], event["review"])
@@ -621,10 +633,16 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertEqual(len(takes), 3)
         self.assertEqual(len({t["prompt"] for t in takes}), 1)
         self.assertEqual({t["direction"] for t in takes}, {"Nod softly twice."})
+        for path, body in self.glitter_requests:
+            if path == "/v1/live/forge_gesture":
+                self.assertNotIn("gesture_frames", body)
 
         import studio.motions as motions
         original = motions._http_json
-        for substitution in ({"decoupled_return": False}, {"prompt": "wrong"}, {"return_frames": 0}):
+        for substitution in (
+            {"decoupled_return": False}, {"prompt": "wrong"}, {"return_frames": 0},
+            {"total_frames": 96}, {"gesture_frames": 57}, {"return_frames": 39}, {"bookend_frame": 39},
+        ):
             def substitute(url, *args, **kwargs):
                 result = original(url, *args, **kwargs)
                 if url.endswith("/forge_gesture"):
@@ -1413,7 +1431,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
 
         folder = self.packs_dir / "nova-avatar"
         events = []
-        with unittest.mock.patch("studio.motions.clip_quality", side_effect=[{**GOOD_TAKE, "dip": 0}] * 3 + [GOOD_TAKE]):
+        with unittest.mock.patch("studio.motions.clip_quality", side_effect=[{**GOOD_TAKE, "dip": 0}] * 5 + [GOOD_TAKE]):
             result = await asyncio.to_thread(
                 generate_local_motion_clips, self.engine_url, folder / "identity/home.png", folder / "clips",
                 slug="nova", clip_ids=["nod", "wave"], packs_root=self.packs_dir,

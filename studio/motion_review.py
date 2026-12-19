@@ -11,6 +11,9 @@ LANDING_FRAMES = 10  # the last frames of every clip, idle or gesture, ease onto
 HOME_RESIDUAL_OK = 0.15  # how far from the portrait an idle may be when its landing starts
 # A gesture is still settling then (0.25-0.35 lands well); one whose hands are still up is at 0.7.
 GESTURE_RESIDUAL_OK = 0.45
+# A hand can still be coming to rest when a gesture lands. For a head
+# gesture a displacement over 3% of the frame can leave two sets of eyes.
+HEAD_OFFSET_OK = 0.03
 MIN_MOTION = 0.008  # weak pixel change needs corroboration across the head
 # How far from the portrait a clip to rest on may go. Past this it is a move a viewer would know
 # again. The rest clips of hand-made packs reach 0.22-0.25 in five seconds.
@@ -56,7 +59,10 @@ def _tracks(small: Any) -> Any:
         return np.pad(path, ((0, 0), (1, 0)))
 
     # Studio decodes every aspect ratio on the same normalized 80 x 80 grid.
-    return np.stack([band(16, 37, 24, 56), band(35, 54, 24, 56), band(53, 75, 14, 66)])
+    return np.stack([
+        band(16, 37, 24, 56), band(35, 54, 24, 56), band(53, 75, 14, 66),
+        band(23, 45, 21, 39), band(23, 45, 41, 59),
+    ])
 
 
 def _beat(path: Any) -> Any:
@@ -77,13 +83,18 @@ def portrait_motion(small: Any, landing: int) -> dict[str, float]:
     # A short median removes isolated decoder glitches and one-frame jumps.
     padded = np.pad(tracks, ((0, 0), (0, 0), (2, 2)), mode="edge")
     tracks = np.median(np.lib.stride_tricks.sliding_window_view(padded, 5, axis=2), axis=-1)
-    brow, jaw, shoulders = tracks
+    brow, jaw, shoulders, left_face, right_face = tracks
     x, y = (brow + jaw) / 2
     # Count a dip only when both parts of the head participate. A blink
     # moves the upper region alone. A glance can move much farther sideways.
     # Require relative movement against the shoulders so an entire picture
     # sliding down and up cannot pass. Allow for a smaller motion of the jaw.
-    dip = np.minimum.reduce([_beat(y), 2 * _beat(brow[1]), 2 * _beat(jaw[1]), 2 * _beat(y - shoulders[1])])
+    # A tilt can pull the middle of the face down while lifting one side.
+    # Measure both sides at the same instant so a tilt cannot supply the beat.
+    dip = np.minimum.reduce([
+        _beat(y), 2 * _beat(brow[1]), 2 * _beat(jaw[1]), 2 * _beat(y - shoulders[1]),
+        _beat(left_face[1]), _beat(right_face[1]),
+    ])
     # A head shake reverses direction. A turn to one side and a return
     # through the landing alone do not provide both beats.
     right, left = _beat(x).max(), _beat(-x).max()
@@ -95,8 +106,10 @@ def portrait_motion(small: Any, landing: int) -> dict[str, float]:
     common = (np.linalg.norm(brow + jaw, axis=0) - np.linalg.norm(brow - jaw, axis=0)) / 2
     return {
         "head_travel": float(common.max()),
-        "posture": float(np.linalg.norm(tracks[1:], axis=1).max()),
+        "posture": float(np.linalg.norm(tracks[1:3], axis=1).max()),
         "dip": float(dip.max()),
+        "tilt": float(np.ptp(left_face[1] - right_face[1])),
+        "landing_offset": float(np.hypot(x[-1], y[-1])),
         "sway": float(np.ptp(x)),
         "turn": float(turn),
         "vertical": float(np.ptp(y)),
@@ -178,6 +191,11 @@ def motion_miss(
         return "closed the loop"
     if quality["residual"] > (GESTURE_RESIDUAL_OK if one_shot else HOME_RESIDUAL_OK):
         return "came back to the portrait"
+    if clip_id in {"nod", "head-shake"}:
+        if quality["landing_offset"] > HEAD_OFFSET_OK:
+            return "returned the face before the final blend"
+        if quality["zoom"] > ZOOM_OK:
+            return "held its framing"
     # A face can blink while its jaw and shoulders remain perfectly still.
     # Posture and direction use fractions of the frame, independent of contrast.
     if quality["held"]:
@@ -190,12 +208,24 @@ def motion_miss(
     if not one_shot and quality["zoom"] > (REST_ZOOM_OK if rest else ZOOM_OK):
         return "held its framing"
     if rest and quality["reach"] > REST_REACH_OK:
-        return "stayed quiet"
+        # Textured hair can change many pixels during a small movement.
+        # Require quiet posture, steady framing and a close return together
+        # before allowing any extra appearance change.
+        travel = max(quality[k] for k in ("head_travel", "posture", "sway", "vertical", "tilt"))
+        if quality["reach"] >= 0.40 or travel > 0.035 or quality["zoom"] > 0.01 or quality["residual"] > 0.12:
+            return "stayed quiet"
     if clip_id in {"wave", "thumbs-up", "peace", "shrug", "laugh"} and quality["posture"] < 0.008:
         return "moved beyond a blink"
-    if clip_id == "nod" and quality["dip"] < max(0.02, quality["sway"]):
+    if clip_id == "nod" and quality["dip"] < max(0.02, quality["sway"], quality["tilt"]):
         return "dipped the chin and lifted it again"
-    if clip_id == "head-shake" and quality["turn"] < max(0.015, 0.7 * quality["vertical"]):
+    # A centered nod can be more emphatic. Combining a deep dip with
+    # large sideways movement or tilt reads as a bow much sooner.
+    if clip_id == "nod" and quality["dip"] + max(quality["sway"], quality["tilt"]) > 0.15:
+        return "kept the nod small enough for conversation"
+    # A small wobble on the way into profile can produce two local
+    # extrema. A centered sweep from rest scores half the full range.
+    # Leave some tolerance for natural asymmetry and tracking noise.
+    if clip_id == "head-shake" and quality["turn"] < max(0.015, 0.7 * quality["vertical"], 0.4 * quality["sway"]):
         return "shook the head from side to side"
     return ""
 

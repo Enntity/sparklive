@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import av
 import numpy as np
@@ -65,10 +66,46 @@ class MotionReviewTests(unittest.TestCase):
             self.assertFalse(clip_is_natural(turn, clip_id="nod", one_shot=True))
             self.assertFalse(clip_is_natural(camera, clip_id="nod", one_shot=True))
 
+    def test_a_wobble_on_the_way_to_profile_is_not_disagreement(self):
+        turn = dict(self.film(dx=7), sway=0.12, turn=0.04, vertical=0.04)
+        self.assertFalse(clip_is_natural(turn, one_shot=True, clip_id="head-shake"))
+        self.assertTrue(clip_is_natural({**turn, "turn": 0.09}, one_shot=True, clip_id="head-shake"))
+
     def test_a_second_frozen_after_a_real_beat_is_reported(self):
         q = self.film(dy=9, hold=True)
         self.assertTrue(q["held"])
         self.assertIn("moving", motion_miss(q, one_shot=True, clip_id="nod"))
+
+    def test_a_tilt_cannot_supply_the_nod_even_if_the_middle_of_the_face_dips(self):
+        from studio.motion_review import portrait_motion
+
+        grid = np.zeros((96, 80, 80))
+        tracks = np.zeros((5, 2, 86))
+        beat = np.sin(np.linspace(0, np.pi, 36)) ** 2
+        # Brow and jaw drop together, but the right cheek rises as the left drops.
+        tracks[[0, 1], 1, :36] = 0.03 * beat
+        tracks[3, 1, :36] = 0.08 * beat
+        tracks[4, 1, :36] = -0.02 * beat
+        with patch("studio.motion_review._tracks", return_value=tracks):
+            measured = portrait_motion(grid, 10)
+        self.assertGreater(measured["vertical"], 0.02)
+        self.assertGreater(measured["tilt"], 0.09)
+        self.assertEqual(measured["dip"], 0)
+
+    def test_a_good_nod_still_needs_a_stable_camera_and_clean_landing(self):
+        q = self.film(dy=9)
+        centered = {**q, "dip": 0.13, "tilt": 0.01, "sway": 0.01}
+        self.assertTrue(clip_is_natural(centered, clip_id="nod", one_shot=True))
+        for flaw in ({"dip": 0.16}, {"dip": 0.12, "sway": 0.05}, {"tilt": 0.10}, {"zoom": 0.08}, {"landing_offset": 0.06}):
+            self.assertFalse(clip_is_natural({**q, **flaw}, clip_id="nod", one_shot=True))
+
+    def test_extra_appearance_change_needs_independent_evidence_of_a_quiet_rest(self):
+        q = dict(self.film(dy=3), reach=0.36, residual=0.10, zoom=0.006, posture=0.02,
+                 head_travel=0.02, sway=0.01, vertical=0.02, tilt=0.01)
+        self.assertTrue(clip_is_natural(q, rest=True), q)
+        for flaw in ({"reach": 0.41}, {"tilt": 0.06}, {"zoom": 0.015}, {"residual": 0.14},
+                     {"sway": 0.05}, {"posture": 0.002}):
+            self.assertFalse(clip_is_natural({**q, **flaw}, rest=True), flaw)
 
     def test_a_landing_cannot_complete_the_gesture(self):
         from studio.motion_review import portrait_motion
