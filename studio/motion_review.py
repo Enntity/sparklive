@@ -1,0 +1,206 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Review movement in decoded, centered Studio portraits. No detector or model download."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+
+LANDING_FRAMES = 10  # the last frames of every clip, idle or gesture, ease onto the exact portrait
+HOME_RESIDUAL_OK = 0.15  # how far from the portrait an idle may be when its landing starts
+# A gesture is still settling then (0.25-0.35 lands well); one whose hands are still up is at 0.7.
+GESTURE_RESIDUAL_OK = 0.45
+MIN_MOTION = 0.008  # weak pixel change needs corroboration across the head
+# How far from the portrait a clip to rest on may go. Past this it is a move a viewer would know
+# again. The rest clips of hand-made packs reach 0.22-0.25 in five seconds.
+REST_REACH_OK = 0.30
+# The video model sometimes pushes its camera in, 6-7%, and pulls back as the clip comes home. The
+# clips of hand-made packs zoom under 3%, a lean towards the camera included, and takes filmed
+# here are either under 1.5% or pushed in. A clip to rest on is held closer than an accent.
+ZOOM_OK = 0.045
+REST_ZOOM_OK = 0.02
+
+
+def _tracks(small: Any) -> Any:
+    """Track the brow, lower face and shoulders independently in frame units.
+
+    A small Lucas-Kanade solve per band between adjacent blurred frames avoids
+    matching a large excursion directly to the starting pose. Center each
+    band to suppress uniform exposure changes. Weak textures vote less.
+    """
+    import numpy as np
+
+    gy, gx = np.gradient(small, axis=(1, 2))
+    delta = small[:-1] - small[1:]
+
+    def band(top: int, bottom: int, left: int, right: int) -> Any:
+        region = np.s_[:, top:bottom, left:right]
+
+        def centered(field: Any) -> Any:
+            v = (field[:-1][region] + field[1:][region]) * 0.5
+            # Ignore gradients below the codec noise floor. A faint moving
+            # pattern across a plain shirt can otherwise dominate a whole band.
+            v = np.where(np.abs(v) >= 1.5, v, 0)
+            return v - v.mean(axis=(1, 2), keepdims=True)
+
+        def dot(a: Any, b: Any) -> Any:
+            return (a * b).mean(axis=(1, 2))
+
+        x, y = centered(gx), centered(gy)
+        diff = delta[region] - delta[region].mean(axis=(1, 2), keepdims=True)
+        xx, xy, yy = dot(x, x) + 0.1, dot(x, y), dot(y, y) + 0.1
+        dx, dy = dot(x, diff), dot(y, diff)
+        step = np.stack([yy * dx - xy * dy, xx * dy - xy * dx]) / (xx * yy - xy * xy)
+        path = np.cumsum(step, axis=1) / small.shape[1]
+        return np.pad(path, ((0, 0), (1, 0)))
+
+    # Studio decodes every aspect ratio on the same normalized 80 x 80 grid.
+    return np.stack([band(16, 37, 24, 56), band(35, 54, 24, 56), band(53, 75, 14, 66)])
+
+
+def _beat(path: Any) -> Any:
+    """At each frame, how far did the feature go and come back within a beat?"""
+    import numpy as np
+
+    # Up to one second each way at Studio's 25 fps. A slow drift back to the
+    # portrait, or a held pose at the end, cannot complete a quick gesture.
+    windows = np.lib.stride_tricks.sliding_window_view(np.pad(path, 25, mode="edge"), 26)
+    return path - np.maximum(windows[:len(path)].min(axis=1), windows[25:].min(axis=1))
+
+
+def portrait_motion(small: Any, landing: int) -> dict[str, float]:
+    """Measure the performance before the forced landing can supply any movement."""
+    import numpy as np
+
+    tracks = _tracks(small[:max(2, len(small) - landing)])
+    # A short median removes isolated decoder glitches and one-frame jumps.
+    padded = np.pad(tracks, ((0, 0), (0, 0), (2, 2)), mode="edge")
+    tracks = np.median(np.lib.stride_tricks.sliding_window_view(padded, 5, axis=2), axis=-1)
+    brow, jaw, shoulders = tracks
+    x, y = (brow + jaw) / 2
+    # Count a dip only when both parts of the head participate. A blink
+    # moves the upper region alone. A glance can move much farther sideways.
+    # Require relative movement against the shoulders so an entire picture
+    # sliding down and up cannot pass. Allow for a smaller motion of the jaw.
+    dip = np.minimum.reduce([_beat(y), 2 * _beat(brow[1]), 2 * _beat(jaw[1]), 2 * _beat(y - shoulders[1])])
+    # A head shake reverses direction. A turn to one side and a return
+    # through the landing alone do not provide both beats.
+    right, left = _beat(x).max(), _beat(-x).max()
+    relative = x - shoulders[0]
+    turn = min(max(right, left), 2 * min(right, left), 2 * _beat(relative).max(), 2 * _beat(-relative).max())
+    # A flat-colour illustration can move several pixels while changing very
+    # little texture. Subtract disagreement between the two tracks, so a
+    # blink in one band alone contributes nothing.
+    common = (np.linalg.norm(brow + jaw, axis=0) - np.linalg.norm(brow - jaw, axis=0)) / 2
+    return {
+        "head_travel": float(common.max()),
+        "posture": float(np.linalg.norm(tracks[1:], axis=1).max()),
+        "dip": float(dip.max()),
+        "sway": float(np.ptp(x)),
+        "turn": float(turn),
+        "vertical": float(np.ptp(y)),
+    }
+
+
+def _review_grid(gray: Any) -> Any:
+    """A common low-pass portrait for camera and body tracking."""
+    import numpy as np
+
+    n = gray.shape[1] // 2
+    small = gray.reshape(len(gray), n, 2, n, 2).mean(axis=(2, 4))
+    for axis in (1, 2):
+        pad = np.pad(small, [(0, 0) if a != axis else (2, 2) for a in range(3)], mode="edge")
+        small = sum(
+            w * np.take(pad, range(k, k + n), axis=axis) for k, w in enumerate((1 / 16, 4 / 16, 6 / 16, 4 / 16, 1 / 16))
+        )
+    return small
+
+
+def _peak_zoom(small: Any) -> float:
+    """The most a clip's picture grows or shrinks against its first frame, as a fraction: for each
+    frame, the least-squares scale and shift that carry the first frame onto it."""
+    import numpy as np
+
+    n = small.shape[1]
+    first = small[0]
+    gy, gx = np.gradient(first)
+    yy, xx = np.mgrid[0:n, 0:n] - (n - 1) / 2
+    inner = (slice(5, n - 5), slice(5, n - 5))
+    basis = np.stack([(gx * xx + gy * yy)[inner].ravel(), gx[inner].ravel(), gy[inner].ravel()], axis=1)
+    change = (small - first)[(slice(None), *inner)].reshape(len(small), -1).T
+    return float(np.abs(np.linalg.lstsq(basis, change, rcond=None)[0][0]).max())
+
+
+def clip_quality(mp4_path: Path) -> dict[str, Any] | None:
+    """How a filmed clip moves, how far its camera zooms, and how nearly it is back on its first
+    frame when its landing starts. None when the file cannot be read."""
+    try:
+        import av
+        import numpy as np
+
+        with av.open(str(mp4_path)) as container:
+            gray = np.stack(
+                [
+                    frame.reformat(width=160, height=160, format="gray").to_ndarray().astype(np.float32)
+                    for frame in container.decode(video=0)
+                ]
+            )
+    except Exception:
+        return None
+    if len(gray) < 2:
+        return None
+    contrast = float(gray[0].std()) or 1.0
+    from_home = np.abs(gray - gray[0]).mean(axis=(1, 2)) / contrast
+    small = _review_grid(gray)
+    mse = float(np.mean((gray[-1] - gray[0]) ** 2))
+    # The smallest change over any full second catches a clip which freezes
+    # for a stretch even if a large movement elsewhere lifts its mean.
+    steps = np.abs(small[1:] - small[:-1]).mean(axis=(1, 2)) / contrast
+    held = len(steps) >= 25 and np.convolve(steps, np.ones(25) / 25, mode="valid").min() < 0.001
+    return {
+        "held": bool(held),
+        **portrait_motion(small, LANDING_FRAMES),
+        "seam_db": float(10 * np.log10(255 ** 2 / max(1e-6, mse))),
+        "frames": len(gray),
+        "motion": float(np.abs(gray[1:] - gray[:-1]).mean() / contrast),
+        "reach": float(from_home.max()),
+        "zoom": _peak_zoom(small),
+        "residual": float(from_home[max(0, len(gray) - 1 - LANDING_FRAMES)]),
+    }
+
+
+def motion_miss(
+    quality: dict[str, Any], *, one_shot: bool = False, rest: bool = False, clip_id: str = ""
+) -> str:
+    """The beat that was missing, for both the retry policy and Studio's progress line."""
+    if quality["seam_db"] < 35:
+        return "closed the loop"
+    if quality["residual"] > (GESTURE_RESIDUAL_OK if one_shot else HOME_RESIDUAL_OK):
+        return "came back to the portrait"
+    # A face can blink while its jaw and shoulders remain perfectly still.
+    # Posture and direction use fractions of the frame, independent of contrast.
+    if quality["held"]:
+        return "kept moving throughout"
+    # A full cell of corroborated head travel on the 80x80 review grid
+    # supplies independent evidence for a quiet, low-texture performance.
+    weak = quality["motion"] < MIN_MOTION and quality["head_travel"] < 1 / 80
+    if not one_shot and (weak or quality["posture"] < 0.008):
+        return "moved beyond a blink"
+    if not one_shot and quality["zoom"] > (REST_ZOOM_OK if rest else ZOOM_OK):
+        return "held its framing"
+    if rest and quality["reach"] > REST_REACH_OK:
+        return "stayed quiet"
+    if clip_id in {"wave", "thumbs-up", "peace", "shrug", "laugh"} and quality["posture"] < 0.008:
+        return "moved beyond a blink"
+    if clip_id == "nod" and quality["dip"] < max(0.02, quality["sway"]):
+        return "dipped the chin and lifted it again"
+    if clip_id == "head-shake" and quality["turn"] < max(0.015, 0.7 * quality["vertical"]):
+        return "shook the head from side to side"
+    return ""
+
+
+def clip_is_natural(
+    quality: dict[str, Any] | None, *, one_shot: bool = False, rest: bool = False, clip_id: str = ""
+) -> bool:
+    return quality is not None and not motion_miss(quality, one_shot=one_shot, rest=rest, clip_id=clip_id)

@@ -22,14 +22,35 @@ Provide either your own assets or let Glitter generate them on-demand:
 4. **Compile & Hot-Register**:
    - Compiles `<slug>_wander_bank.safetensors`, `<slug>_wander_manifest.json`, and `<slug>_voice_ref.json` via `tools/compile_entity_pack.py` and hot-registers the avatar with `/v1/live/register_entity` — **zero server restart required**.
 
-**Idles.** An avatar at rest plays short filmed clips of itself, never a held photograph. Each clip runs forward only: it starts on the portrait and comes back to it, so one clip can follow another there with a plain cut. Nothing is played in reverse and nothing is looped. The video model films the performance with no end frame, so it moves freely, then films a bridge back to the portrait, and the last ten frames ease onto it exactly. An accent is 4.8 s. A clip to rest on is 7.7 s, so rest takes longer to come round again; it is still one free pass and one bridge, the free pass a longer one (`pass_latents: 14`, 4.2 s), because a bridge filmed after passes chained together does not bring the pose home. The studio then watches the result. A take that has not come home by the time its landing starts, an idle that barely moves, an idle whose camera zooms, or a rest clip that goes far from the portrait on the way, is filmed again from another seed, three takes at most, and five for a rest clip: about half of the longer takes stay quiet and come home. Gestures are held to the same rule with a looser bar, since a gesture is still settling when its landing starts; what it catches is a wave or thumbs-up whose hands never come down. If no take comes home the avatar goes without that clip, and the studio says so with the closest take's distance: its landing would be a dissolve between two poses. (An engine that keeps clips as raw frames holds its last take whatever the studio decides, so there the best take is kept.)
+### How Studio films motion
+
+On LTX-2.5, every standard idle and gesture starts from the portrait. The first pass has **no target end frame**. The second pass continues from the first pass’s actual motion and returns to the portrait. Only the last ten frames ease onto the shared pose. This keeps the transition predictable without asking the model to hold the same picture at both ends of the performance. Every retry follows the same rule.
+
+The first two rest attempts allow 4.2 seconds of free movement in a 7.7 second clip. Accents and shorter rest retries allow 2.9 seconds in a 4.8 second clip. Gesture timing depends on the action. All clips play forward at normal speed.
 
 **Rest and accents.** There are two kinds of idle, and the difference is whether a viewer would know the move again. A deep breath, a shrug, a shift of weight, a head tilt: seen twice in a minute, each one is a loop. So an avatar does not rest on them.
 
 - **Rest** is four clips of quiet presence: breathing, a blink, the slightest sway, a passing change in the face. They are all filmed from one plain direction, because the video model performs whatever a direction names, and the seed decides the motion far more than the words do. A rest take must move (a held photograph fails) and must stay near the portrait (a take that reaches further than the rest clips of hand-made packs do is a move, and fails). A rest take must also hold its framing. The video model sometimes pushes its camera in, 6 to 7%, and pulls back as the clip comes home, which reads as the picture zooming every few seconds. The studio measures each frame's scale against the first (a least-squares fit of scale and shift): takes come out either under 1.5% or pushed in, the rest clips of hand-made packs stay under 3%, and a rest clip is held to 2%, an accent, where a lean towards the camera is part of the move, to 4.5%. The engine plays them from a shuffled bag: each once per pass, a new order every pass, never the same clip twice running.
 - **Accents** are the moves: a deep breath, an easy shrug, a natural shift, and each mood's own performance. One follows each run of rest, never two back to back, taken from a shuffled bag of their own.
 
-A fixed seed gives each resting variation its own sequence of takes, including when you retry a single missing clip. After two failed takes, Studio can shorten the performance or use one pass guided by the portrait at both ends. It checks the same motion, framing and return limits on every take. A rejected replacement keeps the previous video.
+### Automatic motion review
+
+Studio reviews the decoded video before adding it to the bank. This runs locally while building the pack and adds no work to a call.
+
+- **Performance.** Studio tracks the upper face, lower face and shoulders before the final easing frames. Idles need movement beyond the eyes. A nod needs a downward dip and recovery relative to the shoulders. A head shake needs two sideways beats. A still interval of a second also fails review.
+- **Return.** Studio checks the distance from the starting pose before easing and compares the decoded first and last frames at review resolution. The seam must reach 35 dB PSNR. Rest clips have tighter limits on framing and excursion than accents.
+- **Retries.** Studio tries up to five takes for rest and three for other moves. A fixed seed gives each rest variation a separate sequence. Studio can shorten a drifting rest and simplify its own directions for nods and head shakes. Your custom words stay in place. The progress stream reports the missed check. The accepted clip’s `review.takes` in `manifest.json` records seeds, prompt keys, lengths and measurements.
+- **If all attempts fail**, Studio reports the missing move and continues with the others. A rejected replacement leaves the previous Studio file and compiled bank intact. Older engines that keep raw clips in memory can still hold their last take until reloaded.
+
+To check an existing source pack without generating, compiling or replacing anything, use the Studio Python environment with NumPy and PyAV installed.
+
+```sh
+python tools/compile_entity_pack.py --pack examples/studio-pack/nova.tar --check-motion
+```
+
+This works with extracted directories and archives in both manifest formats. It prints one JSON record per video and exits with a nonzero status if any fail. The separate `--check` option still validates files and metadata without decoding.
+
+The checks assume a centered portrait at Studio’s 25 fps. Movement is measured as a fraction of the image. A deep lean can resemble a camera push. The direction tests cover nods and head shakes. Other gestures receive technical checks, so review their meaning and timing at 1× before publishing.
 
 **One light.** The video model's renders differ in exposure and contrast: a clip's return to the portrait comes out darker than its performance, and its first frames darker than the portrait. Played back, that is the light in the room changing every few seconds. Filming with `match_portrait_tone: true` brings every frame onto the portrait's tones: one gain and offset per colour channel, fitted over the parts of the frame that have not moved since the portrait, so a hand passing through does not dim the room.
 

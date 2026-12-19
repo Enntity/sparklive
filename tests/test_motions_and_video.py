@@ -24,6 +24,12 @@ from studio.api import mount_studio_routes  # noqa: E402
 from studio.motions import STANDARD_MOTION_CATALOG, canon_motion_id  # noqa: E402
 
 
+# The HTTP fixture returns placeholder bytes. Real decoded motion is exercised
+# separately below. Only this fixture gets a simulated good verdict.
+GOOD_TAKE = {
+    "frames": 96, "motion": 0.017, "reach": 0.2, "zoom": 0.01, "residual": 0.08,
+    "held": False, "head_travel": 0.01, "seam_db": 44, "posture": 0.02, "dip": 0.035, "sway": 0.03, "turn": 0.03, "vertical": 0.04,
+}
 TINY_MP4 = bytes.fromhex("00000018667479706d703432") + b"\x00" * 2048
 TINY_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
 
@@ -48,6 +54,14 @@ def _clip_latents(cid: str, frames: int) -> bytes:
 
 class MotionAndVideoInterfaceTests(AioHTTPTestCase):
     async def get_application(self):
+        from studio.motions import clip_quality
+
+        def judge(path):
+            return GOOD_TAKE.copy() if path.is_file() and path.read_bytes() == TINY_MP4 else clip_quality(path)
+
+        patcher = unittest.mock.patch("studio.motions.clip_quality", judge)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self._tmp = tempfile.TemporaryDirectory(prefix="sparklive-motions-test-")
         self.tmp_root = Path(self._tmp.name)
         self.packs_dir = self.tmp_root / "avatars"
@@ -306,7 +320,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertEqual([p for p, _ in self.glitter_requests if p == "/v1/images/edits"], [])
         # each idle is directed in its own words; the camera is described, never a zoom to avoid
         directions = [t for t in encoded if "Static camera" in t]
-        self.assertEqual(len(directions), 2)
+        self.assertEqual(len(directions), 3)
         self.assertFalse(any("zoom" in t.lower() for t in directions))
         self.assertNotEqual(filmed["idle-warm"]["prompt"], filmed["idle-curious"]["prompt"])
         self.assertTrue(filmed["idle-warm"]["prompt"].startswith("dyn_"))
@@ -424,7 +438,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
 
         verdicts = iter(verdicts)
         judge = lambda _path: {
-            "frames": 120, "reach": 0.2, "zoom": 0.01,
+            **GOOD_TAKE,
             **dict(zip(("residual", "motion", "reach", "zoom"), next(verdicts))),
         }
         with mock.patch.object(motions, "clip_quality", judge):
@@ -476,20 +490,17 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         )
         self.assertEqual(len(seeds), 2)
 
-    async def test_missed_rest_retries_with_a_single_guided_pass(self):
+    async def test_even_the_last_retry_has_a_free_performance_and_its_own_return(self):
         await self._build_nova_bank()
         await self._film_idle_with_takes([(0.30, 0.015)] * 3 + [(0.08, 0.003), (0.08, 0.012)])
         takes = [b for path, b in self.glitter_requests if path == "/v1/live/forge_gesture"]
-        self.assertEqual([b["frames"] for b in takes], [192, 192, 120, 96, 120])
-        self.assertEqual([b["decoupled_return"] for b in takes], [True, True, True, False, True])
-        guided = takes[3]
-        self.assertEqual(guided["bookend_frame"], guided["frames"] - 8)
-        self.assertEqual(guided["pass_latents"], 1 + guided["frames"] // 8)
-        self.assertNotIn("gesture_frames", guided)
-        self.assertNotIn("return_prompt", guided)
-        self.assertTrue(guided["bookend_home"])
-        self.assertEqual(takes[-1]["gesture_frames"], 73)
-        self.assertNotIn("bookend_frame", takes[-1])
+        self.assertEqual([b["frames"] for b in takes], [192, 192, 120, 120, 120])
+        self.assertTrue(all(s["decoupled"] for s in STANDARD_MOTION_CATALOG))
+        for take in takes:
+            self.assertTrue(take["decoupled_return"] and take["bookend_home"])
+            self.assertNotIn("bookend_frame", take)
+            self.assertTrue(take["return_prompt"])
+            self.assertLess(take["gesture_frames"], take["frames"])
 
     async def test_the_studio_says_when_no_take_held_its_framing(self):
         _, manifest = await self._build_nova_bank()
@@ -559,19 +570,65 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         await self._film_idle_with_takes([(0.70, 0.05), (0.75, 0.05), (0.60, 0.05)], expect_ok=False, clip="wave")
         self.assertEqual(json.loads(manifest.read_text())["clips"], [])
 
-    async def test_when_no_take_is_natural_the_best_one_is_kept(self):
-        # an engine that keeps clips as filmed has the last take whatever the studio thinks of it:
-        # far from home, then a held photograph, then closer: the third is the best, and is what the engine holds
-        seeds = await self._film_idle_with_takes([(0.45, 0.015), (0.05, 0.001), (0.30, 0.015)], clip="idle-breath")
-        self.assertEqual(len(seeds), 3)
-
-    async def test_an_earlier_best_take_is_filmed_once_more(self):
-        # the engine holds the last take, so the best one has to be the last one filmed
+    async def test_even_an_uncompiled_take_that_failed_review_is_not_published(self):
         seeds = await self._film_idle_with_takes(
-            [(0.25, 0.015), (0.45, 0.015), (0.30, 0.015), (0.25, 0.015)], clip="idle-breath"
+            [(0.45, 0.015), (0.05, 0.001), (0.30, 0.015)], expect_ok=False, clip="idle-breath"
         )
-        self.assertEqual(len(seeds), 4)
-        self.assertEqual(seeds[3], seeds[0])
+        self.assertEqual(len(seeds), 3)
+        self.assertFalse((self.packs_dir / "nova-avatar/clips/idle-breath.mp4").exists())
+
+    async def test_wrong_gesture_retries_and_explains_the_accepted_take(self):
+        await self._build_nova_bank()
+        sideways = {**GOOD_TAKE, "sway": 0.062, "dip": 0.012}
+        with unittest.mock.patch("studio.motions.clip_quality", side_effect=[sideways, GOOD_TAKE]):
+            events = await self._stream(clips=["nod"], force=True, seed=844)
+        event = next(e for e in events if e["type"] == "clip_done")
+        self.assertTrue(event["ok"])
+        first, second = event["review"]["takes"]
+        self.assertIn("chin", first["missed"])
+        self.assertEqual(second["missed"], "")
+        self.assertNotEqual(first["prompt"], second["prompt"])
+        self.assertEqual(second["seed"], first["seed"] + 1)
+        manifest = json.loads((self.packs_dir / "nova-avatar/manifest.json").read_text())
+        stored = next(c for c in manifest["clips"] if c["id"] == "nod")
+        self.assertEqual(stored["review"], event["review"])
+
+    async def test_failed_review_preserves_the_video_and_bank(self):
+        bank, manifest = await self._build_nova_bank()
+        await self._film("nod")
+        video = self.packs_dir / "nova-avatar/clips/nod.mp4"
+        files = [video, bank, manifest, self.packs_dir / "nova-avatar/manifest.json"]
+        original = [p.read_bytes() for p in files]
+        for result in (None, {**GOOD_TAKE, "dip": 0}, {**GOOD_TAKE, "seam_db": 22}):
+            with unittest.mock.patch("studio.motions.clip_quality", return_value=result):
+                events = await self._stream(clips=["nod"], force=True)
+            self.assertFalse(next(e for e in events if e["type"] == "clip_done")["ok"])
+            self.assertFalse(events[-1]["ok"])
+            self.assertEqual(events[-1]["errors"][0]["id"], "nod")
+            self.assertEqual([p.read_bytes() for p in files], original)
+
+    async def test_retries_honor_author_direction_and_engine_must_honor_the_request(self):
+        await self._build_nova_bank()
+        side = {**GOOD_TAKE, "dip": 0}
+        with unittest.mock.patch("studio.motions.clip_quality", side_effect=[side, side, GOOD_TAKE]):
+            events = await self._stream(clips=["nod"], force=True, directions={"nod": "Nod softly twice."})
+        takes = next(e for e in events if e["type"] == "clip_done")["review"]["takes"]
+        self.assertEqual(len(takes), 3)
+        self.assertEqual(len({t["prompt"] for t in takes}), 1)
+
+        import studio.motions as motions
+        original = motions._http_json
+        for substitution in ({"decoupled_return": False}, {"prompt": "wrong"}, {"return_frames": 0}):
+            def substitute(url, *args, **kwargs):
+                result = original(url, *args, **kwargs)
+                if url.endswith("/forge_gesture"):
+                    result.update(substitution)
+                return result
+
+            with unittest.mock.patch.object(motions, "_http_json", substitute):
+                events = await self._stream(clips=["nod"], force=True)
+            self.assertFalse(events[-1]["ok"])
+            self.assertIn("engine", events[-1]["errors"][0]["error"])
 
     def test_clip_quality_tells_a_clip_that_comes_home_from_one_that_does_not(self):
         import av
@@ -999,7 +1056,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         standard = find_standard_motion("idle-curious")["prompt"].removesuffix(_CAMERA)
         # what the box shows before anybody directs a clip: the standard direction, without the camera line
         self.assertEqual((rows["idle-curious"]["direction"], rows["idle-curious"]["default_direction"]), (standard, standard))
-        self.assertEqual(rows["nod"]["direction"], find_standard_motion("nod")["prompt"])
+        self.assertEqual(rows["nod"]["direction"], find_standard_motion("nod")["prompt"].removesuffix(_CAMERA))
 
         own = {"nod": "  Nods twice, slowly, with the eyes closed.  ", "idle-curious": "Looks down at notes, then back up."}
         events = await self._stream(clips=["nod", "idle-curious"], force=True, directions=own)
@@ -1014,7 +1071,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         before = len(encoded())
         await self._stream(clips=["nod", "idle-curious"], force=True, directions={"nod": "", "idle-curious": standard})
         rows = await self._clip_rows()
-        self.assertEqual(rows["nod"]["direction"], find_standard_motion("nod")["prompt"])
+        self.assertEqual(rows["nod"]["direction"], find_standard_motion("nod")["prompt"].removesuffix(_CAMERA))
         self.assertEqual(rows["idle-curious"]["direction"], standard)
         self.assertFalse([text for text in encoded()[before:] if "eyes closed" in text or "notes" in text])
 
@@ -1068,7 +1125,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
 
         move = {"id": "salute", "title": "Salute", "category": "gesture", "prompt": "Two fingers to the brow."}
         verdicts = iter([0.60, 0.50, 0.10])  # a gesture has to come home: twice it does not
-        judge = lambda _path: {"frames": 120, "reach": 0.2, "zoom": 0.01, "motion": 0.015, "residual": next(verdicts)}
+        judge = lambda _path: {**GOOD_TAKE, "residual": next(verdicts)}
         with mock.patch.object(motions, "clip_quality", judge):
             events = await self._stream(custom_clips=[move], force=True)
         takes = [(e["take"], e["of"], e["missed"]) for e in events if e["type"] == "clip_take"]
@@ -1080,7 +1137,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
 
         # no take worth keeping, for a bank that takes only clips that come home: the stream says so, and why
         await self._build_nova_bank()
-        never_home = lambda _path: {"frames": 120, "reach": 0.2, "zoom": 0.01, "residual": 0.6, "motion": 0.015}
+        never_home = lambda _path: {**GOOD_TAKE, "residual": 0.6}
         with mock.patch.object(motions, "clip_quality", never_home):
             events = await self._stream(custom_clips=[{**move, "id": "bow", "title": "Bow"}], force=True)
         done = [e for e in events if e["type"] == "clip_done"][0]
@@ -1344,6 +1401,22 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["engine"], "ltx25")
         self.assertEqual(set(res["clips"].keys()), {"idle-warm", "wave"})
+
+    async def test_batch_build_reports_a_missing_gesture_and_finishes_the_next(self):
+        from studio.builder import generate_local_motion_clips
+
+        folder = self.packs_dir / "nova-avatar"
+        events = []
+        with unittest.mock.patch("studio.motions.clip_quality", side_effect=[{**GOOD_TAKE, "dip": 0}] * 3 + [GOOD_TAKE]):
+            result = await asyncio.to_thread(
+                generate_local_motion_clips, self.engine_url, folder / "identity/home.png", folder / "clips",
+                slug="nova", clip_ids=["nod", "wave"], packs_root=self.packs_dir,
+                banks_dir=self.banks_dir, on_clip_event=events.append,
+            )
+        self.assertFalse(result["ok"])
+        self.assertEqual(set(result["clips"]), {"wave"})
+        self.assertEqual(result["errors"][0]["id"], "nod")
+        self.assertIn("chin", next(ev for ev in events if ev["type"] == "clip_done")["error"])
 
     async def test_gateway_media_hub_chunk_cushion_scales_for_ltx25(self):
         from gateway.webrtc_gateway import (

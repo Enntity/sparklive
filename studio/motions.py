@@ -29,6 +29,7 @@ import urllib.error
 import urllib.request
 from typing import Any, AsyncIterator, Callable
 
+from .motion_review import LANDING_FRAMES, clip_is_natural as clip_is_natural, clip_quality, motion_miss
 from .source_pack import CLIP_SECTIONS, source_clips
 from .builder import (
     IDLE_MOODS,
@@ -55,7 +56,6 @@ PERFORMANCE_FREE_FRAMES = 73  # the performance itself, filmed with no end frame
 # come home.
 REST_FRAMES = 192
 REST_PASS_LATENTS = 14  # the free pass in the video model's latent frames: 105 frames, 4.2 s
-LANDING_FRAMES = 10  # the last frames of every clip, idle or gesture, ease onto the exact portrait
 # Naming a zoom, even to forbid one, makes the video model zoom: say only what the camera does.
 _CAMERA = " Static camera, same framing and lighting throughout."
 
@@ -64,18 +64,6 @@ _CAMERA = " Static camera, same framing and lighting throughout."
 # an idle filmed here comes home to about 0.06 once it is on the portrait's tones.
 MAX_TAKES = 3
 REST_TAKES = 5  # about half of the longer takes stay quiet and come home
-HOME_RESIDUAL_OK = 0.15  # how far from the portrait an idle may be when its landing starts
-# A gesture is still settling then (0.25-0.35 lands well); one whose hands are still up is at 0.7.
-GESTURE_RESIDUAL_OK = 0.45
-MIN_MOTION = 0.008  # below this the clip is a held photograph
-# How far from the portrait a clip to rest on may go. Past this it is a move a viewer would know
-# again. The rest clips of hand-made packs reach 0.22-0.25 in five seconds.
-REST_REACH_OK = 0.30
-# The video model sometimes pushes its camera in, 6-7%, and pulls back as the clip comes home. The
-# clips of hand-made packs zoom under 3%, a lean towards the camera included, and takes filmed
-# here are either under 1.5% or pushed in. A clip to rest on is held closer than an accent.
-ZOOM_OK = 0.045
-REST_ZOOM_OK = 0.02
 
 
 # What an avatar rests on: quiet presence with no move a viewer would know again. The video model
@@ -85,7 +73,7 @@ REST_ZOOM_OK = 0.02
 # and over, through the whole of an avatar's rest, and strained on a portrait that already smiles.
 _REST = (
     "A calm, attentive person listens quietly, eyes on the camera. "
-    "Subtle natural micro-movements: quiet breathing, a quick blink, the slightest sway."
+    "With an easy breath the shoulders shift a little and the head follows, eyes staying on the viewer."
 )
 DIRECTION_MAX = 600  # characters of a direction somebody writes for a clip
 
@@ -187,7 +175,7 @@ STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
         "tier": "core",
         "one_shot": True,
         "is_base_idle": False,
-        "decoupled": False,
+        "decoupled": True,
         "prompt_key": "std_smile",
         "aliases": ["happy"],
         "prompt": "A genuine warm smile slowly blooming with relaxed eyes.",
@@ -214,9 +202,11 @@ STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
         "one_shot": True,
         "is_base_idle": False,
         "decoupled": True,
-        "prompt_key": "std_nod",
         "aliases": ["nod_a", "nod-a", "yes", "agree", "confirm", "nods"],
-        "prompt": "A natural friendly nod of agreement while keeping relaxed eye contact.",
+        "prompt": (
+            "The person nods yes once in answer to a question. "
+            "The chin dips down clearly and lifts back up, eyes on the viewer, lips closed." + _CAMERA
+        ),
     },
     {
         "id": "head-shake",
@@ -227,9 +217,8 @@ STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
         "one_shot": True,
         "is_base_idle": False,
         "decoupled": True,
-        "prompt_key": "std_head_shake",
         "aliases": ["head_shake", "no", "nope", "disagree", "headshake"],
-        "prompt": "A gentle natural side-to-side head shake.",
+        "prompt": "The person shakes their head no in answer to a question, looking at the viewer." + _CAMERA,
     },
     {
         "id": "wave",
@@ -291,7 +280,7 @@ STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
         "tier": "extended",
         "one_shot": True,
         "is_base_idle": False,
-        "decoupled": False,
+        "decoupled": True,
         "prompt_key": "std_wink",
         "aliases": ["playful-wink", "winks"],
         "prompt": "Give a playful quick wink with a slight natural smile.",
@@ -304,7 +293,7 @@ STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
         "tier": "extended",
         "one_shot": True,
         "is_base_idle": False,
-        "decoupled": False,
+        "decoupled": True,
         "prompt_key": "std_eye_roll",
         "aliases": ["eye_roll", "eyeroll", "oh-you"],
         "prompt": "Give a lighthearted amused eye roll with a subtle smirk.",
@@ -464,72 +453,6 @@ def ensure_ltx_prompt(
         return None
 
 
-def _peak_zoom(gray: Any) -> float:
-    """The most a clip's picture grows or shrinks against its first frame, as a fraction: for each
-    frame, the least-squares scale and shift that carry the first frame onto it."""
-    import numpy as np
-
-    n = gray.shape[1] // 2
-    small = gray[:, : 2 * n, : 2 * n].reshape(len(gray), n, 2, n, 2).mean(axis=(2, 4))
-    for axis in (1, 2):  # a blur wider than the motion, so one linear step finds it
-        pad = np.pad(small, [(0, 0) if a != axis else (2, 2) for a in range(3)], mode="edge")
-        small = sum(
-            w * np.take(pad, range(k, k + n), axis=axis) for k, w in enumerate((1 / 16, 4 / 16, 6 / 16, 4 / 16, 1 / 16))
-        )
-    first = small[0]
-    gy, gx = np.gradient(first)
-    yy, xx = np.mgrid[0:n, 0:n] - (n - 1) / 2
-    inner = (slice(5, n - 5), slice(5, n - 5))
-    basis = np.stack([(gx * xx + gy * yy)[inner].ravel(), gx[inner].ravel(), gy[inner].ravel()], axis=1)
-    change = (small - first)[(slice(None), *inner)].reshape(len(small), -1).T
-    return float(np.abs(np.linalg.lstsq(basis, change, rcond=None)[0][0]).max())
-
-
-def clip_quality(mp4_path: Path) -> dict[str, Any] | None:
-    """How a filmed clip moves, how far its camera zooms, and how nearly it is back on its first
-    frame when its landing starts. None when the file cannot be read: a clip that cannot be judged
-    is kept."""
-    try:
-        import av
-        import numpy as np
-
-        with av.open(str(mp4_path)) as container:
-            gray = np.stack(
-                [
-                    frame.reformat(width=160, height=160, format="gray").to_ndarray().astype(np.float32)
-                    for frame in container.decode(video=0)
-                ]
-            )
-    except Exception:
-        return None
-    if len(gray) < 2:
-        return None
-    contrast = float(gray[0].std()) or 1.0
-    from_home = np.abs(gray - gray[0]).mean(axis=(1, 2)) / contrast
-    return {
-        "frames": len(gray),
-        "motion": float(np.abs(gray[1:] - gray[:-1]).mean() / contrast),
-        "reach": float(from_home.max()),
-        "zoom": _peak_zoom(gray),
-        "residual": float(from_home[max(0, len(gray) - 1 - LANDING_FRAMES)]),
-    }
-
-
-def clip_is_natural(quality: dict[str, Any] | None, *, one_shot: bool = False, rest: bool = False) -> bool:
-    """Whether a take comes home; for an idle, whether it moves at all (a gesture may be slight)
-    and holds its framing; and for a clip to rest on, whether it stays near the portrait."""
-    if quality is None:
-        return True
-    if one_shot:
-        return quality["residual"] <= GESTURE_RESIDUAL_OK
-    return (
-        quality["residual"] <= HOME_RESIDUAL_OK
-        and quality["motion"] >= MIN_MOTION
-        and quality["zoom"] <= (REST_ZOOM_OK if rest else ZOOM_OK)
-        and not (rest and quality["reach"] > REST_REACH_OK)
-    )
-
-
 _FILMING = threading.Lock()
 
 
@@ -612,6 +535,7 @@ class MotionForgeManager:
                     "bookended": True,
                     "prompt": str(spec.get("prompt") or ""),
                     **({"direction": str(spec["direction"])} if spec.get("direction") else {}),
+                    **({"review": spec["review"]} if spec.get("review") else {}),
                     "updated_at": datetime.now(timezone.utc).isoformat(),
                 }
             )
@@ -873,7 +797,7 @@ class MotionForgeManager:
             if res.get("ok") and trial.is_file():
                 saved = trial.replace(clips / trial.name)
                 res["mp4_path"] = str(saved)
-                self._update_pack_manifest_clip(slug, cid, spec)
+                self._update_pack_manifest_clip(slug, cid, {**spec, "review": res.get("review")})
             return res
 
     def _film_take(
@@ -895,7 +819,7 @@ class MotionForgeManager:
         category = str(spec.get("category") or "gesture")
         mood = str(spec.get("mood") or "warm")
         one_shot = bool(spec.get("one_shot", category != "idle"))
-        decoupled = bool(spec.get("decoupled", category == "gesture"))
+        decoupled = bool(spec.get("decoupled", True))
         prompt_text = str(spec.get("prompt") or "")
         prompt_key_hint = str(spec.get("prompt_key") or "")
         eff_seed = int(seed) if int(seed or 0) > 0 else random.SystemRandom().randint(1, 2_147_483_646)
@@ -920,6 +844,7 @@ class MotionForgeManager:
                 "mood": mood,
                 "one_shot": one_shot,
                 "decoupled_return": decoupled,
+                "prompt": resolved_key,
                 "bookend_home": True,
                 "tail_blend_frames": LANDING_FRAMES,
                 # The video model's renders differ in exposure; every frame is brought onto the
@@ -954,10 +879,6 @@ class MotionForgeManager:
                     else {}
                 ),
             }
-            if resolved_key:
-                payload["prompt"] = resolved_key
-            elif prompt_key_hint:
-                payload["prompt"] = prompt_key_hint
             if decoupled:
                 ret_key = ensure_ltx_prompt(
                     self._base(), RETURN_HOME_PROMPT_TEXT, prompt_key_hint=RETURN_HOME_PROMPT_KEY
@@ -970,27 +891,31 @@ class MotionForgeManager:
             if os.environ.get("SPARKLIVE_ENGINE_AVATARS_DIR"):
                 payload["return_b64_mp4"] = True
 
-            def film(take_seed: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
-                request = {**payload, "seed": take_seed}
-                # A long rest can drift. Try a shorter free performance, then one pass
-                # guided at both ends. If the guided take barely moves, the final try
-                # still has room to breathe. Re-filming a seed reuses the same recipe.
-                attempt = take_seed - eff_seed + 1
-                if rest and decoupled and attempt in (3, 5):
+            if not resolved_key or (decoupled and not payload.get("return_prompt")):
+                raise RuntimeError("The engine could not prepare the motion direction. Check the LTX text encoder.")
+
+            # A retry always gives the performance room to move. Only the
+            # separate return uses the home image as a target. Shorten a long
+            # rest after two misses, retaining the same camera and direction.
+            history: list[dict[str, Any]] = []
+            most = REST_TAKES if rest else MAX_TAKES
+            for take in range(most):
+                previous = history[-1]["missed"] if history else ""
+                if on_take:
+                    on_take(take + 1, most, previous)
+                request = {**payload, "seed": eff_seed + take}
+                if rest and take >= 2:
                     request.update(frames=PERFORMANCE_FRAMES, gesture_frames=PERFORMANCE_FREE_FRAMES)
                     request.pop("pass_latents", None)
-                elif not one_shot and decoupled and attempt == (4 if rest else 3):
-                    # One latent of settling time before the 96-frame loop boundary.
-                    request.update(decoupled_return=False, frames=96, pass_latents=13, bookend_frame=88)
-                    request.pop("gesture_frames", None)
-                    request.pop("return_prompt", None)
-                    if rest and prompt_text == _REST + _CAMERA:
-                        quiet = ensure_ltx_prompt(
-                            self._base(), "Locked portrait shot, a person sitting still, keeping steady eye contact. "
-                            "A gentle blink. Fixed camera, fixed framing, constant background and lighting."
-                        )
-                        if quiet:
-                            request["prompt"] = quiet
+                if take and cid in ("nod", "head-shake") and prompt_text == _CATALOG_BY_ID[cid]["prompt"]:
+                    # Keep the user's words. For a standard gesture try the short
+                    # conversational cue, then give the action a longer free pass.
+                    cue = "nods yes" if cid == "nod" else "shakes their head no"
+                    key = ensure_ltx_prompt(self._base(), f"The person {cue} in answer to a question.")
+                    if key:
+                        request["prompt"] = key
+                    if take == 2:
+                        request.update(frames=PERFORMANCE_FRAMES, gesture_frames=PERFORMANCE_FREE_FRAMES)
                 out_mp4.unlink(missing_ok=True)
                 res = _http_json(
                     f"{self._base()}/v1/live/forge_gesture", request, timeout=300.0
@@ -999,38 +924,30 @@ class MotionForgeManager:
                     raise RuntimeError(f"Still filming {slug}/{cid}. Wait for the current take to finish.")
                 if not out_mp4.is_file() and res.get("b64_mp4"):
                     out_mp4.write_bytes(base64.b64decode(res["b64_mp4"]))
-                return res, clip_quality(out_mp4)
-
-            # A clip that does not come home, an idle that does not move or whose camera zooms, or
-            # a clip to rest on that makes a move of its own, is filmed again from another seed. If
-            # none passes, a bank goes without the clip. An engine that keeps clips as filmed holds
-            # its last take whatever the studio does, so there the best one is filmed once more.
-            faults = {9.0: "moved", 8.0: "stayed quiet", 7.0: "held its framing"}
-            takes: list[tuple[float, int]] = []
-            most = REST_TAKES if rest else MAX_TAKES
-            for take in range(most):
-                if on_take:
-                    on_take(take + 1, most, faults.get(takes[-1][0], "came back to the portrait") if takes else "")
-                take_seed = eff_seed + take
-                res, quality = film(take_seed)
-                if clip_is_natural(quality, one_shot=one_shot, rest=rest):
+                if decoupled and (res.get("decoupled_return") is False or res.get("return_frames") == 0):
+                    raise RuntimeError("The engine did not film a separate return to the portrait.")
+                for key in ("prompt", "return_prompt"):
+                    if request.get(key) and key in res and res[key] != request[key]:
+                        raise RuntimeError(f"The engine substituted the requested {key}.")
+                quality = clip_quality(out_mp4)
+                if quality is None:
+                    raise RuntimeError("Could not decode the filmed clip for motion review.")
+                missed = motion_miss(quality, one_shot=one_shot, rest=rest, clip_id=cid)
+                history.append({
+                    "seed": request["seed"], "prompt": request["prompt"], "missed": missed,
+                    "free_frames": res.get("gesture_frames"), "return_frames": res.get("return_frames"),
+                    "quality": quality,
+                })
+                if not missed:
                     break
-                if quality["residual"] > (GESTURE_RESIDUAL_OK if one_shot else HOME_RESIDUAL_OK):
-                    takes.append((quality["residual"], take_seed))
-                elif quality["motion"] < MIN_MOTION:
-                    takes.append((9.0, take_seed))
-                else:
-                    takes.append((7.0 if quality["zoom"] > (REST_ZOOM_OK if rest else ZOOM_OK) else 8.0, take_seed))
             else:
-                if res.get("latent_b64"):
-                    out_mp4.unlink(missing_ok=True)
-                    closest = min(takes)[0]
-                    raise RuntimeError(
-                        f"no take of '{spec.get('title') or cid}' "
-                        + faults.get(closest, f"came back to the portrait (closest {closest:.2f})")
-                    )
-                if min(takes)[1] != take_seed:
-                    res, quality = film(min(takes)[1])
+                # A rejected take never replaces the published clip or enters
+                # the bank. An older raw engine may hold its last take in RAM.
+                reason = history[-1]["missed"]
+                if reason == "came back to the portrait":
+                    closest = min(entry["quality"]["residual"] for entry in history)
+                    reason += f" (closest {closest:.2f})"
+                raise RuntimeError(f"no take of '{spec.get('title') or cid}' {reason}")
             compiled = bool(res.get("latent_b64"))
             if compiled:
                 add_bank_clip(
@@ -1053,6 +970,7 @@ class MotionForgeManager:
                 "frames": res.get("total_frames"),
                 "bookend_psnr_db": res.get("bookend_psnr_db"),
                 "quality": quality,
+                "review": {"version": 1, "takes": history},
                 "compiled": compiled,
                 "disk_path": res.get("disk_path", ""),
                 "mp4_path": str(out_mp4) if out_mp4.is_file() else str(res.get("mp4_path") or ""),
@@ -1157,7 +1075,7 @@ class MotionForgeManager:
                                 "category": "idle" if cid.startswith("idle-") else "gesture",
                                 "mood": "warm",
                                 "one_shot": not cid.startswith("idle-"),
-                                "decoupled": not cid.startswith("idle-"),
+                                "decoupled": True,
                                 "prompt": f"Give a natural {cid.replace('-', ' ')}.",
                             }
                         )
@@ -1178,7 +1096,7 @@ class MotionForgeManager:
                     "category": cat,
                     "mood": str(cc.get("mood") or "warm"),
                     "one_shot": bool(cc.get("one_shot", cat != "idle")),
-                    "decoupled": bool(cc.get("decoupled", cat == "gesture")),
+                    "decoupled": bool(cc.get("decoupled", True)),
                     "prompt": str(cc.get("prompt") or f"Give a natural {cid.replace('-', ' ')}."),
                 }
             )
@@ -1321,6 +1239,7 @@ class MotionForgeManager:
         )
         yield {"type": "start", "entity": slug, "total": len(specs), "clips": [s["id"] for s in specs]}
         done_urls: dict[str, str] = {}
+        errors: list[dict[str, str]] = []
         forged: list[dict[str, Any]] = []
         states = self._clip_state.setdefault(slug, {})
         filming: asyncio.Future[dict[str, Any]] | None = None
@@ -1383,9 +1302,11 @@ class MotionForgeManager:
                         "bytes": res.get("bytes", 0),
                         "duration_s": res.get("duration_s"),
                         "bookend_psnr_db": res.get("bookend_psnr_db"),
+                        "review": res.get("review"),
                         "elapsed_s": round(time.monotonic() - t0, 2),
                     }
                 except Exception as exc:
+                    errors.append({"id": cid, "error": str(exc)})
                     yield {
                         "type": "clip_done",
                         "id": cid,
@@ -1413,7 +1334,7 @@ class MotionForgeManager:
                     filming.add_done_callback(show)
                 else:
                     show()
-        yield {"type": "done", "ok": True, "entity": slug, "clips": done_urls}
+        yield {"type": "done", "ok": not errors, "entity": slug, "clips": done_urls, "errors": errors}
 
     def close(self) -> None:
         for task in list(self._tasks.values()):

@@ -1152,6 +1152,7 @@ def generate_local_motion_clips(
         ]
         clips_dir.mkdir(parents=True, exist_ok=True)
         generated_ltx: dict[str, str] = {}
+        errors: list[dict[str, str]] = []
         forged: list[dict[str, Any]] = []
         for idx, spec in enumerate(selected_ltx):
             cid = spec["id"]
@@ -1170,6 +1171,7 @@ def generate_local_motion_clips(
                 res = mgr.forge_single_motion_sync(eff_slug, spec, engine="ltx25")
             except Exception as exc:  # no take passed: the pack goes without this clip, the rest are still filmed
                 res = {"ok": False, "error": str(exc)}
+                errors.append({"id": cid, "error": str(exc)})
             forged.append(res)
             mp4_p = res.get("mp4_path") or ""
             if mp4_p and Path(mp4_p).is_file():
@@ -1186,11 +1188,13 @@ def generate_local_motion_clips(
                         "index": idx,
                         "total": len(selected_ltx),
                         "ok": cid in generated_ltx,
+                        "error": res.get("error", ""),
+                        "review": res.get("review"),
                         "bytes": int(res.get("bytes") or 0),
                     }
                 )
         mgr._show_new_bank(eff_slug, forged)
-        return {"ok": True, "engine": "ltx25", "clips": generated_ltx}
+        return {"ok": not errors, "engine": "ltx25", "clips": generated_ltx, "errors": errors}
 
     loaded_by_us = False
     loaded_id = 0
@@ -1536,6 +1540,7 @@ def build_avatar_pack(
                 packs_root=packs_root,
                 banks_dir=banks_dir,
             )
+            warnings.extend(f"{entry['id']}: {entry['error']}" for entry in mres.get("errors", []))
             if mres.get("clips"):
                 pack_tier = "core"
         except Exception as exc:

@@ -112,6 +112,7 @@ def main():
     ap.add_argument("--drama-dir", default="/workspace/drama3")
     ap.add_argument("--out-dir", help="Output banks dir (required unless using --check)")
     ap.add_argument("--check", action="store_true", help="Check manifest and source file paths without GPU dependencies")
+    ap.add_argument("--check-motion", action="store_true", help="Review the decoded clips on CPU and exit without compiling")
     ap.add_argument("--entity", default="", help="Override entity slug (defaults to manifest.entityId/displayName)")
     ap.add_argument("--crop", default="", help="Override normalized x0,y0,x1,y1 crop box")
     ap.add_argument("--home-png", default="", help="Optional override home still")
@@ -120,7 +121,9 @@ def main():
     ap.add_argument("--skip-videos", action="store_true", help="Only encode home anchor + voice ref")
     args = ap.parse_args()
 
-    if not args.check and not args.out_dir:
+    if args.check_motion and args.skip_videos:
+        ap.error("--check-motion requires videos")
+    if not (args.check or args.check_motion) and not args.out_dir:
         ap.error("--out-dir is required unless using --check")
     try:
         with tempfile.TemporaryDirectory(prefix="sal_pack_") as td:
@@ -154,6 +157,28 @@ def compile_pack(args, pack_dir: Path):
     if not isinstance(voice_text, str) or bool(voice_wav) != bool(voice_text.strip()):
         raise ValueError("A voice reference needs both voice.refAudio and voice.refText")
     registers = voice_registers(pack_dir) if voice_wav else {}
+    if args.check_motion:
+        from studio.motion_review import clip_quality, motion_miss
+        from studio.motions import canon_motion_id
+
+        if not videos:
+            raise ValueError("No motion clips to review")
+        failed = []
+        for clip, path in videos:
+            cid = canon_motion_id(clip["id"])
+            quality = clip_quality(path)
+            if quality is None:
+                missed = "could not decode video (check PyAV and NumPy)"
+            else:
+                missed = motion_miss(
+                    quality, one_shot=clip["one_shot"], rest=clip["is_base_idle"], clip_id=cid
+                )
+            print(json.dumps({"id": cid, "ok": not missed, "missed": missed, "quality": quality}))
+            if missed:
+                failed.append(cid)
+        if failed:
+            raise ValueError(f"Motion review failed for {', '.join(failed)}")
+        return
     if args.check:
         print(f"[{entity}] Source files OK: {len(videos)} clips, voice={'yes' if voice_wav else 'no'}")
         for clip, path in videos:
