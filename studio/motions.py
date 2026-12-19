@@ -323,6 +323,9 @@ ASPECT_RATIO_SIZES: dict[str, tuple[int, int]] = {
 }
 
 _CATALOG_BY_ID: dict[str, dict[str, Any]] = {s["id"]: s for s in STANDARD_MOTION_CATALOG}
+# Rest clips share a direction. Reserve a distinct run of retry seeds for each variation,
+# even if a later request generates just the missing clips in a different order.
+_REST_IDS = tuple(s["id"] for s in STANDARD_MOTION_CATALOG if s.get("is_base_idle"))
 _ALIAS_MAP: dict[str, str] = {}
 for _spec in STANDARD_MOTION_CATALOG:
     _ALIAS_MAP[_spec["id"]] = _spec["id"]
@@ -857,11 +860,28 @@ class MotionForgeManager:
                 self._deleted.get(slug, set()).discard(key[1])  # made again: listed again
             return res
 
-    def _film(
+    def _film(self, slug: str, spec: dict[str, Any], **how: Any) -> dict[str, Any]:
+        # The current take stays playable until the new one passes review.
+        clips = self._clips_dir(slug)
+        clips.mkdir(parents=True, exist_ok=True)
+        cid = canon_motion_id(str(spec.get("id") or ""))
+        if not cid:
+            raise ValueError("motion clip id is required")
+        with tempfile.TemporaryDirectory(prefix=".take-", dir=clips) as tmp:
+            trial = Path(tmp) / f"{cid}.mp4"
+            res = self._film_take(slug, spec, trial=trial, **how)
+            if res.get("ok") and trial.is_file():
+                saved = trial.replace(clips / trial.name)
+                res["mp4_path"] = str(saved)
+                self._update_pack_manifest_clip(slug, cid, spec)
+            return res
+
+    def _film_take(
         self,
         slug: str,
         spec: dict[str, Any],
         *,
+        trial: Path,
         seed: int = 0,
         engine: str = "auto",
         enqueue: bool = False,
@@ -871,9 +891,7 @@ class MotionForgeManager:
         """Synchronously forge one idle/emotion/gesture clip via resident LTX-2.5 (or Wan fallback).
         `on_take` hears of each take as it starts: its number, how many there may be, and what the
         take before it never did."""
-        cid = canon_motion_id(str(spec.get("id") or ""))
-        if not cid:
-            raise ValueError("motion clip id is required")
+        cid = trial.stem
         category = str(spec.get("category") or "gesture")
         mood = str(spec.get("mood") or "warm")
         one_shot = bool(spec.get("one_shot", category != "idle"))
@@ -882,9 +900,10 @@ class MotionForgeManager:
         prompt_key_hint = str(spec.get("prompt_key") or "")
         eff_seed = int(seed) if int(seed or 0) > 0 else random.SystemRandom().randint(1, 2_147_483_646)
 
-        clips_dir = self._clips_dir(slug)
-        clips_dir.mkdir(parents=True, exist_ok=True)
-        out_mp4 = clips_dir / f"{cid}.mp4"
+        if int(seed or 0) > 0 and cid in _REST_IDS:
+            eff_seed = (eff_seed - 1 + _REST_IDS.index(cid) * REST_TAKES) % 2_147_483_646 + 1
+
+        out_mp4 = trial
         home_png = self._pack_dir(slug) / "identity" / "home.png"
 
         health = _http_json(f"{self._base()}/health", timeout=8.0)
@@ -952,10 +971,32 @@ class MotionForgeManager:
                 payload["return_b64_mp4"] = True
 
             def film(take_seed: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
+                request = {**payload, "seed": take_seed}
+                # A long rest can drift. Try a shorter free performance, then one pass
+                # guided at both ends. If the guided take barely moves, the final try
+                # still has room to breathe. Re-filming a seed reuses the same recipe.
+                attempt = take_seed - eff_seed + 1
+                if rest and decoupled and attempt in (3, 5):
+                    request.update(frames=PERFORMANCE_FRAMES, gesture_frames=PERFORMANCE_FREE_FRAMES)
+                    request.pop("pass_latents", None)
+                elif not one_shot and decoupled and attempt == (4 if rest else 3):
+                    # One latent of settling time before the 96-frame loop boundary.
+                    request.update(decoupled_return=False, frames=96, pass_latents=13, bookend_frame=88)
+                    request.pop("gesture_frames", None)
+                    request.pop("return_prompt", None)
+                    if rest and prompt_text == _REST + _CAMERA:
+                        quiet = ensure_ltx_prompt(
+                            self._base(), "Locked portrait shot, a person sitting still, keeping steady eye contact. "
+                            "A gentle blink. Fixed camera, fixed framing, constant background and lighting."
+                        )
+                        if quiet:
+                            request["prompt"] = quiet
                 out_mp4.unlink(missing_ok=True)
                 res = _http_json(
-                    f"{self._base()}/v1/live/forge_gesture", {**payload, "seed": take_seed}, timeout=300.0
+                    f"{self._base()}/v1/live/forge_gesture", request, timeout=300.0
                 )
+                if res.get("already_forging") or (res.get("queued") and not res.get("ready_now")):
+                    raise RuntimeError(f"Still filming {slug}/{cid}. Wait for the current take to finish.")
                 if not out_mp4.is_file() and res.get("b64_mp4"):
                     out_mp4.write_bytes(base64.b64decode(res["b64_mp4"]))
                 return res, clip_quality(out_mp4)
@@ -990,8 +1031,6 @@ class MotionForgeManager:
                     )
                 if min(takes)[1] != take_seed:
                     res, quality = film(min(takes)[1])
-            if out_mp4.is_file():
-                self._update_pack_manifest_clip(slug, cid, spec)
             compiled = bool(res.get("latent_b64"))
             if compiled:
                 add_bank_clip(
@@ -1056,8 +1095,6 @@ class MotionForgeManager:
             )
             if not out_mp4.is_file() and res.get("b64_mp4"):
                 out_mp4.write_bytes(base64.b64decode(res["b64_mp4"]))
-            if out_mp4.is_file():
-                self._update_pack_manifest_clip(slug, cid, spec)
             meta = {
                 "ok": out_mp4.is_file(),
                 "id": cid,

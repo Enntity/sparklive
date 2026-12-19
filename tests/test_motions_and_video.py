@@ -476,6 +476,21 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         )
         self.assertEqual(len(seeds), 2)
 
+    async def test_missed_rest_retries_with_a_single_guided_pass(self):
+        await self._build_nova_bank()
+        await self._film_idle_with_takes([(0.30, 0.015)] * 3 + [(0.08, 0.003), (0.08, 0.012)])
+        takes = [b for path, b in self.glitter_requests if path == "/v1/live/forge_gesture"]
+        self.assertEqual([b["frames"] for b in takes], [192, 192, 120, 96, 120])
+        self.assertEqual([b["decoupled_return"] for b in takes], [True, True, True, False, True])
+        guided = takes[3]
+        self.assertEqual(guided["bookend_frame"], guided["frames"] - 8)
+        self.assertEqual(guided["pass_latents"], 1 + guided["frames"] // 8)
+        self.assertNotIn("gesture_frames", guided)
+        self.assertNotIn("return_prompt", guided)
+        self.assertTrue(guided["bookend_home"])
+        self.assertEqual(takes[-1]["gesture_frames"], 73)
+        self.assertNotIn("bookend_frame", takes[-1])
+
     async def test_the_studio_says_when_no_take_held_its_framing(self):
         _, manifest = await self._build_nova_bank()
         await self._film_idle_with_takes([(0.10, 0.015, 0.20, 0.06)] * 5, expect_ok=False, clip="idle-warm-c")
@@ -1013,6 +1028,38 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertEqual((row["direction"], row["default_direction"]), ("Two fingers to the brow, then a wink.", ""))
         long = await self._stream(clips=["salute"], force=True, directions={"salute": "x" * 5000})
         self.assertEqual(len((await self._clip_rows())["salute"]["direction"]), 600, long)
+
+    async def test_pending_forge_is_not_success_and_preserves_the_previous_take(self):
+        from unittest import mock
+        from studio import motions
+
+        bank, manifest = await self._build_nova_bank()
+        await self._stream(clips=["nod"], force=True)
+        clip = self.packs_dir / "nova-avatar" / "clips" / "nod.mp4"
+        before = [p.read_bytes() for p in (clip, bank, manifest)]
+        original = motions._http_json
+
+        def pending(url, *args, **kwargs):
+            if url.endswith("/forge_gesture"):
+                return {"ok": True, "queued": True, "already_forging": True, "ready_now": False}
+            return original(url, *args, **kwargs)
+
+        with mock.patch.object(motions, "_http_json", pending):
+            events = await self._stream(clips=["nod"], force=True)
+        done = next(e for e in events if e["type"] == "clip_done")
+        self.assertFalse(done["ok"])
+        self.assertIn("Still filming", done["error"])
+        self.assertEqual([p.read_bytes() for p in (clip, bank, manifest)], before)
+        self.assertFalse(list(clip.parent.glob(".take-*")))
+
+    async def test_seeded_rest_variations_are_distinct_and_reproducible(self):
+        from studio.motions import REST_TAKES
+
+        await self._build_nova_bank()
+        await self._stream(clips=["idle-warm", "idle-warm-b"], seed=827, force=True)
+        await self._stream(clips=["idle-warm-b"], seed=827, force=True)
+        seeds = [b["seed"] for path, b in self.glitter_requests if path == "/v1/live/forge_gesture"]
+        self.assertEqual(seeds, [827, 827 + REST_TAKES, 827 + REST_TAKES])
 
     async def test_the_stream_says_which_take_is_being_filmed_and_why_it_films_again(self):
         from unittest import mock
