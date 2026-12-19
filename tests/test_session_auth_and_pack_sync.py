@@ -103,6 +103,16 @@ async def _start_mock_engine() -> tuple[web.AppRunner, str, dict]:
         state["speak_calls"] += 1
         return web.json_response({"ok": True, "queued": True})
 
+    async def staged(req: web.Request) -> web.Response:
+        body = await req.json()
+        if req.path.endswith("/stage_speak"):
+            state["stage"] = body["stage_id"]
+            return web.json_response({"staged": True}, headers={"X-SparkLive-Stage": "ready"})
+        if req.path.endswith("/cancel_staged"):
+            state.pop("stage", None)
+            return web.json_response({"ok": True})
+        return web.json_response({"committed": body["stage_id"] == state.pop("stage", None)})
+
     async def live_state(_req: web.Request) -> web.Response:
         return web.json_response({"ok": True, "entity": state["entity"], "state": "idle"})
 
@@ -119,6 +129,8 @@ async def _start_mock_engine() -> tuple[web.AppRunner, str, dict]:
     app.router.add_post("/v1/audio/transcriptions", transcriptions)
     app.router.add_post("/v1/systemone", systemone)
     app.router.add_post("/v1/live/speak", speak)
+    for op in ("stage_speak", "commit_staged", "cancel_staged"):
+        app.router.add_post("/v1/live/" + op, staged)
 
     runner = web.AppRunner(app)
     await runner.setup()
@@ -145,6 +157,51 @@ async def _start_gateway(engine_url: str, tmpdir: Path, admin_token: str = "") -
 
 
 class TestSessionAuthAndPackSync(unittest.IsolatedAsyncioTestCase):
+    async def test_silent_stages_require_control_and_carry_the_prefill_ack(self):
+        with tempfile.TemporaryDirectory() as td:
+            engine, eng_url, state = await _start_mock_engine()
+            gw, url = await _start_gateway(eng_url, Path(td), admin_token="control")
+            try:
+                async with aiohttp.ClientSession() as client:
+                    for op in ("stage_speak", "cancel_staged", "commit_staged"):
+                        path = f"{url}/v1/live/{op}"
+                        async with client.post(path, json={"stage_id": "one"}) as r:
+                            self.assertEqual(r.status, 401)
+                        async with client.post(path, json={"stage_id": "one"},
+                                               headers={"Authorization": "Bearer control"}) as r:
+                            self.assertEqual(r.status, 200)
+                            data = await r.json()
+                            if op == "stage_speak":
+                                self.assertEqual(r.headers.get("X-SparkLive-Stage"), "ready")
+                            if op == "commit_staged":
+                                self.assertFalse(data["committed"])
+                    self.assertEqual(state["speak_calls"], 0)
+            finally:
+                await gw.cleanup()
+                await engine.cleanup()
+
+    async def test_portable_studio_recipe_only_exposes_verified_registers(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bank = root / "avatars" / "nova" / "voice_ref.json"
+            bank.parent.mkdir(parents=True)
+            sample = {"transcript": "private reference", "codes": [[1]] * 10}
+            bank.write_text(json.dumps({"entity": "nova", "registers": {"warm": sample, "curious": sample},
+                                        "delivery": {"recipe": "conversational-v1", "registers": ["curious", "soft"]}}))
+            engine, eng_url, _ = await _start_mock_engine()
+            gw, url = await _start_gateway(eng_url, root)
+            try:
+                async with aiohttp.ClientSession() as client:
+                    async with client.get(url + "/health?entity=nova") as r:
+                        payload = await r.json()
+                        self.assertEqual(payload["voice_delivery"]["registers"], ["curious"])
+                        self.assertNotIn("private reference", str(payload))
+                    async with client.get(url + "/health?entity=other") as r:
+                        self.assertNotIn("voice_delivery", await r.json())
+            finally:
+                await gw.cleanup()
+                await engine.cleanup()
+
     async def test_open_mode_backward_compatible(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             eng_runner, eng_url, eng_state = await _start_mock_engine()

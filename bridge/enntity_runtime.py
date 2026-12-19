@@ -14,6 +14,8 @@ import asyncio
 import json
 import os
 import shlex
+import uuid
+from .call_contract import HELLO, CONTRACT
 from typing import Any, AsyncIterator
 
 from .adapters import BotAdapter, BotEvent
@@ -60,7 +62,12 @@ class EnntityRuntimeAdapter(BotAdapter):
         token: str = "",
         presentation: dict[str, Any] | None = None,
         connect_timeout: float = 30.0,
+        registration=None,
     ) -> None:
+        self.registration = registration
+        self._turn_id = ""
+        self.on_job = None
+        self.policy = dict(CONTRACT["policy"]["persistent"], retainTranscript=not registration)
         self.command = list(command or [])
         self.url = url.strip()
         self.token = token.strip()
@@ -111,6 +118,18 @@ class EnntityRuntimeAdapter(BotAdapter):
                     return
                 yield raw.decode("utf-8", errors="replace")
 
+    def _session_update(self, update: dict[str, Any]) -> None:
+        meta = update.get("_meta") or {}
+        job = meta.get(CONTRACT["job"]) or (update.get("job") if update.get("sessionUpdate") == "lite_job" else None)
+        if isinstance(job, dict):
+            if self.on_job and job.get("stage") and (job.get("id") or update.get("sessionUpdate") == "lite_job"):
+                self.on_job(job)
+            return
+        if self._turn_id and (self.registration or self.policy["preview"] == "draft") and meta.get(CONTRACT["turn"]) != self._turn_id:
+            return
+        if self._updates is not None:
+            self._updates.put_nowait(update)
+
     async def _read_loop(self) -> None:
         try:
             async for line in self._frames():
@@ -123,8 +142,12 @@ class EnntityRuntimeAdapter(BotAdapter):
                 if "method" in msg and "id" in msg:
                     await self._answer_request(msg)
                 elif "method" in msg:
-                    if msg["method"] == "session/update" and self._updates is not None:
-                        self._updates.put_nowait((msg.get("params") or {}).get("update") or {})
+                    if msg["method"] == "session/update":
+                        data = msg.get("params") or {}
+                        if not self._session_id or data.get("sessionId", None if self.registration else self._session_id) != self._session_id:
+                            continue
+                        update = data.get("update") or {}
+                        self._session_update(update)
                 elif msg.get("id") in self._pending:
                     fut = self._pending.pop(msg["id"])
                     if not fut.done():
@@ -158,6 +181,10 @@ class EnntityRuntimeAdapter(BotAdapter):
             if self.connected:
                 return
             await self.close()
+            if self.registration:
+                self.registration.route_check("runtime", self.url, self.command)
+                if (self.presentation or {}).get("avatar", {}).get("packId") != self.registration.pack:
+                    raise ConnectionError("Pack registration mismatch")
             if self.url:
                 self._http = aiohttp.ClientSession()
                 headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
@@ -165,6 +192,9 @@ class EnntityRuntimeAdapter(BotAdapter):
             elif self.command:
                 self._proc = await asyncio.create_subprocess_exec(
                     *self.command,
+                    env=({**getattr(self, "child_env", os.environ),
+                          "ENNTITY_CALL_BINDING": str(self.registration.path)}
+                         if self.registration else getattr(self, "child_env", None)),
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,
@@ -177,6 +207,8 @@ class EnntityRuntimeAdapter(BotAdapter):
                 "enntity/transport": "voice",
                 "enntity/voiceProcessing": {"version": 1, "input": "stt", "output": "tts", "location": "local"},
             }
+            if self.registration:
+                meta[HELLO] = self.registration.offer()
             if self.token:
                 meta["enntity/authToken"] = self.token
             if self.presentation:
@@ -187,13 +219,30 @@ class EnntityRuntimeAdapter(BotAdapter):
                     {
                         "protocolVersion": ACP_PROTOCOL_VERSION,
                         "clientInfo": {"name": "sparklive", "title": "SparkLive"},
-                        "clientCapabilities": {},
+                        "clientCapabilities": {HELLO: 1},
                         "_meta": meta,
                     },
                 ),
                 timeout=self.connect_timeout,
             )
             imeta = init.get("_meta") or {}
+            hello = imeta.get(HELLO)
+            try:
+                if self.registration:
+                    self.registration.verify(meta[HELLO], imeta)
+                if hello is not None:
+                    if not isinstance(hello, dict) or hello.get("version") != CONTRACT["version"]:
+                        raise ConnectionError("Unsupported call protocol")
+                    expected = self.policy["disconnect"]
+                    if hello.get("disconnect") != expected:
+                        raise ConnectionError("Unexpected runtime lifecycle")
+                    if self.registration:
+                        self.policy = {k: hello[k] for k in self.policy}
+                    else:
+                        self.policy["preview"] = hello.get("preview", "none")
+            except Exception:
+                await self.close()
+                raise
             api = imeta.get("enntity/clientApi") or {}
             if int(api.get("version") or 1) > 1:
                 raise ConnectionError("this Enntity Runtime speaks a newer client API than SparkLive understands")
@@ -201,6 +250,7 @@ class EnntityRuntimeAdapter(BotAdapter):
                 "entity": str(imeta.get("enntity/entityName") or (init.get("agentInfo") or {}).get("title") or ""),
                 "entity_id": str(imeta.get("enntity/entityId") or ""),
                 "release": str(imeta.get("enntity/runtimeRelease") or ""),
+                "classifier": api.get("callClassifier", "qwen4-bank2"),
                 "features": sorted(k for k, v in (api.get("features") or {}).items() if v),
             }
             created = await asyncio.wait_for(
@@ -215,6 +265,7 @@ class EnntityRuntimeAdapter(BotAdapter):
         reader, self._reader = self._reader, None
         if reader and not reader.done():
             reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
         if self._ws is not None and not self._ws.closed:
             await self._ws.close()
         if self._http is not None:
@@ -230,41 +281,97 @@ class EnntityRuntimeAdapter(BotAdapter):
 
     # ---- turns -------------------------------------------------------------------------------
 
-    async def notify_barge_in(self) -> None:
+    async def preview(self, text: str, *, turn_id: str = "") -> dict:
+        """A private projection, never a prompt. Old runtimes stay commit-only."""
+        await self._connect()
+        if self.policy["preview"] != "readonly" or "voicePreview" not in self.info.get("features", ()):
+            return {}
+        response = await asyncio.wait_for(await self._rpc(
+            CONTRACT["preview"], {"sessionId": self._session_id, "text": text,
+                                  **({"_meta": {CONTRACT["turn"]: turn_id}} if turn_id else {})}), timeout=1.6)
+        return response.get("opening") or {}
+
+    async def _ready(self):
+        await self._connect()
+
+    async def _control(self, op: str, turn_id: str) -> None:
         if self.connected:
-            try:
-                await self._send({"method": "session/cancel", "params": {"sessionId": self._session_id}})
-            except Exception:
-                pass
+            params = {"sessionId": self._session_id}
+            if turn_id:
+                params["_meta"] = {CONTRACT["turn"]: turn_id}
+            await self._send({"method": "session/" + op, "params": params})
+
+    async def cancel_preview(self, turn_id: str) -> None:
+        if self.registration and self.policy.get("preview") == "readonly" and turn_id:
+            await self._control("cancel", turn_id)
+
+    async def notify_barge_in(self) -> None:
+        try:
+            await self._control("cancel", self._turn_id)
+        except ConnectionError:
+            pass
 
     async def stream_turn(
-        self,
-        user_text: str,
-        *,
-        system_hint: str = "",
-        history: list[dict[str, str]] | None = None,
-        snapshot_b64: str | None = None,
-        cancel_event: asyncio.Event | None = None,
+        self, user_text: str, *, system_hint: str = "", history=None, snapshot_b64=None,
+        cancel_event=None, commit_event=None, profile=None, **kwargs,
     ) -> AsyncIterator[BotEvent]:
+        tasks = []
+        done = None
+        turn_id = kwargs.get("preview_turn_id") or uuid.uuid4().hex
+        updates = asyncio.Queue()
+
+        async def control(event, op):
+            await event.wait()
+            if self._turn_id != turn_id:
+                return
+            if op == "cancel":
+                updates.put_nowait(None)
+            elif not (cancel_event and cancel_event.is_set()):
+                await self._control(op, turn_id)
+
         try:
-            await self._connect()
+            await self._ready()
+            if self._updates is not None:
+                raise RuntimeError("Call already active")
+            if cancel_event and cancel_event.is_set():
+                return
+            self._turn_id, self._updates = turn_id, updates
+            draft = commit_event is not None and not commit_event.is_set()
+            if draft and self.policy["preview"] != "draft":
+                raise ValueError("Tentative prompts are disabled")
+            prompt = [{"type": "text", "text": user_text}]
+            if snapshot_b64 and not self.policy["exclusive"]:
+                data = snapshot_b64.split(",", 1)[-1] if snapshot_b64.startswith("data:") else snapshot_b64
+                prompt.append({"type": "image", "mimeType": "image/jpeg", "data": data})
+            meta = {CONTRACT["turn"]: turn_id}
+            if self.policy["preview"] == "draft":
+                meta[CONTRACT["draft"]] = draft
+            if self.policy["callerNotes"]:
+                meta["enntity/profile"] = profile
+            if system_hint:
+                meta["sparklive/delivery"] = system_hint
+            done = await self._rpc("session/prompt", {"sessionId": self._session_id, "prompt": prompt, "_meta": meta})
+            done.add_done_callback(lambda _: updates.put_nowait(None))
+            if draft:
+                tasks.append(asyncio.create_task(control(commit_event, "commit")))
+            if cancel_event:
+                tasks.append(asyncio.create_task(control(cancel_event, "cancel")))
+            async for event in self._consume(updates, done, cancel_event):
+                yield event
         except Exception as exc:
             yield BotEvent(kind="error", error=f"Enntity Runtime: {exc or exc.__class__.__name__}")
-            return
-        prompt: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
-        if snapshot_b64:
-            data = snapshot_b64.split(",", 1)[1] if snapshot_b64.startswith("data:") and "," in snapshot_b64 else snapshot_b64
-            prompt.append({"type": "image", "mimeType": "image/jpeg", "data": data})
-        params: dict[str, Any] = {"sessionId": self._session_id, "prompt": prompt}
-        if system_hint:
-            # How the words were said, as SparkLive heard it. Carried beside the prompt, never inside it.
-            params["_meta"] = {"sparklive/delivery": system_hint}
-        self._updates = updates = asyncio.Queue()
-        try:
-            done = await self._rpc("session/prompt", params)
-        except Exception as exc:
-            yield BotEvent(kind="error", error=f"Enntity Runtime: {exc}")
-            return
+        finally:
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            if self._turn_id == turn_id:
+                self._updates, self._turn_id = None, ""
+                if done and not done.done():
+                    done.cancel()
+                    await self._control("cancel", turn_id)
+
+    async def _consume(self, updates, done, cancel_event):
         cancelled_at = 0.0
         loop = asyncio.get_running_loop()
         while True:
@@ -274,20 +381,36 @@ class EnntityRuntimeAdapter(BotAdapter):
             if (updates.empty() and done.done()) or (cancelled_at and loop.time() - cancelled_at > CANCEL_GRACE_S):
                 break
             try:
-                update = await asyncio.wait_for(updates.get(), timeout=0.1)
+                update = await asyncio.wait_for(updates.get(), timeout=max(
+                    0.001, CANCEL_GRACE_S - (loop.time() - cancelled_at))) if cancelled_at else await asyncio.wait_for(updates.get(), 33 if self.policy["exclusive"] else None)
+                if update is None:
+                    continue
             except asyncio.TimeoutError:
+                if not cancelled_at:
+                    raise
                 continue
             if cancelled_at or update.get("sessionUpdate") not in ("agent_message_chunk", "tool_call_update"):
                 continue
             umeta = update.get("_meta") or {}
-            direct = avatar_action_to_event(umeta.get("enntity/avatarAction"))
+            tool = umeta.get(CONTRACT["tool"]) or umeta.get("enntity/liteTool")
+            if isinstance(tool, dict):
+                yield BotEvent(kind="call_tool", meta=tool)
+            direct = avatar_action_to_event(umeta.get(CONTRACT["action"]))
             if direct is not None:
                 yield direct
             content = update.get("content")
             text = content.get("text") if isinstance(content, dict) and content.get("type") == "text" else ""
             if update["sessionUpdate"] == "agent_message_chunk" and text and not umeta.get("enntity/replaceText"):
-                yield BotEvent(kind="text_delta", text=text)
+                tone = umeta.get("enntity/voiceTone")
+                opening = umeta.get("enntity/toolOpening")
+                hint = {"opening": opening} if getattr(self, "autonomic", False) and opening in (
+                    "generate_image", "research", "workspace_shell", "restyle_chart") else {}
+                yield BotEvent(kind="text_delta", text=text, tone=tone if isinstance(tone, str) else "", meta=hint)
+            if umeta.get("enntity/speechComplete"):
+                yield BotEvent(kind="speech_complete")
         if not cancelled_at and done.exception() is not None:
             yield BotEvent(kind="error", error=f"Enntity Runtime: {done.exception()}")
+            return
+        if cancelled_at and self.policy["preview"] == "draft":
             return
         yield BotEvent(kind="turn_end")

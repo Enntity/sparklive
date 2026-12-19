@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Avatar Studio — Cold-Start Avatar Pack Guide
 
-SparkLive builds a new live 25 fps voice + video avatar from a face and a voice, on the box, with no cloud service. In the browser studio a fresh build takes about 7 minutes on our test box, most of it the engine filming the avatar's idle and gesture clips.
+SparkLive builds a new live 25 fps voice + video avatar from a face and a voice, on the box, with no cloud service. Build time depends on the hardware and installed models. Much of it goes into filming the avatar's idle and gesture clips.
 
 In the browser the studio is four steps in one room: **Face** (describe someone or drop a photo), **Voice** (pick, roll again, or record your own by reading a line aloud), **Mind** (the name, manner and brain this face is for; see `docs/CONNECTING_BOTS.md`), and **Meet**, which builds the avatar, films the core idle and gesture clips from the portrait when a motion model is loaded, and turns the page into the call. More clips can be made from the ✦ drawer during a call. Making a clip there shows the sentence it is filmed from, to keep or rewrite, and a clip the studio made can be deleted. Portraits are photorealistic unless the description names a style. The tiers below describe what is built and the command-line equivalents.
 
@@ -17,8 +17,8 @@ Provide either your own assets or let Glitter generate them on-demand:
 2. **Voice Seed (`voice/reference.wav`)**:
    - Upload a clean 5–15 second WAV clip + its transcript, **or**
    - Click **Roll New Voice Seed** to mint fresh synthetic 44.1 kHz voices locally via Drama 3 until you find one you like.
-3. **Auto-Mint 6 Expressive Voice Registers (about 2 minutes)**:
-   - Enabled by default (`mint_registers: true`). From your single seed clip, Studio runs a validated 1st-gen Drama 3 pass to mint dedicated voice references for `warm`, `curious`, `playful`, `excited`, `soft`, and `thoughtful` and warms Glitter's prefix cache — giving brand-new avatars full conversational pitch range, rising questions, and unvoiced whispers without recording 6 separate takes.
+3. **Calibrate the voice**
+   - Studio keeps the main voice as `warm`. It auditions five moods on new lines and saves the results in the pack. This runs during the build by default. Set `mint_registers` to `false` to skip it.
 4. **Compile & Hot-Register**:
    - Compiles `<slug>_wander_bank.safetensors`, `<slug>_wander_manifest.json`, and `<slug>_voice_ref.json` via `tools/compile_entity_pack.py` and hot-registers the avatar with `/v1/live/register_entity` — **zero server restart required**.
 
@@ -44,7 +44,21 @@ Speech still begins on the next chunk whatever the idle is doing. When that is m
 
 **Voices that suit the face.** Left to itself the voice model gives a woman's voice most of the time. The studio shows the engine the chosen portrait, asks whose voice fits, and rolls voices of that kind, checking the pitch of each and rolling again when it comes out wrong. A face it cannot place (a robot, a creature) gets any voice. `POST /v1/studio/roll-voice` and `/v1/studio/roll-voices-stream` take `portrait_b64` for this, or `kind` (`man` / `woman`) to say it outright.
 
-**A voice is cloned with its delivery.** The clip a voice is cloned from decides how every line is read, not only whose voice it is. So everything a voice says while it is being made is ordinary talk from the middle of a conversation: a greeting or an exclamation is read as a performance, and the avatar then performs every line. The first sample of a rolled voice is often a stiff read as well, because the voice model is inventing a speaker while it reads. So once a voice is chosen, the build speaks one plain line four more times in that voice and keeps the best take as the avatar's main voice (`reread_main_voice`); the moods are then takes in that voice. A recorded voice is not read again: it stays as it was said. Every clip that is kept is trimmed and brought to one level (-22 dB), so the avatar does not get louder and quieter as it changes mood. Levelling needs the engine's audio encoder (below); without it clips are kept as they come. On our test box the re-read adds about 20 seconds to a build.
+### Choosing a voice for conversation
+
+The main reference sets the speaker's everyday voice. Studio gives a rolled voice four chances to read a plain line in its own voice. A recording keeps the person's own delivery. If the audio encoder is installed the main clip is trimmed and levelled. Calibration starts after that choice.
+
+The `conversational-v1` recipe in `studio/calibration.py` runs for curious, playful, excited, soft and thoughtful. Each mood starts with six seeded readings of a short line from the same main voice. The acting cue goes into the speech request. Only spoken words belong in the reference transcript. Studio compares pitch to that speaker in semitones. It looks for emphasis within the phrase, a lift on questions, or a gentler landing and lower energy for a soft response. It checks the recognized words, pace and voiced audio too.
+
+Studio tests the top two references on two or three different lines per mood. Every candidate gets the same lines and seeds as the main voice with the cue and any existing reference. The exact codes tested are saved, using the PCM encoder when available or the native tokens otherwise. A failed line rules out that candidate. The ranking weights the average by 80% and the weakest line by 20%. An existing reference within 0.35 points of the best stays. These acoustic scores are heuristics. Listen to the comparisons when a particular performance matters.
+
+The report in `voice/registers/registers.json` records the recipe, anchor digest, sampler, seeds, scripts, scores and decisions. The selected WAV paths are relative to that file. Keep the compiled `<slug>_voice_ref.json` for exact playback. Fixed seeds make comparisons repeatable on the same engine and hardware. A different model, encoder or hardware can produce different audio.
+
+In anchored mode the gateway loads `delivery` from that avatar's bank. A mood can use its own tested reference or an acting cue on warm. Ordinary speech retains acoustic continuity. Directed reactions start clean. The bridge respects explicit cues and uses the reply, conversational context and an available on-time Q4 decision for automatic delivery. It freezes that decision when staging starts. The live path does no auditions. Older banks without this policy keep their previous behavior. A configured `SPARKLIVE_LITE_REGISTERS` overrides the pack for Lite.
+
+**Following the conversation.** When automatic direction is enabled, a short response that refers back to the conversation can carry the last spoken mood for one more turn. The same rule covers playful, excited, curious, thoughtful and soft delivery. Each avatar uses its own calibrated register or its tested cue over the main voice. A laugh or whisper never plays again just because it was heard a moment ago.
+
+The bridge keeps the mood, avatar and a timestamp for up to 12 seconds. It checks the current words and any already available classifier result before staging. For example, a short retelling can refer to the same person the caller just mentioned. That check uses the current transcript without retaining it in the director. Explicit direction, a strong new signal, a subject change or a factual answer take priority. A tool result starts a new thought. This check uses English conversation patterns and adds no model call, synthesis pass or wait. The stage and commit use the same decision. Look for `reply-followup` in the `assistant.speak_segment` event. A carried tone cannot renew itself, and clearing history or ending the call drops it.
 
 The face is encoded by the engine itself (`POST /v1/live/encode_anchor`: a 512×512 portrait in, the bank's anchor latent out), so a build needs no Python model stack on the box. The engine keeps registered avatars in memory only; when it restarts, the gateway registers a studio-built avatar again the first time someone calls it. Filmed clips belong to one avatar: the engine loads an avatar's clips when it takes the stage and drops the previous avatar's.
 
@@ -61,14 +75,16 @@ A recorded voice is encoded by the engine too (`POST /v1/audio/encode`: a WAV in
   --activate
 ```
 
-Or mint 6 expressive registers for an already-registered avatar:
+For an existing registered avatar, run this on the engine host while the stage is idle. Point `--bank` at the current installed bank in the shared banks directory. The new output directory gets auditions, a portable voice folder and the proposed bank. The command restores the original engine registration after the auditions. It leaves the installed files untouched.
 
 ```bash
-./bin/sparklive mint-voices \
-  --entity nova \
-  --seed-wav ./avatars/nova-avatar/voice/reference.wav \
-  --out-dir ./avatars/nova-avatar/voice/registers
+./bin/sparklive calibrate-voice \
+  --entity nova --pack ./avatars/nova-avatar \
+  --bank ./banks/nova_voice_ref.json \
+  --out-dir ./nova-review --keep excited
 ```
+
+Repeat `--keep` for each approved reference, or omit it to audition all five. To update a local Studio avatar in place use `POST /v1/studio/mint-voices`. The older `mint-voices` export command also runs calibration if a local bank is available. Without a bank it can only export unverified samples.
 
 ---
 

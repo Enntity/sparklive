@@ -7,7 +7,7 @@ natural conversational delivery without requiring a separate private cognitive r
   - One tone for a reply: a cue the bot writes (`[whispering]`, `[excited]`) holds from sentence to
     sentence until it writes another or `[normal]`
   - Expressive Drama 3 voice-register steering (warm/curious/playful/excited/soft/thoughtful)
-    using official Drama 3 sampling (`temp=1.00-1.05, top_p=0.90-0.91, top_k=30, tower=1.00/0.90`)
+    using stabilized Drama 3 sampling (`temp=0.80-0.85, top_p=0.85-0.86, top_k=30, tower=0.78-0.80/0.85, cfg=1.5`)
   - Self-calibrating human vocal prosody EMA tracker (consumes Parakeet's zero-latency CPU prosody)
   - Optional opportunistic SparkScore voiceTone + vision facial-expression cueing & mirror bias
 """
@@ -34,72 +34,72 @@ REGISTER_PROFILES: dict[str, dict[str, Any]] = {
         "voice_register": "warm",
         "cue": "",
         "followup_cue": "",
-        "temperature": 1.00,
-        "top_p": 0.90,
+        "temperature": 0.80,
+        "top_p": 0.85,
         "top_k": 30,
-        "tower_temperature": 1.00,
-        "tower_top_p": 0.90,
-        "cfg_gamma": 1.0,
+        "tower_temperature": 0.78,
+        "tower_top_p": 0.85,
+        "cfg_gamma": 1.5,
         "mood": "warm",
     },
     "curious": {
         "voice_register": "curious",
         "cue": "[curious]",
         "followup_cue": "[curious]",
-        "temperature": 1.03,
-        "top_p": 0.90,
+        "temperature": 0.82,
+        "top_p": 0.86,
         "top_k": 30,
-        "tower_temperature": 1.00,
-        "tower_top_p": 0.90,
-        "cfg_gamma": 1.0,
+        "tower_temperature": 0.78,
+        "tower_top_p": 0.85,
+        "cfg_gamma": 1.5,
         "mood": "curious",
     },
     "playful": {
         "voice_register": "playful",
         "cue": "[playful]",
         "followup_cue": "[playful]",
-        "temperature": 1.05,
-        "top_p": 0.91,
+        "temperature": 0.85,
+        "top_p": 0.86,
         "top_k": 30,
-        "tower_temperature": 1.00,
-        "tower_top_p": 0.90,
-        "cfg_gamma": 1.0,
+        "tower_temperature": 0.80,
+        "tower_top_p": 0.85,
+        "cfg_gamma": 1.5,
         "mood": "smile",
     },
     "excited": {
         "voice_register": "excited",
         "cue": "[excited]",
         "followup_cue": "[excited]",
-        "temperature": 1.05,
-        "top_p": 0.91,
+        "temperature": 0.85,
+        "top_p": 0.86,
         "top_k": 30,
-        "tower_temperature": 1.00,
-        "tower_top_p": 0.90,
-        "cfg_gamma": 1.0,
+        "tower_temperature": 0.80,
+        "tower_top_p": 0.85,
+        "cfg_gamma": 1.5,
         "mood": "smile",
     },
     "soft": {
         "voice_register": "soft",
         "cue": "[softly]",
         "followup_cue": "[softly]",
-        "temperature": 1.00,
-        "top_p": 0.90,
+        "temperature": 0.80,
+        "top_p": 0.85,
         "top_k": 30,
-        "tower_temperature": 1.00,
-        "tower_top_p": 0.90,
-        "cfg_gamma": 1.0,
+        "tower_temperature": 0.78,
+        "tower_top_p": 0.85,
+        "cfg_gamma": 1.5,
         "mood": "warm",
     },
     "thoughtful": {
         "voice_register": "thoughtful",
         "cue": "[thoughtful]",
         "followup_cue": "[thoughtful]",
-        "temperature": 1.00,
-        "top_p": 0.90,
+        "temperature": 0.80,
+        "top_p": 0.85,
         "top_k": 30,
-        "tower_temperature": 1.00,
-        "tower_top_p": 0.90,
-        "cfg_gamma": 1.0,
+        "tower_temperature": 0.78,
+        "tower_top_p": 0.85,
+        "cfg_gamma": 1.5,
         "mood": "think",
     },
 }
@@ -114,6 +114,7 @@ REGISTER_PROFILES["whisper"] = {
     "voice_register": "whisper",
     "cue": "[whispering]",
     "followup_cue": "[whispering]",
+    "cfg_gamma": 1.0,
 }
 
 TONE_TO_DIRECTIVE: dict[str, dict[str, str]] = {
@@ -248,6 +249,11 @@ def clean_speakable_text(text: str) -> str:
     if not text:
         return ""
 
+    # Plain conversational clauses need only whitespace normalization. Avoid the
+    # markup, emoji and whisper passes in both the splitter and the director.
+    if text.isascii() and "[" not in text and "<" not in text and "*" not in text and "`" not in text:
+        return " ".join(text.split())
+
     def _repl(m: re.Match) -> str:
         for g in (1, 2, 3, 4):
             if m.group(g) is not None:
@@ -258,7 +264,10 @@ def clean_speakable_text(text: str) -> str:
     out = _EMOJI_RE.sub("", out)
     # Normalize Drama 3 whisper variants to `[whispering]` for crisp unvoiced onset, and the ways to
     # end a tone to `[normal]`
-    out = re.sub(r"\[(?:whispers|whisper)\]|<whisper>", " [whispering] ", out, flags=re.I)
+    out = re.sub(
+        r"\[(?:(?:hushed|soft|quiet) )?whisper(?:s|ing)?\]|<whisper>",
+        " [whispering] ", out, flags=re.I,
+    )
     out = re.sub(r"</whisper>|\[(?:normal voice|normally)\]", " [normal] ", out, flags=re.I)
     out = re.sub(r"\s+", " ", out).strip()
     return out
@@ -267,12 +276,16 @@ def clean_speakable_text(text: str) -> str:
 class StreamingSentenceSplitter:
     """Splits live streamed LLM text deltas into natural spoken segments with whisper isolation."""
 
-    def __init__(self, first_min_chars: int = 24, max_chars: int = 220) -> None:
+    def __init__(self, first_min_chars: int = 24, max_chars: int = 220, first_clause_chars: int = 0,
+                 min_clause_tail: int = 0, join_short: bool = False) -> None:
         self._buf = ""
         self._ended = ""  # a `[normal]` written with nothing to say after it: it goes with the next piece
         self._emitted = 0
         self.first_min_chars = first_min_chars
         self.max_chars = max_chars
+        self.first_clause_chars = first_clause_chars
+        self.min_clause_tail = min_clause_tail
+        self.join_short = join_short
 
     def push(self, delta: str) -> list[str]:
         if not delta:
@@ -301,6 +314,14 @@ class StreamingSentenceSplitter:
             # Look for sentence-ending punctuation followed by whitespace (or end when final)
             cut = -1
             min_len = self.first_min_chars if self._emitted == 0 else 36
+            allow_clause = self._emitted == 0 and self.first_clause_chars > 0
+            if allow_clause:
+                leading = re.match(r"^(?:\s*\[[^\]]{1,40}\]\s*)+", s)
+                if leading:
+                    min_len += leading.end()
+                    # A whisper starts a fresh acoustic context on every segment.
+                    # Keep it together until a sentence boundary or the normal cap.
+                    allow_clause = "[whispering]" not in clean_speakable_text(leading.group()).lower()
             for i, ch in enumerate(s):
                 if ch in ".!?\n" and (i + 1 == len(s) and final or (i + 1 < len(s) and s[i + 1].isspace())):
                     cand = s[: i + 1].strip()
@@ -308,9 +329,61 @@ class StreamingSentenceSplitter:
                         continue
                     if ch == "." and i > 0 and i + 1 < len(s) and s[i - 1].isdigit() and s[i + 1].isdigit():
                         continue
+                    if self.join_short and len(cand) < min_len and len(s) < self.max_chars:
+                        # On final flush, the remaining thought is still one
+                        # utterance. Keep explicit direction changes separate.
+                        tail = s[i + 1:].strip()
+                        if not tail.startswith("[") or re.fullmatch(
+                            r"\[(?:chuckles|laughs|sighs)(?: softly)?\][.!?]?", tail, re.I
+                        ):
+                            continue
                     if len(cand) >= min_len or (final and cand):
                         cut = i + 1
                         break
+            if cut == -1 and allow_clause and len(s) >= self.first_clause_chars:
+                # Emit the opening clause of a long first sentence early to cut time-to-first-audio.
+                # Search the full current buffer (never cap at first_clause_chars + N so a later
+                # punctuation or conjunction still splits cleanly instead of stalling to max_chars).
+                for sep in (" — ", "; ", ": ", " - ", ", "):
+                    idx = s.rfind(sep, min_len)
+                    if idx != -1 and s[:idx].count("[") == s[:idx].count("]"):
+                        cut = idx + len(sep)
+                        break
+                # If an unpunctuated first sentence runs long, break cleanly before a natural
+                # breath-group conjunction so Segment 0 starts speaking without mid-phrase glitches.
+                if cut == -1 and len(s) >= self.first_clause_chars + 12:
+                    lo = s.lower()
+                    for conj in (
+                        " because ",
+                        " although ",
+                        " whereas ",
+                        " while ",
+                        " since ",
+                        " unless ",
+                        " before ",
+                        " after ",
+                        " which ",
+                        " where ",
+                        " when ",
+                        " so ",
+                        " but ",
+                    ):
+                        idx = lo.rfind(conj, min_len)
+                        if idx != -1 and s[:idx].count("[") == s[:idx].count("]"):
+                            cut = idx
+                            break
+                if cut == -1 and len(s) >= self.first_clause_chars + 20:
+                    lo = s.lower()
+                    lo_start = max(min_len, self.first_clause_chars - 8)
+                    for conj in (" and ", " instead of ", " without ", " rather than "):
+                        idx = lo.rfind(conj, lo_start)
+                        if idx != -1 and s[:idx].count("[") == s[:idx].count("]"):
+                            cut = idx
+                            break
+                # A short trailing tag ("right?", "let him") belongs on the same
+                # breath. Wait for evidence of a second clause before splitting.
+                if cut > 0 and len(s[cut:].strip()) < self.min_clause_tail:
+                    cut = -1
             if cut == -1 and len(s) >= self.max_chars:
                 # Soft clause break on em-dash, semicolon, or comma
                 for sep in (" — ", "; ", ", ", " "):
@@ -355,6 +428,8 @@ class SpeechSegmentPlan:
     holds: tuple[str, str] | None = None
     reset_conversation: bool = True
     continue_conversation: bool = False
+    record_history: bool = True
+    max_history_frames: int = 180
 
     def to_speak_payload(self, entity: str, *, queue: bool = True) -> dict[str, Any]:
         return {
@@ -365,6 +440,8 @@ class SpeechSegmentPlan:
             "queue": queue,
             "reset_conversation": self.reset_conversation,
             "continue_conversation": self.continue_conversation,
+            "record_history": self.record_history,
+            "max_history_frames": self.max_history_frames,
             "temperature": self.temperature,
             "top_p": self.top_p,
             "top_k": self.top_k,
@@ -376,11 +453,16 @@ class SpeechSegmentPlan:
 
 def _register_of_cue(cue: str) -> str | None:
     """The voice register a written cue asks for, if it names one."""
+    if not cue:
+        return None
     if "whisper" in cue:
         return "whisper"
+    # In "laughs softly", the adverb describes the sound. Match the face to the laugh.
+    if any(k in cue for k in ("laugh", "chuckle", "giggle")):
+        return "playful"
     if any(k in cue for k in ("soft", "sigh", "gentle", "sad", "quiet", "tender")):
         return "soft"
-    if any(k in cue for k in ("laugh", "chuckle", "giggle", "playful", "teas", "sarcas", "wry", "amused")):
+    if any(k in cue for k in ("playful", "teas", "sarcas", "wry", "amused")):
         return "playful"
     if any(k in cue for k in ("excit", "surpris", "amaze", "delight", "faster", "cheer")):
         return "excited"
@@ -398,6 +480,8 @@ def _written_tone(text: str) -> tuple[str, str | None, str]:
     written, or ""), the register its first sound asks for (`[laughs]` is playful), and the segment
     without its tones: what there is to say. A tone is a cue that names one of our registers, or any
     wording that opens the segment (`[sternly] ...`); brackets further in may be a footnote."""
+    if "[" not in text and "<" not in text:
+        return "", None, text
     tone, sound, opening, to_say = "", None, 0, text
     for m in _INLINE_CUE_RE.finditer(text):
         cue = (m.group(1) or m.group(2) or "").strip().lower()
@@ -410,6 +494,127 @@ def _written_tone(text: str) -> tuple[str, str | None, str]:
             tone = m.group(0)
             to_say = to_say.replace(tone, "", 1)
     return tone, sound, to_say
+
+
+_AFFIRM_RE = re.compile(
+    r"^(?:oh[,! ]+)?(?:of course (?:he|she|they|you) (?:did|would)|good (?:call|idea|point)|"
+    r"nice (?:try|one|touch)|you got me|i love (?:that|it)|"
+    r"that['’]s (?:so |pretty |really )?(?:cute|sweet|adorable|funny|hilarious)|"
+    r"aww+|there you go|there (?:he|she) is|look at (?:him|her|that))\b", re.I,
+)
+_CONCERN_RE = re.compile(
+    r"\b(?:oh no(?!\s+way)|are you (?:okay|all right)|everything okay|worried|scary|sad|i['’]m sorry|"
+    r"sorry (?:to hear|about)|terrible|awful|devastating|lost (?:my|your)|passed away|hurts?)\b", re.I,
+)
+_TEASE_RE = re.compile(r"^(?:ha|hah|oh,? you would|let me guess)\b|,\s*(?:obviously|of course)[.!]?$", re.I)
+_REFLECT_RE = re.compile(
+    r"^(?:(?:oh|yeah|mm+|i know|i get (?:it|that))\b|that (?:little|tiny|sound|feeling|memory)\b)|"
+    r"\b(?:miss (?:him|her|them|that)|remember|meant a lot|hold on to|stays with you)\b", re.I,
+)
+
+
+# The previous delivery is weak evidence. A short reaction must also refer back
+# to the exchange. A number, new task or subject change breaks the connection.
+_TOPIC_BREAK_RE = re.compile(
+    r"\b(?:anyway|unrelated|changing (?:the )?subject|different (?:topic|question)|"
+    r"new (?:topic|question)|on another note|by the way|in other news|forget that|"
+    r"on a serious note|seriously though|back to work|switching gears)\b|"
+    r"^(?:please\s+)?(?:(?:can|could|would|will) you|tell me|look up|find|search|"
+    r"check|show me|make me|how (?:much|many|did)|what time|(?:where|when) (?:is|does|did))\b", re.I,
+)
+_FACT_RE = re.compile(
+    r"\d|\b(?:o['’]clock|costs?|percent|dollars?|minutes?|hours?|tomorrow|"
+    r"yesterday|last (?:week|night|month)|at (?:noon|midnight)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|opens?|closes?|"
+    r"starts?|scheduled|according to|address|price|forecast|temperature|results?|"
+    r"kilometers?|miles?|https?)\b|^(?:let me|i['’]ll|i will|you (?:should|can|need to))\b", re.I,
+)
+# A pronoun-led observation with a short second beat, an emphatic echo,
+# or an elliptical reaction. Sentence length alone never supplies a mood.
+_CALLBACK_RE = re.compile(
+    r"^(?:he|she|they|you|we|it|that|this|those|the)\b.{1,65}(?:[.,]\s+|\s+[—–-]\s+)\w+(?:[ '’]\w+){0,3}[.!]?$|"
+    r"^(?:(?:oh|yeah|wow|well|so|and|but)[, ]+)?(?:he|she|they|you|we|it|that|this)\b"
+    r"(?:['’](?:s|d|re|ve)| (?:is|was|were|did|had|has|got))?\s+"
+    r"(?:really|actually|finally|absolutely|totally|still|just|even|never|always|definitely|exactly)\b|"
+    r"^(?:exactly|absolutely|oh my|of course|i (?:can|could) (?:see|picture|imagine) (?:it|that)|"
+    r"that (?:would|must|had to) (?:be|have|feel)|"
+    r"(?:he|she|they|you|we) (?:did|would|do|were|will)(?=[.!]?$))\b|"
+    # A judgment of what we just heard, not a bare identification or location.
+    r"^(?:(?:oh|okay|ok|yeah|now|wow|well|so|and|but)[, ]+)?(?:that|this|it)(?:['’]s| is| was) "
+    r"(?:such|so|quite|really|pretty|some|one (?:of|way)|the (?:kind|sort|best|worst)|"
+    r"an? (?:whole|good|great|lovely|nice|sweet|wild|brilliant|perfect|beautiful|bold|clever|smart))\b", re.I,
+)
+# A short retelling can refer to a person in the caller's story without
+# punctuation or an intensifier. Only use the current turn to resolve it.
+_REACTION_ACTION = re.compile(
+    r"^(?:(?:oh|yeah|wow|well|so|and|but)[, ]+)?(he|she|they|you|we) "
+    r"(?:(?:got|was|were|had|has|have|just|even|already) ){0,2}"
+    r"(?:[a-z]{2,}ed|did|went|made|took|kept|put|gave|won)\b", re.I,
+)
+_REFERENTS = {
+    "he": re.compile(r"\b(?:he|him|his)\b", re.I),
+    "she": re.compile(r"\b(?:she|her|hers)\b", re.I),
+    "they": re.compile(r"\b(?:they|them|their)\b", re.I),
+    "you": re.compile(r"\b(?:i|me|we|us)\b", re.I),
+    "we": re.compile(r"\b(?:we|us)\b", re.I),
+}
+_CONTRAST_RE = re.compile(
+    r"\b(?:actually no|bad news|not funny|no joke|no longer|died|death|funeral|"
+    r"miss (?:him|her|you|them|my)|grief|rough|painful|tragic|wrong|lost (?:his|her|their) (?:job|life)|"
+    r"hospital|cancer|fired|accident|injured|hurt|broke up|serious|scared|upset|failed)\b", re.I,
+)
+_MOOD_REACTIONS = {
+    "soft": _REFLECT_RE,
+    "thoughtful": re.compile(r"^(?:maybe|perhaps|i wonder|i suppose|i guess|so (?:that|it)|in a way)\b", re.I),
+    "curious": re.compile(r"^(?:so (?:that|it|he|she|they)|well now|now i|there['’]s more|that explains)\b", re.I),
+    "playful": re.compile(r"^(?:what a|the (?:nerve|audacity)|i bet|sounds like|of course)\b", re.I),
+    "excited": re.compile(r"^(?:you did it|we did it|finally|so happy|what a|i knew (?:it|you))\b", re.I),
+}
+
+
+def _fits_followup(text: str, recent: str, caller: str) -> bool:
+    if recent not in _MOOD_REACTIONS or len(text) > 100:
+        return False
+    if not (_CALLBACK_RE.search(text) or _MOOD_REACTIONS[recent].search(text)):
+        action = _REACTION_ACTION.match(text)
+        if not action or "?" in caller or not _REFERENTS[action[1].lower()].search(caller):
+            return False
+    if _FACT_RE.search(text) or _TOPIC_BREAK_RE.search(text):
+        return False
+    return recent not in ("excited", "playful") or not _CONTRAST_RE.search(text)
+
+
+def _reply_direction(text: str, hint: str, role: str, recent: str, reg: str, caller: str) -> tuple[str, str, str] | None:
+    """Make the final decision on the words about to be spoken, without another inference.
+
+    A role describes the source of this segment. It never grants permission
+    to run a tool. Inline and explicit direction have already been resolved.
+    """
+    if reg == "soft" or _CONCERN_RE.search(text) or hint == "soft":
+        return "soft", "reply-care", "[softly]"
+    if role == "generate_image":
+        return "playful", "image-opening", "[smiling]"
+    if role in ("research", "workspace_shell", "restyle_chart"):
+        return "warm", "tool-opening", ""
+    if role == "result" and "?" in text:
+        return "curious", "result-question", "[curious]"
+    if (_AFFIRM_RE.search(text) or _TEASE_RE.search(text)) and hint not in ("excited", "playful"):
+        return "playful", "reply-smile", "[smiling]"
+    if reg == "excited":
+        return "excited", "reply-delight", "[excited]"
+    if reg == "playful":
+        return "playful", "reply-banter", "[playful]"
+    if hint in ("excited", "playful", "surprised"):
+        return None  # Retain the confident caller signal and its original attribution.
+    if reg == "curious" or (hint == "curious" and "?" in text):
+        return "curious", "reply-question", "[curious]"
+    if not hint and not reg and role == "reply" and _fits_followup(text, recent, caller):
+        return recent, "reply-followup", REGISTER_PROFILES[recent]["followup_cue"]
+    if reg == "thoughtful" or hint == "thoughtful":
+        return "thoughtful", "reply-reflection", "[thoughtful]"
+    if hint == "curious":
+        # A statement to a curious caller is not necessarily a question.
+        return "warm", "reply-statement", ""
+    return None
 
 
 def infer_segment_register(text: str) -> tuple[str, str] | None:
@@ -618,8 +823,28 @@ class EmbodimentDirector:
         self.prosody = HumanProsodyTracker()
         self.reset()
 
+    def clear_delivery(self) -> None:
+        self.last_delivery = ("", 0.0)
+        self._delivery_entity = ""
+
+    def remember_delivery(self, entity: str, tone: str) -> None:
+        """Keep only a committed mood, never speaker audio or conversation text."""
+        self.last_delivery = (tone if tone in _MOOD_REACTIONS else "", time.monotonic())
+        self._delivery_entity = entity
+
+    def recent_delivery(self, entity: str, caller: str) -> str:
+        tone, when = self.last_delivery
+        if not tone or entity != self._delivery_entity or time.monotonic() - when >= 12:
+            return ""
+        if len(caller) > 240 or _TOPIC_BREAK_RE.search(caller) or (tone == "soft" and _EXCITED_RE.search(caller)):
+            return ""
+        if tone in ("excited", "playful") and (_CONCERN_RE.search(caller) or _CONTRAST_RE.search(caller)):
+            return ""
+        return tone
+
     def reset(self) -> None:
         self.prosody.reset()
+        self.clear_delivery()
         self.last_vision: dict[str, Any] | None = None
         self._last_mirror_at: float = 0.0
         self._last_mirror_mood: str = ""
@@ -741,6 +966,10 @@ class EmbodimentDirector:
         *,
         explicit_tone: str = "",
         knee_tone: str = "",
+        directed: bool = False,
+        reply_role: str = "",
+        recent_tone: str = "",
+        caller_text: str = "",
         mirror_register: str | None = None,
         previous: SpeechSegmentPlan | None = None,
     ) -> SpeechSegmentPlan:
@@ -771,8 +1000,10 @@ class EmbodimentDirector:
             )
 
         tone, sound, to_say = _written_tone(cleaned)
+        # Drama uses [smiling] for a tone, distinct from the [smiles] action.
+        written_register = "playful" if reply_role and tone.lower() == "[smiling]" else _register_of_cue(tone.lower())
         if not re.search(r"\w", to_say):  # nothing to say; a tone written alone still holds
-            cleaned, held = "", (_register_of_cue(tone.lower()) or (held or ("warm",))[0], tone) if tone else held
+            cleaned, held = "", (written_register or (held or ("warm",))[0], tone) if tone else held
             nothing = plan("warm", "empty")
             nothing.holds = held
             return nothing
@@ -783,11 +1014,21 @@ class EmbodimentDirector:
         def unprompted() -> tuple[str, str, str]:
             prag = infer_segment_register(cleaned)
             knee_key = knee_tone.strip().lower()
+            if reply_role:
+                decision = _reply_direction(
+                    cleaned, knee_key, reply_role, recent_tone, prag[0] if prag else "", caller_text,
+                )
+                if decision:
+                    return decision
             knee_dir = TONE_TO_DIRECTIVE.get(knee_key) if knee_key and knee_key != "neutral" else None
+            # A current, confident caller signal outranks punctuation in the
+            # generated reply. Inline cues and explicit direction still win.
+            if directed and knee_dir and not (prag and prag[0] == "soft"):
+                return knee_dir["voice_register"], "q4-tone" if directed else "sparkscore-tone", knee_dir["cue"]
             if prag and (knee_dir is None or prag[0] in ("soft", "playful", "excited")):
                 return prag[0], prag[1], REGISTER_PROFILES[prag[0]]["cue"]
             if knee_dir:
-                return knee_dir["voice_register"], "sparkscore-tone", knee_dir["cue"]
+                return knee_dir["voice_register"], "q4-tone" if directed else "sparkscore-tone", knee_dir["cue"]
             reg = mirror_register if mirror_register in REGISTER_PROFILES else "warm"
             if reg == "warm":
                 return reg, "default-warm", ""
@@ -798,13 +1039,15 @@ class EmbodimentDirector:
         #    main voice under its own name).
         if tone:
             voice = held[0].replace("whisper", "warm") if held else unprompted()[0]
-            return plan(_register_of_cue(tone.lower()) or voice, "inline-cue", holds=tone)
+            return plan(written_register or voice, "inline-cue", holds=tone)
 
         # 2. The tone it wrote earlier in this reply
         if held and held[1]:
             return plan(held[0], "held-cue", cue=held[1], holds=held[1])
 
         # 3. Explicit tone passed by caller (`avatar_speak(tone=...)` or WS `assistant.direct`)
+        if reply_role and explicit_tone.strip().lower() == "neutral":
+            return plan("warm", "explicit-tone")
         d = TONE_TO_DIRECTIVE.get(explicit_tone.strip().lower())
         if d:
             return plan(d["voice_register"], "explicit-tone", cue=d["followup_cue"] if previous else d["cue"])

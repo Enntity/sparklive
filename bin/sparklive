@@ -25,10 +25,10 @@ from studio.builder import DEFAULT_VOICE_SEED_TEXT, build_avatar_pack, mint_expr
 # What each profile loads. `on_demand` packs build avatars: they load when asked for and unload afterwards.
 PROFILES = {
     "presence": {
-        "fits": "a 128 GB Spark (43 GiB at rest, 61 GiB building an avatar)",
-        "sparkles": ["drama3", "flashhead", "parakeet", "sparkscore"],
+        "fits": "a 128 GB Spark (~67 GiB at rest, ~81 GiB building an avatar)",
+        "sparkles": ["drama3", "flashhead", "parakeet", "qwen4"],
         "on_demand": ["ltx25", "qwen-image"],
-        "description": "Voice, 25 fps video, ears and the scorer, with avatar building. The mind is a model elsewhere.",
+        "description": "Voice, 25 fps video, ears, and Qwen4-35B-A3B (Bank-2 autonomic /v1/systemone + ready local mind), with avatar building. Connect your own mind any time.",
     },
     "compact": {
         "fits": "a 64 GB box (26 GiB at rest, 43 GiB building an avatar)",
@@ -37,10 +37,28 @@ PROFILES = {
         "description": "Voice, 25 fps video and ears, with avatar building. No scorer. The mind is a model elsewhere.",
     },
     "single-box": {
-        "fits": "a 128 GB Spark (72 GiB at rest, 97 GiB building an avatar)",
-        "sparkles": ["drama3", "flashhead", "parakeet", "sparkscore", "qwen4", "qwen3-embedding"],
+        "fits": "a 128 GB DGX Spark (~75 GiB at rest, ~88 GiB building an avatar)",
+        "sparkles": ["drama3", "flashhead", "parakeet", "qwen4", "qwen3-embedding"],
         "on_demand": ["ltx25", "qwen-image"],
-        "description": "Everything in presence, plus Qwen4-35B-A3B as the mind on the box and an embedding model.",
+        "description": "Everything on the box with zero tradeoffs: Qwen4-35B-A3B (mind + Bank-2 autonomic /v1/systemone), embeddings, Image 2.1, and LTX 2.5.",
+    },
+    "rtx-96g": {
+        "fits": "a 128 GB RTX Spark laptop (96 GiB GPU max: ~75 GiB at rest, ~81-94 GiB building an avatar)",
+        "sparkles": ["drama3", "flashhead", "parakeet", "qwen4", "qwen3-embedding"],
+        "on_demand": ["ltx25", "qwen-image"],
+        "description": "Zero UX tradeoffs on 96 GiB GPU: Qwen4 Bank-2 handles autonomic /v1/systemone reactions, keeping Q4 PLE resident plus embeddings, Image 2.1, and LTX 2.5.",
+    },
+    "rtx-64g": {
+        "fits": "a 64 GB RTX Spark (~48-52 GiB at rest, ~54-58 GiB portrait gen)",
+        "sparkles": ["drama3", "flashhead", "parakeet", "qwen4"],
+        "on_demand": ["qwen-image"],
+        "description": "Local Qwen4-35B-A3B (parallel mmap PLE + Bank-2 /v1/systemone) and Image 2.1; drops LTX 2.5 and dedicated SparkScore.",
+    },
+    "rtx-32g": {
+        "fits": "a 32 GB RTX Spark (~23 GiB at rest, ~29 GiB portrait gen)",
+        "sparkles": ["drama3", "flashhead", "parakeet"],
+        "on_demand": ["qwen-image"],
+        "description": "Voice, 25 fps video, STT, HybridFastVAD, and Image 2.1; offloads the mind and drops LTX 2.5.",
     },
     "avatar-only": {
         "fits": "a 64 GB box (25 GiB)",
@@ -134,6 +152,26 @@ def cmd_create(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_calibrate_voice(args: argparse.Namespace) -> int:
+    from studio.calibration import SCRIPTS, calibrate, save_voice
+
+    slug = slugify_avatar(args.entity)
+    root = args.out_dir.resolve()
+    root.mkdir(parents=True, exist_ok=False)
+    seed = args.pack / "voice" / "reference.wav"
+    keep = set(args.keep)
+    moods = [m for m in SCRIPTS if m not in keep]
+    if not keep <= set(json.loads(args.bank.read_bytes()).get("registers", {})):
+        raise ValueError("Cannot keep an absent register")
+    bank, audio, report = calibrate(args.url, slug, args.bank, seed, moods=moods, approved=keep,
+                                    review=root / "auditions")
+    result = save_voice(bank, audio, report, seed, root / "voice" / "registers",
+                        root / "bank" / f"{slug}_voice_ref.json")
+    print(json.dumps(dict(manifest=result["manifest"], delivery=bank["delivery"], warnings=result["warnings"],
+                          winners={key: row["winner"] for key, row in report["moods"].items()}), indent=2))
+    return 0
+
+
 def cmd_mint_voices(args: argparse.Namespace) -> int:
     res = mint_expressive_voice_registers(
         args.url,
@@ -141,6 +179,7 @@ def cmd_mint_voices(args: argparse.Namespace) -> int:
         args.seed_wav,
         args.seed_text,
         args.out_dir,
+        bank_path=args.bank,
     )
     print(json.dumps(res, indent=2))
     return 0
@@ -350,6 +389,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(prog="sparklive", description="SparkLive CLI — Avatar Studio, Bot Bridge & Engine")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    from deploy.mira_demo import register as register_demo
+    register_demo(sub)
+
     sub.add_parser("profiles", help="List modular GPU profiles").set_defaults(func=cmd_profiles)
 
     p_st = sub.add_parser("status", help="Inspect live gateway/engine health")
@@ -374,8 +416,18 @@ def main() -> int:
     p_cr.add_argument("--activate", action="store_true")
     p_cr.set_defaults(func=cmd_create)
 
+    p_cal = sub.add_parser("calibrate-voice", help="Audition a registered avatar and write a new voice bundle")
+    p_cal.add_argument("--entity", required=True)
+    p_cal.add_argument("--pack", required=True, type=Path)
+    p_cal.add_argument("--bank", required=True, type=Path, help="Installed voice reference JSON")
+    p_cal.add_argument("--out-dir", required=True, type=Path, help="New directory for auditions, voice and bank")
+    p_cal.add_argument("--keep", action="append", default=[], help="Preserve an approved register, repeatable")
+    p_cal.add_argument("--url", default="http://127.0.0.1:8791")
+    p_cal.set_defaults(func=cmd_calibrate_voice)
+
     p_mv = sub.add_parser("mint-voices", help="Mint 6 expressive Drama 3 voice registers from one seed WAV")
     p_mv.add_argument("--entity", required=True)
+    p_mv.add_argument("--bank", type=Path, help="Installed voice bank for calibration")
     p_mv.add_argument("--seed-wav", type=Path, required=True)
     p_mv.add_argument("--seed-text", default=DEFAULT_VOICE_SEED_TEXT)
     p_mv.add_argument("--out-dir", type=Path, required=True)

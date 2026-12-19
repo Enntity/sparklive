@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "hello": "enntity/call",
+  "draft": "enntity/draft",
+  "turn": "enntity/turnId",
+  "job": "enntity/job",
+  "tool": "enntity/tool",
+  "speech": "enntity/speechComplete",
+  "action": "enntity/avatarAction",
+  "preview": "enntity/voice/preview",
+  "methods": [
+    "session/commit",
+    "session/cancel",
+    "session/authorize",
+    "session/upload",
+    "session/cancel_job",
+    "session/displayed",
+    "session/spoken",
+    "session/warm"
+  ],
+  "policy": {
+    "session": {
+      "preview": "draft",
+      "exclusive": true,
+      "callerNotes": true,
+      "sessionTools": true,
+      "retainTranscript": false,
+      "disconnect": "dispose"
+    },
+    "persistent": {
+      "preview": "readonly",
+      "exclusive": false,
+      "callerNotes": false,
+      "sessionTools": false,
+      "retainTranscript": false,
+      "disconnect": "detach"
+    }
+  },
+  "delivery": {
+    "recipe": "conversational-v1",
+    "sampler": {
+      "temperature": 0.84,
+      "top_p": 0.9,
+      "top_k": 30,
+      "tower_temperature": 0.83,
+      "tower_top_p": 0.87,
+      "cfg_gamma": 1
+    }
+  }
+}

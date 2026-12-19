@@ -1,0 +1,291 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Runtime Lite opt-in, privacy, and optional interop checks with a local Lite checkout."""
+import asyncio
+import os
+import shlex
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from bridge.call_contract import Registry
+from bridge.adapters import create_adapter_from_config
+from bridge.minds import MindStore, adapter_config_for
+from bridge.runtime_lite import LiteAdapter
+
+CLI = Path(os.environ.get("TEST_LITE_CLI", "../enntity-runtime-lite/src/cli.js")).resolve()
+
+
+class LiteConfig(unittest.TestCase):
+    def test_explicit_local_avatar_only(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {
+            "SPARKLIVE_LITE_AVATAR": "sample", "SPARKLIVE_LITE_CMD": "node sample.js",
+            "PRIVATE_TOKEN": "never-forward",
+        }):
+            Registry(root).enroll("sample", "lite", "sample", shlex.split(os.environ["SPARKLIVE_LITE_CMD"]))
+            store = MindStore(root)
+            mind = store.put("sample", {"brain": {"mode": "runtime"}})
+            cfg = adapter_config_for(mind, store)
+            self.assertFalse(cfg["presentation"]["avatar"]["continuousPresence"])
+            adapter = create_adapter_from_config(cfg)
+            self.assertIsInstance(adapter, LiteAdapter)
+            self.assertNotIn("PRIVATE_TOKEN", adapter.child_env)
+            self.assertFalse(adapter.token)
+            with self.assertRaises(ValueError):
+                store.put("other", {"brain": {"mode": "runtime"}})
+            mind["brain"]["runtime_url"] = "wss://example.org/acp"
+            with self.assertRaises(ValueError):
+                adapter_config_for(mind, store)
+
+
+@unittest.skipUnless(CLI.is_file() and shutil.which("node"), "requires a local Runtime Lite checkout and Node 22")
+class LiteStdio(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_then_promote_memory_command_in_real_child(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {
+            "SPARKLIVE_LITE_AVATAR": "sample", "LITE_MEMORY": str(Path(root) / "test.db"),
+            "SPARKLIVE_LITE_CMD": shlex.join([shutil.which("node"), str(CLI), "acp"]),
+        }):
+            Registry(root).enroll("sample", "lite", "sample", shlex.split(os.environ["SPARKLIVE_LITE_CMD"]))
+            store = MindStore(root)
+            mind = store.put("sample", {"brain": {"mode": "runtime"}})
+            adapter = create_adapter_from_config(adapter_config_for(mind, store), engine_url="http://127.0.0.1:1")
+            try:
+                await adapter._ready()
+                async def run(text, gate, cancel):
+                    return [e async for e in adapter.stream_turn(text, profile="a"*64, commit_event=gate, cancel_event=cancel)]
+                gate, cancel = asyncio.Event(), asyncio.Event()
+                task = asyncio.create_task(run("Remember the cancelled idea.", gate, cancel))
+                await asyncio.sleep(.08)
+                self.assertFalse(task.done())
+                cancel.set()
+                self.assertEqual(await asyncio.wait_for(task, 2), [])
+                gate, cancel = asyncio.Event(), asyncio.Event()
+                task = asyncio.create_task(run("Remember the final idea.", gate, cancel))
+                await asyncio.sleep(.08)
+                self.assertFalse(task.done())
+                gate.set()
+                events = await asyncio.wait_for(task, 2)
+                self.assertEqual(events[0].meta, {"name": "remember", "ok": True, "durable": True})
+                self.assertEqual(events[-1].kind, "turn_end")
+                with sqlite3.connect(os.environ["LITE_MEMORY"]) as db:
+                    self.assertEqual(db.execute("SELECT fact FROM notes").fetchall(), [("the final idea",)])
+                db.close()
+            finally:
+                await adapter.close()
+
+
+class LiteDelivery(unittest.TestCase):
+    def test_casual_lite_preserves_mood_but_avoids_forced_direction(self):
+        from bridge.call_session import VoiceCallBridge
+        from bridge.embodiment import EmbodimentDirector
+        from types import SimpleNamespace
+
+        bridge = VoiceCallBridge("http://127.0.0.1:1")
+        bridge.config.update(first_clause_chars=28, voice_consistency_mode="anchored")
+        bridge.adapter = SimpleNamespace(is_lite=True, casual=True)
+        for sentence in ("Bandits in the Trash, simple and scruffy.",
+                         "Oh. I thought it was in your pocket.", "Yeah, I do that too. All the time."):
+            splitter = bridge._sentence_splitter()
+            self.assertEqual([chunk for ch in sentence for chunk in splitter.push(ch)], [])
+            self.assertEqual(splitter.flush(), [sentence])
+        director = EmbodimentDirector()
+        plan = director.plan_segment("No way!")
+        mood = plan.mood
+        self.assertTrue(plan.text.startswith("["))
+        plan = bridge._finalize_speech_plan(plan, entity="sample")
+        self.assertEqual((plan.text, plan.mood), ("No way!", mood))
+        self.assertEqual((plan.temperature, plan.top_p), (0.84, 0.90))
+        for cue in ("[chuckles]", "[whispering]"):
+            plan = bridge._finalize_speech_plan(director.plan_segment(cue + " You sure?"), entity="sample")
+            self.assertIn(cue, plan.text)
+
+    def test_keep_short_reply_whole_and_preserve_inflection(self):
+        from bridge.call_session import VoiceCallBridge
+        from bridge.embodiment import EmbodimentDirector
+        from unittest.mock import Mock
+
+        bridge = VoiceCallBridge("http://127.0.0.1:1")
+        bridge.config.update(first_clause_chars=28, voice_consistency_mode="anchored")
+        bridge.adapter = Mock(is_lite=True)
+        splitter = bridge._sentence_splitter()
+        self.assertEqual(splitter.push("That's a keeper, I think, for sure."), [])
+        self.assertEqual(splitter.flush(), ["That's a keeper, I think, for sure."])
+        for sentence in (
+            "Tomorrow's loaf will be softer than that doorstop, right?",
+            "An orange cat against moss green is a beautiful contrast — let him.",
+        ):
+            splitter = bridge._sentence_splitter()
+            self.assertEqual([chunk for ch in sentence for chunk in splitter.push(ch)], [])
+            self.assertEqual(splitter.flush(), [sentence])
+        splitter = bridge._sentence_splitter()
+        self.assertEqual(splitter.push("An orange cat against green is beautiful, especially in the afternoon."),
+                         ["An orange cat against green is beautiful,"])
+        director = EmbodimentDirector()
+        for words in ("No way!", "I'm sorry you had a rough day.", "Guilty as charged."):
+            plan = bridge._finalize_speech_plan(director.plan_segment(words), entity="sample")
+            self.assertEqual(plan.voice_register, "warm")
+            self.assertTrue(plan.text.startswith("["))
+        plan = director.plan_segment("[laughs softly] Hardly.")
+        self.assertEqual(plan.mood, "smile")
+        self.assertEqual(plan.text.count("laughs"), 1)
+
+
+class LiteTrust(unittest.TestCase):
+    def test_tool_grant_checks_peer_and_same_origin(self):
+        from types import SimpleNamespace
+        from bridge.call_session import local_session_owner
+
+        def allowed(peer, origin, host="127.0.0.1:8080"):
+            return local_session_owner(SimpleNamespace(remote=peer, headers={"Origin": origin}, host=host))
+
+        self.assertTrue(allowed("127.0.0.1", "http://127.0.0.1:8080"))
+        self.assertTrue(allowed("::1", "https://localhost", "localhost"))
+        self.assertFalse(allowed("192.168.0.10", "http://127.0.0.1:8080"))
+        self.assertFalse(allowed("127.0.0.1", "http://127.0.0.1:8081"))
+        self.assertFalse(allowed("127.0.0.1", "http://bad.example", "bad.example"))
+        self.assertFalse(allowed("127.0.0.1", "null"))
+
+    def test_background_updates_are_never_part_of_a_draft_or_the_next_turn(self):
+        with patch.dict(os.environ, {"SPARKLIVE_LITE_AVATAR": "sample", "SPARKLIVE_LITE_CMD": "node fake.js"}):
+            a = LiteAdapter({"avatar": {"packId": "sample"}}, "http://127.0.0.1:1")
+        a._updates = asyncio.Queue()
+        seen = []
+        a._session_update({"sessionUpdate": "lite_job", "job": {"stage": "ignored"}})
+        a.on_job = seen.append
+        a._session_update({"sessionUpdate": "lite_job", "job": {"stage": "done"}})
+        self.assertTrue(a._updates.empty())
+        self.assertEqual(seen, [{"stage": "done"}])
+        a._session_update({"sessionUpdate": "agent_message_chunk"})
+        self.assertEqual(a._updates.qsize(), 1)
+
+
+class AutonomicSpeech(unittest.TestCase):
+    def test_frozen_voice_never_changes_after_staging(self):
+        from bridge.call_session import DraftTone
+
+        late = DraftTone()
+        self.assertEqual(late.freeze(), "")
+        late.status, late.choice, late.confidence = "ready", "amused", .98
+        self.assertEqual(late.freeze(), "")
+        for choice, confidence, expected in (
+            ("warm", 1, ""), ("amused", .21, ""), ("playful", .49, ""), ("playful", .75, "playful"),
+            ("amused", .72, "playful"), ("excited", .9, "excited"), ("invented", .97, ""),
+        ):
+            self.assertEqual(DraftTone(status="ready", choice=choice, confidence=confidence).freeze(), expected)
+
+    def test_anchor_keeps_cue_but_does_not_duplicate_inline_sounds(self):
+        from bridge.call_session import VoiceCallBridge
+        from types import SimpleNamespace
+
+        b = VoiceCallBridge("http://127.0.0.1:1")
+        b.config["voice_consistency_mode"] = "anchored"
+        b.adapter = SimpleNamespace(is_lite=True, casual=True, autonomic=True)
+        for line, tone, expected in (
+            ("Good call, that'll help", "playful", "[playful] Good call, that'll help"),
+            ("No way!", "excited", "[excited] No way!"),
+            ("[chuckles] Really?", "playful", "[chuckles] Really?"),
+            ("[normal] Really?", "playful", "Really?"),
+            ("I can picture it.", "soft", "[softly] I can picture it."),
+        ):
+            plan = b.embodiment.plan_segment(line, knee_tone=tone, directed=True)
+            prepared = b._finalize_speech_plan(plan, entity="sam")
+            self.assertEqual((prepared.voice_register, prepared.text), ("warm", expected))
+        plan = b.embodiment.plan_segment("[whispering] Over here.", knee_tone="excited", directed=True)
+        self.assertEqual(b._finalize_speech_plan(plan, entity="sam").voice_register, "whisper")
+
+    def test_trailing_chuckle_stays_on_the_same_breath(self):
+        from bridge.embodiment import StreamingSentenceSplitter
+        s = StreamingSentenceSplitter(first_min_chars=42, join_short=True)
+        self.assertEqual(s.push("Really? [chuckles]") + s.flush(), ["Really? [chuckles]"])
+
+    def test_short_or_committed_windows_never_reserve_time(self):
+        from bridge.call_session import VoiceCallBridge, SpeculativeDraft
+        from types import SimpleNamespace
+
+        b = VoiceCallBridge("http://127.0.0.1:1")
+        b.adapter = SimpleNamespace(is_lite=True, is_local_glitter=True, casual=True, autonomic=True)
+        b.config.update(enable_sparkscore_tone=True, sparkscore_tone_mode="auto")
+        draft = SpeculativeDraft(cancel_event=asyncio.Event())
+        b.fast_vad.eager_hangover_frames = 5
+        b.fast_vad.commit_hangover_frames = 18
+        self.assertEqual(b._can_score_draft(draft), 0)
+        b.fast_vad.commit_hangover_frames = 27
+        draft.started_at -= 0.130
+        self.assertTrue(b._can_score_draft(draft))
+        draft.started_at -= 0.100
+        self.assertFalse(b._can_score_draft(draft))
+        b.fast_vad.commit_hangover_frames = 32
+        self.assertGreater(b._can_score_draft(draft), 0)
+        draft.confirmed.set()
+        draft.promoted = True
+        self.assertEqual(b._can_score_draft(draft), 0)
+
+
+class ExpressiveDelivery(unittest.TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+        from bridge.call_session import VoiceCallBridge
+
+        self.bridge = VoiceCallBridge("http://127.0.0.1:1")
+        self.bridge.adapter = SimpleNamespace(is_lite=True, casual=True, autonomic=True,
+            expressive_registers={"playful", "curious", "soft", "excited"})
+        self.bridge.config["voice_consistency_mode"] = "anchored"
+
+    def plan(self, text, hint="", role="reply", **kw):
+        plan = self.bridge.embodiment.plan_segment(text, knee_tone=hint, directed=True, reply_role=role, **kw)
+        return self.bridge._finalize_speech_plan(plan, entity="sam")
+
+    def test_reply_words_and_role_direct_the_voice(self):
+        from bridge.call_session import DraftTone
+        self.assertEqual(DraftTone(status="ready", choice="curious", confidence=.94).freeze(), "curious")
+        for words, hint, role, reg, cue in (
+            ("Of course she did.", "curious", "reply", "playful", "[smiling]"),
+            ("Good call, that'll help.", "", "reply", "playful", "[smiling]"),
+            ("That's so funny.", "", "reply", "playful", "[smiling]"),
+            ("Oh no way!", "", "reply", "excited", "[excited]"),
+            ("What did they say?", "", "reply", "curious", "[curious]"),
+            ("Oh no, are you okay?", "playful", "reply", "soft", "[softly]"),
+            ("I’m sorry.", "excited", "reply", "soft", "[softly]"),
+            ("You did it!", "", "reply", "excited", "[excited]"),
+            ("I'll check.", "playful", "research", "warm", ""),
+            ("Let me try.", "", "generate_image", "playful", "[smiling]"),
+            ("Is that closer?", "", "result", "curious", "[curious]"),
+            ("There you go.", "", "result", "playful", "[smiling]"),
+            ("It starts at nine.", "curious", "reply", "warm", ""),
+            ("It starts at nine.", "", "reply", "warm", ""),
+        ):
+            with self.subTest(words=words):
+                plan = self.plan(words, hint, role)
+                self.assertEqual(plan.voice_register, reg)
+                self.assertEqual(plan.text, (cue+" "+words).strip())
+
+    def test_whisper_normal_and_explicit_are_authoritative(self):
+        self.assertEqual(self.plan("[whispering] Really?", "excited").voice_register, "whisper")
+        self.assertEqual(self.plan("[normal] Really?", "playful").text, "Really?")
+        self.assertEqual(self.plan("[chuckles] Really?", "playful").text, "[chuckles] Really?")
+        self.assertEqual(self.plan("Really?", "excited", explicit_tone="soft").text, "[softly] Really?")
+        self.assertEqual(self.plan("Oh yes.", recent_tone="soft").voice_register, "soft")
+        self.assertEqual(self.plan("That tiny sound.", recent_tone="soft").voice_register, "soft")
+        self.assertEqual(self.plan("It starts at six.", recent_tone="soft").voice_register, "warm")
+        self.assertEqual(self.plan("Ha, you would.", recent_tone="soft").voice_register, "playful")
+        self.assertEqual(self.plan("The blue one, obviously.", recent_tone="soft").voice_register, "playful")
+        self.assertEqual(self.plan("I'm sorry, of course.", recent_tone="soft").voice_register, "soft")
+        smile = self.plan("[smiling] That figures.", "curious")
+        self.assertEqual((smile.voice_register, smile.text), ("playful", "[smiling] That figures."))
+
+    def test_anchor_and_history_isolation(self):
+        b = self.bridge
+        plan = self.plan("It starts at six.")
+        b._note_drama_spoken("sam", plan)
+        self.assertTrue(self.plan("That's tomorrow.").continue_conversation)
+        for _ in range(2):
+            reaction = self.plan("Really?", "curious")
+            self.assertTrue(reaction.reset_conversation)
+            self.assertFalse(reaction.continue_conversation or reaction.record_history)
+            b._note_drama_spoken("sam", reaction)
+        self.assertFalse(self.plan("We could go.").continue_conversation)
+        b.adapter.expressive_registers = set()
+        reaction = self.plan("Did it work?")
+        self.assertEqual((reaction.voice_register, reaction.text), ("warm", "[curious] Did it work?"))

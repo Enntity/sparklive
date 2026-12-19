@@ -310,6 +310,7 @@ def mount_pack_sync_routes(
     avatars_root: Path,
     engine_url: str,
     get_http_session: Callable[[], aiohttp.ClientSession | None],
+    stage_allowed: Callable | None = None,
     on_pack_updated: Callable[[str], None] | None = None,
 ) -> dict:
     """Mount ``GET /v1/live/packs/{entity}``, ``POST /v1/live/packs/{entity}/register``,
@@ -321,6 +322,8 @@ def mount_pack_sync_routes(
         switch_to: bool = False,
         warm_registers: bool = False,
     ) -> tuple[bool, dict]:
+        if switch_to and stage_allowed and not stage_allowed(info["entity"]):
+            return False, {"ok": False, "error": "Active registered call"}
         payload = build_register_payload(info, switch_to=switch_to)
         if not any(k in payload for k in ("bank_path", "voice_ref_path", "voice_registers", "portrait_path")):
             return False, {"ok": False, "error": "pack has no registrable assets"}
@@ -432,6 +435,8 @@ def mount_pack_sync_routes(
         if not entity:
             return web.json_response({"ok": False, "error": "entity is required"}, status=400)
         try:
+            if stage_allowed and not stage_allowed(sanitize_slug(entity), replace=True):
+                raise web.HTTPConflict(text="Pack is registered. Use trusted provisioning")
             info = extract_pack_archive(
                 archive_bytes,
                 avatars_root=avatars_root,

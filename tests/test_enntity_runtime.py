@@ -45,6 +45,8 @@ FAKE_AGENT = textwrap.dedent(
                             "enntity/clientApi": {"version": 1, "features": {"avatarActions": True, "voiceTransport": True}}}}})
         elif method == "session/new":
             send({"id": mid, "result": {"sessionId": "s1"}})
+        elif method == "enntity/voice/preview":
+            send({"id": mid, "result": {"opening": {"text": "Hello."}}})
         elif method == "session/prompt":
             text = params["prompt"][0]["text"]
             if "slow" in text:
@@ -123,6 +125,21 @@ class EnntityRuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("client-side history", json.dumps(got))
         permission = next(m for m in got if m.get("id") == 900)
         self.assertEqual(permission["result"]["outcome"]["outcome"], "cancelled")
+
+    async def test_preview_requires_capability_and_is_not_a_prompt(self):
+        adapter = EnntityRuntimeAdapter(command=self.rt.command, token="tok-1")
+        try:
+            self.assertEqual(await adapter.preview("discard me"), {})
+            self.assertNotIn("discard me", str(self.rt.received()))
+        finally:
+            await adapter.close()
+        self.rt.script.write_text(FAKE_AGENT.replace('"voiceTransport": True', '"voiceTransport": True, "voicePreview": True'))
+        adapter = EnntityRuntimeAdapter(command=self.rt.command, token="tok-1")
+        try:
+            self.assertEqual(await adapter.preview("Hi!"), {"text": "Hello."})
+            self.assertFalse(any(m.get("method") == "session/prompt" for m in self.rt.received()))
+        finally:
+            await adapter.close()
 
     async def test_one_connection_serves_many_turns(self):
         adapter = EnntityRuntimeAdapter(command=self.rt.command, token="tok-1")
@@ -205,7 +222,7 @@ class RuntimeMindHttpTests(AioHTTPTestCase):
             app, engine_url=str(self.engine.make_url("")).rstrip("/"),
             initial_config={"kind": "echo", "enable_sparkscore_tone": False},
         )
-        self.store = MindStore(Path(self._tmp.name))
+        self.store = MindStore(Path(self._tmp.name), legacy_runtime=True)
         mount_mind_routes(app, bridge=self.bridge, store=self.store)
         return app
 
@@ -262,7 +279,7 @@ class RuntimeMindHttpTests(AioHTTPTestCase):
         self.assertEqual((local.token, remote.token), ("tok-env", ""))
 
     def test_command_comes_from_the_environment_never_the_request(self):
-        store = MindStore(Path(self._tmp.name) / "x")
+        store = MindStore(Path(self._tmp.name) / "x", legacy_runtime=True)
         with mock.patch.dict(os.environ, {COMMAND_ENV: ""}):
             waiting = adapter_config_for(store.put("a", {"brain": {"mode": "runtime", "runtime_command": "rm -rf /"}}), store)
             self.assertEqual(waiting, {"kind": "agent-ws", "identity": ""})

@@ -1,0 +1,1274 @@
+# SPDX-License-Identifier: Apache-2.0
+"""End-to-end tests for SparkLive full-duplex turn engine, speculative eager drafting,
+backchannel tolerance, post-turn KV warm, and barge-in-safe background tool execution."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import struct
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from aiohttp import web
+from aiohttp.test_utils import AioHTTPTestCase, TestServer
+
+from bridge.adapters import BotEvent, OpenAISSEAdapter
+from bridge.call_session import VOICE_BRIDGE_KEY, mount_bridge_routes
+from bridge.embodiment import StreamingSentenceSplitter
+from bridge.tool_runner import BackgroundToolManager
+from bridge.turn_engine import (
+    ATD_CHUNK_SAMPLES,
+    ATD_FIRST_CHUNK_SAMPLES,
+    AtdTurnDetector,
+    BG_SILENT,
+    BG_SPEAK,
+    EV_BACKCHANNEL,
+    EV_EAGER,
+    EV_RESUMED,
+    EV_TAKEN,
+    EV_TURN_END,
+    HybridFastVAD,
+)
+
+
+def make_silence(secs: float, sr: int = 16000) -> bytes:
+    return b"\x00\x00" * int(round(secs * sr))
+
+
+def make_sine(freq_hz: float, secs: float, amp: float = 0.25, sr: int = 16000) -> bytes:
+    n = int(round(secs * sr))
+    out = bytearray(n * 2)
+    for i in range(n):
+        v = int(max(-32767, min(32767, round(amp * 32767.0 * math.sin(2.0 * math.pi * freq_hz * i / sr)))))
+        struct.pack_into("<h", out, i * 2, v)
+    return bytes(out)
+
+
+class TurnEngineUnitTests(unittest.TestCase):
+    def test_hybrid_vad_tolerates_backchannel_during_playback_but_allows_sustained_barge_in(self):
+        vad = HybridFastVAD(
+            rms_threshold=300.0,
+            onset_frames=3,
+            barge_in_onset_frames=10,  # 200 ms sustained required while speaking
+            backchannel_min_frames=3,
+            eager_hangover_frames=8,
+            commit_hangover_frames=16,
+            adaptive_floor=False,
+        )
+        # Brief 120 ms "uh-huh" while assistant is speaking -> backchannel, NO speech_start!
+        ev1 = vad.push_pcm(make_sine(220.0, 0.12, amp=0.35), playing=True)
+        ev2 = vad.push_pcm(make_silence(0.08), playing=True)
+        kinds = [e.kind for e in ev1 + ev2]
+        self.assertIn("backchannel", kinds)
+        self.assertNotIn("speech_start", kinds)
+        self.assertFalse(vad.in_turn)
+
+        # Sustained 260 ms interruption while speaking -> real speech_start barge-in!
+        ev3 = vad.push_pcm(make_sine(220.0, 0.26, amp=0.35), playing=True)
+        self.assertTrue(any(e.kind == "speech_start" for e in ev3))
+        self.assertTrue(vad.in_turn)
+
+    def test_hybrid_vad_eager_end_resume_and_commit_semantics(self):
+        vad = HybridFastVAD(
+            rms_threshold=300.0,
+            onset_frames=3,
+            eager_hangover_frames=6,   # 120 ms
+            commit_hangover_frames=14, # 280 ms
+            resume_onset_frames=2,
+            adaptive_floor=False,
+        )
+        # Speech -> brief pause (eager_end) -> resume speech (turn_resumed) -> final pause (eager_end + turn_end)
+        e1 = vad.push_pcm(make_sine(200.0, 0.20, amp=0.25), playing=False)
+        self.assertTrue(any(e.kind == "speech_start" for e in e1))
+
+        e2 = vad.push_pcm(make_silence(0.16), playing=False)
+        self.assertEqual([e.kind for e in e2], ["eager_end"])
+        self.assertTrue(vad.eager_pending)
+
+        e3 = vad.push_pcm(make_sine(220.0, 0.12, amp=0.25), playing=False)
+        self.assertEqual([e.kind for e in e3], ["turn_resumed"])
+        self.assertFalse(vad.eager_pending)
+
+        e4 = vad.push_pcm(make_silence(0.32), playing=False)
+        self.assertEqual([e.kind for e in e4], ["eager_end", "turn_end"])
+        self.assertTrue(e4[-1].same_speech_as_eager)
+        self.assertGreater(len(e4[-1].pcm_bytes), 4000)
+
+    def test_splitter_early_clause_cuts_long_opening_sentence(self):
+        sp = StreamingSentenceSplitter(first_min_chars=24, first_clause_chars=56)
+        out = sp.push("Sure thing, I am pulling up the full forecast for Denver right now, ")
+        out += sp.push("and I will also check your afternoon calendar. ")
+        out += sp.flush()
+        self.assertEqual(len(out), 2)
+        self.assertTrue(out[0].endswith(","))
+        self.assertIn("afternoon calendar.", out[1])
+
+    def test_splitter_natural_conjunction_opening_clause_and_bracket_safety(self):
+        sp = StreamingSentenceSplitter(first_min_chars=24, first_clause_chars=56)
+        out = sp.push("KV prefix caching saves the earlier attention states from our chat because ")
+        self.assertEqual(out, ["KV prefix caching saves the earlier attention states from our chat"])
+        out += sp.push("reusing them avoids recomputing the whole prompt every turn. ")
+        out += sp.flush()
+        self.assertEqual(len(out), 2)
+        self.assertTrue(out[1].startswith("because reusing them"))
+
+        # Must never split inside an inline `[...]` delivery cue!
+        sp2 = StreamingSentenceSplitter(first_min_chars=24, first_clause_chars=40)
+        out2 = sp2.push("[laughs softly while smiling] That makes total sense when ")
+        out2 += sp2.push("you put it like that. ")
+        out2 += sp2.flush()
+        self.assertTrue(out2[0].startswith("[laughs softly while smiling]"))
+
+
+class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
+    async def get_application(self) -> web.Application:
+        self.atd_enabled = False
+        self.atd_script: list[str] = []
+        self.atd_calls: list[dict] = []
+        self.stt_calls: int = 0
+        self.stt_text_queue: list[str] = []
+        self.chat_requests: list[dict] = []
+        self.warm_requests: list[dict] = []
+        self.spoken_calls: list[dict] = []
+        self.staged_enabled: bool = False
+        self.early_headers = False
+        self.promoted = asyncio.Event()
+        self.stage_gate = asyncio.Event()
+        self.stage_gate.set()
+        self.stage_calls: list[dict] = []
+        self.commit_staged_calls: list[dict] = []
+        self.cancel_staged_calls: list[dict] = []
+        self.active_staged: dict | None = None
+        self.barge_count: int = 0
+        self.voice_warm_calls: int = 0
+        self.systemone_calls: int = 0
+        self.call_order: list[str] = []
+        # Scripted chat responses: each item is dict(text_chunks=[...], tool_calls=[...], delay_s=0.0)
+        self.chat_script: list[dict] = []
+
+        mock_app = web.Application()
+
+        async def m_health(_req):
+            return web.json_response(
+                {
+                    "ok": True,
+                    "entity": "nova",
+                    "capabilities": {
+                        "tts": True,
+                        "video": True,
+                        "stt": True,
+                        "atd": self.atd_enabled,
+                        "scorer": False,
+                        "llm": True,
+                    },
+                }
+            )
+
+        async def m_turn_step(req):
+            if not self.atd_enabled:
+                return web.json_response({"ok": False, "error": "ATD not loaded"}, status=503)
+            raw = await req.read()
+            playing = req.headers.get("X-Atd-Playing") == "1"
+            idx = len(self.atd_calls)
+            tok = self.atd_script[idx] if idx < len(self.atd_script) else BG_SILENT
+            self.atd_calls.append({"bytes": len(raw), "playing": playing, "decoded_token": tok})
+            return web.json_response(
+                {
+                    "ok": True,
+                    "chunk": idx,
+                    "raw_token": tok,
+                    "aggregated_token": tok,
+                    "decoded_token": tok,
+                    "step_ms": 14.2,
+                }
+            )
+
+        async def m_turn_reset(_req):
+            return web.json_response({"ok": True})
+
+        async def m_transcribe(_req):
+            self.stt_calls += 1
+            txt = self.stt_text_queue.pop(0) if self.stt_text_queue else "Check Denver weather please."
+            return web.json_response({"ok": True, "text": txt, "prosody": {"rms_db": -18.0, "words_per_sec": 3.0}})
+
+        async def m_warm(req):
+            body = await req.json()
+            self.warm_requests.append({"body": body, "headers": dict(req.headers)})
+            return web.json_response({"ok": True, "cached_tokens": 128})
+
+        async def m_chat(req):
+            body = await req.json()
+            self.call_order.append("chat")
+            self.chat_requests.append({"body": body, "headers": dict(req.headers)})
+            spec = self.chat_script.pop(0) if self.chat_script else {"text_chunks": ["Got it! "]}
+            resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(req)
+            for chunk in spec.get("text_chunks", []):
+                if spec.get("delay_s"):
+                    await asyncio.sleep(spec["delay_s"])
+                ev = {"choices": [{"delta": {"content": chunk}}]}
+                await resp.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+            for i, tc in enumerate(spec.get("tool_calls", [])):
+                args_s = json.dumps(tc.get("arguments") or {})
+                # Split arguments across two SSE chunks to verify incremental tool_calls reassembly!
+                mid = max(1, len(args_s) // 2)
+                c1 = {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": i,
+                                        "id": tc.get("id") or f"call_{i + 1}",
+                                        "type": "function",
+                                        "function": {"name": tc["name"], "arguments": args_s[:mid]},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+                c2 = {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {"index": i, "function": {"arguments": args_s[mid:]}}
+                                ]
+                            }
+                        }
+                    ]
+                }
+                await resp.write(f"data: {json.dumps(c1)}\n\n".encode("utf-8"))
+                await resp.write(f"data: {json.dumps(c2)}\n\n".encode("utf-8"))
+            await resp.write(b"data: [DONE]\n\n")
+            await resp.write_eof()
+            return resp
+
+        self.motion_calls = []
+        self.motion_seen = asyncio.Event()
+
+        async def m_direct(req):
+            self.motion_calls.append((await req.json()).get("gesture"))
+            return web.json_response({"ok": True})
+
+        async def m_speak(req):
+            self.spoken_calls.append(await req.json())
+            return web.json_response({"ok": True})
+
+        async def m_stage_speak(req):
+            if not self.staged_enabled:
+                return web.json_response({"ok": False, "error": "not found"}, status=404)
+            body = await req.json()
+            self.stage_calls.append(body)
+            await self.stage_gate.wait()
+            self.active_staged = dict(body)
+            if self.early_headers and body.get("notify_prefill"):
+                response = web.StreamResponse(headers={
+                    "X-SparkLive-Stage": "ready", "Content-Type": "application/json"
+                })
+                await response.prepare(req)
+                await asyncio.wait_for(self.promoted.wait(), timeout=1.5)
+                await response.write_eof(b'{"ok":true,"staged":false}')
+                return response
+            return web.json_response(
+                {"ok": True, "staged": True, "stage_id": body.get("stage_id"), "staged_pcm_ms": 975.2}
+            )
+
+        async def m_commit_staged(req):
+            if not self.staged_enabled:
+                return web.json_response({"ok": False, "error": "not found"}, status=404)
+            body = await req.json()
+            self.commit_staged_calls.append(body)
+            if (
+                self.active_staged is not None
+                and self.active_staged.get("stage_id") == body.get("stage_id")
+                and self.active_staged.get("text") == body.get("text")
+            ):
+                self.active_staged = None
+                self.promoted.set()
+                return web.json_response(
+                    {"ok": True, "committed": True, "stage_id": body.get("stage_id"), "staged_pcm_ms": 975.2}
+                )
+            return web.json_response({"ok": True, "committed": False, "reason": "not_staged"})
+
+        async def m_cancel_staged(req):
+            if not self.staged_enabled:
+                return web.json_response({"ok": False, "error": "not found"}, status=404)
+            body = await req.json()
+            self.cancel_staged_calls.append(body)
+            cancelled = self.active_staged is not None and (
+                not body.get("stage_id") or self.active_staged.get("stage_id") == body.get("stage_id")
+            )
+            if cancelled:
+                self.active_staged = None
+            return web.json_response({"ok": True, "cancelled": cancelled})
+
+        async def m_barge(_req):
+            self.barge_count += 1
+            return web.json_response({"ok": True})
+
+        async def m_warm_voice(_req):
+            self.voice_warm_calls += 1
+            return web.json_response({"ok": True, "warmed": 1})
+
+        self.score_choice = "warm"
+
+        async def m_systemone(_req):
+            self.systemone_calls += 1
+            self.score_request = await _req.json()
+            self.call_order.append("systemone")
+            return web.json_response({"ok": True, "backend": "qwen4-bank2", "answers": {"voiceTone": {"choice": self.score_choice, "confidence": 0.8}}})
+
+        mock_app.router.add_get("/health", m_health)
+        mock_app.router.add_post("/v1/turn/step", m_turn_step)
+        mock_app.router.add_post("/v1/turn/reset", m_turn_reset)
+        mock_app.router.add_post("/v1/audio/transcriptions", m_transcribe)
+        mock_app.router.add_post("/v1/chat/warm", m_warm)
+        mock_app.router.add_post("/v1/chat/completions", m_chat)
+        mock_app.router.add_post("/v1/live/direct", m_direct)
+        mock_app.router.add_post("/v1/live/speak", m_speak)
+        mock_app.router.add_post("/v1/live/stage_speak", m_stage_speak)
+        mock_app.router.add_post("/v1/live/commit_staged", m_commit_staged)
+        mock_app.router.add_post("/v1/live/cancel_staged", m_cancel_staged)
+        mock_app.router.add_post("/v1/live/barge_in", m_barge)
+        mock_app.router.add_post("/v1/live/warm_voice_registers", m_warm_voice)
+        mock_app.router.add_post("/v1/systemone", m_systemone)
+
+        self.mock_server = TestServer(mock_app)
+        await self.mock_server.start_server()
+        self.mock_url = str(self.mock_server.make_url("")).rstrip("/")
+
+        app = web.Application()
+        self.bridge = mount_bridge_routes(
+            app,
+            engine_url=self.mock_url,
+            initial_config={
+                "kind": "local-glitter",
+                "model": "qwen4-35b-a3b",
+                "entity": "nova",
+                "enable_vision_perception": False,
+                "enable_sparkscore_tone": False,
+                "enable_eager_drafting": True,
+                "enable_kv_warm": True,
+                "turn_detector": "auto",
+                "reasoning_effort": "off",
+                "tool_ack_phrase": "On it — checking in the background.",
+            },
+        )
+        # Tighten HybridFastVAD windows for fast deterministic tests
+        self.bridge.fast_vad = HybridFastVAD(
+            rms_threshold=300.0,
+            onset_frames=3,
+            barge_in_onset_frames=10,
+            eager_hangover_frames=6,
+            commit_hangover_frames=14,
+            resume_onset_frames=2,
+            adaptive_floor=False,
+        )
+        return app
+
+    async def tearDownAsync(self) -> None:
+        await super().tearDownAsync()
+        await self.mock_server.close()
+
+    async def test_speculative_eager_draft_promotes_once_and_fires_kv_warm(self):
+        self.stt_text_queue = ["How is the spark box doing?"]
+        self.chat_script = [{"text_chunks": ["Everything is running smoothly on the Spark right now! "]}]
+
+        # 1. Speak -> pause to trigger eager_end (160 ms)
+        await self.bridge.ingest_mic_pcm16k(make_sine(220.0, 0.20, amp=0.25))
+        await self.bridge.ingest_mic_pcm16k(make_silence(0.14))
+        # Give speculative draft a beat to complete STT + LLM streaming
+        await asyncio.sleep(0.12)
+        self.assertEqual(self.stt_calls, 1)
+        self.assertEqual(len(self.chat_requests), 1)
+        # CRITICAL: ZERO spoken output before turn_end commits!
+        self.assertEqual(len(self.spoken_calls), 0)
+
+        # Verify low-latency local Q4 defaults were sent
+        chat_body = self.chat_requests[0]["body"]
+        self.assertEqual(chat_body.get("reasoning_effort"), "off")
+        self.assertTrue(chat_body.get("skip_thinking"))
+        self.assertEqual(self.chat_requests[0]["headers"].get("x-sparklive-bank"), "0")
+
+        # 2. Finish confirmation silence -> turn_end promotes speculative draft with ZERO re-run!
+        await self.bridge.ingest_mic_pcm16k(make_silence(0.22))
+        if self.bridge._turn_task:
+            res = await asyncio.wait_for(self.bridge._turn_task, timeout=2.0)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["speculative_hit"])
+
+        self.assertEqual(self.stt_calls, 1)
+        self.assertEqual(len(self.chat_requests), 1)
+        self.assertEqual(len(self.spoken_calls), 1)
+        self.assertIn("running smoothly", self.spoken_calls[0]["text"])
+
+        # Post-turn Bank-0 KV warm fires automatically
+        for _ in range(30):
+            if self.warm_requests:
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual(len(self.warm_requests), 1)
+        self.assertEqual(self.warm_requests[0]["body"]["kv_bank"], 0)
+
+    async def test_speculative_draft_cancels_silently_when_user_resumes_speaking(self):
+        self.stt_text_queue = ["First half only.", "First half plus the second half."]
+        self.chat_script = [
+            {"text_chunks": ["Draft answer that must NOT be spoken! "]},
+            {"text_chunks": ["Got both halves loud and clear! "]},
+        ]
+
+        await self.bridge.ingest_mic_pcm16k(make_sine(220.0, 0.20, amp=0.25))
+        await self.bridge.ingest_mic_pcm16k(make_silence(0.14))  # eager_end
+        await asyncio.sleep(0.10)
+        self.assertEqual(len(self.spoken_calls), 0)
+
+        # User resumes speaking -> draft cancelled silently, ZERO TTS leaked!
+        await self.bridge.ingest_mic_pcm16k(make_sine(240.0, 0.16, amp=0.25))
+        self.assertIsNone(self.bridge._spec_draft)
+        self.assertEqual(len(self.spoken_calls), 0)
+
+        # Now user finishes -> new utterance committed cleanly
+        await self.bridge.ingest_mic_pcm16k(make_silence(0.32))
+        if self.bridge._turn_task:
+            res = await asyncio.wait_for(self.bridge._turn_task, timeout=2.0)
+            self.assertTrue(res["ok"])
+        self.assertEqual(len(self.spoken_calls), 1)
+        self.assertIn("both halves", self.spoken_calls[0]["text"])
+
+    async def test_atd_turn_detector_320ms_framing_backchannel_and_eager_promotion(self):
+        self.atd_enabled = True
+        self.bridge._atd_available = None
+        # Chunk 0: 5360 samples -> backchannel while playing (must NOT barge in!)
+        # Chunk 1: 5120 samples -> turn_taken
+        # Chunk 2: 5120 samples -> eager_end
+        # Chunk 3: 5120 samples -> turn_end
+        self.atd_script = [EV_BACKCHANNEL, EV_TAKEN, EV_EAGER, EV_TURN_END]
+        self.stt_text_queue = ["Run the benchmark."]
+        self.chat_script = [{"text_chunks": ["Benchmark started right away! "]}]
+
+        self.bridge._speaking_live = True
+        await self.bridge.ingest_mic_pcm16k(make_silence(ATD_FIRST_CHUNK_SAMPLES / 16000.0))
+        self.assertEqual(self.atd_calls[0]["bytes"], ATD_FIRST_CHUNK_SAMPLES * 2)
+        self.assertTrue(self.atd_calls[0]["playing"])
+        # Backchannel while speaking must NOT trigger barge-in!
+        self.assertEqual(self.barge_count, 0)
+
+        # Next chunk: real turn_taken -> triggers barge-in!
+        await self.bridge.ingest_mic_pcm16k(make_silence(ATD_CHUNK_SAMPLES / 16000.0))
+        self.assertEqual(self.atd_calls[1]["bytes"], ATD_CHUNK_SAMPLES * 2)
+        self.assertEqual(self.barge_count, 1)
+
+        # Eager end -> speculative draft starts without speaking
+        await self.bridge.ingest_mic_pcm16k(make_silence(ATD_CHUNK_SAMPLES / 16000.0))
+        await asyncio.sleep(0.10)
+        self.assertEqual(self.stt_calls, 1)
+        self.assertEqual(len(self.spoken_calls), 0)
+
+        # Turn end -> promotes draft immediately
+        await self.bridge.ingest_mic_pcm16k(make_silence(ATD_CHUNK_SAMPLES / 16000.0))
+        if self.bridge._turn_task:
+            res = await asyncio.wait_for(self.bridge._turn_task, timeout=2.0)
+            self.assertTrue(res["speculative_hit"])
+        self.assertEqual(self.stt_calls, 1)
+        self.assertEqual(len(self.spoken_calls), 1)
+        self.assertIn("Benchmark started", self.spoken_calls[0]["text"])
+
+    async def test_barge_in_keeps_background_tool_alive_allows_concurrent_chat_and_delivers_when_quiet(self):
+        weather_gate = asyncio.Event()
+        weather_calls: list[dict] = []
+
+        async def check_weather(args: dict) -> dict:
+            weather_calls.append(dict(args))
+            await weather_gate.wait()
+            return {"city": args.get("city"), "temp_f": 42, "sky": "clear"}
+
+        self.bridge.tool_manager.register(
+            "check_weather",
+            "Look up current weather for a city.",
+            {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+            check_weather,
+            background=True,
+            timeout_s=10.0,
+        )
+
+        # Turn 1: model speaks acknowledgment AND emits background tool call
+        self.chat_script = [
+            {
+                "text_chunks": ["Sure, let me check Denver's weather right now. "],
+                "tool_calls": [{"id": "call_w1", "name": "check_weather", "arguments": {"city": "Denver"}}],
+            },
+            # Turn 2 (while tool is STILL running after barge-in): user asks another question
+            {"text_chunks": ["Two plus two is four, and I am still checking Denver for you! "]},
+            # Turn 3 (proactive delivery once tool completes while quiet)
+            {"text_chunks": ["Got that weather update — it is 42 degrees and clear in Denver. "]},
+        ]
+
+        res1 = await self.bridge.run_turn(text="What is the weather in Denver?")
+        self.assertTrue(res1["ok"])
+        self.assertEqual(len(res1["spawned_tasks"]), 1)
+        task_id = res1["spawned_tasks"][0]["task_id"]
+        self.assertEqual(res1["spawned_tasks"][0]["status"], "running")
+        self.assertTrue(any("check Denver's weather" in c["text"] for c in self.spoken_calls))
+        # OpenAI tools schema (including user tool + builtins) was passed to Q4!
+        tool_names = [t["function"]["name"] for t in self.chat_requests[0]["body"]["tools"]]
+        self.assertIn("check_weather", tool_names)
+        self.assertIn("cancel_background_task", tool_names)
+
+        # User BARGES IN while check_weather is running!
+        await self.bridge.barge_in(reason="user_interrupt")
+        self.assertEqual(self.barge_count, 1)
+        # CRITICAL: Background tool MUST still be running!
+        running = self.bridge.tool_manager.running_tasks()
+        self.assertEqual(len(running), 1)
+        self.assertEqual(running[0].task_id, task_id)
+
+        # User chats concurrently while tool is still running!
+        res2 = await self.bridge.run_turn(text="Quick question, what is two plus two?")
+        self.assertTrue(res2["ok"])
+        # Bank-0 KV prefix stability: system message[0] stays IDENTICAL across turns, while the
+        # live running background task snapshot rides on the trailing user turn!
+        self.assertEqual(
+            self.chat_requests[0]["body"]["messages"][0]["content"],
+            self.chat_requests[1]["body"]["messages"][0]["content"],
+        )
+        usr2 = self.chat_requests[1]["body"]["messages"][-1]["content"]
+        self.assertIn("Background tasks currently running:", usr2)
+        self.assertIn(task_id, usr2)
+        self.assertIn("check_weather", usr2)
+
+        # Release the background tool while the channel is quiet -> proactive delivery speaks!
+        weather_gate.set()
+        for _ in range(50):
+            if any("42 degrees and clear in Denver" in c["text"] for c in self.spoken_calls):
+                break
+            await asyncio.sleep(0.02)
+        self.assertTrue(any("42 degrees and clear in Denver" in c["text"] for c in self.spoken_calls))
+        self.assertEqual(self.bridge.tool_manager.pending_deliveries(), [])
+        self.assertEqual(self.bridge.tool_manager.get(task_id).delivery_state, "delivered")
+
+    async def test_completed_background_tool_defers_while_user_speaking_and_folds_into_next_turn(self):
+        cal_gate = asyncio.Event()
+
+        async def lookup_calendar(_args: dict) -> dict:
+            await cal_gate.wait()
+            return {"next_meeting": "2:00 PM Design Review"}
+
+        self.bridge.tool_manager.register(
+            "lookup_calendar",
+            "Check upcoming calendar events.",
+            {"type": "object", "properties": {}},
+            lookup_calendar,
+            background=True,
+        )
+
+        self.chat_script = [
+            # Bare tool call with NO spoken text -> bridge injects automatic brief ack so zero silence!
+            {"text_chunks": [], "tool_calls": [{"id": "call_c1", "name": "lookup_calendar", "arguments": {}}]},
+            # Next foreground turn after user finishes speaking -> receives folded result!
+            {"text_chunks": ["Sure! Also your calendar just came back — Design Review is at 2 PM. "]},
+        ]
+
+        res1 = await self.bridge.run_turn(text="Check my calendar.")
+        self.assertTrue(res1["ok"])
+        self.assertTrue(any("checking in the background" in c["text"] for c in self.spoken_calls))
+        spoken_before = len(self.spoken_calls)
+
+        # Simulate user currently speaking when calendar lookup finishes
+        self.bridge.fast_vad._active = True
+        cal_gate.set()
+        await asyncio.sleep(0.08)
+        # MUST NOT interrupt the speaking user with proactive delivery!
+        self.assertEqual(len(self.spoken_calls), spoken_before)
+        self.assertEqual(len(self.bridge.tool_manager.pending_deliveries()), 1)
+
+        # User finishes speaking and submits Turn 2 -> completed result folds into Turn 2's trailing user message
+        # (keeping system message[0] static for Bank-0 KV prefix cache hits)!
+        self.bridge.fast_vad._active = False
+        res2 = await self.bridge.run_turn(text="And remind me to grab coffee.")
+        self.assertTrue(res2["ok"])
+        self.assertEqual(
+            self.chat_requests[0]["body"]["messages"][0]["content"],
+            self.chat_requests[1]["body"]["messages"][0]["content"],
+        )
+        usr2 = self.chat_requests[1]["body"]["messages"][-1]["content"]
+        self.assertIn("2:00 PM Design Review", usr2)
+        # Marked delivered so there is NO duplicate proactive follow-up!
+        self.assertEqual(self.bridge.tool_manager.pending_deliveries(), [])
+
+    async def test_http_task_listing_and_explicit_cancellation(self):
+        never = asyncio.Event()
+
+        async def slow_job(_args: dict) -> str:
+            await never.wait()
+            return "done"
+
+        self.bridge.tool_manager.register(
+            "slow_job",
+            "Long-running background job.",
+            {"type": "object", "properties": {}},
+            slow_job,
+            background=True,
+        )
+        t = await self.bridge.tool_manager.spawn("c1", "slow_job", {})
+        async with self.client.get("/v1/bridge/tasks") as r:
+            self.assertEqual(r.status, 200)
+            data = await r.json()
+        self.assertEqual(len(data["tasks"]), 1)
+        self.assertEqual(data["tasks"][0]["status"], "running")
+
+        async with self.client.post(f"/v1/bridge/tasks/{t.task_id}/cancel") as r:
+            self.assertEqual(r.status, 200)
+            cdata = await r.json()
+        self.assertTrue(cdata["ok"])
+        self.assertEqual(self.bridge.tool_manager.get(t.task_id).status, "cancelled")
+
+    async def test_voice_command_cancels_running_background_task_via_builtin_tool(self):
+        never = asyncio.Event()
+
+        async def slow_research(_args: dict) -> str:
+            await never.wait()
+            return "never"
+
+        self.bridge.tool_manager.register(
+            "deep_research",
+            "Run a deep background search.",
+            {"type": "object", "properties": {"topic": {"type": "string"}}},
+            slow_research,
+            background=True,
+        )
+        t = await self.bridge.tool_manager.spawn("c_res", "deep_research", {"topic": "NVFP4"})
+        self.assertEqual(t.status, "running")
+
+        self.chat_script = [
+            {
+                "text_chunks": ["No problem, cancelling that search right now. "],
+                "tool_calls": [
+                    {"id": "call_cancel", "name": "cancel_background_task", "arguments": {"task_id": t.task_id}}
+                ],
+            }
+        ]
+        res = await self.bridge.run_turn(text="Actually never mind, cancel that search.")
+        self.assertTrue(res["ok"])
+        self.assertEqual(self.bridge.tool_manager.get(t.task_id).status, "cancelled")
+        self.assertEqual(self.bridge.tool_manager.running_tasks(), [])
+
+    async def test_barge_in_uses_zero_freeze_silence_audio_queues_and_skips_local_sparkscore_ambush(self):
+        class _FakeHub:
+            def __init__(self):
+                self.speaking_hint = True
+                self.silenced = 0
+                self.flushed = 0
+
+            def silence_audio_queues(self):
+                self.silenced += 1
+                self.speaking_hint = False
+
+            def flush_media_queues(self):
+                self.flushed += 1
+
+        hub = _FakeHub()
+        self.bridge.hub = hub
+        await self.bridge.barge_in(reason="test_zero_freeze")
+        self.assertEqual(hub.silenced, 1)
+        self.assertEqual(hub.flushed, 0)
+
+        # In default `sparkscore_tone_mode="auto"`, local Glitter adapter NEVER lets SparkScore
+        # race ahead of `/v1/chat/completions` on the critical path; it runs post-turn off-path!
+        self.call_order.clear()
+        self.bridge.config["enable_sparkscore_tone"] = True
+        self.bridge.config["sparkscore_tone_mode"] = "auto"
+        self.chat_script = [{"text_chunks": ["Fast answer with zero SparkScore contention! "]}]
+        res = await self.bridge.run_turn(text="Test fast local path.")
+        self.assertTrue(res["ok"])
+        self.assertEqual(self.call_order[0], "chat")
+        for _ in range(30):
+            if self.systemone_calls > 0:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(self.call_order, ["chat", "systemone"])
+        self.assertIn("timing", res)
+        self.assertIsNotNone(res["timing"]["llm_ttft_ms"])
+        self.assertIsNotNone(res["timing"]["first_speak_ack_ms"])
+
+        # Warm endpoint warms Drama 3 voice registers + Bank-0 KV prefix
+        async with self.client.post("/v1/bridge/warm") as r:
+            self.assertEqual(r.status, 200)
+            wdata = await r.json()
+        self.assertTrue(wdata["warmed_voice"])
+        self.assertTrue(wdata["warmed_kv"])
+        self.assertEqual(self.voice_warm_calls, 1)
+
+    async def test_background_tool_delivery_queues_cleanly_while_assistant_still_playing(self):
+        class _SpeakingHub:
+            speaking_hint = True
+
+        self.bridge.hub = _SpeakingHub()
+        gate = asyncio.Event()
+
+        async def quick_job(_args: dict) -> dict:
+            await gate.wait()
+            return {"status": "ready"}
+
+        self.bridge.tool_manager.register(
+            "quick_job", "Run quick job.", {"type": "object", "properties": {}}, quick_job, background=True
+        )
+        await self.bridge.tool_manager.spawn("c_q1", "quick_job", {})
+        self.chat_script = [{"text_chunks": ["Quick update — your job is ready! "]}]
+        gate.set()
+        for _ in range(50):
+            if any("your job is ready" in c["text"] for c in self.spoken_calls):
+                break
+            await asyncio.sleep(0.02)
+        self.assertTrue(any("your job is ready" in c["text"] for c in self.spoken_calls))
+        # Because hub.speaking_hint was True, Segment 0 MUST have `queue=True` (zero mid-sentence cutoff!)
+        delivered = [c for c in self.spoken_calls if "your job is ready" in c["text"]][0]
+        self.assertTrue(delivered["queue"])
+
+    async def test_late_first_clause_goes_directly_to_live_speech(self):
+        self.staged_enabled = True
+        self.stt_text_queue = ["Did you get that?"]
+        self.chat_script = [{"text_chunks": ["That was quite a surprise. "]}]
+        # Both events in the same packet. The draft has no time to prepare.
+        await self.bridge.ingest_mic_pcm16k(make_sine(220.0, 0.20, amp=0.25) + make_silence(0.36))
+        result = await asyncio.wait_for(self.bridge._turn_task, timeout=2)
+        self.assertEqual(result["timing"]["stage_outcome"], "no_lead")
+        self.assertEqual(result["timing"]["stage_waiting_for"], "transcript")
+        self.assertIsNotNone(result["timing"]["draft_token_ms"])
+        self.assertEqual(self.stage_calls, [])
+        self.assertEqual(self.commit_staged_calls, [])
+        self.assertEqual(len(self.spoken_calls), 1)
+
+    async def test_stage_in_flight_does_not_race_commit(self):
+        self.staged_enabled = True
+        self.stage_gate.clear()
+        self.stt_text_queue = ["How does it look?"]
+        self.chat_script = [{"text_chunks": ["I like the one on the left. "]}]
+        await self.bridge.ingest_mic_pcm16k(make_sine(220.0, 0.20, amp=0.25) + make_silence(0.14))
+        for _ in range(100):
+            if self.stage_calls:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(len(self.stage_calls), 1)
+        await self.bridge.ingest_mic_pcm16k(make_silence(0.22))
+        await asyncio.sleep(0.02)
+        self.assertEqual(self.commit_staged_calls, [])
+        self.stage_gate.set()
+        result = await asyncio.wait_for(self.bridge._turn_task, timeout=2)
+        self.assertEqual(result["timing"]["stage_outcome"], "committed")
+        self.assertEqual(len(self.commit_staged_calls), 1)
+        self.assertEqual(self.spoken_calls, [])
+
+    async def test_stalled_stage_falls_back_once_without_a_second_deadline(self):
+        self.staged_enabled = True
+        self.stage_gate.clear()
+        self.stt_text_queue = ["Did you hear me?"]
+        self.chat_script = [{"text_chunks": ["That was quite a surprise. "]}]
+        await self.bridge.ingest_mic_pcm16k(make_sine(220., 0.20, amp=0.25) + make_silence(.14))
+        for _ in range(100):
+            if self.stage_calls:
+                break
+            await asyncio.sleep(.01)
+        self.assertEqual(len(self.stage_calls), 1)
+        # The prefill budget elapsed before the caller finished speaking.
+        self.bridge._spec_draft.stage_started_at -= 1
+        await self.bridge.ingest_mic_pcm16k(make_silence(.22))
+        try:
+            result = await asyncio.wait_for(self.bridge._turn_task, .65)
+        finally:
+            self.stage_gate.set()
+        self.assertEqual(result["timing"]["stage_outcome"], "stage_timeout")
+        self.assertEqual(self.commit_staged_calls, [])
+        self.assertEqual(len(self.spoken_calls), 1)
+
+    async def test_prefill_header_allows_commit_before_stage_body(self):
+        self.staged_enabled = self.early_headers = True
+        self.stt_text_queue = ["How did it go?"]
+        self.chat_script = [{"text_chunks": ["It went better than I expected. "]}]
+        await self.bridge.ingest_mic_pcm16k(make_sine(220.0, 0.20, amp=0.25) + make_silence(0.14))
+        await asyncio.wait_for(self.bridge._spec_draft.stage_ack.wait(), timeout=0.75)
+        self.assertFalse(self.bridge._spec_draft.stage_task.done())
+        await self.bridge.ingest_mic_pcm16k(make_silence(0.22))
+        result = await asyncio.wait_for(self.bridge._turn_task, timeout=0.75)
+        self.assertTrue(self.promoted.is_set())
+        self.assertEqual(result["timing"]["stage_outcome"], "committed")
+        self.assertEqual(self.spoken_calls, [])
+
+    async def test_background_work_waits_for_the_renderer(self):
+        self.bridge.hub = type("BusyHub", (), {"speaking_hint": True})()
+        self.bridge.config.update(enable_sparkscore_tone=True, sparkscore_tone_mode="auto")
+        await self.bridge.run_turn(text="What a day!")
+        await asyncio.sleep(0.02)
+        self.assertEqual(self.systemone_calls, 0)
+        self.assertEqual(self.warm_requests, [])
+        self.bridge.hub.speaking_hint = False
+        for _ in range(100):
+            if self.warm_requests:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(self.systemone_calls, 1)
+        self.assertEqual(len(self.warm_requests), 1)
+
+    def _enable_autonomic_lite(self):
+        self.staged_enabled = True
+        self.stt_text_queue = ["I might have to get him a little raincoat."]
+        self.bridge.config.update(enable_sparkscore_tone=True, sparkscore_tone_mode="auto",
+                                  voice_consistency_mode="anchored")
+        self.bridge.fast_vad.commit_hangover_frames = 33
+        self.bridge.adapter.is_lite = self.bridge.adapter.casual = self.bridge.adapter.autonomic = True
+        self.caller_hints = []
+        self.text_ready = asyncio.Event()
+
+        async def spoken(_text, *, commit_event, system_hint, **kwargs):
+            self.caller_hints.append(system_hint)
+            await self.text_ready.wait()
+            yield BotEvent(kind="text_delta", text="Good call, that'll help")
+            yield BotEvent(kind="speech_complete")
+            await commit_event.wait()
+            yield BotEvent(kind="turn_end")
+
+        self.bridge.adapter.stream_turn = spoken
+
+    def _enable_phone_clips(self):
+        self._enable_autonomic_lite()
+        self.bridge.config["presentation"] = {"avatar": {"gestures": ["lookup-note", "lookup-scroll", "lookup-phone"]}}
+        self.bridge._SHELL_GLANCE_DELAYS = (.02, .04)
+        self.bridge._call_owner = SimpleNamespace(closed=False, send_json=self._ignore_job)
+        return self.bridge._call_owner
+
+    async def _ignore_job(self, event):
+        pass
+
+    async def test_phone_motion_rotation_uses_available_clips_only(self):
+        ws = self._enable_phone_clips()
+        for i, name in enumerate(("research", "generate_image", "research")):
+            job = dict(stage="progress", id=str(i), name=name)
+            await self.bridge._call_job(ws, job)
+            await self.bridge._call_job(ws, job)  # multiple progress events, one glance
+        self.assertEqual(self.motion_calls, ["lookup-phone", "lookup-scroll", "lookup-phone"])
+        self.bridge.config["presentation"]["avatar"]["gestures"] = ["lookup-note"]
+        self.assertFalse(await self.bridge._call_phone_glance(ws))
+        self.bridge.config["presentation"]["avatar"]["gestures"] = ["lookup-phone"]
+        self.assertTrue(await self.bridge._call_phone_glance(ws))
+        self.assertEqual(self.motion_calls[-1], "lookup-phone")
+        self.assertNotIn("lookup-note", self.motion_calls)
+
+    async def test_long_shell_motion_follows_actual_playback_without_blocking_speech(self):
+        self._enable_phone_clips()
+        # Wait for the gateway to process the HTTP response, not just for the
+        # mock engine to receive the request.
+        hub = self.bridge.hub = SimpleNamespace(
+            speaking_hint=True, trim_idle_for_gesture=Mock(side_effect=self.motion_seen.set),
+        )
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def shell(_text, **kw):
+            yield BotEvent(kind="text_delta", text="Give me a second.", meta={"opening": "workspace_shell"})
+            yield BotEvent(kind="speech_complete")
+            entered.set()
+            await finish.wait()
+            for _ in range(6):
+                yield BotEvent(kind="call_tool", meta={"name": "workspace_shell", "ok": True})
+            yield BotEvent(kind="text_delta", text="I hit my limit for that one.")
+            yield BotEvent(kind="turn_end")
+
+        self.bridge.adapter.stream_turn = shell
+        turn = asyncio.create_task(self.bridge.run_turn(text="Can you use Python?"))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            await asyncio.sleep(.05)
+            self.assertEqual(self.motion_calls, [])
+            hub.speaking_hint = False
+            await asyncio.wait_for(self.motion_seen.wait(), 1)
+            self.motion_seen.clear()
+            await asyncio.wait_for(self.motion_seen.wait(), 1)
+            self.assertFalse(turn.done())
+            self.assertEqual(self.motion_calls, ["lookup-phone", "lookup-scroll"])
+            self.assertEqual(hub.trim_idle_for_gesture.call_count, 2)
+        finally:
+            finish.set()
+        result = await asyncio.wait_for(turn, 1)
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(self.spoken_calls), 2)
+        await asyncio.sleep(.08)
+        self.assertEqual(len(self.motion_calls), 2)
+
+    async def test_shell_receipt_near_timer_leaves_room_for_display(self):
+        self._enable_phone_clips()
+
+        async def sample(_text, **kw):
+            yield BotEvent(kind="text_delta", text="Let me see.", meta={"opening": "workspace_shell"})
+            yield BotEvent(kind="speech_complete")
+            yield BotEvent(kind="call_tool", meta={"name": "workspace_shell", "ok": True})
+            await asyncio.sleep(.06)
+            yield BotEvent(kind="call_tool", meta={"name": "show_palette", "ok": True})
+            yield BotEvent(kind="text_delta", text="There you go.")
+            yield BotEvent(kind="turn_end")
+
+        self.bridge.adapter.stream_turn = sample
+        await self.bridge.run_turn(text="Show me the colors.")
+        self.assertEqual(self.motion_calls, [])
+        self.assertEqual(len(self.spoken_calls), 2)
+
+    async def test_no_late_shell_motion_after_answer_interrupt_or_disconnect(self):
+        ws = self._enable_phone_clips()
+
+        async def quick(_text, **kw):
+            yield BotEvent(kind="text_delta", text="Let me see.", meta={"opening": "workspace_shell"})
+            yield BotEvent(kind="speech_complete")
+            yield BotEvent(kind="call_tool", meta={"name": "workspace_shell", "ok": True})
+            yield BotEvent(kind="text_delta", text="Done.")
+            await asyncio.sleep(.06)
+            yield BotEvent(kind="turn_end")
+
+        self.bridge.adapter.stream_turn = quick
+        await self.bridge.run_turn(text="Quick calculation")
+        ev = asyncio.Event()
+        epoch = self.bridge._barge_epoch
+        await self.bridge._call_shell_glances(ws, epoch - 1, ev)
+        ev.set()
+        await self.bridge._call_shell_glances(ws, epoch, ev)
+        ws.closed = True
+        await self.bridge._call_shell_glances(ws, epoch, asyncio.Event())
+        self.assertEqual(self.motion_calls, [])
+
+    async def test_uncommitted_workspace_draft_never_moves_avatar(self):
+        self._enable_phone_clips()
+
+        async def shell(_text, *, commit_event, **kw):
+            yield BotEvent(kind="text_delta", text="Let me see.", meta={"opening": "workspace_shell"})
+            yield BotEvent(kind="speech_complete")
+            await commit_event.wait()
+            yield BotEvent(kind="turn_end")
+
+        self.bridge.adapter.stream_turn = shell
+        await self.bridge.ingest_mic_pcm16k(make_sine(220, .2) + make_silence(.14))
+        draft = self.bridge._spec_draft
+        await asyncio.wait_for(draft.stage_ack.wait(), 1)
+        await asyncio.sleep(.08)
+        self.assertEqual(self.motion_calls, [])
+        self.bridge._cancel_speculative_draft(reason="test")
+
+    async def test_autonomic_tone_races_lite_and_reaches_staged_speech_once(self):
+        self._enable_autonomic_lite()
+        self.score_choice = "amused"
+        await self.bridge.ingest_mic_pcm16k(make_sine(220, 0.2) + make_silence(0.14))
+        draft = self.bridge._spec_draft
+        await asyncio.wait_for(draft.ready_evt.wait(), timeout=1)
+        self.assertIsNotNone(draft.tone_task)
+        await asyncio.wait_for(draft.tone_task, timeout=1)
+        self.assertEqual(self.score_request["model"], "qwen4-bank2")
+        self.assertEqual(self.score_request["priority"], "interactive")
+        self.assertEqual(len(self.caller_hints), 1)
+        self.text_ready.set()
+        await asyncio.wait_for(draft.stage_ack.wait(), timeout=1)
+        self.assertEqual(len(self.stage_calls), 1)
+        staged = self.stage_calls[0]
+        self.assertEqual(staged["text"], "[playful] Good call, that'll help")
+        self.assertEqual((staged["voice_register"], staged["mood"]), ("warm", "smile"))
+        self.assertFalse(self.spoken_calls or self.commit_staged_calls)
+        await self.bridge.ingest_mic_pcm16k(make_silence(0.58))
+        res = await asyncio.wait_for(self.bridge._turn_task, timeout=2)
+        self.assertTrue(res["staged_tts_hit"])
+        self.assertEqual(self.commit_staged_calls[0]["text"], staged["text"])
+        self.assertFalse(self.spoken_calls)
+        self.assertEqual(self.systemone_calls, 1)
+        self.assertEqual(self.bridge.embodiment.last_delivery[0], "playful")
+        self.bridge.embodiment.reset()
+        self.assertEqual(self.bridge.embodiment.last_delivery[0], "")
+
+    async def test_one_followup_with_a_pending_classifier_reuses_staged_plan(self):
+        self._enable_autonomic_lite()
+        self.bridge.adapter.expressive_registers = {"playful"}
+        text = "She brought her own trophy. Pure genius."
+        calls = []
+
+        async def stalled(*args):
+            calls.append(args[-1].prior)
+            await asyncio.Event().wait()
+
+        async def reply(_text, **kwargs):
+            yield BotEvent(kind="text_delta", text=text)
+            yield BotEvent(kind="speech_complete")
+            if kwargs.get("commit_event"):
+                await kwargs["commit_event"].wait()
+            yield BotEvent(kind="turn_end")
+
+        self.bridge._classify_draft = stalled
+        self.bridge.adapter.stream_turn = reply
+        planner = Mock(wraps=self.bridge.embodiment.plan_segment)
+        self.bridge.embodiment.plan_segment = planner
+        self.bridge.embodiment.remember_delivery("nova", "playful")
+        await self.bridge.ingest_mic_pcm16k(make_sine(220, 0.2) + make_silence(0.14))
+        draft = self.bridge._spec_draft
+        await asyncio.wait_for(draft.stage_ack.wait(), timeout=1)
+        self.assertEqual(calls, ["playful"])
+        self.assertEqual(draft.delivery.status, "late")
+        self.assertEqual(self.stage_calls[0]["voice_register"], "playful")
+        self.assertEqual(self.stage_calls[0]["text"], "[playful] " + text)
+        # Expiration between staging and confirmation must not trigger another synthesis.
+        self.bridge.embodiment.last_delivery = ("playful", 0)
+        await self.bridge.ingest_mic_pcm16k(make_silence(0.58))
+        result = await asyncio.wait_for(self.bridge._turn_task, timeout=1)
+        self.assertTrue(result["staged_tts_hit"])
+        self.assertEqual(self.commit_staged_calls[0]["text"], self.stage_calls[0]["text"])
+        planner.assert_called_once()
+        self.assertFalse(self.spoken_calls)
+        self.assertEqual(self.bridge.embodiment.last_delivery[0], "")
+        await self.bridge.run_turn(text="Another round.")
+        self.assertEqual(self.spoken_calls[0]["voice_register"], "warm")
+
+    async def test_last_fresh_cue_wins_and_interruption_clears_it(self):
+        self._enable_autonomic_lite()
+        self.bridge.adapter.expressive_registers = {"playful", "soft"}
+
+        async def reply(_text, **kwargs):
+            for text in ("[laughs] Oh wow.", "[softly] She must miss him."):
+                yield BotEvent(kind="text_delta", text=text)
+                yield BotEvent(kind="speech_complete")
+            yield BotEvent(kind="turn_end")
+
+        self.bridge.adapter.stream_turn = reply
+        await self.bridge.run_turn(text="How was it?")
+        self.assertEqual(self.bridge.embodiment.last_delivery[0], "soft")
+        await self.bridge.barge_in()
+        self.assertEqual(self.bridge.embodiment.last_delivery[0], "")
+
+    async def test_staged_lite_opening_does_not_color_tool_result(self):
+        self._enable_autonomic_lite()
+        self.bridge.adapter.expressive_registers = {"curious", "playful"}
+        self.score_choice = "amused"
+
+        async def image(_text, *, commit_event, **kwargs):
+            await self.text_ready.wait()
+            yield BotEvent(kind="text_delta", text="Let me try.", meta={"opening": "generate_image"})
+            yield BotEvent(kind="speech_complete")
+            await commit_event.wait()
+            yield BotEvent(kind="call_tool", meta={"name": "generate_image", "ok": True})
+            yield BotEvent(kind="text_delta", text="Is that closer?")
+            yield BotEvent(kind="speech_complete")
+            yield BotEvent(kind="turn_end")
+
+        self.bridge.adapter.stream_turn = image
+        await self.bridge.ingest_mic_pcm16k(make_sine(220, 0.2) + make_silence(0.14))
+        draft = self.bridge._spec_draft
+        await asyncio.wait_for(draft.ready_evt.wait(), timeout=1)
+        await asyncio.wait_for(draft.tone_task, timeout=1)
+        self.text_ready.set()
+        await asyncio.wait_for(draft.stage_ack.wait(), timeout=1)
+        self.assertFalse(self.spoken_calls or self.commit_staged_calls)
+        await self.bridge.ingest_mic_pcm16k(make_silence(0.58))
+        res = await asyncio.wait_for(self.bridge._turn_task, timeout=2)
+        self.assertTrue(res["staged_tts_hit"])
+        self.assertEqual(self.systemone_calls, 1)
+        self.assertEqual(self.stage_calls[0]["text"], "[smiling] Let me try.")
+        self.assertEqual(self.stage_calls[0]["voice_register"], "playful")
+        self.assertEqual(self.commit_staged_calls[0]["text"], self.stage_calls[0]["text"])
+        self.assertEqual(len(self.spoken_calls), 1)
+        result = self.spoken_calls[0]
+        self.assertEqual((result["text"], result["voice_register"]), ("[curious] Is that closer?", "curious"))
+        self.assertTrue(result["queue"])
+        self.assertFalse(result["continue_conversation"])
+
+    async def test_confirmed_lite_turn_never_waits_for_unfinished_score(self):
+        self._enable_autonomic_lite()
+        started, stopped = asyncio.Event(), asyncio.Event()
+
+        async def slow(*args, **kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        self.bridge._classify_draft = slow
+        await self.bridge.ingest_mic_pcm16k(make_sine(220, 0.2) + make_silence(0.14))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        self.assertEqual(len(self.caller_hints), 1)
+        await self.bridge.ingest_mic_pcm16k(make_silence(0.58))
+        self.text_ready.set()
+        await asyncio.wait_for(self.bridge._turn_task, timeout=1)
+        self.assertTrue(stopped.is_set())
+        # Without a classifier result the wording still supplies a smile.
+        self.assertEqual(self.spoken_calls[0]["text"], "[smiling] Good call, that'll help")
+        self.assertEqual(self.spoken_calls[0]["voice_register"], "warm")
+        self.assertFalse(self.stage_calls)
+
+    async def test_resumed_caller_cancels_uncommitted_delivery(self):
+        self._enable_autonomic_lite()
+        started, stopped = asyncio.Event(), asyncio.Event()
+
+        async def slow(*args, **kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        self.bridge._classify_draft = slow
+        await self.bridge.ingest_mic_pcm16k(make_sine(220, 0.2) + make_silence(0.14))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        await self.bridge.ingest_mic_pcm16k(make_sine(220, 0.15))
+        await asyncio.wait_for(stopped.wait(), timeout=1)
+        self.assertFalse(self.stage_calls or self.spoken_calls)
+
+    async def test_staged_tts_commits_atomically_on_turn_end_and_queues_followup_segments(self):
+        self.staged_enabled = True
+        self.stt_text_queue = ["Give me a quick two-sentence update."]
+        self.chat_script = [
+            {
+                "text_chunks": [
+                    "Everything is green across the cluster right now. ",
+                    "All benchmarks finished with zero underruns.",
+                ]
+            }
+        ]
+
+        # Speak -> eager_end -> speculative draft stages Segment 0 in private buffer (0 live speak calls!)
+        await self.bridge.ingest_mic_pcm16k(make_sine(220.0, 0.20, amp=0.25))
+        await self.bridge.ingest_mic_pcm16k(make_silence(0.14))
+        await asyncio.sleep(0.12)
+        self.assertEqual(len(self.stage_calls), 1)
+        self.assertIn("Everything is green", self.stage_calls[0]["text"])
+        self.assertEqual(len(self.spoken_calls), 0)
+        self.assertEqual(len(self.commit_staged_calls), 0)
+
+        # Turn end -> promotes staged Segment 0 via commit_staged and queues Segment 1 via /v1/live/speak!
+        await self.bridge.ingest_mic_pcm16k(make_silence(0.22))
+        self.assertIsNotNone(self.bridge._turn_task)
+        res = await asyncio.wait_for(self.bridge._turn_task, timeout=2.0)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["speculative_hit"])
+        self.assertTrue(res["staged_tts_hit"])
+        self.assertGreater(res["staged_pcm_ms"], 900.0)
+        self.assertEqual(len(self.commit_staged_calls), 1)
+        self.assertEqual(self.commit_staged_calls[0]["stage_id"], self.stage_calls[0]["stage_id"])
+        # Segment 0 did NOT re-hit /v1/live/speak; only Segment 1 queued onto live speech!
+        self.assertEqual(len(self.spoken_calls), 1)
+        self.assertTrue(self.spoken_calls[0]["queue"])
+        self.assertIn("zero underruns", self.spoken_calls[0]["text"])
+
+    async def test_staged_tts_cancels_cleanly_on_turn_resumed_with_zero_audio_leak(self):
+        self.staged_enabled = True
+        self.stt_text_queue = ["Wait one second.", "Wait one second, actually check Tuesday instead."]
+        self.chat_script = [
+            {"text_chunks": ["Speculative answer that must be cancelled cleanly. "]},
+            {"text_chunks": ["Checking Tuesday for you right now! "]},
+        ]
+
+        await self.bridge.ingest_mic_pcm16k(make_sine(220.0, 0.20, amp=0.25))
+        await self.bridge.ingest_mic_pcm16k(make_silence(0.14))  # eager_end
+        await asyncio.sleep(0.12)
+        self.assertEqual(len(self.stage_calls), 1)
+        staged_id = self.stage_calls[0]["stage_id"]
+        self.assertEqual(len(self.spoken_calls), 0)
+
+        # User resumes speaking -> turn_resumed cancels staged TTS remotely with zero commits/leaks!
+        await self.bridge.ingest_mic_pcm16k(make_sine(240.0, 0.16, amp=0.25))
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(self.cancel_staged_calls), 1)
+        self.assertEqual(self.cancel_staged_calls[0]["stage_id"], staged_id)
+        self.assertIsNone(self.active_staged)
+        self.assertEqual(len(self.commit_staged_calls), 0)
+        self.assertEqual(len(self.spoken_calls), 0)
+
+        # Final silence commits the complete second utterance cleanly
+        await self.bridge.ingest_mic_pcm16k(make_silence(0.32))
+        self.assertIsNotNone(self.bridge._turn_task)
+        res = await asyncio.wait_for(self.bridge._turn_task, timeout=2.0)
+        self.assertTrue(res["ok"])
+        self.assertIn("Tuesday", res["reply_text"])
+
+    async def test_anchored_voice_consistency_continuations_barge_in_and_whisper_isolation(self):
+        self.chat_script = [
+            # Turn 1: pragmatic exclamation + question across 2 segments
+            {
+                "text_chunks": [
+                    "Hey there, welcome back to the lab! ",
+                    "What are we testing on the laptop today?",
+                ]
+            },
+            # Turn 2: bot writes `[laughs]` inline -> preserved, anchored on warm, continues Turn 1
+            {"text_chunks": ["[laughs] Okay, that latency actually feels instant! "]},
+            # Turn 3 (after barge-in): resets acoustic history cleanly, stays anchored on warm
+            {"text_chunks": ["Wait, what did you want to check first? "]},
+            # Turn 4: whisper segment isolated, followed by normal speech re-anchored cleanly
+            {"text_chunks": ["[whispering] Between us, the numbers look great. [normal] Ready when you are! "]},
+        ]
+
+        res1 = await self.bridge.run_turn(text="Hey Mira!")
+        self.assertTrue(res1["ok"])
+        self.assertEqual(len(self.spoken_calls), 2)
+        s0, s1 = self.spoken_calls[0], self.spoken_calls[1]
+        # Synthetic `[excited]` stripped, FlashHead mood preserved, Drama 3 anchored on warm
+        self.assertEqual(s0["voice_register"], "warm")
+        self.assertEqual(s0["mood"], "smile")
+        self.assertFalse(s0["text"].startswith("[excited]"))
+        self.assertAlmostEqual(s0["temperature"], 0.80)
+        self.assertAlmostEqual(s0["top_p"], 0.85)
+        self.assertAlmostEqual(s0["cfg_gamma"], 1.5)
+        self.assertTrue(s0["reset_conversation"])
+        self.assertFalse(s0["continue_conversation"])
+        self.assertTrue(s0["record_history"])
+        self.assertEqual(s0["max_history_frames"], 180)
+        # Segment 1 continues Segment 0's acoustic history
+        self.assertEqual(s1["voice_register"], "warm")
+        self.assertTrue(s1["queue"])
+        self.assertFalse(s1["reset_conversation"])
+        self.assertTrue(s1["continue_conversation"])
+        self.assertTrue(s1["record_history"])
+
+        # Turn 2: `[laughs]` kept, still anchored on warm, continues Turn 1
+        res2 = await self.bridge.run_turn(text="Pretty snappy right?")
+        self.assertTrue(res2["ok"])
+        s2 = self.spoken_calls[2]
+        self.assertEqual(s2["voice_register"], "warm")
+        self.assertIn("[laughs]", s2["text"])
+        self.assertFalse(s2["reset_conversation"])
+        self.assertTrue(s2["continue_conversation"])
+        self.assertTrue(s2["record_history"])
+
+        # Barge-in preserves completed acoustic history (`keep_history=True`) so Turn 3 resumes
+        # in the exact same established warm voice without cold-start drift!
+        await self.bridge.barge_in(reason="user_interrupt")
+        res3 = await self.bridge.run_turn(text="Hold on.")
+        self.assertTrue(res3["ok"])
+        s3 = self.spoken_calls[3]
+        self.assertEqual(s3["voice_register"], "warm")
+        self.assertFalse(s3["text"].startswith("[curious]"))
+        self.assertFalse(s3["reset_conversation"])
+        self.assertTrue(s3["continue_conversation"])
+        self.assertTrue(s3["record_history"])
+
+        # Turn 4: whisper stays isolated (reset=True, record_history=False), normal segment re-anchors cleanly
+        res4 = await self.bridge.run_turn(text="Tell me a secret then go normal.")
+        self.assertTrue(res4["ok"])
+        w_seg, n_seg = self.spoken_calls[4], self.spoken_calls[5]
+        self.assertEqual(w_seg["voice_register"], "whisper")
+        self.assertIn("[whispering]", w_seg["text"])
+        self.assertAlmostEqual(w_seg["cfg_gamma"], 1.0)
+        self.assertTrue(w_seg["reset_conversation"])
+        self.assertFalse(w_seg["continue_conversation"])
+        self.assertFalse(w_seg["record_history"])
+        self.assertEqual(n_seg["voice_register"], "warm")
+        self.assertTrue(n_seg["reset_conversation"])
+        self.assertFalse(n_seg["continue_conversation"])
+        self.assertTrue(n_seg["record_history"])
+
+        # Explicit opt-in `multi_register` mode still honors pragmatic register steering
+        self.bridge.config["voice_consistency_mode"] = "multi_register"
+        self.bridge._reset_drama_voice_history()
+        self.chat_script = [{"text_chunks": ["Oh nice, everything compiled cleanly! "]}]
+        res5 = await self.bridge.run_turn(text="Did it compile?")
+        self.assertTrue(res5["ok"])
+        self.assertEqual(self.spoken_calls[6]["voice_register"], "excited")
+        self.assertTrue(self.spoken_calls[6]["text"].startswith("[excited]"))
+
+
+if __name__ == "__main__":
+    unittest.main()

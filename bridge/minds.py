@@ -126,10 +126,13 @@ def _api_root(base_url: str) -> str:
     return base_url if base_url.endswith("/v1") else f"{base_url}/v1"
 
 
+from .call_contract import Registry
+
+
 class MindStore:
     """Minds in `<state>/minds.json`; provider keys apart in `<state>/secrets.json` (owner-only)."""
 
-    def __init__(self, state_dir: Path | str) -> None:
+    def __init__(self, state_dir: Path | str, *, avatars_root=None, legacy_runtime=False) -> None:
         self.dir = Path(state_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self._minds_file = self.dir / "minds.json"
@@ -137,6 +140,29 @@ class MindStore:
         self._minds: dict[str, dict[str, Any]] = self._read(self._minds_file)
         self._keys: dict[str, str] = self._read(self._secrets_file)
         self.keys_version = 0
+        self.registry = Registry(self.dir)
+        self.legacy_runtime = legacy_runtime and not self.registry.bound and not os.environ.get("SPARKLIVE_RUNTIME_BINDINGS")
+        if avatars_root:
+            self.registry.check_packs(avatars_root)
+
+    def binding_for(self, slug, brain):
+        import shlex
+        record = self.registry.bound.get(slug)
+        if not record:
+            if brain.get("mode") == "runtime" and not self.legacy_runtime:
+                raise ValueError("This runtime needs a trusted registration")
+            return None
+        if record.kind == "lite":
+            from .runtime_lite import enabled
+            if not enabled(slug):
+                raise ValueError("Bound local runtime unavailable")
+            command = shlex.split(os.environ["SPARKLIVE_LITE_CMD"])
+        else:
+            if slug == os.environ.get("SPARKLIVE_LITE_AVATAR"):
+                raise ValueError("Conflicting runtime registration")
+            command = runtime_command_from_env()
+        record.route_check(brain.get("mode"), brain.get("runtime_url", ""), command)
+        return record
 
     @staticmethod
     def _read(path: Path) -> dict[str, Any]:
@@ -202,11 +228,15 @@ class MindStore:
         }
         if mode == "direct" and provider == "custom" and not clean["base_url"]:
             raise ValueError("a custom endpoint needs a base_url")
+        self.binding_for(slug, clean)
         mind["brain"] = clean
         return mind
 
     def get(self, slug: str) -> dict[str, Any] | None:
-        mind = self._minds.get(slugify(slug))
+        key = slugify(slug)
+        mind = self._minds.get(key)
+        if mind and mind.get("slug") != key:
+            raise ValueError("Stored mind mismatch")
         return json.loads(json.dumps(mind)) if mind else None
 
     def put(self, slug: str, patch: dict[str, Any]) -> dict[str, Any]:
@@ -217,6 +247,8 @@ class MindStore:
         return self.get(mind["slug"])  # type: ignore[return-value]
 
     def delete(self, slug: str) -> bool:
+        if slugify(slug) in self.registry.bound:
+            raise web.HTTPConflict(text="Registered mind cannot be deleted")
         if self._minds.pop(slugify(slug), None) is None:
             return False
         self._write(self._minds_file, self._minds)
@@ -286,10 +318,16 @@ def presentation_for(mind: dict[str, Any], motions: dict[str, Any] | None = None
 def adapter_config_for(mind: dict[str, Any], store: MindStore, motions: dict[str, Any] | None = None) -> dict[str, Any]:
     """Translate a mind into the Voice-Call Bridge's adapter config."""
     brain = mind.get("brain") or {}
+    registration = store.binding_for(mind["slug"], brain)
     if brain.get("mode") == "runtime":
+
+        if registration and registration.kind == "lite":
+            presentation = presentation_for(mind, motions)
+            presentation["avatar"]["continuousPresence"] = False
+            return {"kind": "enntity-runtime-lite", "_registration": registration, "presentation": presentation, "api_key": "", "runtime_url": ""}
         # Reach out to a Runtime when told where one is; otherwise wait for one to call in on /ws/agent.
         if brain.get("runtime_url") or runtime_command_from_env():
-            return {"kind": "enntity-runtime", "runtime_url": brain.get("runtime_url") or "",
+            return {"kind": "enntity-runtime", "_registration": registration, "runtime_url": brain.get("runtime_url") or "",
                     "api_key": store.key_for(RUNTIME_KEY, brain.get("runtime_url") or ""),
                     "presentation": presentation_for(mind, motions)}
         return {"kind": AGENT_KIND, "identity": ""}  # a Runtime knows who it is
@@ -376,7 +414,7 @@ def mount_mind_routes(app: web.Application, *, bridge: Any, store: MindStore) ->
             "entity": info.get("entity", ""),
             "features": info.get("features", []),
             "has_token": store.has_key(RUNTIME_KEY),
-            "command_configured": bool(runtime_command_from_env()),
+            "command_configured": bool(runtime_command_from_env()) or info.get("runtime") == "lite",
             "connect_path": "/ws/agent",
         }
 

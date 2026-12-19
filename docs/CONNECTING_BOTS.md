@@ -175,3 +175,29 @@ Set the avatar's brain to **Enntity Runtime** in the Mind panel, then connect on
 3. **Let it call in**: leave the address empty and the avatar waits for a runtime, or any agent, on `/ws/agent` (section 5).
 
 When SparkLive reaches out to the runtime (a `runtime_url`, or the local command) it tells it on connect which moods and ready gestures this avatar has. A runtime that calls in on `/ws/agent` is not told.
+
+## Full Enntity Runtime with SparkLive media
+
+The Runtime adapter connects over ACP to the entity's own process. Keep the same
+Runtime session for successive turns. Configure `avatarLive.realtime` on that host.
+Its conversation mind may be Glitter, an existing local role, or a cloud role.
+
+With `voicePreview` advertised, the bridge can send a partial to `enntity/voice/preview`.
+The response is a private suggestion for a silent first segment. The confirmed prompt
+remains the only turn that can run tools or change conversation history. The bridge
+checks the avatar and synthesis payload before committing audio. On older Runtimes
+the adapter skips preview. Browser speech can flush a complete `say` field when
+`enntity/speechComplete` arrives. The default Runtime voice probe uses Q4 bank 2
+alongside foreground work. Late results do not delay the first segment.
+
+The control endpoints `/v1/live/stage_speak`, `/v1/live/commit_staged` and
+`/v1/live/cancel_staged` use the same gateway control authorization as speech.
+`X-SparkLive-Stage: ready` signals prefill readiness. `/health?entity=...` reports
+the validated delivery recipe and approved register names for that pack, without
+reference audio or transcripts. An overlay revision with `composited` true means
+the gateway has blended it into the outgoing stream. It cannot confirm client display.
+
+On paired WebSocket playback, listen for `audio.playout` on `SparkLiveClient`.
+`packetToOutputMs` estimates time from first speaking PCM reception to the Web Audio
+output clock. It excludes upstream inference and network transit. Suspended, muted
+and unsupported output paths may have no sample. `audio.underrun` remains separate.
