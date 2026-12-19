@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Compile an Enntity Kling v3.0 avatar pack into a 1.0x native-speed,
+"""Compile a Studio or legacy avatar pack into a 1.0x native-speed,
 bookend-exact SparkLive LTX-VAE Wander-Gesture Latent Bank
 (`.safetensors` + `manifest.json`).
 
@@ -27,6 +27,9 @@ import torch
 from PIL import Image
 from safetensors.torch import save_file
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from studio.source_pack import face_crop, home_image, read_manifest, source_videos
+
 FLASHHEAD_ROOT = os.environ.get(
     "FLASHHEAD_ROOT", "/workspace/sparklive/eval/SoulX-FlashHead"
 )
@@ -40,7 +43,7 @@ def crop_frame(arr: np.ndarray, box: tuple[float, float, float, float], size: in
     h, w, _ = arr.shape
     x0, y0, x1, y1 = int(w * box[0]), int(h * box[1]), int(w * box[2]), int(h * box[3])
     im = Image.fromarray(arr[y0:y1, x0:x1]).resize((size, size), Image.LANCZOS)
-    return np.asarray(im, dtype=np.uint8)
+    return np.array(im, dtype=np.uint8)
 
 
 def decode_mp4_exact_25fps(
@@ -49,13 +52,10 @@ def decode_mp4_exact_25fps(
     """Decode MP4 resampled cleanly to EXACT 1.0x native duration at 25 fps."""
     import av
 
-    container = av.open(str(mp4_path))
-    stream = container.streams.video[0]
-    src_fps = float(stream.average_rate or 24.0)
-    raw_frames = []
-    for frame in container.decode(video=0):
-        raw_frames.append(frame.to_ndarray(format="rgb24"))
-    container.close()
+    with av.open(str(mp4_path)) as container:
+        stream = container.streams.video[0]
+        src_fps = float(stream.average_rate or 24.0)
+        raw_frames = [frame.to_ndarray(format="rgb24") for frame in container.decode(video=0)]
     if not raw_frames:
         return np.zeros((0, size, size, 3), dtype=np.uint8), 0.0
 
@@ -102,67 +102,36 @@ def encode_bookended_chunks(vae: LtxVAE, frames_u8: np.ndarray, device: str = "c
     return full, n_chunks
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--pack-dir", required=True, help="Extracted pack dir containing manifest.json")
-    ap.add_argument("--vae-dir", required=True, help="Path to SoulX-FlashHead VAE_LTX directory")
-    ap.add_argument("--out-dir", required=True, help="Output dir for wander_bank.safetensors + manifest.json")
-    ap.add_argument("--entity", required=True)
-    ap.add_argument("--crop", default="0.15,0.05,0.85,0.75", help="Normalized x0,y0,x1,y1 crop box")
-    ap.add_argument("--home-png", default="", help="Optional canonical home still for neutral anchor")
-    args = ap.parse_args()
-
-    box = tuple(float(x) for x in args.crop.split(","))
-    pack_dir = Path(args.pack_dir)
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    manifest = json.loads((pack_dir / "manifest.json").read_text())
-
-    vae = LtxVAE(pretrained_model_type_or_path=args.vae_dir, dtype=torch.bfloat16, device="cuda")
-
+def build_visual_bank(
+    entity: str, vae_dir: str, box: tuple[float, ...], home: Path | None, videos: list[tuple[dict, Path]]
+) -> tuple[dict, list[dict]]:
+    """Encode a resolved source pack identically for both CLI entry points."""
+    vae = LtxVAE(pretrained_model_type_or_path=vae_dir, dtype=torch.bfloat16, device="cuda")
     tensors = {}
     clips_meta = []
-    home_frame_512 = None
-
-    if args.home_png and Path(args.home_png).exists():
-        home_arr = np.asarray(Image.open(args.home_png).convert("RGB"))
+    if home:
+        home_arr = np.asarray(Image.open(home).convert("RGB"))
         home_frame_512 = crop_frame(home_arr, box, 512)
         home_seq = np.repeat(home_frame_512[None, ...], 33, axis=0)
         tensors["anchor.neutral"] = encode_clip_latents(vae, home_seq)
         tensors["color.neutral"] = torch.from_numpy(home_frame_512).to(torch.uint8)
-        print(f"[{args.entity}] Encoded anchor.neutral {tuple(tensors['anchor.neutral'].shape)}", flush=True)
+        print(f"[{entity}] Encoded anchor.neutral {tuple(tensors['anchor.neutral'].shape)}", flush=True)
 
-    mood_anchor_done = set()
-    # Collect both `idle` and `emotions` entries (deduplicated by id, preserving pack metadata)
-    raw_entries = []
-    seen_ids = set()
-    for section in ("idle", "emotions"):
-        for item in manifest.get(section, []):
-            cid = item.get("id")
-            if cid and cid not in seen_ids:
-                seen_ids.add(cid)
-                raw_entries.append((section, item))
-
-    for section, emo in raw_entries:
-        cid = emo.get("id")
-        mood = str(emo.get("mood", "neutral")).lower()
-        rel_video = emo.get("video")
-        if not rel_video:
-            continue
-        mp4 = pack_dir / rel_video
-        if not mp4.exists():
-            continue
+    # A neutral clip must preserve the portrait or the first bookend as the home anchor.
+    mood_anchor_done = {"neutral"}
+    for clip, mp4 in videos:
+        cid, mood = clip["id"], clip["mood"]
         frames, dur_s = decode_mp4_exact_25fps(mp4, box, 512)
-        if len(frames) < 9:
-            continue
+        if not len(frames):
+            raise ValueError(f"Clip {cid} has no video frames")
 
         # Ensure anchor.neutral matches the exact shared bookend frame[0] of the pack!
-        if "anchor.neutral" not in tensors and emo.get("bookended", False):
+        if "anchor.neutral" not in tensors and clip["bookended"]:
             f0 = frames[0]
             f0_seq = np.repeat(f0[None, ...], 33, axis=0)
             tensors["anchor.neutral"] = encode_clip_latents(vae, f0_seq)
             tensors["color.neutral"] = torch.from_numpy(f0).to(torch.uint8)
-            print(f"[{args.entity}] Encoded bookend anchor.neutral from {cid}[0]", flush=True)
+            print(f"[{entity}] Encoded bookend anchor.neutral from {cid}[0]", flush=True)
 
         lat, n_chunks = encode_bookended_chunks(vae, frames)
         tensors[f"clip.{cid}"] = lat
@@ -176,23 +145,42 @@ def main():
             mood_anchor_done.add(mood)
 
         clips_meta.append({
-            "id": cid,
-            "mood": mood,
-            "one_shot": bool(emo.get("oneShot", False)),
-            "is_base_idle": bool(emo.get("isBaseIdle", False)),
-            "bookended": bool(emo.get("bookended", False)),
-            "playback_style": emo.get("playbackStyle") or "",
+            **clip,
             "duration_secs": round(float(dur_s), 2),
             "num_frames_25fps": int(len(frames)),
             "num_latents": int(lat.shape[1]),
             "num_chunks": int(n_chunks),
         })
         print(
-            f"[{args.entity}] Encoded clip.{cid:22s} mood={mood:16s} dur={dur_s:5.2f}s "
-            f"frames={len(frames):3d} chunks={n_chunks:2d} base={str(emo.get('isBaseIdle', False)):5s}",
+            f"[{entity}] Encoded clip.{cid:22s} mood={mood:16s} dur={dur_s:5.2f}s "
+            f"frames={len(frames):3d} chunks={n_chunks:2d} base={str(clip['is_base_idle']):5s}",
             flush=True,
         )
 
+    if "anchor.neutral" not in tensors:
+        raise ValueError(f"Pack {entity} needs a home image or a bookended video")
+    return tensors, clips_meta
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pack-dir", required=True, help="Extracted pack dir containing manifest.json")
+    ap.add_argument("--vae-dir", required=True, help="Path to SoulX-FlashHead VAE_LTX directory")
+    ap.add_argument("--out-dir", required=True, help="Output dir for wander_bank.safetensors + manifest.json")
+    ap.add_argument("--entity", required=True)
+    ap.add_argument("--crop", default="", help="Normalized x0,y0,x1,y1 crop box")
+    ap.add_argument("--home-png", default="", help="Optional canonical home still for neutral anchor")
+    args = ap.parse_args()
+
+    pack_dir = Path(args.pack_dir)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest = read_manifest(pack_dir)
+    box = face_crop(manifest, args.crop)
+    tensors, clips_meta = build_visual_bank(
+        args.entity, args.vae_dir, box, home_image(pack_dir, manifest, args.home_png),
+        source_videos(pack_dir, manifest),
+    )
     bank_path = out_dir / f"{args.entity}_wander_bank.safetensors"
     save_file(tensors, str(bank_path))
 
@@ -204,7 +192,7 @@ def main():
         "resolution": 512,
         "crop": list(box),
         "vae": "LTX-Video-Causal",
-        "idle_mood_families": manifest.get("idleMoodFamilies") or {},
+        "idle_mood_families": manifest.get("idle_mood_families") or manifest.get("idleMoodFamilies") or {},
         "anchors": sorted([k.split(".", 1)[1] for k in tensors if k.startswith("anchor.")]),
         "clips": clips_meta,
     }

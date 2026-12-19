@@ -30,7 +30,7 @@ Current source builds require [registered runtime calls](docs/REGISTERED_CALLS.m
   - **Runtime Lite** runs a local agent for the duration of a call. The [Mira demo](docs/MIRA_DEMO.md) includes it with optional Docker project tools and explicit saved notes.
   - **Enntity Runtime**: hands the turn to a connected Enntity Runtime entity, which brings its own identity, memory and body language. SparkLive gives it the face and voice. The runtime is not public yet.
   - **Your own agent**: choose Claude Code or Codex in the same list. The panel shows the one command to run where that agent is signed in, and turns green when it has attached and answered. Any other program can speak over the agent WebSocket (`/ws/agent`). See [docs/CONNECTING_BOTS.md](docs/CONNECTING_BOTS.md).
-- **Avatar Studio (`studio/`, in the web page)**: Face, Voice, Mind, Meet. Studio auditions expressive voices on fresh lines by default. See [docs/AVATAR_STUDIO.md](docs/AVATAR_STUDIO.md).
+- **Avatar Studio (`studio/`, in the web page)**: Face, Voice, Mind, Meet. Studio auditions expressive voices on fresh lines by default. See the [Studio guide](docs/AVATAR_STUDIO.md) or [download the Tier 2 example pack](examples/studio-pack/).
 - **Clients**: the web page (`web/index.html`), a web SDK with a `<spark-live>` element (`sdk/web/`), a Python SDK (`sdk/python/`), and a macOS reference client in SwiftUI (`clients/mac-reference/`).
 
 ## Before you start

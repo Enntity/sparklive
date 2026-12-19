@@ -1,0 +1,31 @@
+{
+  "schema_version": 2,
+  "entityId": "nova",
+  "displayName": "Nova",
+  "home": "identity/home.png",
+  "framing": { "faceCrop": [0, 0, 1, 1] },
+  "voice": {
+    "refAudio": "voice/reference.wav",
+    "refText": "Hello, I'm Nova. I brought a little sunshine with me today. How's your morning going?"
+  },
+  "clips": [
+    {
+      "id": "idle-warm",
+      "video": "clips/idle-warm.mp4",
+      "category": "idle",
+      "mood": "warm",
+      "is_base_idle": true,
+      "one_shot": false,
+      "bookended": true
+    },
+    {
+      "id": "nod",
+      "video": "clips/nod.mp4",
+      "category": "gesture",
+      "mood": "nod",
+      "is_base_idle": false,
+      "one_shot": true,
+      "bookended": true
+    }
+  ]
+}
