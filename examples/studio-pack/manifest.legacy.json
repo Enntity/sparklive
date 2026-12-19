@@ -1,0 +1,30 @@
+{
+  "entityId": "nova",
+  "displayName": "Nova",
+  "home": "identity/home.png",
+  "framing": { "faceCrop": [0, 0, 1, 1] },
+  "voice": {
+    "refAudio": "voice/reference.wav",
+    "refText": "Hello, I'm Nova. I brought a little sunshine with me today. How's your morning going?"
+  },
+  "idle": [
+    {
+      "id": "idle-warm",
+      "video": "clips/idle-warm.mp4",
+      "mood": "warm",
+      "isBaseIdle": true,
+      "oneShot": false,
+      "bookended": true
+    }
+  ],
+  "emotions": [
+    {
+      "id": "nod",
+      "video": "clips/nod.mp4",
+      "mood": "nod",
+      "isBaseIdle": false,
+      "oneShot": true,
+      "bookended": true
+    }
+  ]
+}

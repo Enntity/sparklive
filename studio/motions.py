@@ -29,6 +29,7 @@ import urllib.error
 import urllib.request
 from typing import Any, AsyncIterator, Callable
 
+from .source_pack import CLIP_SECTIONS, source_clips
 from .builder import (
     IDLE_MOODS,
     add_bank_clip,
@@ -573,19 +574,37 @@ class MotionForgeManager:
         except (OSError, ValueError):
             return
         cid = canon_motion_id(clip_id)
-        listed = meta.get("clips") if isinstance(meta.get("clips"), list) else []
-        clips = [c for c in listed if canon_motion_id(str(c.get("id") or "")) != cid]
-        if spec is None and len(clips) == len(listed):
+        # Remove the previous take from every layout, so a legacy copy cannot
+        # resurface on recompile after Studio replaces or deletes a clip.
+        changed = False
+        for section in CLIP_SECTIONS:
+            listed = meta.get(section)
+            if isinstance(listed, list):
+                kept = [
+                    c for c in listed
+                    if not isinstance(c, dict) or canon_motion_id(str(c.get("id") or "")) != cid
+                ]
+                if len(kept) != len(listed):
+                    meta[section] = kept
+                    changed = True
+        if spec is None and not changed:
             return
         if spec is not None:
+            if not isinstance(meta.get("clips"), list):
+                meta["clips"] = []
+            clips = meta["clips"]
+            one_shot = bool(spec.get("one_shot", spec.get("category") != "idle"))
+            base = bool(spec.get("is_base_idle", cid == "idle-warm"))
+            style = spec.get("playback_style", "" if one_shot or base else "performance")
             clips.append(
                 {
                     "id": cid,
                     "title": str(spec.get("title") or cid),
                     "category": str(spec.get("category") or "gesture"),
                     "mood": str(spec.get("mood") or "warm"),
-                    "one_shot": bool(spec.get("one_shot", spec.get("category") != "idle")),
-                    "is_base_idle": bool(spec.get("is_base_idle", cid == "idle-warm")),
+                    "one_shot": one_shot,
+                    "is_base_idle": base,
+                    **({"playback_style": style} if style else {}),
                     "video": f"clips/{cid}.mp4",
                     "bookended": True,
                     "prompt": str(spec.get("prompt") or ""),
@@ -595,20 +614,18 @@ class MotionForgeManager:
             )
             if meta.get("pack_tier") == "minimal":
                 meta["pack_tier"] = "core"
-        meta["clips"] = clips
         man_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
     def _directions(self, slug: str) -> dict[str, str]:
         """The words somebody wrote for a clip of this avatar, as it was last filmed. A move of the
         user's own has no others; a standard clip is listed only when it was directed."""
         try:
-            clips = json.loads((self._pack_dir(slug) / "manifest.json").read_text(encoding="utf-8")).get("clips")
+            manifest = json.loads((self._pack_dir(slug) / "manifest.json").read_text(encoding="utf-8"))
+            clips = list(source_clips(manifest))
         except (OSError, ValueError, AttributeError):
             return {}
         written: dict[str, str] = {}
-        for clip in clips if isinstance(clips, list) else []:
-            if not isinstance(clip, dict):
-                continue
+        for clip in clips:
             cid = canon_motion_id(str(clip.get("id") or ""))
             own = clip.get("direction") or ("" if cid in _CATALOG_BY_ID else clip.get("prompt"))
             if cid and own:

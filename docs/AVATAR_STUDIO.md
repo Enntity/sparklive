@@ -96,23 +96,77 @@ Check **Generate local motion clips** in Avatar Studio (or pass `--local-motion`
 
 ## Tier 2 — Studio Pack & Optional Identity LoRA (Power Users)
 
-If you have a full multi-clip bookended video pack (`.tar` or extracted directory with `manifest.json`):
+Bring a portrait, a voice sample with a transcript and your own motion clips. The offline compiler turns them into a bank that SparkLive can load. An identity LoRA is a separate training step. You can compile and register the pack without one.
+
+[**Download the Nova example (.tar, 1.2 MiB)**](https://raw.githubusercontent.com/Enntity/sparklive/main/examples/studio-pack/nova.tar) · [See the files and instructions](../examples/studio-pack/) · [Studio JSON](../examples/studio-pack/manifest.json) · [Legacy JSON](../examples/studio-pack/manifest.legacy.json)
+
+### Source manifest
+
+Pass the directory containing `manifest.json` or a tar archive (`.tar`, `.tar.gz`, `.tgz`). In an archive, put one `manifest.json` at the root or inside a single top-level folder. Use regular files and paths relative to that manifest. This is the input format. The generated `*_wander_manifest.json` describes encoded tensors and cannot replace it.
+
+| Field | What to put there |
+| --- | --- |
+| `entityId`, `displayName` | A unique short slug for filenames and the name to show. `--entity` overrides the slug. |
+| `home` | Path to a front-facing portrait, e.g. `identity/home.png`. Older packs can use `assets.base`. A bookended clip's first frame can supply a missing portrait when no home path is set. |
+| `framing.faceCrop` | Normalized array `[left, top, right, bottom]` applied to the portrait and every video. Use `[0, 0, 1, 1]` for a pre-framed square. The default is `[0.15, 0.05, 0.85, 0.75]`. |
+| `voice.refAudio`, `voice.refText` | WAV path and exact transcript, including only spoken words. Use 5–15 seconds of clean speech. Nova uses mono PCM at 44.1 kHz. Omit both for a visual-only bank. |
+| `clips` | Studio's list of source videos. A legacy pack may use `idle` and `emotions` instead. Each entry needs a unique `id` and a relative `video` path. |
+
+For example, this entry plays a nod once.
+
+```json
+{
+  "id": "nod",
+  "video": "clips/nod.mp4",
+  "mood": "nod",
+  "one_shot": true,
+  "is_base_idle": false,
+  "bookended": true
+}
+```
+
+- Use `mood: "warm"` and `is_base_idle: true` for quiet rest. Use `one_shot: true` for a gesture. For an idle accent that should finish before the next move, set `playback_style: "performance"`.
+- Set `bookended: true` when the video starts and ends on the same portrait. Supply that return in the footage. The compiler crops to 512 × 512 and resamples to 25 fps. It doesn't generate the return.
+- Both layouts accept `one_shot` / `oneShot`, `is_base_idle` / `isBaseIdle` and `playback_style` / `playbackStyle`. The snake_case field wins when both spellings occur. In a mixed pack the compiler reads `clips`, then `idle`, then `emotions`, keeping the first occurrence of each ID. There is no required clip count. Omitting all clips yields a minimal portrait bank.
+
+### Compile a Studio Pack
+
+Run these commands from the SparkLive repository. The first command only checks the manifest and referenced files and needs Python 3.10+.
 
 ```bash
-# 1. Compile full 1.0x bookended wander bank + voice ref
+python3 tools/compile_entity_pack.py --check --pack examples/studio-pack/nova.tar
+```
+
+Encoding needs a CUDA environment with PyTorch, NumPy, Pillow, PyAV, safetensors and the FlashHead LTX VAE. Voice encoding also needs the Drama codec, its weights and SoundFile (plus librosa for resampling). Set `FLASHHEAD_ROOT` and `SPARKDRAMA_CODEC_ROOT` to the directories containing the `flash_head` and `sparkdrama` Python packages. Supply your weights directories below.
+
+```bash
 python3 tools/compile_entity_pack.py \
-  --pack /path/to/my-avatar-pack.tar \
-  --entity nova \
+  --pack examples/studio-pack/nova.tar \
+  --vae-dir /path/to/VAE_LTX \
+  --drama-dir /path/to/drama3 \
   --out-dir ./banks
+```
 
-# 2. (Optional) Train a lightweight rank-16 FlashHead identity LoRA (zero runtime cost)
-python3 tools/train_entity_lora.py --bank ./banks/nova_wander_bank.safetensors --out ./loras/nova_lora_r16.safetensors
+Nova produces a full bank with two clips and a voice reference. To register and activate it, use paths the engine can read. For an engine running on the same host, use the following command. With a container, set `banks` to its mount path inside the container.
 
-# 3. Hot-register live
+```bash
+banks="$PWD/banks"
 ./bin/sparklive register \
   --entity nova \
-  --voice-ref ./banks/nova_voice_ref.json \
-  --bank ./banks/nova_wander_bank.safetensors \
-  --manifest ./banks/nova_wander_manifest.json \
+  --voice-ref "$banks/nova_voice_ref.json" \
+  --bank "$banks/nova_wander_bank.safetensors" \
+  --manifest "$banks/nova_wander_manifest.json" \
   --activate
+```
+
+### Optional identity LoRA
+
+For training, use a varied bank of your own footage. Nova's two short clips illustrate the file format. The trainer requires the FlashHead `Model_Lite` directory and reads the **compiled bank**. Registration above does not train or load a LoRA.
+
+```bash
+mkdir -p ./loras
+python3 tools/train_entity_lora.py \
+  --model-dir /path/to/FlashHead/Model_Lite \
+  --bank ./banks/nova_wander_bank.safetensors \
+  --out ./loras/nova_lora_r16.safetensors
 ```
