@@ -137,7 +137,20 @@ Run these commands from the SparkLive repository. The first command only checks 
 python3 tools/compile_entity_pack.py --check --pack examples/studio-pack/nova.tar
 ```
 
-Encoding needs a CUDA environment with PyTorch, NumPy, Pillow, PyAV, safetensors and the FlashHead LTX VAE. Voice encoding also needs the Drama codec, its weights and SoundFile (plus librosa for resampling). Set `FLASHHEAD_ROOT` and `SPARKDRAMA_CODEC_ROOT` to the directories containing the `flash_head` and `sparkdrama` Python packages. Supply your weights directories below.
+Choose one encoder. Both accept the same archive or an extracted directory, including the [legacy manifest](../examples/studio-pack/).
+
+**Packaged models.** Use an engine build with `/v1/live/encode_clip`, the FlashHead 33-frame encoder plan and the Drama voice encoder enabled. Run the compiler on the engine host with NumPy, Pillow and PyAV installed. Supply the trusted, loopback-only Glitter HTTP address. This port is separate from the browser gateway. The compiler sends portrait pixels, clip frames and reference audio directly to that address.
+
+```bash
+python3 tools/compile_entity_pack.py \
+  --pack examples/studio-pack/nova.tar \
+  --glitter-url http://127.0.0.1:8791 \
+  --out-dir ./banks
+```
+
+If the engine returns 404 for `encode_clip`, use a compatible build or the checkpoint option below. There is no automatic fallback.
+
+**Standalone checkpoints.** This option needs a CUDA environment with PyTorch, NumPy, Pillow, PyAV and the FlashHead LTX VAE. Voice encoding also needs the Drama codec, its weights and SoundFile (plus librosa for resampling). Set `FLASHHEAD_ROOT` and `SPARKDRAMA_CODEC_ROOT` to the directories containing the `flash_head` and `sparkdrama` Python packages. Supply your weights directories below.
 
 ```bash
 python3 tools/compile_entity_pack.py \

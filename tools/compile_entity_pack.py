@@ -20,6 +20,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from studio.builder import _write_safetensors, encode_voice
 from studio.source_pack import (
     face_crop, home_image, pack_file, read_manifest, resolve_pack_dir, source_videos, voice_registers,
 )
@@ -59,12 +60,23 @@ def encode_voice_ref(
     entity: str,
     out_path: Path,
     reg_meta: dict,
+    glitter_url: str = "",
 ):
-    sys.path.insert(0, SPARKDRAMA_CODEC_ROOT)
-    from sparkdrama.reference.codec_factory import load_codec
+    if glitter_url:
+        def encode(wav, text):
+            codes = encode_voice(glitter_url.rstrip("/"), wav.read_bytes())
+            return dict(transcript=text, sample_rate=44100, num_frames=len(codes[0]), codes=codes)
+    else:
+        import torch
+        sys.path.insert(0, SPARKDRAMA_CODEC_ROOT)
+        from sparkdrama.reference.codec_factory import load_codec
+        dac = load_codec(drama_dir, device="cuda").eval().float().cuda()
 
-    dac = load_codec(drama_dir, device="cuda").eval().float().cuda()
-    base_entry = _encode_single_wav(dac, wav_path, transcript)
+        @torch.no_grad()
+        def encode(wav, text):
+            return _encode_single_wav(dac, wav, text)
+
+    base_entry = encode(wav_path, transcript)
     spec = {
         "entity": entity,
         **base_entry,
@@ -76,7 +88,7 @@ def encode_voice_ref(
                 continue
             rwav = rinfo["wav"]
             rtxt = str(rinfo.get("text") or transcript)
-            regs_out[str(rname).lower()] = _encode_single_wav(dac, rwav, rtxt)
+            regs_out[str(rname).lower()] = encode(rwav, rtxt)
         if regs_out:
             spec["registers"] = regs_out
             delivery = (reg_meta.get("calibration") or {}).get("delivery")
@@ -95,6 +107,7 @@ def encode_voice_ref(
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pack", required=True, help="Extracted avatar pack dir or .tar archive")
+    ap.add_argument("--glitter-url", default="", help="Use an installed Glitter engine for video and voice encoding")
     ap.add_argument("--vae-dir", default="/workspace/sparklive/eval/checkpoints/SoulX-FlashHead-1_3B/VAE_LTX")
     ap.add_argument("--drama-dir", default="/workspace/drama3")
     ap.add_argument("--out-dir", help="Output banks dir (required unless using --check)")
@@ -147,32 +160,30 @@ def compile_pack(args, pack_dir: Path):
             print(f"  {clip['id']} ({clip['mood']}) {path.name}")
         return
 
-    import torch
-    from safetensors.torch import save_file
     from tools.build_wander_bank import build_visual_bank
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    tensors, clips_meta = build_visual_bank(entity, args.vae_dir, box, home, videos)
+    tensors, clips_meta = build_visual_bank(entity, args.vae_dir, box, home, videos, glitter_url=args.glitter_url)
 
     # Ensure `anchor.warm` exists even for minimal 1-image packs!
     if "anchor.warm" not in tensors:
-        tensors["anchor.warm"] = tensors["anchor.neutral"].clone()
-        tensors["color.warm"] = tensors["color.neutral"].clone()
+        tensors["anchor.warm"] = tensors["anchor.neutral"]
+        tensors["color.warm"] = tensors["color.neutral"]
     pack_tier = "full" if clips_meta else "minimal"
     bank_path = out_dir / f"{entity}_wander_bank.safetensors"
-    save_file(tensors, str(bank_path))
-    os.chmod(bank_path, 0o644)
+    _write_safetensors(bank_path, tensors)
 
-    torch.cuda.empty_cache()
+    if not args.glitter_url:
+        import torch
+        torch.cuda.empty_cache()
     voice_ref_file = ""
     if voice_wav:
         vr_path = out_dir / f"{entity}_voice_ref.json"
-        if vr_path.is_file() and not registers and not Path(SPARKDRAMA_CODEC_ROOT).is_dir():
+        if not args.glitter_url and vr_path.is_file() and not registers and not Path(SPARKDRAMA_CODEC_ROOT).is_dir():
             print(f"[{entity}] Reusing existing voice ref {vr_path.name}", flush=True)
         else:
-            with torch.no_grad():
-                encode_voice_ref(args.drama_dir, voice_wav, voice_text, entity, vr_path, registers)
+            encode_voice_ref(args.drama_dir, voice_wav, voice_text, entity, vr_path, registers, args.glitter_url)
         voice_ref_file = vr_path.name
 
     out_manifest = {
