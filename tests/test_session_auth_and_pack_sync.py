@@ -157,6 +157,97 @@ async def _start_gateway(engine_url: str, tmpdir: Path, admin_token: str = "") -
 
 
 class TestSessionAuthAndPackSync(unittest.IsolatedAsyncioTestCase):
+    async def test_private_renderer_requires_individual_keys(self):
+        from gateway.private_calls import private_calls
+        from gateway.session_auth import SessionAuthManager
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "bindings.json"
+            for keys in ({}, {"nova": "short"}, {"nova": "x" * 32, "vale": "x" * 32},
+                         {"bad slug": "x" * 32}, {"nova": "a" * 32}):
+                path.write_text(json.dumps(keys))
+                with self.assertRaises(ValueError):
+                    private_calls(SessionAuthManager("a" * 32), path, None)
+            path.write_text(json.dumps({"nova": "x" * 32}))
+            with self.assertRaises(ValueError):
+                private_calls(SessionAuthManager(""), path, None)
+
+    async def test_native_private_stage_rejects_wrong_packs_and_busy_viewers(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "bindings.json"
+            keys = {"nova": "n" * 32, "vale": "v" * 32, "absent": "x" * 32}
+            path.write_text(json.dumps(keys))
+            engine, eng_url, state = await _start_mock_engine()
+            state["available_entities"].extend(["nova", "vale"])
+            with patch.dict("os.environ", {"SPARKLIVE_RUNTIME_KEYS_FILE": str(path)}):
+                gw, url = await _start_gateway(eng_url, Path(td), admin_token="operator")
+            try:
+                async with aiohttp.ClientSession() as client:
+                    def auth(token):
+                        return {"Authorization": "Bearer " + token}
+
+                    async def grant(sender, who, status=200):
+                        async with client.post(url + "/v1/live/sessions", headers=auth(keys[sender]),
+                                               json={"entity": who, "scopes": ["stream", "stt"]}) as r:
+                            self.assertEqual(r.status, status)
+                            if r.status == 200:
+                                return (await r.json())["token"]
+
+                    async def connect(token, slug):
+                        return await client.ws_connect(url + "/ws/stream?paired=1&entity=" + slug,
+                                                       headers=auth(token))
+
+                    async def blocked(token, slug, code):
+                        with self.assertRaises(aiohttp.WSServerHandshakeError) as caught:
+                            await connect(token, slug)
+                        self.assertEqual(caught.exception.status, code)
+
+                    async with client.get(url + "/health") as r:
+                        self.assertEqual(r.status, 401)
+                    async with client.get(url + "/health?entity=nova", headers=auth(keys["nova"])) as r:
+                        self.assertEqual(r.status, 200)
+                    await grant("nova", "vale", 403)
+                    nova = await grant("nova", "nova")
+                    vale = await grant("vale", "vale")
+                    absent = await grant("absent", "absent")
+                    await blocked(nova, "vale", 403)
+                    await blocked(absent, "absent", 503)
+                    self.assertEqual(state["entity"], "default")
+                    first = await connect(nova, "nova")
+                    try:
+                        self.assertEqual(state["entity"], "nova")
+                        await blocked(vale, "vale", 409)
+                        await blocked(nova, "nova", 409)
+                        for name, slug, expected in (("vale", "vale", 409), ("nova", "vale", 403),
+                                                     ("nova", "nova", 200)):
+                            async with client.post(url + "/v1/live/speak", headers=auth(keys[name]),
+                                                   json={"entity": slug, "text": "test"}) as r:
+                                self.assertEqual(r.status, expected)
+                        self.assertEqual(state["speak_calls"], 1)
+                        async with client.post(url + "/v1/live/switch", headers=auth(keys["nova"]),
+                                               json={"entity": "vale"}) as r:
+                            self.assertEqual(r.status, 403)
+                        self.assertEqual(state["entity"], "nova")
+                    finally:
+                        await first.close()
+                    async with client.delete(url + "/v1/live/sessions/" + nova, headers=auth(keys["vale"])) as r:
+                        self.assertEqual(r.status, 403)
+                    async with client.delete(url + "/v1/live/sessions/" + nova, headers=auth(keys["nova"])) as r:
+                        self.assertTrue((await r.json())["revoked"])
+                    await blocked(nova, "nova", 401)
+                    second = await connect(vale, "vale")
+                    self.assertEqual(state["entity"], "vale")
+                    async with client.delete(url + "/v1/live/sessions/" + vale, headers=auth(keys["vale"])) as r:
+                        self.assertTrue((await r.json())["revoked"])
+                    async with asyncio.timeout(4):
+                        async for _ in second:
+                            pass
+                    self.assertTrue(second.closed)
+                    await second.close()
+            finally:
+                await gw.cleanup()
+                await engine.cleanup()
+
     async def test_silent_stages_require_control_and_carry_the_prefill_ack(self):
         with tempfile.TemporaryDirectory() as td:
             engine, eng_url, state = await _start_mock_engine()

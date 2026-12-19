@@ -302,7 +302,7 @@ def mount_session_auth_routes(app: web.Application, manager: SessionAuthManager)
 
     async def create_session(req: web.Request) -> web.Response:
         try:
-            body = await req.json() if req.can_read_body else {}
+            body = await req.json() if req.body_exists else {}
             if not isinstance(body, dict):
                 body = {}
         except Exception:
