@@ -320,7 +320,8 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertEqual([p for p, _ in self.glitter_requests if p == "/v1/images/edits"], [])
         # each idle is directed in its own words; the camera is described, never a zoom to avoid
         directions = [t for t in encoded if "Static camera" in t]
-        self.assertEqual(len(directions), 3)
+        self.assertEqual(len(directions), 2)
+        self.assertIn("The listener nods in understanding.", encoded)
         self.assertFalse(any("zoom" in t.lower() for t in directions))
         self.assertNotEqual(filmed["idle-warm"]["prompt"], filmed["idle-curious"]["prompt"])
         self.assertTrue(filmed["idle-warm"]["prompt"].startswith("dyn_"))
@@ -588,6 +589,10 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertIn("chin", first["missed"])
         self.assertEqual(second["missed"], "")
         self.assertNotEqual(first["prompt"], second["prompt"])
+        self.assertEqual(first["direction"], "The listener nods in understanding.")
+        self.assertEqual(second["direction"], "The listener nods yes in agreement.")
+        encoded = [b["prompt"] for path, b in self.glitter_requests if path == "/v1/live/encode_prompt"]
+        self.assertEqual(encoded, [first["direction"], second["direction"]])
         self.assertEqual(second["seed"], first["seed"] + 1)
         manifest = json.loads((self.packs_dir / "nova-avatar/manifest.json").read_text())
         stored = next(c for c in manifest["clips"] if c["id"] == "nod")
@@ -615,6 +620,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         takes = next(e for e in events if e["type"] == "clip_done")["review"]["takes"]
         self.assertEqual(len(takes), 3)
         self.assertEqual(len({t["prompt"] for t in takes}), 1)
+        self.assertEqual({t["direction"] for t in takes}, {"Nod softly twice."})
 
         import studio.motions as motions
         original = motions._http_json

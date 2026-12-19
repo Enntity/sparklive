@@ -147,6 +147,9 @@ REGISTER_SCRIPTS: dict[str, dict[str, Any]] = {
     },
 }
 
+# Both motion engines use the same conversational cue for quiet agreement.
+LISTENING_NOD = "The listener nods in understanding."
+
 MOTION_CLIP_SPECS: list[dict[str, Any]] = [
     {
         "id": "idle_breathe",
@@ -173,7 +176,7 @@ MOTION_CLIP_SPECS: list[dict[str, Any]] = [
         "mood": "warm",
         "one_shot": True,
         "is_base_idle": False,
-        "prompt": "Two gentle attentive listening nods while maintaining soft eye contact, returning to neutral pose",
+        "prompt": LISTENING_NOD,
     },
     {
         "id": "curious",

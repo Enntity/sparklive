@@ -33,6 +33,7 @@ from .motion_review import LANDING_FRAMES, clip_is_natural as clip_is_natural, c
 from .source_pack import CLIP_SECTIONS, source_clips
 from .builder import (
     IDLE_MOODS,
+    LISTENING_NOD,
     add_bank_clip,
     bank_clip_ids,
     bank_takes_clips,
@@ -203,10 +204,8 @@ STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
         "is_base_idle": False,
         "decoupled": True,
         "aliases": ["nod_a", "nod-a", "yes", "agree", "confirm", "nods"],
-        "prompt": (
-            "The person nods yes once in answer to a question. "
-            "The chin dips down clearly and lifts back up, eyes on the viewer, lips closed." + _CAMERA
-        ),
+        "prompt": LISTENING_NOD,
+        "retry_prompt": "The listener nods yes in agreement.",
     },
     {
         "id": "head-shake",
@@ -219,6 +218,7 @@ STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
         "decoupled": True,
         "aliases": ["head_shake", "no", "nope", "disagree", "headshake"],
         "prompt": "The person shakes their head no in answer to a question, looking at the viewer." + _CAMERA,
+        "retry_prompt": "The person shakes their head no in answer to a question.",
     },
     {
         "id": "wave",
@@ -898,22 +898,23 @@ class MotionForgeManager:
             # separate return uses the home image as a target. Shorten a long
             # rest after two misses, retaining the same camera and direction.
             history: list[dict[str, Any]] = []
+            standard = _CATALOG_BY_ID.get(cid, {})
+            retry_prompt = standard.get("retry_prompt") if prompt_text == standard.get("prompt") else None
             most = REST_TAKES if rest else MAX_TAKES
             for take in range(most):
                 previous = history[-1]["missed"] if history else ""
                 if on_take:
                     on_take(take + 1, most, previous)
                 request = {**payload, "seed": eff_seed + take}
+                direction = prompt_text
                 if rest and take >= 2:
                     request.update(frames=PERFORMANCE_FRAMES, gesture_frames=PERFORMANCE_FREE_FRAMES)
                     request.pop("pass_latents", None)
-                if take and cid in ("nod", "head-shake") and prompt_text == _CATALOG_BY_ID[cid]["prompt"]:
-                    # Keep the user's words. For a standard gesture try the short
-                    # conversational cue, then give the action a longer free pass.
-                    cue = "nods yes" if cid == "nod" else "shakes their head no"
-                    key = ensure_ltx_prompt(self._base(), f"The person {cue} in answer to a question.")
+                if take and retry_prompt:
+                    key = ensure_ltx_prompt(self._base(), retry_prompt)
                     if key:
                         request["prompt"] = key
+                        direction = retry_prompt
                     if take == 2:
                         request.update(frames=PERFORMANCE_FRAMES, gesture_frames=PERFORMANCE_FREE_FRAMES)
                 out_mp4.unlink(missing_ok=True)
@@ -934,7 +935,7 @@ class MotionForgeManager:
                     raise RuntimeError("Could not decode the filmed clip for motion review.")
                 missed = motion_miss(quality, one_shot=one_shot, rest=rest, clip_id=cid)
                 history.append({
-                    "seed": request["seed"], "prompt": request["prompt"], "missed": missed,
+                    "seed": request["seed"], "prompt": request["prompt"], "direction": direction, "missed": missed,
                     "free_frames": res.get("gesture_frames"), "return_frames": res.get("return_frames"),
                     "quality": quality,
                 })
