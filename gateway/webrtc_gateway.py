@@ -2146,17 +2146,21 @@ def create_app(
             hub.telemetry["entity"] = slug
         hub.flush_media_queues()
 
-    async def ws_switch(app_ref: web.Application, payload: dict) -> None:
+    async def ws_switch(app_ref: web.Application, payload: dict) -> bool:
         """A native client's switch, with the same care the web page's gets."""
         slug = str(payload.get("entity") or "")
-        if not stage_allowed(slug):
-            return
+        if not stage_allowed(slug) or not hub._http:
+            return False
         async with hub._http.post(f"{engine_url}/v1/live/switch", json=payload) as r:
             took = r.status == 200
         if not took:
             took = bool((await restore_avatar(app_ref, slug) or {}).get("ok"))
+        if took and key_file:
+            async with hub._http.get(f"{engine_url}/health") as resp:
+                took = resp.status == 200 and (await resp.json()).get("entity") == slug
         if took:
             now_on_stage(slug)
+        return took
 
     async def ws_stream(req):
         # No aiohttp PING/PONG heartbeat: 25 fps binary writes + WS_SEND_TIMEOUT_SECS
@@ -2177,11 +2181,21 @@ def create_app(
         auth_ctx = req.get(AUTH_CTX_KEY)
         bound_entity = auth_ctx.entity if (auth_ctx is not None and not auth_ctx.is_admin) else None
         req_entity = req.query.get("entity", "").strip().lower() or (bound_entity or "")
-        if req_entity and req_entity != str(hub.telemetry.get("entity", "")).lower() and hub._http:
+        if not key_file and req_entity and req_entity != str(hub.telemetry.get("entity", "")).lower() and hub._http:
             try:
                 await ws_switch(req.app, {"entity": req_entity})
             except Exception:
                 pass
+        session_guard = None
+        if key_file:
+            async def check_grant():
+                while not ws.closed:
+                    await asyncio.sleep(1)
+                    if auth_manager.lookup_session(auth_ctx.session.token) is None:
+                        await ws.close(code=1008)
+                        return
+
+            session_guard = asyncio.create_task(check_grant())
         client = hub.register_ws_client(ws, pcm_rate=rate, paired=paired)
         client.ahead = paired and req.query.get("ahead") == "1"
         print(
@@ -2200,6 +2214,8 @@ def create_app(
                     try:
                         data = json.loads(msg.data)
                         mtype = data.get("type")
+                        if key_file and data.get("entity", bound_entity) != bound_entity and mtype != "switch":
+                            continue
                         if mtype == "direct":
                             if data.get("gesture"):
                                 hub.trim_idle_for_gesture()
@@ -2216,13 +2232,16 @@ def create_app(
                                     "allowed_entity": bound_entity,
                                     "requested_entity": target_ent,
                                 })
-                            else:
+                            elif not key_file:
                                 await ws_switch(req.app, data)
                     except Exception:
                         pass
                 elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR):
                     break
         finally:
+            if session_guard:
+                session_guard.cancel()
+                await asyncio.gather(session_guard, return_exceptions=True)
             hub.unregister_ws_client(ws)
             print(
                 f"[WS] viewer closed (code={ws.close_code}, err={ws.exception()}); ws_viewers={len(hub.ws_clients)}",
@@ -2753,9 +2772,14 @@ def create_app(
         except (ConnectionResetError, aiohttp.ClientConnectionResetError, asyncio.CancelledError):
             return web.Response(status=499)
 
+    key_file = os.environ.get("SPARKLIVE_RUNTIME_KEYS_FILE")
+    middleware = make_auth_middleware(auth_manager)
+    if key_file is not None:
+        from gateway.private_calls import private_calls
+        middleware = private_calls(auth_manager, key_file, ws_switch)
     app = web.Application(
         client_max_size=256 * 1024 * 1024,
-        middlewares=[cors_middleware, make_auth_middleware(auth_manager)],
+        middlewares=[cors_middleware, middleware],
     )
     app[HTTPS_KEY] = {"port": 0}  # set by serve() once the HTTPS port is up
     app.on_startup.append(on_startup)

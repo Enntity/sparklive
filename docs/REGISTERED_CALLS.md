@@ -39,3 +39,25 @@ For a dedicated DFlash2 host, set `GLITTER_SPARKQWEN_LIVE_GRAPHS=1` on the engin
 ## Updating the contract
 
 The source is `packages/runtime-core` in the public Lite checkout. There, run `node scripts/sync-core.mjs --check /path/to/sparklive`. Use `--write` for an intentional upgrade, review the schema and pin, then run both suites with `TEST_LITE_CLI` pointing at the matching Lite CLI. The gateway uses only the JSON contract. The Studio audition and live delivery paths share its sampling recipe.
+
+## One private native renderer shared by several installations
+
+Run a dedicated gateway beside a private engine. Set `SPARKLIVE_ADMIN_TOKEN`
+and point `SPARKLIVE_RUNTIME_KEYS_FILE` at a private JSON object mapping each
+registered pack slug to its own randomly generated bearer credential. Use at
+least 32 random bytes per installation, encoded as base64url. Protect this
+file with owner-only permissions. Preload the approved packs before opening
+the listener and give each trusted runtime only its own key. Restart the
+gateway to rotate keys. Keep both listeners on loopback behind authenticated
+tunnels, or use an authenticated encrypted transport. Use a separate service
+for public demos and Studio authoring.
+
+This optional mode serves one native paired WebSocket at a time. It checks
+the selected pack before admitting the viewer. An occupied renderer returns
+HTTP 409 and an unavailable pack returns 503. Disconnecting frees the
+renderer. The Runtime can mint and revoke its own scoped sessions and run
+the call model. The client receives a temporary session credential. Private
+mode rejects pack uploads, Studio editing, unbound clients and WebRTC offers.
+To check readiness, request `/health?entity=<slug>` with that installation's
+bearer credential. Without the keys file, existing deployments keep their
+standard authentication and streaming behavior.
