@@ -467,17 +467,20 @@ def ensure_ltx_prompt(
 _FILMING = threading.Lock()
 
 
-def _validate_adaptive_cut(result: dict[str, Any], accent: bool, decoded_frames: int, *, compact: bool = False) -> None:
+def _validate_adaptive_cut(
+    result: dict[str, Any], accent: bool, decoded_frames: int, *, compact: bool = False, clean: bool = False,
+) -> None:
     """Check the completed take before it can replace a clip in the bank."""
     performance = 105 if compact else (185 if accent else 249)
     minimum = 41 if accent else (33 if compact else 65)
+    # The engine indexes the target inside the return, including nine carried frames.
     keep = result.get("gesture_frames")
     bridge = result.get("return_frames")
     if not (
         result.get("performance_frames") == performance
         and type(keep) is int and keep in range(minimum, performance - 7, 8)
         and bridge in ((47, 55, 63) if accent else (71, 79, 87))
-        and result.get("bookend_frame") == bridge - 3
+        and result.get("bookend_frame") == bridge + (8 if clean else -3)
         and result.get("return_attempts") in (1, 2)
         and result.get("total_frames") == keep + bridge == decoded_frames
         and decoded_frames % 24 == 0
@@ -991,6 +994,9 @@ class MotionForgeManager:
                         request.pop(key, None)
                     if take >= 2:
                         request["pass_latents"] = REST_PASS_LATENTS
+                clean = bool(request.get("adaptive_cut") and caps.get("studio_landing") and not enqueue)
+                if clean:
+                    request["tail_blend_frames"] = 0
                 out_mp4.unlink(missing_ok=True)
                 res = _http_json(
                     f"{self._base()}/v1/live/forge_gesture", request, timeout=300.0
@@ -1021,12 +1027,32 @@ class MotionForgeManager:
                 for key in ("prompt", "return_prompt"):
                     if request.get(key) and key in res and res[key] != request[key]:
                         raise RuntimeError(f"The engine substituted the requested {key}.")
-                quality = clip_quality(out_mp4)
+                quality = clip_quality(out_mp4, landing=0) if clean else clip_quality(out_mp4)
                 if quality is None:
                     raise RuntimeError("Could not decode the filmed clip for motion review.")
                 if request.get("adaptive_cut"):
-                    _validate_adaptive_cut(res, one_shot, quality["frames"], compact=take >= 2)
-                missed = motion_miss(quality, one_shot=one_shot, rest=rest, clip_id=cid)
+                    _validate_adaptive_cut(res, one_shot, quality["frames"], compact=take >= 2, clean=clean)
+                landing = {}
+                missed = ""
+                if clean:
+                    # Measure the actual unblended endpoint. Only the exact seam
+                    # test belongs after correction; the movement must already pass.
+                    landing["raw_quality"] = quality
+                    missed = motion_miss({**quality, "seam_db": 35}, one_shot=one_shot, rest=rest, clip_id=cid)
+                if clean and not missed:
+                    from .guided.assembly import finish_take
+
+                    try:
+                        landing["raw_endpoint_db"] = finish_take(out_mp4, home_png)
+                    except ValueError as exc:
+                        missed = str(exc)
+                    else:
+                        quality = clip_quality(out_mp4, landing=1)
+                        if quality is None or quality["frames"] != res["total_frames"]:
+                            raise RuntimeError("Could not verify the finished take.")
+                        res["bookend_psnr_db"] = quality["seam_db"]
+                if not missed:
+                    missed = motion_miss(quality, one_shot=one_shot, rest=rest, clip_id=cid)
                 history.append({
                     "seed": request["seed"], "prompt": request["prompt"], "direction": direction, "missed": missed,
                     "free_frames": res.get("gesture_frames"), "return_frames": res.get("return_frames"),
@@ -1034,7 +1060,7 @@ class MotionForgeManager:
                     "pass_latents": request.get("pass_latents"),
                     **({"performance_frames": res["performance_frames"],
                         "return_attempts": res["return_attempts"]} if request.get("adaptive_cut") else {}),
-                    "quality": quality,
+                    **landing, "quality": quality,
                 })
                 if on_review:
                     on_review(history[-1])
@@ -1052,13 +1078,20 @@ class MotionForgeManager:
                 raise RuntimeError(f"no take of '{spec.get('title') or cid}' {reason}")
             compiled = source_home is None and bool(res.get("latent_b64"))
             if compiled:
+                if clean:
+                    # The original latent packet describes the uncorrected take.
+                    from tools.build_wander_bank import decode_mp4_exact_25fps, native_clip
+                    frames, _ = decode_mp4_exact_25fps(out_mp4, (0, 0, 1, 1))
+                    dtype, shape, data = native_clip(self._base(), frames)
+                else:
+                    dtype = str(res.get("latent_dtype") or "BF16")
+                    shape = list(res["latent_shape"])
+                    data = base64.b64decode(res["latent_b64"])
                 add_bank_clip(
                     self.banks_dir,
                     slug,
                     {**spec, "id": cid, "one_shot": one_shot, "mood": mood},
-                    str(res.get("latent_dtype") or "BF16"),
-                    list(res["latent_shape"]),
-                    base64.b64decode(res["latent_b64"]),
+                    dtype, shape, data,
                 )
             meta = {
                 "ok": True,

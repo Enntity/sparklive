@@ -203,6 +203,15 @@ def run(args):
         from .bundle import export
 
         export(args.packs, args.output, args.minds)
+    elif args.guided_action == "repair":
+        from .assembly import finish
+
+        if args.output.resolve().is_relative_to(args.pack.resolve()):
+            raise ValueError("Repair to a new directory outside the source")
+        with tempfile.TemporaryDirectory() as tmp:
+            args.work = Path(tmp) / "repair"
+            prepare(args)
+            finish(args, json.loads((args.work / "prepared.json").read_text()))
     elif args.guided_action == "setup":
         verify(args.models, download=True)
     elif args.guided_action == "prepare":

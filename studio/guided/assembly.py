@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import shutil
 import subprocess
@@ -15,8 +16,9 @@ import av
 import numpy as np
 from PIL import Image
 
-from ..motion_review import clip_quality, motion_miss
+from ..motion_review import LANDING_FRAMES, clip_quality, motion_miss, review_landing
 from ..motions import find_standard_motion
+from ..transitions import aligned, still_steps
 from ..source_pack import (
     CLIP_SECTIONS,
     clip_metadata,
@@ -51,39 +53,56 @@ def psnr(a, b):
     return float(10 * np.log10(255**2 / max(1e-6, float(np.mean((a.astype("f") - b) ** 2)))))
 
 
-def aligned(frames, home):
-    """Keep action at 1x. Ease into and out of the shared anchor on 24-frame chunk boundaries."""
-    # The guide ends with a redundant home sample after the last full chunk.
-    if len(frames) % 24 == 1:
-        frames = frames[:-1]
-    n = len(frames)
-    if n < 24:
-        raise ValueError("Clip shorter than one chunk")
-    extra = (-n) % 24
-    # Protect the central beat. Extra samples go on the two quiet edges.
-    before = extra // 2
-    after = extra - before
-    for i in range(n + extra):
-        remaining = n + extra - 1 - i
-        if before and i < 2 * before:
-            t = i * i / (4 * before)
-        elif after and remaining < 2 * after:
-            t = n - 1 - remaining * remaining / (4 * after)
-        else:
-            t = i - before
-        lo = int(t)
-        pixels = frames[lo]
-        if t > lo:
-            pixels = pixels * (1 - (t - lo)) + frames[lo + 1] * (t - lo)
-        w = min(i / 6, remaining / 9, 1)
-        if w < 1:
-            w = w * w * (3 - 2 * w)
-            pixels = home * (1 - w) + pixels * w
-        yield np.rint(pixels).astype("u1") if pixels.dtype != np.uint8 else pixels
+def finish_take(path, portrait):
+    """Finish the raw engine export once. Both preview and encoder read this file."""
+    import cv2 as cv
+    from tools.build_wander_bank import decode_mp4_exact_25fps
+
+    source = cv.imread(str(portrait))
+    if source is None:
+        raise ValueError("Missing portrait")
+    size = min(source.shape[:2])
+    y, x = ((v - size) // 2 for v in source.shape[:2])
+    crop = source[y:y + size, x:x + size]
+    home = cv.cvtColor(cv.resize(crop, (512, 512), interpolation=cv.INTER_AREA), cv.COLOR_BGR2RGB)
+    frames, _ = decode_mp4_exact_25fps(path, (0, 0, 1, 1))
+    if not len(frames) or len(frames) % 24:
+        raise ValueError("Incomplete take")
+    # Test the real model output before the first pixel is corrected.
+    score = min(psnr(frame, home) for frame in (frames[0], frames[-1]))
+    if score < 25:
+        raise ValueError("Generated endpoint too far from portrait")
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        result = Path(tmp) / "clip.mp4"
+        write_movie(result, aligned(frames, home))
+        check_edges(decoded(result), home)
+        result.replace(path)
+    return score
 
 
-def review(path, meta, raw=False):
-    q = clip_quality(path)
+def check_edges(movie, home):
+    """Review the actual decoded edges, including sub-second stops."""
+    first, last = [], deque(maxlen=4)
+    for frame in movie:
+        if len(first) < 4:
+            first.append(frame)
+        last.append(frame)
+    if len(first) < 4:
+        raise ValueError("Incomplete clip")
+    edges = (first, list(reversed(last)))
+    if any(still_steps(edge) for edge in edges):
+        raise ValueError("Paused at the portrait")
+    score = min(psnr(edge[0], home) for edge in edges)
+    if score < 35:
+        raise ValueError(f"Decoded endpoint only {score:.1f} dB against portrait")
+    edge_db = min(psnr(edge[i], edge[i + 1]) for edge in edges for i in range(3))
+    if edge_db < 31:
+        raise ValueError(f"Abrupt motion at a cut ({edge_db:.1f} dB)")
+    return score, edge_db, (first[0], last[-1])
+
+
+def review(path, meta, raw=False, *, landing=LANDING_FRAMES):
+    q = clip_quality(path, landing=landing)
     if q is None:
         raise ValueError("Undecodable clip")
     # Before finishing, require a real return, not an exact codec-level loop.
@@ -102,6 +121,8 @@ def can_reuse(path, frames, home):
     # Preserve approved footage byte for byte across iterative partial builds.
     if len(frames) % 24 or min(psnr(f, home) for f in (frames[0], frames[-1])) < 35:
         return False
+    if still_steps(frames) or still_steps(frames[::-1]):
+        return False
     with av.open(str(path)) as movie:
         stream = movie.streams.video[0]
         return (
@@ -115,10 +136,13 @@ def can_reuse(path, frames, home):
 
 def process(entry, frames, home, target, guided, original=None):
     meta = clip_metadata(entry)
+    landing = review_landing(entry)
     reuse = original is not None and can_reuse(original, frames, home)
+    if landing == 1 and guided and not reuse:
+        raise ValueError("Finished take did not match the pack portrait")
     if reuse:
         shutil.copyfile(original, target)
-        initial = review(target, meta)
+        initial = review(target, meta, landing=landing)
     else:
         if guided and original is not None:
             # The forge already exported the exact take as an MP4. A second
@@ -129,35 +153,28 @@ def process(entry, frames, home, target, guided, original=None):
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "take.mp4"
                 write_movie(path, frames)
-                initial = review(path, meta, raw=True)
+                initial = review(path, meta, raw=True, landing=landing)
         # Do not conceal unrelated footage or a large pose change with a crossfade.
         for frame in (frames[0], frames[-1]):
             if psnr(frame, home) < 25:
                 raise ValueError("Endpoint too far from the pack portrait")
-        write_movie(target, aligned(frames, home))
-    final = review(target, meta)
+        directed = guided and original is None
+        if not directed and still_steps(frames[::-1]) and len(frames) >= 48:
+            landing = 6
+        write_movie(target, aligned(frames, home, directed=directed, imported=not directed))
+    final = initial if reuse else review(target, meta, landing=landing)
     if final["frames"] % 24:
         raise ValueError("Incomplete playback chunk")
-    movie = iter(decoded(target))
-    first = last = next(movie)
-    edge_db = float("inf")
-    for i, frame in enumerate(movie, 1):
-        if i <= 3 or i >= final["frames"] - 3:
-            edge_db = min(edge_db, psnr(frame, last))
-        last = frame
-    if edge_db < 31:
-        raise ValueError(f"Abrupt motion at a cut ({edge_db:.1f} dB)")
-    score = min(psnr(first, home), psnr(last, home))
-    if score < 35:
-        raise ValueError(f"Decoded endpoint only {score:.1f} dB against portrait")
+    score, edge_db, edges = check_edges(decoded(target), home)
     return {
         "method": "guided" if guided else "import",
         "reused": reuse,
         "edge_db": edge_db,
+        "landing_frames": landing,
         "before": initial,
         "after": final,
         "home_db": score,
-    }, (first, last)
+    }, edges
 
 
 def check_joins(edges):
@@ -189,6 +206,13 @@ def assemble(args, job, out):
     box = face_crop(manifest, "")
     dest = out / "source"
     shutil.copytree(src, dest)
+    # A distributed pack can also be a source. Its checksums and compiled
+    # bank describe the old footage. Never export those as part of a repair.
+    receipt = dest / "sparkle.json"
+    if receipt.is_file() and json.loads(receipt.read_bytes()).get("arch") == "sparklive-avatar":
+        receipt.unlink()
+        if (dest / "bank").is_dir():
+            shutil.rmtree(dest / "bank")
     media = dest / "finished"
     for i in range(1, 10000):
         if not media.exists():
@@ -240,8 +264,12 @@ def assemble(args, job, out):
         edges[name] = edge
         paths[name] = target
         report["accepted"][name] = result
+        if result["landing_frames"] == 6:
+            entry = {**entry, "transition": "registered-return"}
         manifest["clips"].append({**entry, "bookended": True, "video": target.relative_to(dest).as_posix()})
         print("Accepted", name, result["method"], flush=True)
+    if not paths:
+        raise ValueError("No usable motion clips in this pack")
     for path in videos:
         (dest / path.relative_to(src.resolve())).unlink()
     report["joins_db"] = check_joins(edges)

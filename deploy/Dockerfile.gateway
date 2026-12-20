@@ -6,7 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libavutil-dev libswresample-dev libswscale-dev pkg-config build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir aiohttp aiortc av pillow numpy
+RUN pip install --no-cache-dir aiohttp aiortc av pillow numpy opencv-python-headless
 
 WORKDIR /app
 COPY gateway/ /app/gateway/

@@ -65,6 +65,21 @@ python tools/compile_entity_pack.py --pack take-01/source.tar.gz --check-motion
 python tools/compile_entity_pack.py --pack take-01/source.tar.gz --glitter-url "$ENGINE" --out-dir take-01/banks
 ```
 
+### Repair existing transitions
+
+Run this locally with NumPy, Pillow, PyAV and `opencv-python-headless`. Supply the source directory, an extracted avatar folder with its MP4 clips, or a source tar archive. Use an unused output path outside the input. A compiled bank alone lacks the source frames.
+
+```bash
+python bin/sparklive guided repair --pack "$SOURCE" --output repaired --source-only
+python tools/compile_entity_pack.py --pack repaired/source.tar.gz --check-motion
+```
+
+Watch `repaired/preview.mp4` at 1×. Review the before and after measurements, edge scores and all directed joins in `repaired/review.json`. This leaves the input and active bank untouched. To also compile, replace `--source-only` with `--glitter-url "$ENGINE"`. An existing compiled bank and its checksums from a distributed Studio bundle are excluded from the new source.
+
+Studio keeps compatible clips with clean edges byte for byte. Near-duplicate frames at a clip boundary trigger a check for old fades. Studio removes the affected edge frames, aligns small differences with optical flow and distributes missing samples over the moving edges. The central action stays at 1×. A mismatch, abrupt jump or remaining hold fails review. Repair cannot recover detail lost to a long dissolve or correct an unrelated pose. Regenerate the affected ID if review fails. As with finish, `--skip-rejected-imports` explicitly omits rejected clips.
+
+The current depth-guided nod and shake use the first 72 of 89 generated frames. That keeps the action at the original speed and leaves a short return instead of padding the quiet tail to 96 frames. For newly filmed adaptive idles and laughs, the engine targets the final frame and Studio checks the uncorrected take before applying one correction. No motion estimation runs during calls.
+
 ### Replace a single take
 
 Pass `--clips idle-warm-b --seed 7301` to prepare and use the previous export as `--pack`. The other IDs are retained if they pass review. Compatible H.264 clips with matching bookends can be retained byte for byte. Any failed import stops the build by default. To intentionally omit failed imports pass `--skip-rejected-imports` to finish and check the rejection list. If a guided clip exhausts its attempts the build stops. Check `takes.json` in the work directory for the seed and reason for each rejection. The input and active banks remain untouched.

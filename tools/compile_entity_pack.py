@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from studio.builder import _write_safetensors, encode_voice
 from studio.source_pack import (
-    face_crop, home_image, pack_file, read_manifest, resolve_pack_dir, source_videos, voice_registers,
+    face_crop, home_image, pack_file, read_manifest, resolve_pack_dir, source_clips, source_videos, voice_registers,
 )
 
 SPARKDRAMA_CODEC_ROOT = os.environ.get(
@@ -158,15 +158,16 @@ def compile_pack(args, pack_dir: Path):
         raise ValueError("A voice reference needs both voice.refAudio and voice.refText")
     registers = voice_registers(pack_dir) if voice_wav else {}
     if args.check_motion:
-        from studio.motion_review import clip_quality, motion_miss
+        from studio.motion_review import clip_quality, motion_miss, review_landing
         from studio.motions import canon_motion_id
 
         if not videos:
             raise ValueError("No motion clips to review")
         failed = []
+        windows = {entry["id"]: review_landing(entry) for entry in source_clips(manifest)}
         for clip, path in videos:
             cid = canon_motion_id(clip["id"])
-            quality = clip_quality(path)
+            quality = clip_quality(path, landing=windows[clip["id"]])
             if quality is None:
                 missed = "could not decode video (check PyAV and NumPy)"
             else:

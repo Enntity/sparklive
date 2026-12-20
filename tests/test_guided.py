@@ -43,9 +43,12 @@ def test_default_recipe():
 
 
 def test_keeps_beat_and_returns_to_portrait():
-    home = np.zeros((4, 4, 3), np.uint8)
+    home = np.zeros((32, 32, 3), np.uint8)
     for n, expected in ((89, 96), (121, 120), (96, 96), (123, 144)):
-        frames = np.broadcast_to(np.arange(n, dtype="u1")[:, None, None, None], (n, *home.shape))
+        # A real return, not a ramp ending 122 levels away from home.
+        t = np.arange(n)
+        values = np.minimum(t, n - t).astype("u1")
+        frames = np.broadcast_to(values[:, None, None, None], (n, *home.shape))
         result = np.stack(list(aligned(frames, home)))
         assert len(result) == expected
         assert not result[[0, -1]].any()
@@ -68,7 +71,7 @@ def test_reuse_and_frozen_clip_gate(tmp_path):
     home = np.full((512, 512, 3), 127, np.uint8)
     write_movie(path, (home for _ in range(48)))
     frames = list(decoded(path))
-    assert can_reuse(path, frames, home)
+    assert not can_reuse(path, frames, home)
     assert not can_reuse(path, frames, home - 80)
     with pytest.raises(ValueError, match="Motion check"):
         review(path, {"id": "idle-warm", "one_shot": False, "is_base_idle": True})
@@ -282,10 +285,13 @@ def test_source_idle_reviews_actual_files_without_an_intermediate_encode(tmp_pat
     from studio.guided.assembly import generated_entry, process
 
     pixels = np.full((24, 512, 512, 3), 127, dtype=np.uint8)
+    for i in range(len(pixels)):
+        pixels[i] += min(i, len(pixels) - i) * 3
     src = tmp_path / "source.mp4"
     dst = tmp_path / "done.mp4"
     with (
         patch("studio.guided.assembly.can_reuse", return_value=False),
+        patch("studio.guided.assembly.check_edges", return_value=(40, 40, (pixels[0], pixels[-1]))),
         patch("studio.guided.assembly.review", return_value={"frames": 24}) as inspect,
         patch("studio.guided.assembly.write_movie", wraps=write_movie) as encode,
     ):
@@ -433,3 +439,137 @@ def test_only_a_weak_nod_changes_guide(tmp_path):
     assert calls == [["nod", "head-shake"], ["nod-clear"]]
     assert (tmp_path / "nod.rgb").read_text() == "nod-clear"
     assert json.loads((tmp_path / "takes.json").read_text())["nod"][-1]["guide"] == "nod-clear"
+
+
+def test_directed_timing_trims_the_quiet_tail_only():
+    home = np.full((32, 32, 3), 110, np.uint8)
+    frames = np.stack([home + min(i, max(0, 72 - i)) for i in range(89)])
+    result = np.stack(list(aligned(frames, home, directed=True)))
+    assert len(result) == 72
+    np.testing.assert_array_equal(result[4:69], frames[4:69])
+
+
+def test_studio_removes_short_holds_and_rejects_unrelated_faces():
+    from studio.transitions import still_steps
+    from studio.guided.assembly import check_edges
+
+    home = np.full((32, 32, 3), 80, dtype=np.uint8)
+    frames = np.stack([home + max(0, min(i - 3, 90 - i)) * 3 for i in range(96)])
+    assert still_steps(frames) == 3 and still_steps(frames[::-1]) == 5
+    with pytest.raises(ValueError, match="Paused"):
+        check_edges(frames, home)
+    result = np.stack(list(aligned(frames, home, imported=True)))
+    assert len(result) == 96
+    assert not still_steps(result) and not still_steps(result[::-1])
+    np.testing.assert_array_equal(result[30:60], frames[30:60])
+    frames[-10:] = 254
+    with pytest.raises(ValueError, match="Face detail"):
+        list(aligned(frames, home))
+
+
+def test_studio_uses_clean_endpoint_and_retries_a_failed_return(tmp_path):
+    from studio.motions import MotionForgeManager
+
+    home = tmp_path / "portrait.png"
+    home.touch()
+    output = tmp_path / "idle-warm.mp4"
+
+    def request(url, payload=None, timeout=None):
+        if url.endswith("/health"):
+            return {"capabilities": {"adaptive_cut": True, "studio_landing": True}}
+        assert payload["adaptive_cut"] and payload["tail_blend_frames"] == 0
+        output.write_bytes(b"clip")
+        return dict(
+            total_frames=216, performance_frames=249, gesture_frames=137, return_frames=79,
+            bookend_frame=87, return_attempts=2, latent_b64="AA==", decoupled_return=True,
+        )
+
+    with (
+        patch("studio.motions._http_json", side_effect=request),
+        patch("studio.motions.ensure_ltx_prompt", return_value="encoded"),
+        patch("studio.motions.clip_quality", return_value={"frames": 216, "seam_db": 40}),
+        patch("studio.motions.motion_miss", return_value=""),
+        patch("studio.guided.assembly.finish_take", side_effect=[ValueError("Paused at the portrait"), 28]),
+    ):
+        result = MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks").film_source_motion(
+            home, output, 123
+        )
+    first, second = result["review"]["takes"]
+    assert first["missed"] == "Paused at the portrait"
+    assert not second["missed"] and second["raw_endpoint_db"] == 28
+
+
+def test_browser_compiles_the_reviewed_frames(tmp_path):
+    from studio.motions import MotionForgeManager, find_standard_motion
+
+    home = tmp_path / "example-avatar" / "identity" / "home.png"
+    home.parent.mkdir(parents=True)
+    home.touch()
+    output = tmp_path / "idle-warm.mp4"
+
+    def request(url, payload=None, timeout=None):
+        if url.endswith("/health"):
+            return {"capabilities": {"adaptive_cut": True, "studio_landing": True}}
+        assert payload["tail_blend_frames"] == 0
+        output.write_bytes(b"raw")
+        return dict(
+            total_frames=216, performance_frames=249, gesture_frames=137, return_frames=79,
+            bookend_frame=87, return_attempts=2, latent_b64="AA==", decoupled_return=True,
+        )
+
+    def correct(path, portrait):
+        assert portrait == home
+        path.write_bytes(b"corrected")
+        return 28
+
+    def decode(path, box):
+        assert path.read_bytes() == b"corrected"
+        return "pixels", 8.64
+
+    with (
+        patch("studio.motions._http_json", side_effect=request),
+        patch("studio.motions.ensure_ltx_prompt", return_value="encoded"),
+        patch("studio.motions.clip_quality", return_value={"frames": 216, "seam_db": 40}),
+        patch("studio.motions.motion_miss", return_value=""),
+        patch("studio.motions.bank_takes_clips", return_value=True),
+        patch("studio.guided.assembly.finish_take", side_effect=correct),
+        patch("tools.build_wander_bank.decode_mp4_exact_25fps", side_effect=decode),
+        patch("tools.build_wander_bank.native_clip", return_value=("BF16", [128, 45, 16, 16], b"new")) as encode,
+        patch("studio.motions.add_bank_clip") as add,
+    ):
+        manager = MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks")
+        manager._film_take("example", find_standard_motion("idle-warm"), trial=output, seed=123, engine="ltx25")
+    encode.assert_called_once_with("http://example.invalid", "pixels")
+    assert add.call_args.args[-1] == b"new"
+
+
+def test_repair_existing_only_uses_no_models_or_renderer(tmp_path):
+    import hashlib
+    from PIL import Image
+    from studio.guided.assembly import generated_entry
+
+    src = tmp_path / "source"
+    src.mkdir()
+    home = np.full((512, 512, 3), 96, np.uint8)
+    Image.fromarray(home).save(src / "home.png")
+    entry = {**generated_entry("idle-warm"), "video": "a.mp4"}
+    manifest = dict(entityId="demo", home="home.png", framing={"faceCrop": [0, 0, 1, 1]}, clips=[entry])
+    (src / "manifest.json").write_text(json.dumps(manifest))
+    movie = src / "a.mp4"
+    # Leave codec-level holds on each side of a moving middle section.
+    write_movie(movie, (home + max(0, min(i - 2, 93 - i)) * 2 for i in range(96)))
+    before = hashlib.sha256(movie.read_bytes()).digest()
+    parser = argparse.ArgumentParser()
+    configure(parser)
+
+    def repair(source, output):
+        args = parser.parse_args(["repair", "--pack", str(source), "--output", str(output), "--source-only"])
+        with patch("studio.guided.assembly.review", return_value={"frames": 96}):
+            run(args)
+        return json.loads((output / "review.json").read_text())["accepted"]["idle-warm"]
+
+    first = repair(src, tmp_path / "one")
+    assert not first["reused"]
+    assert first["home_db"] >= 35
+    assert hashlib.sha256(movie.read_bytes()).digest() == before
+    assert repair(tmp_path / "one/source.tar.gz", tmp_path / "two")["reused"]

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 
-LANDING_FRAMES = 10  # the last frames of every clip, idle or gesture, ease onto the exact portrait
+LANDING_FRAMES = 10  # legacy engine portrait fade
 HOME_RESIDUAL_OK = 0.15  # how far from the portrait an idle may be when its landing starts
 # A gesture is still settling then (0.25-0.35 lands well); one whose hands are still up is at 0.7.
 GESTURE_RESIDUAL_OK = 0.45
@@ -203,7 +203,19 @@ def backdrop_drift(gray: Any) -> float:
     return float(np.percentile(np.abs(delta).mean(axis=(2, 3)), 90, axis=0).min())
 
 
-def clip_quality(mp4_path: Path) -> dict[str, Any] | None:
+def review_landing(entry: dict) -> int:
+    """Match the review window to the recorded authoring recipe."""
+    history = entry.get("review")
+    takes = history.get("takes") if isinstance(history, dict) else None
+    if isinstance(takes, list) and takes and isinstance(takes[-1], dict) and "raw_endpoint_db" in takes[-1]:
+        # This source already passed its pre-correction review on the raw return.
+        return 1
+    if entry.get("transition") == "registered-return":
+        return 6
+    return LANDING_FRAMES
+
+
+def clip_quality(mp4_path: Path, *, landing: int = LANDING_FRAMES) -> dict[str, Any] | None:
     """How a filmed clip moves, how far its camera zooms, and how nearly it is back on its first
     frame when its landing starts. None when the file cannot be read."""
     try:
@@ -233,13 +245,13 @@ def clip_quality(mp4_path: Path) -> dict[str, Any] | None:
         "held": bool(held),
         "backdrop_detail": backdrop_detail(gray[0]),
         "backdrop_drift": backdrop_drift(gray),
-        **portrait_motion(small, LANDING_FRAMES),
+        **portrait_motion(small, landing),
         "seam_db": float(10 * np.log10(255 ** 2 / max(1e-6, mse))),
         "frames": len(gray),
         "motion": float(np.abs(gray[1:] - gray[:-1]).mean() / contrast),
         "reach": float(from_home.max()),
         "zoom": _peak_zoom(small),
-        "residual": float(from_home[max(0, len(gray) - 1 - LANDING_FRAMES)]),
+        "residual": float(from_home[max(0, len(gray) - 1 - landing)]),
     }
 
 

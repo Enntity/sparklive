@@ -15,13 +15,13 @@ def configure(parser):
     bundle.add_argument("packs", type=Path, nargs="+", help="Finished directories with source/ and banks/")
     bundle.add_argument("--output", required=True, type=Path)
     bundle.add_argument("--minds", type=Path, help="Include only the selected avatars' persona text")
-    for command in ("setup", "prepare", "render", "finish"):
+    for command in ("setup", "prepare", "render", "finish", "repair"):
         p = sub.add_parser(command)
         if command in ("setup", "prepare"):
             p.add_argument("--models", type=Path, required=command == "setup")
-        if command != "setup":
+        if command not in ("setup", "repair"):
             p.add_argument("--work", type=Path, required=True)
-        if command in ("prepare", "finish"):
+        if command in ("prepare", "finish", "repair"):
             p.add_argument("--glitter-url", default="http://127.0.0.1:8791")
         if command == "prepare":
             p.add_argument("--pack", type=Path, required=True)
@@ -43,7 +43,10 @@ def configure(parser):
             )
             p.add_argument("--renderer", default="glitter-guided-motion")
             p.add_argument("--ltx-pack", type=Path, required=True)
-        if command == "finish":
+        if command == "repair":
+            p.add_argument("--pack", type=Path, required=True)
+            p.set_defaults(clips=[], seed=0)
+        if command in ("finish", "repair"):
             p.add_argument(
                 "--source-only",
                 action="store_true",
