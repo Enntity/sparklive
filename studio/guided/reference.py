@@ -17,7 +17,7 @@ from ..source_pack import face_crop, home_image, read_manifest, resolve_pack_dir
 from .models import digest
 
 
-def select_frame(video, portrait):
+def select_frame(video, portrait, *, free_frames=None):
     """Rank interior frames of a centered, single-shot portrait at native cadence."""
     import av
     import cv2 as cv
@@ -37,6 +37,8 @@ def select_frame(video, portrait):
     samples = deque(maxlen=15)
     with av.open(str(video)) as src:
         for i, frame in enumerate(src.decode(video=0)):
+            if free_frames is not None and i >= free_frames:
+                break
             if frame.width != frame.height:
                 raise ValueError("Use a square, portrait-aligned reference video")
             rgb = frame.reformat(width=512, height=512, format="rgb24").to_ndarray()
@@ -63,6 +65,41 @@ def select_frame(video, portrait):
     if best is None:
         raise ValueError("No sharp interior frame near the source portrait. Check framing and clip length.")
     return best[1], best[2]
+
+
+def film_reference(manager, folder, image, crop, seed):
+    """Film one calibration take from the source crop. Never feed a return back into LTX."""
+    import cv2 as cv
+
+    folder.mkdir()
+    portrait = cv.resize(crop, (512, 512), interpolation=cv.INTER_AREA)
+    pixels = crop if crop.shape[0] == crop.shape[1] else portrait
+    raw = folder / "portrait.png"
+    if not cv.imwrite(str(raw), pixels):
+        raise ValueError("Cannot write calibration portrait")
+    video = folder / "idle-warm.mp4"
+    info = manager.film_source_motion(raw, video, seed, reference_only=True)
+    free = info["free_frames"]
+    if type(free) is not int or free < 21:
+        raise ValueError("Cannot isolate a listening performance for the reference")
+    rgb, stats = select_frame(video, cv.cvtColor(portrait, cv.COLOR_BGR2RGB), free_frames=free)
+    receipt = {
+        "version": 1, "method": "video", "portrait_sha256": digest(image),
+        "video_sha256": digest(video), **info, **stats,
+    }
+    return rgb, receipt
+
+
+def save_reference(dest, manifest, rgb, receipt):
+    path = dest / "studio-reference.png"
+    if path.exists():
+        raise ValueError("Source already contains a Studio reference")
+    Image.fromarray(rgb).save(path)
+    receipt["reference_sha256"] = digest(path)
+    manifest["studio_reference"] = receipt
+    manifest["home"] = path.name
+    manifest["framing"] = {**(manifest.get("framing") or {}), "faceCrop": [0, 0, 1, 1]}
+    (dest / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
 
 def build_reference(args):
@@ -100,15 +137,7 @@ def build_reference(args):
             receipt.update(method="vae")
         dest = work / "source"
         shutil.copytree(root, dest)
-        path = dest / "studio-reference.png"
-        if path.exists():
-            raise ValueError("Source already contains a Studio reference")
-        Image.fromarray(rgb).save(path)
-        receipt["reference_sha256"] = digest(path)
-        manifest["studio_reference"] = receipt
-        manifest["home"] = path.name
-        manifest["framing"] = {**(manifest.get("framing") or {}), "faceCrop": [0, 0, 1, 1]}
-        (dest / "manifest.json").write_text(json.dumps(manifest, indent=2))
+        save_reference(dest, manifest, rgb, receipt)
         dest.rename(output)
         print(json.dumps(receipt))
 

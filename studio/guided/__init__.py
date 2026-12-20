@@ -38,6 +38,10 @@ def configure(parser):
             selection = p.add_mutually_exclusive_group()
             selection.add_argument("--clips", nargs="+", choices=(*FILMED, *GESTURES), default=DEFAULTS)
             p.add_argument("--seed", type=int, default=12917)
+            p.add_argument(
+                "--reference", choices=("auto", "source"), default="auto",
+                help="Select an LTX frame for fresh listening builds, or keep the source portrait",
+            )
             selection.add_argument(
                 "--audition", action="store_true",
                 help="One compact idle and one nod, no retries, preview only",

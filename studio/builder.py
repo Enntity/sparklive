@@ -30,6 +30,7 @@ from pathlib import Path
 import random
 import re
 import shutil
+import tempfile
 import struct
 import subprocess
 import sys
@@ -406,8 +407,8 @@ def _read_safetensors(path: Path) -> dict[str, tuple[str, list[int], bytes]]:
     }
 
 
-def _center_crop_rgb512(image_bytes: bytes) -> bytes:
-    """EXIF-correct, head-biased square crop, and resize any portrait PNG/JPEG/WebP to 512x512 RGB."""
+def _portrait_square(image_bytes: bytes):
+    """EXIF-correct, head-biased square at the original resolution."""
     from PIL import Image, ImageOps
 
     im = ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes))).convert("RGB")
@@ -416,8 +417,13 @@ def _center_crop_rgb512(image_bytes: bytes) -> bytes:
     x0 = (w - side) // 2
     # Slightly upper-biased vertical crop keeps head & shoulders centered on tall portraits.
     y0 = min(h - side, max(0, int((h - side) * 0.25)))
-    im = im.crop((x0, y0, x0 + side, y0 + side)).resize((512, 512), Image.LANCZOS)
-    return im.tobytes()
+    return im.crop((x0, y0, x0 + side, y0 + side))
+
+
+def _center_crop_rgb512(image_bytes: bytes) -> bytes:
+    from PIL import Image
+
+    return _portrait_square(image_bytes).resize((512, 512), Image.LANCZOS).tobytes()
 
 
 def _encode_anchor(glitter_url: str, rgb512: bytes) -> tuple[str, list[int], bytes]:
@@ -1295,6 +1301,34 @@ class AvatarBuildResult:
     warnings: list[str] = field(default_factory=list)
 
 
+def _studio_home(base, home_png, packs_root, banks_dir, emit, guard):
+    """Choose the home before compiling the first bank or filming any live clips."""
+    caps = _http_json(f"{base}/health", timeout=10.0).get("capabilities") or {}
+    if not (caps.get("motion_forge") and caps.get("adaptive_cut") and caps.get("studio_landing")):
+        return None
+
+    import numpy as np
+    from PIL import Image
+    from .guided.reference import film_reference
+    from .motions import MotionForgeManager
+
+    if guard:
+        guard()
+    emit("reference", "Choosing a home frame from a listening take…", 14)
+    manager = MotionForgeManager(base, packs_root, banks_dir, source_mount=packs_root)
+    crop = np.asarray(_portrait_square(home_png.read_bytes()))
+    # Stage under the shared mount. Both later Motion Forge and the bank
+    # compiler must see exactly the same pixels at identity/home.png.
+    with tempfile.TemporaryDirectory(dir=home_png.parent) as tmp:
+        rgb, receipt = film_reference(manager, Path(tmp) / "take", home_png, crop[:, :, ::-1], 12917)
+        selected = Path(tmp) / "selected.png"
+        Image.fromarray(rgb).save(selected)
+        receipt["reference_sha256"] = _sha256(selected)
+        shutil.copyfile(home_png, home_png.with_name("original.png"))
+        selected.replace(home_png)
+    return receipt
+
+
 def build_avatar_pack(
     *,
     name: str,
@@ -1311,6 +1345,7 @@ def build_avatar_pack(
     mint_registers: bool = True,
     calibration_guard: Callable[[], None] | None = None,
     generate_motion: bool = False,
+    motion_reference: bool = True,
     compile_bank: bool = True,
     register_live: bool = True,
     activate: bool = False,
@@ -1348,6 +1383,7 @@ def build_avatar_pack(
     _emit("prepare", f"Preparing {name.strip()} avatar pack…", 8)
     pack_dir = (packs_root / f"{slug}-avatar").resolve()
     banks_dir = banks_dir.resolve()
+    fresh = not (pack_dir / "manifest.json").exists() and not (pack_dir / "identity/original.png").exists()
     (pack_dir / "identity").mkdir(parents=True, exist_ok=True)
     (pack_dir / "voice").mkdir(parents=True, exist_ok=True)
     banks_dir.mkdir(parents=True, exist_ok=True)
@@ -1398,6 +1434,10 @@ def build_avatar_pack(
         },
         "portraitPrompt": portrait_prompt.strip(),
     }
+    if fresh and motion_reference and (compile_bank or generate_motion):
+        receipt = _studio_home(base, home_png, packs_root, banks_dir, _emit, calibration_guard)
+        if receipt:
+            pack_meta["studio_reference"] = receipt
     (pack_dir / "manifest.json").write_text(json.dumps(pack_meta, indent=2) + "\n", encoding="utf-8")
 
     # 5. Compile wander bank + voice_ref.json

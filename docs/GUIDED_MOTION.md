@@ -5,6 +5,14 @@ Start with a [Studio source pack](AVATAR_STUDIO.md) containing a home portrait a
 
 This optional CLI workflow generates four listening idles, a nod and a head shake. It also accepts existing footage from other generators. The browser's prompt-based motion forge remains available.
 
+### How Studio picks the home frame
+
+On a fresh portrait source, `guided prepare` with a listening idle films one extra LTX listening take. Studio selects a frame from the free performance, before the return. The new frame becomes the common reference for idles, gestures, transitions and the compiled bank. This reduces the change in texture between the moving video and the still portrait. Review the eyes, hair and face in `WORK/input/studio-reference.png`. The source manifest records the seed, selected frame, time and hashes in `studio_reference`. The calibration video stays in `WORK/calibration/` and never enters the reel.
+
+No extra take runs for existing clips, a compiled pack, a source with a selected reference, or a gesture-only job. Pass `--reference source` to keep the supplied home unchanged. A failed selection stops the build so you can check the crop and try another seed. To deliberately change an existing pack's home, start from the original portrait and rebuild all motions together.
+
+For a full seven-clip preview, add `--clips idle-warm idle-warm-b idle-warm-c idle-warm-d nod head-shake laugh` to the prepare step under **Make a pack**. The preview alternates the four idles with a nod, head shake and laugh at 25 fps.
+
 ## Rebuild listening clips with the Studio engine
 
 Run this on the engine host with the local LTX-2.5 motion forge and prompt encoder available. Use the Studio Python environment with NumPy, PyAV, Pillow and OpenCV installed. The scratch directory must be visible to Glitter. If you use a container, mount it at the same absolute path. Set `SOURCE` to your Studio folder or source archive. Start with unused work and output directories.
@@ -65,9 +73,9 @@ python tools/compile_entity_pack.py --pack take-01/source.tar.gz --check-motion
 python tools/compile_entity_pack.py --pack take-01/source.tar.gz --glitter-url "$ENGINE" --out-dir take-01/banks
 ```
 
-### Compare a video frame with a reconstructed portrait
+### Compare a specific video with a reconstructed portrait
 
-If skin or hair suddenly gets sharper on the way back to the portrait, try two different home images before making the pack. Start both from the same original Studio source without clips or banks. Studio copies the source, preserves the original portrait and voice, and sets the new home's crop to the full 512 × 512 frame. Find the method and hashes under `studio_reference` in each new manifest.
+To supply your own listening take or test the VAE alternative, start both from the same original Studio source without clips or banks. Studio copies the source, preserves the original portrait and voice, and sets the new home's crop to the full 512 × 512 frame. Find the method and hashes under `studio_reference` in each new manifest. These explicit references skip automatic selection.
 
 * **Video frame** needs a matching square LTX listening take at the same crop, ideally an unblended take at 25 fps. Studio skips the first eight and last twelve frames. It ranks the remaining frames by resemblance to the portrait, eye area, local movement and detail. Check the chosen expression and identity yourself. The score is a visual heuristic.
 * **VAE** runs the cropped portrait once through the LTX video encoder and decoder. This requires a build of the guided renderer with the `reference` command. It uses no diffusion or extra filmed take.

@@ -144,6 +144,7 @@ def cmd_create(args: argparse.Namespace) -> int:
         wan_pack_path=args.wan_pack,
         mint_registers=not args.no_mint_registers,
         generate_motion=args.local_motion,
+        motion_reference=args.local_motion and args.reference != "source",
         compile_bank=not args.no_compile,
         register_live=not args.no_register,
         activate=args.activate,
@@ -415,7 +416,9 @@ def main() -> int:
     p_cr.add_argument("--flux2-pack", default="")
     p_cr.add_argument("--wan-pack", default="")
     p_cr.add_argument("--no-mint-registers", action="store_true", help="Skip 6-register expressive voice bank minting")
-    p_cr.add_argument("--local-motion", action="store_true", help="Generate Tier-1 local motion clips via wan_motion")
+    p_cr.add_argument("--reference", choices=("auto", "source"), default="auto",
+                      help="Choose an LTX home frame for local motion or keep the source portrait")
+    p_cr.add_argument("--local-motion", action="store_true", help="Generate local motion clips with LTX or Wan")
     p_cr.add_argument("--no-compile", action="store_true")
     p_cr.add_argument("--no-register", action="store_true")
     p_cr.add_argument("--activate", action="store_true")

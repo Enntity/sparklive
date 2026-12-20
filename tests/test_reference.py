@@ -121,3 +121,105 @@ def test_audition_cannot_finish_or_resume(tmp_path):
         run(cli("finish", "--work", tmp_path, "--output", tmp_path / "release"))
     with pytest.raises(ValueError, match="cannot be resumed"):
         run(cli("render", "--work", tmp_path, "--ltx-pack", "ltx", "--resume"))
+
+
+def pattern():
+    image = np.full((512, 512, 3), 80, "u1")
+    image[100:270, 178:290] = 140
+    return image
+
+
+def test_calibration_ignores_even_a_perfect_return(tmp_path):
+    portrait = pattern()
+    clip = tmp_path / "take.mp4"
+    write_movie(clip, [portrait + 100] * 33 + [portrait] * 48)
+    with pytest.raises(ValueError, match="interior"):
+        select_frame(clip, portrait, free_frames=33)
+
+
+@pytest.mark.parametrize("case", ["fresh", "source", "already_selected", "existing_clips", "compiled"])
+def test_automatic_reference_only_for_new_motion_sources(tmp_path, case):
+    source = tmp_path / "source"
+    source.mkdir()
+    image = pattern()
+    Image.fromarray(image).save(source / "input.png")
+    manifest = {"home": "input.png", "framing": {"faceCrop": [0, 0, 1, 1]}}
+    if case == "already_selected":
+        manifest["studio_reference"] = {"method": "vae"}
+    if case == "existing_clips":
+        manifest["clips"] = [{"id": "existing"}]
+    if case == "compiled":
+        (source / "bank").mkdir()
+    (source / "manifest.json").write_text(json.dumps(manifest))
+    job = tmp_path / "job"
+    seen = []
+
+    def film(home, path, seed, **kwargs):
+        seen.append(np.asarray(Image.open(home)))
+        if kwargs.get("reference_only"):
+            write_movie(path, [image + 3] * 48)
+            return {"free_frames": 33, "seed": seed}
+        path.write_bytes(b"accepted")
+        return {"review": {"takes": [{"seed": seed}]}}
+
+    options = ["--reference", "source"] if case == "source" else []
+    with patch.object(MotionForgeManager, "film_source_motion", side_effect=film):
+        run(cli("prepare", "--pack", source, "--work", job, "--clips", "idle-warm", *options))
+    assert len(seen) == (2 if case == "fresh" else 1)
+    assert json.loads((source / "manifest.json").read_text()) == manifest
+    saved = json.loads((job / "input/manifest.json").read_text())
+    if case == "fresh":
+        assert saved["studio_reference"]["method"] == "video"
+        assert not np.array_equal(seen[0], seen[1])
+    else:
+        assert saved == manifest
+    np.testing.assert_array_equal(seen[-1].ravel(), np.fromfile(job / "home.raw", "u1"))
+    np.testing.assert_array_equal(seen[-1], np.asarray(Image.open(job / "input" / saved["home"])))
+
+
+def test_browser_uses_selected_pixels_on_shared_mount(tmp_path, monkeypatch):
+    from studio.builder import build_avatar_pack
+    from studio.guided.models import digest
+
+    parent = tmp_path / "ava-avatar/identity"
+    home = parent / "home.png"
+    image = pattern()
+    upload = tmp_path / "portrait.png"
+    Image.fromarray(image).save(upload)
+    original = digest(upload)
+    monkeypatch.setenv("SPARKLIVE_ENGINE_AVATARS_DIR", "/engine")
+    caps = {"capabilities": {"motion_forge": True, "adaptive_cut": True, "studio_landing": True}}
+
+    def request(url, payload=None, timeout=None):
+        if url.endswith("/health"):
+            return caps
+        assert payload["export_mp4_path"].startswith("/engine/ava-avatar/identity/")
+        assert payload["image_path"].startswith("/engine/ava-avatar/identity/")
+        assert not payload["enqueue"] and payload["tail_blend_frames"] == 0
+        write_movie(tmp_path / Path(payload["export_mp4_path"]).relative_to("/engine"), [image + 3] * 48)
+        return {"decoupled_return": True, "gesture_frames": 33, "latent_b64": "AA=="}
+
+    anchor = []
+
+    def compile_face(base, slug, name, path, banks, **kwargs):
+        anchor.append(digest(path))
+        (banks / f"{slug}_wander_bank.safetensors").touch()
+
+    with (
+        patch("studio.builder.compile_minimal_bank_via_glitter", side_effect=compile_face),
+        patch("studio.builder._http_json", return_value=caps),
+        patch("studio.motions._http_json", side_effect=request),
+        patch("studio.motions.ensure_ltx_prompt", return_value="encoded"),
+        patch("studio.motions.add_bank_clip") as install,
+    ):
+        result = build_avatar_pack(
+            name="Ava", portrait_bytes=upload.read_bytes(), packs_root=tmp_path,
+            banks_dir=tmp_path / "banks", glitter_url="http://example.invalid",
+            voice_wav_bytes=b"voice", voice_codes=[[1]] * 10, register_live=False,
+        )
+    receipt = json.loads((Path(result.pack_dir) / "manifest.json").read_text())["studio_reference"]
+    assert anchor == [digest(home)]
+    assert receipt["reference_sha256"] == digest(home) != original
+    assert receipt["portrait_sha256"] == digest(parent / "original.png") == original
+    assert not list(parent.rglob("*.mp4"))
+    install.assert_not_called()

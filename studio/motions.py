@@ -505,6 +505,9 @@ class MotionForgeManager:
         default_factory=lambda: os.environ.get("SPARKLIVE_AUTO_FORGE_TIER", "core").strip().lower()
         or "core"
     )
+    # Only a browser calibration lives on the shared avatar mount. Offline
+    # CLI jobs use absolute scratch paths on the engine host.
+    source_mount: Path | None = None
     _tasks: dict[str, asyncio.Task[Any]] = field(default_factory=dict, init=False, repr=False)
     _clip_state: dict[str, dict[str, str]] = field(default_factory=dict, init=False, repr=False)
     # One clip is filmed at a time on this box, whichever manager asks: they write the same banks.
@@ -834,7 +837,7 @@ class MotionForgeManager:
 
     def film_source_motion(
         self, home: Path, trial: Path, seed: int, *, on_review: Callable[[dict[str, Any]], None] | None = None,
-        spare_rest_seeds: list[int] | None = None, audition: bool = False,
+        spare_rest_seeds: list[int] | None = None, audition: bool = False, reference_only: bool = False,
     ) -> dict[str, Any]:
         """Offline Studio take. Never install footage in the running avatar or a bank."""
         if trial.stem not in (*_REST_IDS, "laugh") or trial.exists() or not home.is_file():
@@ -843,7 +846,7 @@ class MotionForgeManager:
             return self._film_take(
                 "studio-preview", _CATALOG_BY_ID[trial.stem], trial=trial,
                 seed=seed, engine="ltx25", source_home=home, on_review=on_review, spare_rest_seeds=spare_rest_seeds,
-                audition=audition,
+                audition=audition, reference_only=reference_only,
             )
 
     def _film_take(
@@ -854,6 +857,7 @@ class MotionForgeManager:
         trial: Path,
         source_home: Path | None = None,
         audition: bool = False,
+        reference_only: bool = False,
         spare_rest_seeds: list[int] | None = None,
         on_review: Callable[[dict[str, Any]], None] | None = None,
         seed: int = 0,
@@ -865,6 +869,8 @@ class MotionForgeManager:
         """Synchronously forge one idle/emotion/gesture clip via resident LTX-2.5 (or Wan fallback).
         `on_take` hears of each take as it starts: its number, how many there may be, and what the
         take before it never did."""
+        if reference_only and (source_home is None or enqueue or trial.stem != "idle-warm" or audition):
+            raise ValueError("Expected a separate offline listening take")
         if audition and (source_home is None or enqueue):
             raise ValueError("Auditions are offline only")
         cid = trial.stem
@@ -886,7 +892,7 @@ class MotionForgeManager:
         home_png = source_home or self._pack_dir(slug) / "identity" / "home.png"
         # A scratch job uses its own shared absolute path. The deployed
         # avatar directory mapping applies only to hosted packs.
-        mapped_root = None if source_home else self.packs_root
+        mapped_root = self.source_mount if source_home else self.packs_root
 
         health = _http_json(f"{self._base()}/health", timeout=8.0)
         caps = health.get("capabilities") or {}
@@ -1031,6 +1037,13 @@ class MotionForgeManager:
                 for key in ("prompt", "return_prompt"):
                     if request.get(key) and key in res and res[key] != request[key]:
                         raise RuntimeError(f"The engine substituted the requested {key}.")
+                if reference_only:
+                    # Select from the free performance, before any endpoint correction.
+                    # This take is never eligible for the bank or playback.
+                    return {
+                        "seed": request["seed"],
+                        "free_frames": res.get("gesture_frames", request.get("gesture_frames")),
+                    }
                 quality = clip_quality(out_mp4, landing=0) if clean else clip_quality(out_mp4)
                 if quality is None:
                     raise RuntimeError("Could not decode the filmed clip for motion review.")

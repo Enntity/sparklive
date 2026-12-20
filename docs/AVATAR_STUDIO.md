@@ -40,6 +40,10 @@ Provide either your own assets or let Glitter generate them on-demand:
 
 ### How Studio films motion
 
+On a fresh browser build with an LTX-2.5 engine advertising `motion_forge`, `adaptive_cut` and `studio_landing`, Studio first films one listening take. It picks a frame close to the original expression from the moving part, before the return. The selected image becomes `identity/home.png` for the live anchor and subsequent clips. The local build keeps the input in `identity/original.png` and records the frame and seed in the manifest. The calibration take is never played. This costs one extra take during authoring and adds no call-time model work.
+
+The same selection runs with `create --local-motion` and new [guided listening builds](GUIDED_MOTION.md). Use `--reference source` to retain the supplied portrait. Existing packs and partial motion rebuilds keep their home frame.
+
 For repeatable listening idles, nods, head shakes, laughs and installable ZIP exports, use the [guided motion CLI](GUIDED_MOTION.md). It can preserve existing footage, replace individual takes and check every decoded transition before building a new bank.
 
 In the browser’s LTX-2.5 forge, every standard idle and gesture starts from the portrait. The first pass has **no target end frame**. The second pass continues from the first pass’s actual motion and returns to the portrait.

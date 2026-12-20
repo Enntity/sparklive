@@ -9,8 +9,8 @@ import tempfile
 from pathlib import Path
 
 from ..motion_review import WEAK_NOD, backdrop_detail
-from ..source_pack import face_crop, home_image, read_manifest, resolve_pack_dir
-from . import FILMED, GESTURES
+from ..source_pack import face_crop, home_image, read_manifest, resolve_pack_dir, source_clips
+from . import FILMED, GESTURES, IDLES
 from .models import digest, encode, project_weights, verify
 
 PROMPT = "Static camera. A silent portrait. The person breathes slowly, looking steadily at the viewer with a calm expression. Only subtle natural movement."
@@ -64,6 +64,22 @@ def prepare(args):
     height, width = bgr.shape[:2]
     x, y, r, b = face_crop(manifest, "")
     crop = bgr[int(y * height) : int(b * height), int(x * width) : int(r * width)]
+    if (
+        getattr(args, "reference", "auto") == "auto"
+        and set(IDLES).intersection(args.clips)
+        and not manifest.get("studio_reference")
+        and not any(source_clips(manifest))
+        and not (root / "bank").exists()
+    ):
+        from ..motions import MotionForgeManager
+        from .reference import film_reference, save_reference
+
+        print("Selecting a home frame from a fresh LTX listening take", flush=True)
+        manager = MotionForgeManager(args.glitter_url, work, work / "banks")
+        rgb, receipt = film_reference(manager, work / "calibration", image, crop, args.seed or 1)
+        save_reference(root, manifest, rgb, receipt)
+        crop = cv.cvtColor(rgb, cv.COLOR_RGB2BGR)
+        print("Selected LTX frame", receipt["frame"], flush=True)
     home = cv.resize(
         crop,
         (512, 512),

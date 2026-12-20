@@ -478,6 +478,8 @@ def mount_studio_routes(
     def build(body: dict[str, Any], name: str, portrait: bytes | None, voice_wav: bytes | None, on_progress=None):
         """Build the avatar a request describes. While it is written, it is not deleted."""
         slug = slugify_avatar(name)
+        if body.get("reference", "auto") not in ("auto", "source"):
+            raise ValueError("Expected reference to be auto or source")
         building.add(slug)
         try:
             avatar = build_avatar_pack(
@@ -495,6 +497,7 @@ def mount_studio_routes(
                 mint_registers=bool(body.get("mint_registers", True)),
                 calibration_guard=idle,
                 generate_motion=bool(body.get("generate_motion", False)),
+                motion_reference=body.get("reference", "auto") == "auto",
                 compile_bank=bool(body.get("compile_bank", True)),
                 register_live=bool(body.get("register_live", True)),
                 activate=bool(body.get("activate", True)),
