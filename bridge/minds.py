@@ -324,6 +324,9 @@ def adapter_config_for(mind: dict[str, Any], store: MindStore, motions: dict[str
         if registration and registration.kind == "lite":
             presentation = presentation_for(mind, motions)
             presentation["avatar"]["continuousPresence"] = False
+            persona = str(mind.get("persona") or "").strip()[:4000]
+            if persona:
+                presentation["avatar"]["persona"] = persona
             return {"kind": "enntity-runtime-lite", "_registration": registration, "presentation": presentation, "api_key": "", "runtime_url": ""}
         # Reach out to a Runtime when told where one is; otherwise wait for one to call in on /ws/agent.
         if brain.get("runtime_url") or runtime_command_from_env():

@@ -34,6 +34,13 @@ class RegisteredCalls(unittest.TestCase):
         self.a = self.store.put("alpha", {"brain": {"mode": "runtime"}})
         self.b = self.store.put("bravo", {"brain": {"mode": "runtime", "runtime_url": "wss://runtime.invalid/acp"}})
 
+    def test_studio_persona_only_reaches_lite(self):
+        for mind, lite in ((self.a, True), (self.b, False)):
+            config = adapter_config_for({**mind, "persona": "  A studio assistant. "}, self.store)
+            avatar = config["presentation"]["avatar"]
+            self.assertEqual(avatar.get("persona"), "A studio assistant." if lite else None)
+            self.assertEqual(avatar["continuousPresence"], not lite)
+
     def test_pin_and_route_are_independent_of_editable_mind(self):
         for mind in (self.a, self.b):
             self.assertNotIn("key", self.store.public(mind["slug"]))
