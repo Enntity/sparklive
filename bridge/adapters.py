@@ -772,6 +772,7 @@ class CodexAdapter(BotAdapter):
         cmd = [self.binary, "exec", "--json", "--skip-git-repo-check", *self.extra_args, prompt]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             cwd=self.cwd,
@@ -798,6 +799,11 @@ class CodexAdapter(BotAdapter):
                 except json.JSONDecodeError:
                     continue
                 etype = str(evt.get("type") or "")
+                if etype in ("item.agent_message.delta", "agent_message_delta", "item.completed"):
+                    # Older CLI versions omit phase. Filter before tracking spoken deltas.
+                    phase = (evt.get("item") or {}).get("phase") or evt.get("phase")
+                    if phase and phase != "final_answer":
+                        continue
                 if etype in ("item.agent_message.delta", "agent_message_delta"):
                     delta = str(evt.get("delta") or evt.get("text") or "")
                     if delta:
