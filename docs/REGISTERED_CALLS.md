@@ -62,21 +62,43 @@ To check readiness, request `/health?entity=<slug>` with that installation's
 bearer credential. Without the keys file, existing deployments keep their
 standard authentication and streaming behavior.
 
-## FlashHead handoff on a cached renderer
+## FlashHead transitions
 
-The face model uses a portrait for identity and recent frames for motion.
-For low-cost cached rests, set `SPARKLIVE_HANDOFF_FRAMES` to the number
-of silent frames the gateway normally plays while rendering the first
-speaking block. For example, 17 frames covers 680 ms at 25 fps. The
-gateway keeps pulling idle slices during a draft and preserves the final
-queued idle frame at the cut. It never discards speaking pairs for this.
-The setting applies to 24-frame FlashHead calls. Leave it unset to retain
-ordinary draft reservation on uncached renderers.
+For ordinary 24-frame FlashHead calls the gateway keeps the idle queue in
+presentation order through speech onset. The renderer uses its last nine
+published frames for motion and the mood portrait for identity. An explicit
+interrupt or scene change can still cut queued media. The browser rejects
+bitmaps decoded after a more recent frame was painted.
 
-Compare deltas in `/health` across a call. Rising `idle_hold_frames_total`
-means the queue went empty during onset. Increase the setting slightly.
-Rising `idle_trim_frames_total` means unplayed idle frames were skipped.
-Decrease it if holds stay low. Inspect `speech_gap_frames_total` separately
-and check browser audio events. A low idle count alone cannot establish
-continuous speech. With a compatible Glitter build, try
-`GLITTER_LIVE_SHORT_ONSET=paced` if multiple 16-frame blocks starve playback.
+For cached idles, set `SPARKLIVE_HANDOFF_FRAMES` to the number of frames
+normally played while the first speech block renders. At 25 fps, 18 frames
+cover 720 ms. Leaving it unset keeps the smaller draft refill budget on
+uncached engines. Explicit zero restores legacy idle trimming at onset.
+The setting applies across avatar packs. It does not change LTX scenes.
+
+Compare deltas in `/health` across a call. Increasing
+`idle_hold_frames_total` means the queue drained before onset. A larger
+refill budget trades some latency for fewer holds. Check `idle_trim_frames_total`,
+`speech_gap_frames_total` and browser audio events separately.
+For mobile GPUs, try `GLITTER_LIVE_SHORT_ONSET=paced` if multiple
+16-frame blocks starve playback.
+
+### Replaying a transition check
+
+Use a test session with permission to record. In a paired WebSocket receiver,
+save each type-3 message's JPEG after its 10-byte header and PCM payload.
+Write the JPEGs in order to `run.mjpg`. Save one matching row per pair to
+`run.csv` without headers. Fields are receive time in milliseconds, sequence
+number, flags, PCM byte count and JPEG byte count. Use a 44.1 kHz connection.
+With NumPy and OpenCV available, run
+
+```sh
+python tools/check_call_motion.py run --sheet boundaries.jpg
+```
+
+The tool checks sequence numbers, PCM size and the median movement of tracked
+features per frame, measured at 512 px width. It returns failure above the
+default 8 px review threshold. Inspect the contact sheet for double images,
+intentional gestures and changes of expression. Also review the browser
+recording at normal speed. Arrival times include packet bursts and cannot
+establish what the browser painted. Keep test media out of version control.

@@ -132,3 +132,28 @@ test("early pairs absorb a 240 ms pause without delaying first playout", () => {
   assert.ok(Math.abs(first - 2.088) < 1e-9);
   assert.equal(underruns, 0);
 });
+
+test("settle frames occupy separate presentation ticks after queued speech", () => {
+  const client = new SparkLiveClient();
+  client._wsLastVideoPlayAt = 1.06;
+  client._nextAudioTime = 1.10;
+  for (let i = 0; i < 3; ++i) {
+    const at = client._schedulePairedIdle(1 + .03 * i);
+    assert.ok(Math.abs(at - (1.10 + .04 * i)) < 1e-9);
+    client._wsLastVideoPlayAt = at;
+  }
+  assert.equal(client._nextAudioTime, 1.10);
+});
+
+test("a delayed bitmap cannot rewind an already painted transition", () => {
+  const client = new SparkLiveClient();
+  let closed = 0;
+  const bmp = { close: () => closed++ };
+  client._wsPaintedSeq = 42;
+  client._queuePairedFrame({ seq: 41, playAt: 1, bmp });
+  assert.equal(closed, 1);
+  assert.equal(client._wsFrameQueue.length, 0);
+  client._clearWsVideoQueue();
+  client._queuePairedFrame({ seq: 1, playAt: 2, bmp });
+  assert.equal(client._wsFrameQueue.length, 1);
+});

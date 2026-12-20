@@ -7,8 +7,8 @@ Wav2Vec2 TRT, Causal LTX-VAE TRT, Bookended Wander Banks, and Director) runs
 inside the native Glitter C++/CUDA Sparkles binary (`glitter serve-avatar` on :8791).
 
 Key real-time hardening:
-- Low idle queue depth (8 frames = 320 ms) + instant idle trim on speech onset
-  eliminates the ~1.6-2.0 s idle-backlog latency before first word.
+- Bound idle buffering before speech so the motion input to FlashHead stays
+  in presentation order through the first spoken frame.
 - Off-loop ThreadPoolExecutor JPEG pre-encoding so the 25 fps broadcast clock
   does ZERO blocking CPU work and never stalls behind HTTP proxy requests.
 - Atomic paired A/V binary frames (`0x03` `[seq:u32][flags:u8][pcm_len:u32][pcm44][jpeg]`)
@@ -442,7 +442,11 @@ class GlitterMediaHub:
         # Cached FlashHead rests are cheap enough to pull through a draft.
         # Keep a render's worth of idle, so the engine's nine-frame motion
         # prefix is also the end of the idle shown to the caller.
-        self._handoff_frames = max(0, min(24, int(os.environ.get("SPARKLIVE_HANDOFF_FRAMES", "0"))))
+        handoff = os.environ.get("SPARKLIVE_HANDOFF_FRAMES")
+        self._handoff_frames = max(0, min(24, int(handoff or "0")))
+        # Uncached renderers keep the smaller draft refill budget. Only an
+        # explicit zero opts back into the old latency-first cut.
+        self._keep_motion_window = handoff is None or self._handoff_frames > 0
         self._idle_trimmed = 0
         self._idle_holds = 0
         self._last_broadcast_was_speaking: bool = False
@@ -790,14 +794,12 @@ class GlitterMediaHub:
     def _trim_speech_queue(self) -> int:
         """Trim only unplayed idle pairs when the first speaking pair is ready."""
         before = len(self.frame_q)
-        if (self._handoff_frames and self._active_chunk_frames == 24
-                and not self._live_world_mode and before and not any(f.is_speaking for f in self.frame_q)):
-            # A final ready pair can be sent in the first speech burst. Skip
-            # surplus *before* that frame, never cut off the motion reference.
-            tail = self.frame_q[-1]
-            self.frame_q.clear()
-            self.frame_q.append(tail)
-            return before - 1
+        if self._keep_motion_window and self._active_chunk_frames == 24 and not self._live_world_mode:
+            # The renderer has already encoded this FIFO's final nine frames.
+            # Dropping even a middle slice changes the velocity seen at onset.
+            # Bound the queue at refill instead; the paired sender can burst
+            # the first speech frames once it has drained the silent tail.
+            return 0
         keep_idle = self._active_chunk_frames < 32 and not (self._immediate_speech or self._paired_clock())
         kept: deque[PreparedFrame] = deque(maxlen=self.frame_q.maxlen)
         for frame in self.frame_q:

@@ -48,6 +48,7 @@ export class SparkLiveClient extends EventTarget {
     this._wsDecodeSeq = 0;
     this._wsMediaEpoch = 0;
     this._wsLastVideoPlayAt = 0;
+    this._wsPaintedSeq = -1;
     this._wsDropSpeakingUntilIdle = false;
     this._wsDropGuardUntil = 0;
     this._audioCtx = null;
@@ -237,6 +238,7 @@ export class SparkLiveClient extends EventTarget {
       this._wsFrameQueue.length = 0;
     }
     this._wsLastVideoPlayAt = 0;
+    this._wsPaintedSeq = -1;
   }
 
   _flushWsAudio({ dropStaleSpeaking = false } = {}) {
@@ -300,7 +302,23 @@ export class SparkLiveClient extends EventTarget {
     return at;
   }
 
+  _schedulePairedIdle(now) {
+    // A burst can include multiple settle frames while the last syllable
+    // is still playing. Give each frame a distinct slot after that syllable.
+    const prev = this._wsLastVideoPlayAt;
+    const afterAudio = this._nextAudioTime > now + .004;
+    const next = prev && prev > now - .025 && prev < now + .16
+      ? prev + .040 : (prev && !afterAudio ? now + .040 : now);
+    if (this._nextAudioTime <= now) this._nextAudioTime = 0;
+    return Math.max(next, this._nextAudioTime);
+  }
+
   _queuePairedFrame(frame) {
+    // Bitmap decodes can complete out of order. Never rewind the face.
+    if (frame.seq <= this._wsPaintedSeq) {
+      frame.bmp.close?.();
+      return;
+    }
     const q = this._wsFrameQueue;
     let pos = q.length;
     while (pos > 0 && q[pos - 1].seq > frame.seq) pos--;
@@ -350,6 +368,7 @@ export class SparkLiveClient extends EventTarget {
             try { q[i].bmp?.close?.(); } catch {}
           }
           const chosen = q[drawIdx];
+          this._wsPaintedSeq = chosen.seq;
           q.splice(0, drawIdx + 1);
           try {
             this._wsCtx.drawImage(chosen.bmp, 0, 0, 512, 512);
@@ -533,21 +552,7 @@ export class SparkLiveClient extends EventTarget {
         src.onended = () => this._audioSources.delete(src);
       } else {
         this._wsSpeechActive = false;
-        // Non-speaking (idle/listening) frame: pace smoothly on a 40 ms grid with a tiny 40 ms
-        // jitter cushion so pairs arriving 17-25 ms apart over Wi-Fi/Tailscale never collapse
-        // onto the same rAF tick, while immediately snapping right after barge-in!
-        if (this._nextAudioTime > now + 0.004) {
-          playAt = this._nextAudioTime;
-        } else if (this._wsLastVideoPlayAt > now - 0.025 && this._wsLastVideoPlayAt < now + 0.16) {
-          playAt = this._wsLastVideoPlayAt + 0.04;
-        } else if (this._wsLastVideoPlayAt === 0) {
-          playAt = now;
-        } else {
-          playAt = now + 0.04;
-        }
-        // An idle packet can arrive before scheduled audio finishes.
-        // Subsequent speech must never overlap that audible tail.
-        if (this._nextAudioTime <= now) this._nextAudioTime = 0;
+        playAt = this._schedulePairedIdle(now);
       }
       this._wsLastVideoPlayAt = playAt;
 

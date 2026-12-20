@@ -263,7 +263,8 @@ def test_media_pacing_uses_unslewed_time_and_has_a_portable_fallback(monkeypatch
     assert gateway._select_media_clock()() == 17.0
 
 
-def test_immediate_onset_trims_only_idle_pairs(monkeypatch):
+def test_explicit_legacy_immediate_onset_trims_only_idle_pairs(monkeypatch):
+    monkeypatch.setenv("SPARKLIVE_HANDOFF_FRAMES", "0")
     from types import SimpleNamespace
 
     for option, expected in (("0", [0, 2, 3]), ("1", [2, 3])):
@@ -343,7 +344,9 @@ def test_early_pairs_wait_for_all_viewers_and_stop_at_scene_boundaries():
     line = SimpleNamespace(is_speaking=True, pcm44=b"pcm", jpeg=b"jpeg")
     hub.frame_q.extend([SimpleNamespace(is_speaking=False), line])
     assert hub._ahead_seconds() == 0
-    assert hub._trim_speech_queue() == 1
+    assert hub._trim_speech_queue() == 0
+    assert hub._ahead_seconds() == 0
+    assert not hub.frame_q.popleft().is_speaking
     assert hub._ahead_seconds() == .2
     hub.ws_clients[2] = SimpleNamespace(paired=True, ahead=False)
     assert hub._ahead_seconds() == 0
@@ -413,7 +416,7 @@ def test_broadcast_lead_is_bounded_and_barge_or_switch_invalidates_it(monkeypatc
     asyncio.run(scenario())
 
 
-def test_render_handoff_keeps_last_idle_without_losing_speech(monkeypatch):
+def test_render_handoff_preserves_published_motion_window(monkeypatch):
     from types import SimpleNamespace
 
     monkeypatch.setenv("SPARKLIVE_IMMEDIATE_SPEECH", "1")
@@ -421,13 +424,13 @@ def test_render_handoff_keeps_last_idle_without_losing_speech(monkeypatch):
     hub = GlitterMediaHub("http://127.0.0.1:1")
     hub._active_chunk_frames = 24
     assert hub._idle_low_water() == 16
-    frames = [SimpleNamespace(is_speaking=False, seq=i) for i in range(3)]
+    frames = [SimpleNamespace(is_speaking=False, seq=i) for i in range(12)]
     hub.frame_q.extend(frames)
-    assert hub._trim_speech_queue() == 2
-    assert list(hub.frame_q) == [frames[-1]]
-    spoken = SimpleNamespace(is_speaking=True, seq=3)
+    assert hub._trim_speech_queue() == 0
+    assert list(hub.frame_q) == frames
+    spoken = SimpleNamespace(is_speaking=True, seq=12)
     hub.frame_q.extend([spoken, frames[0]])
-    assert hub._trim_speech_queue() == 2
-    assert list(hub.frame_q) == [spoken]
+    assert hub._trim_speech_queue() == 0
+    assert list(hub.frame_q) == frames + [spoken, frames[0]]
     hub._active_chunk_frames = 48
     assert hub._idle_low_water() >= 52
