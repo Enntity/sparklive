@@ -411,3 +411,23 @@ def test_broadcast_lead_is_bounded_and_barge_or_switch_invalidates_it(monkeypatc
                 await task
 
     asyncio.run(scenario())
+
+
+def test_render_handoff_keeps_last_idle_without_losing_speech(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("SPARKLIVE_IMMEDIATE_SPEECH", "1")
+    monkeypatch.setenv("SPARKLIVE_HANDOFF_FRAMES", "16")
+    hub = GlitterMediaHub("http://127.0.0.1:1")
+    hub._active_chunk_frames = 24
+    assert hub._idle_low_water() == 16
+    frames = [SimpleNamespace(is_speaking=False, seq=i) for i in range(3)]
+    hub.frame_q.extend(frames)
+    assert hub._trim_speech_queue() == 2
+    assert list(hub.frame_q) == [frames[-1]]
+    spoken = SimpleNamespace(is_speaking=True, seq=3)
+    hub.frame_q.extend([spoken, frames[0]])
+    assert hub._trim_speech_queue() == 2
+    assert list(hub.frame_q) == [spoken]
+    hub._active_chunk_frames = 48
+    assert hub._idle_low_water() >= 52

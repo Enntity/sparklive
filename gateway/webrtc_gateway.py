@@ -439,6 +439,12 @@ class GlitterMediaHub:
         self._trans_dur: float = 0.0
         self._drop_silent_on_next_speech: bool = False
         self._immediate_speech = os.environ.get("SPARKLIVE_IMMEDIATE_SPEECH") == "1"
+        # Cached FlashHead rests are cheap enough to pull through a draft.
+        # Keep a render's worth of idle, so the engine's nine-frame motion
+        # prefix is also the end of the idle shown to the caller.
+        self._handoff_frames = max(0, min(24, int(os.environ.get("SPARKLIVE_HANDOFF_FRAMES", "0"))))
+        self._idle_trimmed = 0
+        self._idle_holds = 0
         self._last_broadcast_was_speaking: bool = False
         self._empty_after_speech = 0
         self.speech_gap_frames_total = 0
@@ -559,6 +565,8 @@ class GlitterMediaHub:
     def _idle_low_water(self) -> int:
         if self._active_chunk_frames >= 32:
             return max(IDLE_REFILL_LOW_WATER, self._active_chunk_frames + 4)
+        if self._handoff_frames and self._active_chunk_frames == 24 and not self._live_world_mode:
+            return self._handoff_frames
         # Cover the draft window plus the six-frame reserve. These are silent
         # pairs and can be dropped atomically once chunk zero is available.
         if self._reserve_draft_frames and self._immediate_speech:
@@ -782,6 +790,14 @@ class GlitterMediaHub:
     def _trim_speech_queue(self) -> int:
         """Trim only unplayed idle pairs when the first speaking pair is ready."""
         before = len(self.frame_q)
+        if (self._handoff_frames and self._active_chunk_frames == 24
+                and not self._live_world_mode and before and not any(f.is_speaking for f in self.frame_q)):
+            # A final ready pair can be sent in the first speech burst. Skip
+            # surplus *before* that frame, never cut off the motion reference.
+            tail = self.frame_q[-1]
+            self.frame_q.clear()
+            self.frame_q.append(tail)
+            return before - 1
         keep_idle = self._active_chunk_frames < 32 and not (self._immediate_speech or self._paired_clock())
         kept: deque[PreparedFrame] = deque(maxlen=self.frame_q.maxlen)
         for frame in self.frame_q:
@@ -1259,6 +1275,8 @@ class GlitterMediaHub:
                 continue
 
             frame = self.frame_q.popleft() if self.frame_q else None
+            if frame is None and self._drop_silent_on_next_speech:
+                self._idle_holds += 1
             self._observe_speech_gap(frame)
             wake_thresh = self._speak_target_frames() if self.speaking_hint else self._idle_target_frames()
             if len(self.frame_q) <= wake_thresh:
@@ -1438,7 +1456,9 @@ class GlitterMediaHub:
                 elif self.force_speech_pulls > 0:
                     self.force_speech_pulls -= 1
                 elif (
-                    not self.speaking_hint and eff_q >= 6
+                    not self.speaking_hint
+                    and eff_q >= (self._idle_low_water() if self._handoff_frames
+                                  and self._active_chunk_frames == 24 else 6)
                     and (self._speech_prefilling or time.monotonic() < self._draft_until)
                 ):
                     # Segment 1 Drama 3 prefill (~150 ms) is in flight: let existing idle frames
@@ -1555,6 +1575,7 @@ class GlitterMediaHub:
                 if is_speaking and self._drop_silent_on_next_speech:
                     self._drop_silent_on_next_speech = False
                     dropped_silent = self._trim_speech_queue()
+                    self._idle_trimmed += dropped_silent
                     if cut_trans_ms == 0 and (self._used_idle_pingpong or dropped_silent > 2):
                         cut_trans_ms = 100 if self._active_chunk_frames < 32 else 120
                 if is_speaking or self._speak_gen == speak_gen:
@@ -1644,6 +1665,8 @@ class GlitterMediaHub:
                         self.telemetry["ws_viewers"] = len(self.ws_clients)
                         self.telemetry["video_active"] = self.has_active_viewers()
                         self.telemetry["pull_chunks_total"] = self.pull_chunks_total
+                        self.telemetry["idle_trim_frames_total"] = self._idle_trimmed
+                        self.telemetry["idle_hold_frames_total"] = self._idle_holds
                         self.telemetry["speech_gap_frames_total"] = self.speech_gap_frames_total
                         tel_cf = int(self.telemetry.get("chunk_frames") or 0)
                         if tel_cf > 0 and tel_cf != self._active_chunk_frames:
@@ -2620,6 +2643,8 @@ def create_app(
                 data["video_active"] = hub.has_active_viewers()
                 data["overlay"] = hub.overlay_status()
                 data["pull_chunks_total"] = hub.pull_chunks_total
+                data["idle_trim_frames_total"] = hub._idle_trimmed
+                data["idle_hold_frames_total"] = hub._idle_holds
                 data["speech_gap_frames_total"] = hub.speech_gap_frames_total
                 data["webrtc_enabled"] = ENABLE_WEBRTC
                 data["auth_enabled"] = auth_manager.enabled

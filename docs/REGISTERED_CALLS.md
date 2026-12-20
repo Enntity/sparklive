@@ -61,3 +61,22 @@ mode rejects pack uploads, Studio editing, unbound clients and WebRTC offers.
 To check readiness, request `/health?entity=<slug>` with that installation's
 bearer credential. Without the keys file, existing deployments keep their
 standard authentication and streaming behavior.
+
+## FlashHead handoff on a cached renderer
+
+The face model uses a portrait for identity and recent frames for motion.
+For low-cost cached rests, set `SPARKLIVE_HANDOFF_FRAMES` to the number
+of silent frames the gateway normally plays while rendering the first
+speaking block. For example, 17 frames covers 680 ms at 25 fps. The
+gateway keeps pulling idle slices during a draft and preserves the final
+queued idle frame at the cut. It never discards speaking pairs for this.
+The setting applies to 24-frame FlashHead calls. Leave it unset to retain
+ordinary draft reservation on uncached renderers.
+
+Compare deltas in `/health` across a call. Rising `idle_hold_frames_total`
+means the queue went empty during onset. Increase the setting slightly.
+Rising `idle_trim_frames_total` means unplayed idle frames were skipped.
+Decrease it if holds stay low. Inspect `speech_gap_frames_total` separately
+and check browser audio events. A low idle count alone cannot establish
+continuous speech. With a compatible Glitter build, try
+`GLITTER_LIVE_SHORT_ONSET=paced` if multiple 16-frame blocks starve playback.
