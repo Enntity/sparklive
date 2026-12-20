@@ -993,6 +993,15 @@ class MotionForgeManager:
                         direction = retry_prompt
                     if take == 2:
                         request.update(frames=PERFORMANCE_FRAMES, gesture_frames=PERFORMANCE_FREE_FRAMES)
+                # A framing or return miss on an unblended performance is
+                # evidence to cut earlier. Avoid paying for another long
+                # excursion. Keep full length for blink-only/weak takes.
+                compact = audition or take >= 2 or (
+                    bool(caps.get("studio_landing")) and previous in {
+                        "held its framing", "stayed quiet", "came back to the portrait",
+                        "settled the expression before the final blend",
+                    }
+                )
                 # Keep explicit user timing, tightly timed head gestures and
                 # legacy engines on the fixed recipe. If a portrait repeatedly
                 # moves out of frame, try a shorter free performance.
@@ -1002,7 +1011,7 @@ class MotionForgeManager:
                     request.update(adaptive_cut=True, bookend_settle=False)
                     for key in ("frames", "gesture_frames", "pass_latents", "bookend_frame"):
                         request.pop(key, None)
-                    if audition or take >= 2:
+                    if compact:
                         request["pass_latents"] = REST_PASS_LATENTS
                 clean = bool(request.get("adaptive_cut") and caps.get("studio_landing") and not enqueue)
                 if clean:
@@ -1048,7 +1057,7 @@ class MotionForgeManager:
                 if quality is None:
                     raise RuntimeError("Could not decode the filmed clip for motion review.")
                 if request.get("adaptive_cut"):
-                    _validate_adaptive_cut(res, one_shot, quality["frames"], compact=audition or take >= 2, clean=clean)
+                    _validate_adaptive_cut(res, one_shot, quality["frames"], compact=compact, clean=clean)
                 landing = {}
                 missed = ""
                 if clean:

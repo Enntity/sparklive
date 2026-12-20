@@ -56,7 +56,7 @@ The return starts from the two motion latents ending at the chosen cut. Only the
 
 With `capabilities.studio_landing`, Studio asks for the raw return with the portrait targeted at the final displayed frame. Studio checks pose, framing and motion **before** any correction. It aligns the two images with local optical flow for a short correction at the edges, then checks the decoded frames for a pause or a jump. The next clip supplies the exact portrait. The browser compiles the corrected video into the bank. Guided assembly reuses the finished take unchanged. Review `raw_quality`, `raw_endpoint_db` and `quality` in the take history. Older engines keep the previous forge timing.
 
-After two rejected performances Studio tries a shorter 105-frame performance and still chooses the cut after filming. Custom directions, tightly timed gestures and older engines keep their existing timing. The guided nod and head shake continue to use depth guides. This processing happens during authoring and adds no work to calls.
+On engines with `studio_landing`, a failure to hold framing, stay quiet or settle back at the portrait switches the next attempt to 105 frames. A weak or blink-only performance gets another full-length chance. After two misses all adaptive retries use the shorter performance. Studio still chooses the cut after filming. Custom directions, tightly timed gestures and older engines keep their existing timing. The guided nod and head shake continue to use depth guides. This processing happens during authoring and adds no work to calls.
 
 **Rest and accents**
 

@@ -119,6 +119,10 @@ def test_only_failed_takes_are_retried_and_valid_takes_resume(tmp_path):
         assert len(calls) == 2
         assert (tmp_path / "takes.json").read_text() == before
         assert (tmp_path / "rendered.json").exists()
+        (tmp_path / "nod.rgb").unlink()
+        render(args, job)
+        assert calls[2:] == [["nod"]]
+        assert json.loads((tmp_path / "takes.json").read_text())["head-shake"] == json.loads(before)["head-shake"]
 
 
 def test_offline_idle_uses_studio_without_installing_or_changing_the_active_bank(tmp_path, monkeypatch):
@@ -358,7 +362,7 @@ def test_studio_laugh_returns_in_two_passes(tmp_path):
     assert [t["seed"] for t in result["review"]["takes"]] == [123, 124]
 
 
-def test_export_and_install_selected_studio_pack(tmp_path, monkeypatch):
+def test_export_and_install_selected_studio_pack(tmp_path, monkeypatch, capsys):
     import subprocess
     import sys
     from zipfile import ZipFile
@@ -383,7 +387,14 @@ def test_export_and_install_selected_studio_pack(tmp_path, monkeypatch):
         json.dumps(dict(entity="test", clips=[dict(id="nod", num_frames_25fps=96)], pack_tier="core"))
     )
     (banks / "test_wander_bank.safetensors").write_bytes(b"latents")
+    export([folder], tmp_path / "media.zip")
+    assert "test has no persona" in capsys.readouterr().out
     minds = tmp_path / "profiles.json"
+    for invalid in ({}, {"test": {"persona": "  "}}, {"other": {"persona": "unrelated"}}):
+        minds.write_text(json.dumps(invalid))
+        with pytest.raises(ValueError, match="Missing persona for test"):
+            export([folder], tmp_path / "invalid.zip", minds)
+        assert not (tmp_path / "invalid.zip").exists()
     minds.write_text(
         json.dumps(
             {"test": {"persona": "Loves poetry", "private": "discard"}, "other": {"persona": "discard"}}

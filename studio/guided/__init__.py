@@ -35,6 +35,8 @@ def configure(parser):
             prompt = p.add_mutually_exclusive_group()
             prompt.add_argument("--prompt-cache", type=Path)
             prompt.add_argument("--prompt", type=Path)
+            p.add_argument("--resume", action="store_true",
+                           help="Resume interrupted filming, keeping verified references and completed takes")
             selection = p.add_mutually_exclusive_group()
             selection.add_argument("--clips", nargs="+", choices=(*FILMED, *GESTURES), default=DEFAULTS)
             p.add_argument("--seed", type=int, default=12917)

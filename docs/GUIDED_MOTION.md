@@ -26,6 +26,12 @@ python bin/sparklive guided finish --work listener --output listener-pack --sour
 
 This runs the browser's Studio recipe on the cropped portrait. LTX generates the whole movement, including hair, clothing and breath. Preparation requests isolated takes and records each verdict in `idle-takes.jsonl`. For [adaptive cuts](AVATAR_STUDIO.md#choosing-the-cut), compare `performance_frames` with `free_frames` to see how much was kept. A second return attempt reuses the same performance. The source manifest keeps the take history for each filmed idle, including after a partial rebuild. No depth weights, guide renderer or service switch are needed for these clips. Finish checks the joins with retained clips and writes a preview and source archive. Omit `--source-only` and supply `--glitter-url "$ENGINE"` to compile on a Studio engine with both encoders. Source packs are reusable across versions. Start a new work directory when upgrading from the older depth-based idle recipe.
 
+### Resume an interrupted build
+
+If filming stops after Studio has written `WORK/filming.json`, repeat the same `guided prepare` command with `--resume`. Keep the original source, work folder, seed, clip order, reference option and prompt. Studio checks the source files, selected frame, prompt and completed videos against their hashes. It keeps accepted clips and the frame selection, moves incomplete takes aside and starts missing performances with fresh seeds. Rejected takes remain in the review history. An audition cannot resume.
+
+A failed calibration produces no checkpoint. Check the portrait and start in a fresh work folder. Once `prepared.json` exists, resume at `guided render --resume` with the same renderer and LTX pack. Only missing or rejected gestures need another render. A new pack still goes through all normal motion and transition checks.
+
 ## Install gesture tools once
 
 Use the Linux CUDA/TensorRT build of Glitter with the `ltx25-22b-nvfp4` pack, its prompt encoder and the 512×512 video plans. Build the matching offline executable from an already configured Glitter checkout. The Studio engine needs FlashHead clip encoding and the voice encoder for compilation. Use a separate Python 3.12 environment so these authoring dependencies stay out of the call server.
@@ -134,7 +140,7 @@ For nods and head shakes, Studio estimates depth relative to the center of the f
 
 ### Share a selection
 
-Bundle one or more finished directories after compilation. Each must contain `source/`, `banks/`, `review.json` and `preview.mp4`. Keep each build together. The exporter compares clip IDs and lengths but cannot detect a different recording of the same length. Check the source manifest, review records, voices and persona for material you want to share. The optional `--minds /path/to/minds.json` reads only the selected avatars' persona text for export. Omit it to use the source persona, if present.
+Bundle one or more finished directories after compilation. Each must contain `source/`, `banks/`, `review.json` and `preview.mp4`. Keep each build together. The exporter compares clip IDs and lengths but cannot detect a different recording of the same length. Check the source manifest, review records, voices and persona for material you want to share. The optional `--minds /path/to/minds.json` reads only the selected avatars' persona text for export. Each selected avatar must have a nonblank persona in an explicit profiles file. Omit the file to use the source persona. Studio warns when a media-only pack has no persona.
 
 ```bash
 python bin/sparklive guided bundle --output avatars.zip take-02 another-finished-pack

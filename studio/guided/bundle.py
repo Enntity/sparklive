@@ -92,9 +92,19 @@ def _write_pack(archive, folder, minds, seen):
     for name in names:
         add("bank/" + name, pack_file(banks, name).read_bytes())
 
-    persona = (minds.get(slug) or {}).get("persona", data.get("persona", ""))
+    # An explicit profile file is authoritative. A typo must not silently
+    # turn a conversational avatar into a generic assistant on install.
+    if minds is None:
+        persona = data.get("persona", "")
+    else:
+        profile = minds.get(slug)
+        if not isinstance(profile, dict) or not str(profile.get("persona") or "").strip():
+            raise ValueError(f"Missing persona for {slug} in --minds")
+        persona = profile["persona"]
     if not isinstance(persona, str):
         raise ValueError("Expected persona text")
+    if not persona.strip():
+        print(f"Warning: {slug} has no persona. Supply --minds for a conversational pack.")
     data.update(slug=slug, name=data.get("displayName") or slug, persona=persona, pack_tier=bank["pack_tier"])
     add("manifest.json", _json(data))
     archive.writestr(
@@ -114,7 +124,9 @@ def _write_pack(archive, folder, minds, seen):
 
 
 def export(packs, output, minds=None):
-    profiles = json.loads(minds.read_bytes()) if minds else {}
+    profiles = json.loads(minds.read_bytes()) if minds else None
+    if minds and not isinstance(profiles, dict):
+        raise ValueError("Expected --minds to contain a profile map")
     if not packs or output.exists():
         raise ValueError("Use at least one pack and a new ZIP filename")
     seen = set()

@@ -223,3 +223,85 @@ def test_browser_uses_selected_pixels_on_shared_mount(tmp_path, monkeypatch):
     assert receipt["portrait_sha256"] == digest(parent / "original.png") == original
     assert not list(parent.rglob("*.mp4"))
     install.assert_not_called()
+
+
+def test_resume_preserves_calibration_and_verified_motion(tmp_path):
+    source = tmp_path / "pack"
+    source.mkdir()
+    Image.fromarray(pattern()).save(source / "input.png")
+    manifest = {"home": "input.png", "framing": {"faceCrop": [0, 0, 1, 1]}}
+    (source / "manifest.json").write_text(json.dumps(manifest))
+    job = tmp_path / "job"
+    calls = []
+
+    def film(home, path, seed, **kwargs):
+        calls.append((path.stem, seed))
+        if kwargs.get("reference_only"):
+            write_movie(path, [pattern() + 2] * 48)
+            return {"free_frames": 33, "seed": seed}
+        if len(calls) == 3:
+            path.write_bytes(b"rejected")
+            kwargs["on_review"]({"seed": seed, "missed": "held its framing"})
+            raise RuntimeError("no take of laugh")
+        path.write_bytes(b"good")
+        return {"review": {"takes": [{"seed": seed, "missed": ""}]}}
+
+    args = ["prepare", "--seed", 42, "--pack", source, "--work", job, "--clips", "idle-warm", "laugh"]
+    with patch.object(MotionForgeManager, "film_source_motion", side_effect=film):
+        with pytest.raises(RuntimeError, match="no take"):
+            run(cli(*args))
+        assert not (job / "prepared.json").exists()
+        with pytest.raises(ValueError, match="inputs changed"):
+            run(cli(*args, "--resume", "--seed", 77))
+        (job / "idle-warm.mp4").write_bytes(b"other")
+        with pytest.raises(ValueError, match="Completed take"):
+            run(cli(*args, "--resume"))
+        (job / "idle-warm.mp4").write_bytes(b"good")
+        (source / "voice.wav").write_bytes(b"new")
+        with pytest.raises(ValueError, match="inputs changed"):
+            run(cli(*args, "--resume"))
+        (source / "voice.wav").unlink()
+        run(cli(*args, "--resume"))
+        with pytest.raises(ValueError, match="unfinished"):
+            run(cli(*args, "--resume"))
+    assert calls == [("idle-warm", 42), ("idle-warm", 42), ("laugh", 42), ("laugh", 74)]
+    info = json.loads((job / "prepared.json").read_text())
+    assert [take["missed"] for take in info["filmed"]["laugh"]["takes"]] == ["held its framing", ""]
+    assert (job / "laugh.mp4").read_bytes() == b"good"
+    assert (job / "laugh.incomplete-1.mp4").read_bytes() == b"rejected"
+
+
+@pytest.mark.parametrize("miss,compact", [("held its framing", True), ("stayed quiet", True),
+                                           ("moved beyond a blink", False)])
+def test_early_compact_retry_depends_on_the_miss(tmp_path, miss, compact):
+    home = tmp_path / "home.png"
+    home.write_bytes(b"portrait")
+    path = tmp_path / "idle-warm.mp4"
+    calls = []
+
+    def request(url, payload=None, timeout=None):
+        if url.endswith("/health"):
+            return {"capabilities": {"adaptive_cut": True, "studio_landing": True}}
+        calls.append(payload)
+        path.write_bytes(b"movie")
+        short = "pass_latents" in payload
+        return dict(
+            decoupled_return=True, latent_b64="AA==", performance_frames=105 if short else 249,
+            gesture_frames=65 if short else 137, total_frames=144 if short else 216,
+            return_frames=79, bookend_frame=87, return_attempts=1,
+        )
+
+    def quality(*args, **kwargs):
+        return {"frames": 144 if "pass_latents" in calls[-1] else 216, "seam_db": 45}
+
+    manager = MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks")
+    with (
+        patch("studio.motions._http_json", side_effect=request),
+        patch("studio.motions.ensure_ltx_prompt", return_value="encoded"),
+        patch("studio.motions.clip_quality", side_effect=quality),
+        patch("studio.motions.motion_miss", side_effect=[miss, "", ""]),
+        patch("studio.guided.assembly.finish_take", return_value=30),
+    ):
+        result = manager.film_source_motion(home, path, 15)
+    assert [call.get("pass_latents") for call in calls] == [None, 14 if compact else None]
+    assert [t["missed"] for t in result["review"]["takes"]] == [miss, ""]

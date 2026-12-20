@@ -16,6 +16,25 @@ from .models import digest, encode, project_weights, verify
 PROMPT = "Static camera. A silent portrait. The person breathes slowly, looking steadily at the viewer with a calm expression. Only subtle natural movement."
 
 
+def _snapshot(root):
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("Expected a source directory")
+    files = {}
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            raise ValueError("Source packs must not contain links")
+        if path.is_file():
+            files[path.relative_to(root).as_posix()] = digest(path)
+    return files
+
+
+def _checkpoint(path, state):
+    # A process interrupted while writing must leave the last good receipt.
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
+        json.dump(state, f)
+    Path(f.name).replace(path)
+
+
 def prepare(args):
     import cv2 as cv
 
@@ -50,12 +69,34 @@ def prepare(args):
     for prompt in prompts.values():
         if not prompt.is_file():
             raise ValueError(f"Missing cached prompt {prompt}")
-    work.mkdir(parents=True)
+    resume = getattr(args, "resume", False)
+    progress = work / "filming.json"
+    if resume and (audition or (work / "prepared.json").exists() or not progress.is_file()):
+        raise ValueError("Resume requires an unfinished production filming job")
+    state = {"round": 0, "filmed": {}, "misses": {}}
     with tempfile.TemporaryDirectory() as tmp:
         root = resolve_pack_dir(pack, Path(tmp))
-        if any(p.is_symlink() for p in root.rglob("*")):
-            raise ValueError("Source packs must not contain links")
-        shutil.copytree(root, work / "input")
+        request = {
+            "source": _snapshot(root), "clips": list(args.clips), "seed": args.seed,
+            "reference": getattr(args, "reference", "auto"),
+            "prompts": {key: digest(path) for key, path in prompts.items()},
+        }
+        if resume:
+            if any(path.is_symlink() for path in work.iterdir()):
+                raise ValueError("Use an unlinked scratch directory to resume")
+            state = json.loads(progress.read_text())
+            if (state["request"] != request or _snapshot(work / "input") != state["input"]
+                    or not set(state["filmed"]) <= set(args.clips).intersection(FILMED)):
+                raise ValueError("Filming inputs changed")
+            for name, item in state["filmed"].items():
+                path = work / (name + ".mp4")
+                if path.is_symlink() or digest(path) != item["sha256"] or item["takes"][-1].get("missed"):
+                    raise ValueError("Completed take changed")
+            state["round"] += 1
+        else:
+            work.mkdir(parents=True)
+            shutil.copytree(root, work / "input")
+            state["request"] = request
     root = work / "input"
     manifest = read_manifest(root)
     image = home_image(root, manifest, "")
@@ -65,7 +106,7 @@ def prepare(args):
     x, y, r, b = face_crop(manifest, "")
     crop = bgr[int(y * height) : int(b * height), int(x * width) : int(r * width)]
     if (
-        getattr(args, "reference", "auto") == "auto"
+        not resume and getattr(args, "reference", "auto") == "auto"
         and set(IDLES).intersection(args.clips)
         and not manifest.get("studio_reference")
         and not any(source_clips(manifest))
@@ -101,7 +142,7 @@ def prepare(args):
     # Let Studio perform the whole idle. The depth adapter guides deliberate
     # gestures only. An idle-only rebuild needs no adapter or renderer.
     performances = [name for name in args.clips if name in FILMED]
-    filmed = {}
+    filmed = state["filmed"]
     if performances:
         from ..motions import MotionForgeManager
 
@@ -113,20 +154,39 @@ def prepare(args):
             raise ValueError("Cannot write the cropped portrait")
         manager = MotionForgeManager(args.glitter_url, work, work / "banks")
 
+        if not audition:
+            state["input"] = _snapshot(root)
+            _checkpoint(progress, state)
+
         def record_review(take):
+            if not audition and take["missed"]:
+                state["misses"].setdefault(name, []).append(take)
+                _checkpoint(progress, state)
             print(take["seed"], take["missed"] or "accepted", flush=True)
             with (work / ("idle-takes.jsonl" if name != "laugh" else "laugh-takes.jsonl")).open("a") as log:
                 log.write(json.dumps({"clip": name, **take}) + "\n")
 
         spare_rest_seeds = []
+        # Each explicit resume gets a disjoint block of seeds. A failed
+        # export may remain on disk but is never a completed clip.
+        seed = ((args.seed or 1) - 1 + state["round"] * 32) % 2_147_483_646 + 1
         for name in performances:
-            print("Filming", name, flush=True)
+            if name in filmed:
+                print("Reusing", name, flush=True)
+                continue
             path = work / (name + ".mp4")
+            if resume and path.exists():
+                path.rename(work / f"{name}.incomplete-{state['round']}.mp4")
+            previous = list(state["misses"].get(name, []))
+            print("Filming", name, flush=True)
             result = manager.film_source_motion(
-                portrait, path, args.seed or 1, on_review=record_review, spare_rest_seeds=spare_rest_seeds,
+                portrait, path, seed, on_review=record_review, spare_rest_seeds=spare_rest_seeds,
                 audition=audition,
             )
-            filmed[name] = {"sha256": digest(path), "takes": result["review"]["takes"]}
+            filmed[name] = {"sha256": digest(path), "takes": previous + result["review"]["takes"]}
+            if not audition:
+                state["misses"].pop(name, None)
+                _checkpoint(progress, state)
             print("Audition" if audition else "Accepted", name, filmed[name]["takes"][-1]["seed"], flush=True)
     if gestures:
         project_weights(args.models, work)
@@ -142,9 +202,9 @@ def prepare(args):
         "home_sha256": digest(work / "home.raw"),
         "manifest_sha256": digest(root / "manifest.json"),
     }
-    (work / "prepared.json").write_text(json.dumps(record, indent=2))
     if not gestures:
         (work / "rendered.json").write_text("{}")
+    _checkpoint(work / "prepared.json", record)
 
 
 def validate_take(work, name):
@@ -176,7 +236,8 @@ def render(args, job):
         previous = json.loads(log.read_text())
         for name in pending.copy():
             attempts = previous.get(name, [])
-            if attempts and attempts[-1]["sha256"] == digest(work / (name + ".rgb")):
+            path = work / (name + ".rgb")
+            if attempts and path.is_file() and attempts[-1]["sha256"] == digest(path):
                 history[name] = attempts
                 offset = max(offset, len(attempts))
                 if not attempts[-1]["rejection"]:
@@ -185,7 +246,11 @@ def render(args, job):
     receipt.unlink(missing_ok=True)
     for attempt in range(offset, offset + args.attempts):
         seed = (job["seed"] + attempt * 7919) % (2**32)
-        needed = [c for c in pending if offset or c not in cached or digest(work / (c + ".rgb")) != cached[c]]
+        needed = [
+            c for c in pending
+            if offset or c not in cached or not (work / (c + ".rgb")).is_file()
+            or digest(work / (c + ".rgb")) != cached[c]
+        ]
         cached = {}
         guides = {c: c for c in pending}
         if "nod" in needed and job.get("clear_nod") and history["nod"]:
@@ -214,9 +279,9 @@ def render(args, job):
                 {"guide": guides[c], "seed": seed, "rejection": reason, "sha256": digest(work / (c + ".rgb"))}
             )
             print(c, seed, reason or "accepted", flush=True)
-        log.write_text(json.dumps(history, indent=2))
+        _checkpoint(log, history)
         if not pending:
-            receipt.write_text(json.dumps({c: history[c][-1]["sha256"] for c in history}))
+            _checkpoint(receipt, {c: history[c][-1]["sha256"] for c in history})
             return
     raise ValueError("No passing take for " + ", ".join(pending) + ". See takes.json.")
 
