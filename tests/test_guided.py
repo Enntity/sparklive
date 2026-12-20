@@ -584,3 +584,29 @@ def test_repair_existing_only_uses_no_models_or_renderer(tmp_path):
     assert first["home_db"] >= 35
     assert hashlib.sha256(movie.read_bytes()).digest() == before
     assert repair(tmp_path / "one/source.tar.gz", tmp_path / "two")["reused"]
+
+
+def test_longer_return_checks_all_extra_steps_and_does_not_accept_a_bad_entry():
+    from studio.guided.assembly import AbruptReturn, check_edges
+
+    home = np.full((32, 32, 3), 100, np.uint8)
+    # The last three intervals pass. The fourth is a jump.
+    values = [0, 1, 2, 3, 4, 5, 6, 15, 4, 3, 2, 1]
+    clip = [home + value for value in values]
+    check_edges(clip, home)
+    with pytest.raises(AbruptReturn):
+        check_edges(clip, home, landing_span=6)
+    clip[1] = home + 12
+    with pytest.raises(ValueError) as exc:
+        check_edges(clip, home, landing_span=6)
+    assert not isinstance(exc.value, AbruptReturn)
+
+
+def test_six_frame_ease_keeps_the_performance_and_duration():
+    home = np.full((32, 32, 3), 100, np.uint8)
+    clip = np.stack([home + min(i, 96 - i) for i in range(96)])
+    standard = np.stack(list(aligned(clip, home)))
+    extended = np.stack(list(aligned(clip, home, landing_span=6)))
+    assert len(extended) == len(standard) == len(clip)
+    np.testing.assert_array_equal(standard[:-6], extended[:-6])
+    assert not np.array_equal(standard[-6:], extended[-6:])

@@ -78,6 +78,49 @@ _REST = (
 REST_BOOKEND = 84
 DIRECTION_MAX = 600  # characters of a direction somebody writes for a clip
 
+_LISTENING_DIRECTIONS = (
+    _REST,
+    "Static webcam shot. The person listens with a slight smile.",
+    "A person listening quietly on a video call. Locked-off camera.",
+)
+
+
+def _listening_direction(takes):
+    """Switch after two framing misses. Keep a successful direction across rest clips."""
+    misses = 0
+    current = _REST
+    for take in takes:
+        direction = take.get("direction")
+        if direction not in _LISTENING_DIRECTIONS:
+            continue
+        if direction != current or not take["missed"]:
+            misses = 0
+        current = direction
+        if take["missed"] == "held its framing":
+            misses += 1
+    if misses < 2:
+        return current
+    alternatives = _LISTENING_DIRECTIONS[1:]
+    return alternatives[_LISTENING_DIRECTIONS.index(current) % len(alternatives)]
+
+
+def _listening_plan(takes):
+    """Choose a direction and timing from this portrait's reviewed takes."""
+    # The fixed return can itself provoke a push-in. If a whole round
+    # missed, give the last successful adaptive direction up to four new
+    # seeds before trying a fixed return again. Never reuse the footage.
+    if sum(bool(t.get("short_bridge") and t["missed"]) for t in takes[-7:]) >= REST_TAKES:
+        for t in reversed(takes):
+            if not t["missed"]:
+                if not t.get("short_bridge") and t.get("direction") in _LISTENING_DIRECTIONS:
+                    return t["direction"], False, True
+                break
+    fixed = (
+        sum(t.get("missed") == "held its framing" for t in takes[-4:]) >= 2
+        or any(t.get("short_bridge") and not t["missed"] for t in takes)
+    )
+    return _listening_direction(takes), fixed, False
+
 
 def _idle(
     cid: str, title: str, mood: str, direction: str, aliases: list[str], *, rest: bool = False
@@ -838,6 +881,7 @@ class MotionForgeManager:
     def film_source_motion(
         self, home: Path, trial: Path, seed: int, *, on_review: Callable[[dict[str, Any]], None] | None = None,
         spare_rest_seeds: list[int] | None = None, audition: bool = False, reference_only: bool = False,
+        rest_history: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Offline Studio take. Never install footage in the running avatar or a bank."""
         if trial.stem not in (*_REST_IDS, "laugh") or trial.exists() or not home.is_file():
@@ -846,7 +890,7 @@ class MotionForgeManager:
             return self._film_take(
                 "studio-preview", _CATALOG_BY_ID[trial.stem], trial=trial,
                 seed=seed, engine="ltx25", source_home=home, on_review=on_review, spare_rest_seeds=spare_rest_seeds,
-                audition=audition, reference_only=reference_only,
+                audition=audition, reference_only=reference_only, rest_history=rest_history,
             )
 
     def _film_take(
@@ -858,6 +902,7 @@ class MotionForgeManager:
         source_home: Path | None = None,
         audition: bool = False,
         reference_only: bool = False,
+        rest_history: list[dict[str, Any]] | None = None,
         spare_rest_seeds: list[int] | None = None,
         on_review: Callable[[dict[str, Any]], None] | None = None,
         seed: int = 0,
@@ -977,6 +1022,7 @@ class MotionForgeManager:
             if pool is not None:
                 seeds.extend(pool)
                 pool.clear()
+            listening_keys = {_REST: resolved_key}
             for take, take_seed in enumerate(seeds):
                 previous = history[-1]["missed"] if history else ""
                 if on_take:
@@ -1005,15 +1051,36 @@ class MotionForgeManager:
                 # Keep explicit user timing, tightly timed head gestures and
                 # legacy engines on the fixed recipe. If a portrait repeatedly
                 # moves out of frame, try a shorter free performance.
+                short_bridge = False
                 if (standard and decoupled and (rest or cid == "laugh")
                         and caps.get("adaptive_cut") and request.get("image_path")
                         and request.get("bank_latents")):
+                    if rest and not (audition or reference_only) and caps.get("studio_landing"):
+                        recent = [*(rest_history or ()), *history]
+                        # A shorter first pass alone still leaves 71-87 frames
+                        # for the camera to push in on the return. Switch both
+                        # windows after demonstrated drift on this portrait.
+                        alternative, fixed, retry_adaptive = _listening_plan(recent)
+                        short_bridge = not enqueue and fixed
+                        compact = compact or retry_adaptive
+                        if alternative not in listening_keys:
+                            listening_keys[alternative] = ensure_ltx_prompt(self._base(), alternative)
+                        if key := listening_keys[alternative]:
+                            request.update(prompt=key, return_prompt=key)
+                            direction = alternative
                     request.update(adaptive_cut=True, bookend_settle=False)
                     for key in ("frames", "gesture_frames", "pass_latents", "bookend_frame"):
                         request.pop(key, None)
                     if compact:
                         request["pass_latents"] = REST_PASS_LATENTS
-                clean = bool(request.get("adaptive_cut") and caps.get("studio_landing") and not enqueue)
+                if short_bridge:
+                    # Two separately generated passes. Two carry latents
+                    # decode to nine frames, so the pin index is 9 + n - 1.
+                    free, bridge = (41, 55) if take_seed % 2 else (57, 63)
+                    request.pop("adaptive_cut")
+                    request.update(frames=free + bridge, gesture_frames=free, pass_latents=10,
+                                   bookend_frame=bridge + 8)
+                clean = bool((short_bridge or request.get("adaptive_cut")) and caps.get("studio_landing") and not enqueue)
                 if clean:
                     request["tail_blend_frames"] = 0
                 out_mp4.unlink(missing_ok=True)
@@ -1086,6 +1153,7 @@ class MotionForgeManager:
                     "pass_latents": request.get("pass_latents"),
                     **({"performance_frames": res["performance_frames"],
                         "return_attempts": res["return_attempts"]} if request.get("adaptive_cut") else {}),
+                    **({"short_bridge": True} if short_bridge else {}),
                     **landing, "quality": quality,
                 })
                 if on_review:

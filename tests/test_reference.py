@@ -305,3 +305,57 @@ def test_early_compact_retry_depends_on_the_miss(tmp_path, miss, compact):
         result = manager.film_source_motion(home, path, 15)
     assert [call.get("pass_latents") for call in calls] == [None, 14 if compact else None]
     assert [t["missed"] for t in result["review"]["takes"]] == [miss, ""]
+
+
+def test_framing_fallback_survives_resume_and_matches_return(tmp_path):
+    from studio.motions import _listening_direction, _LISTENING_DIRECTIONS
+
+    normal, webcam, locked = _LISTENING_DIRECTIONS
+    failures = [{"direction": normal, "missed": "held its framing"}] * 2
+    assert _listening_direction(failures[:1]) == normal
+    assert _listening_direction(failures) == webcam
+    assert _listening_direction(failures + [{"direction": webcam, "missed": ""}]) == webcam
+    assert _listening_direction(failures + [{"direction": webcam, "missed": "held its framing"}] * 2) == locked
+    home = tmp_path / "home.png"
+    home.write_bytes(b"portrait")
+    manager = MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks")
+
+    def request(url, payload=None, timeout=None):
+        if url.endswith("/health"):
+            return {"capabilities": {"adaptive_cut": True, "studio_landing": True}}
+        assert payload["prompt"] == payload["return_prompt"] == "webcam"
+        Path(payload["export_mp4_path"]).write_bytes(b"video")
+        assert "adaptive_cut" not in payload and payload["decoupled_return"]
+        assert payload["pass_latents"] == 10 and payload["tail_blend_frames"] == 0
+        assert payload["gesture_frames"] == 41 and payload["bookend_frame"] == 63
+        return dict(decoupled_return=True, latent_b64="AA==", gesture_frames=41,
+                    total_frames=96, return_frames=55, bookend_frame=63)
+
+    def encode(base, text, **kwargs):
+        return {normal: "default", webcam: "webcam"}[text]
+
+    with (
+        patch("studio.motions._http_json", side_effect=request),
+        patch("studio.motions.ensure_ltx_prompt", side_effect=encode),
+        patch("studio.motions.clip_quality", return_value={"frames": 96, "seam_db": 48}),
+        patch("studio.motions.motion_miss", return_value=""),
+        patch("studio.guided.assembly.finish_take", return_value=30),
+    ):
+        take = manager.film_source_motion(home, tmp_path / "idle-warm-b.mp4", 19, rest_history=failures)
+    assert take["review"]["takes"][0]["direction"] == webcam
+
+
+def test_failed_short_returns_revisit_the_proven_adaptive_direction():
+    from studio.motions import _listening_plan, _LISTENING_DIRECTIONS, REST_TAKES
+
+    normal, webcam, locked = _LISTENING_DIRECTIONS
+    accepted = {"direction": locked, "missed": ""}
+    miss = {"direction": webcam, "missed": "held its framing", "short_bridge": True}
+    failed = [miss] * REST_TAKES
+    assert _listening_plan(failed)[1:] == (True, False)
+    history = [accepted, *failed]
+    for _ in range(REST_TAKES):
+        assert _listening_plan(history) == (locked, False, True)
+        history.append({"direction": locked, "missed": "held its framing"})
+    assert _listening_plan(history)[1:] == (True, False)
+    assert _listening_plan([accepted, dict(accepted, short_bridge=True), *failed])[1:] == (True, False)

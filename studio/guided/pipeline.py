@@ -178,10 +178,12 @@ def prepare(args):
             if resume and path.exists():
                 path.rename(work / f"{name}.incomplete-{state['round']}.mp4")
             previous = list(state["misses"].get(name, []))
+            rest_history = [t for c, f in filmed.items() if c in IDLES for t in f["takes"]]
             print("Filming", name, flush=True)
             result = manager.film_source_motion(
                 portrait, path, seed, on_review=record_review, spare_rest_seeds=spare_rest_seeds,
                 audition=audition,
+                rest_history=rest_history + previous if name in IDLES else None,
             )
             filmed[name] = {"sha256": digest(path), "takes": previous + result["review"]["takes"]}
             if not audition:

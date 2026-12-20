@@ -53,6 +53,10 @@ def psnr(a, b):
     return float(10 * np.log10(255**2 / max(1e-6, float(np.mean((a.astype("f") - b) ** 2)))))
 
 
+class AbruptReturn(ValueError):
+    """Only a sudden step on the way home can retry with a longer ease."""
+
+
 def finish_take(path, portrait):
     """Finish the raw engine export once. Both preview and encoder read this file."""
     import cv2 as cv
@@ -75,19 +79,25 @@ def finish_take(path, portrait):
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         result = Path(tmp) / "clip.mp4"
         write_movie(result, aligned(frames, home))
-        check_edges(decoded(result), home)
+        try:
+            check_edges(decoded(result), home)
+        except AbruptReturn:
+            # Revisit the original frames. Never compound a correction or
+            # change playback speed. Check every added interval at full quality.
+            write_movie(result, aligned(frames, home, landing_span=6))
+            check_edges(decoded(result), home, landing_span=6)
         result.replace(path)
     return score
 
 
-def check_edges(movie, home):
+def check_edges(movie, home, *, landing_span=3):
     """Review the actual decoded edges, including sub-second stops."""
-    first, last = [], deque(maxlen=4)
+    first, last = [], deque(maxlen=landing_span + 1)
     for frame in movie:
         if len(first) < 4:
             first.append(frame)
         last.append(frame)
-    if len(first) < 4:
+    if len(first) < 4 or len(last) < landing_span + 1:
         raise ValueError("Incomplete clip")
     edges = (first, list(reversed(last)))
     if any(still_steps(edge) for edge in edges):
@@ -95,9 +105,11 @@ def check_edges(movie, home):
     score = min(psnr(edge[0], home) for edge in edges)
     if score < 35:
         raise ValueError(f"Decoded endpoint only {score:.1f} dB against portrait")
-    edge_db = min(psnr(edge[i], edge[i + 1]) for edge in edges for i in range(3))
+    step_db = [min(psnr(a, b) for a, b in zip(edge, edge[1:])) for edge in edges]
+    edge_db = min(step_db)
     if edge_db < 31:
-        raise ValueError(f"Abrupt motion at a cut ({edge_db:.1f} dB)")
+        error = AbruptReturn if step_db[0] >= 31 else ValueError
+        raise error(f"Abrupt motion at a cut ({edge_db:.1f} dB)")
     return score, edge_db, (first[0], last[-1])
 
 

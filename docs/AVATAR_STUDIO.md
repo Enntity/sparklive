@@ -58,6 +58,10 @@ With `capabilities.studio_landing`, Studio asks for the raw return with the port
 
 On engines with `studio_landing`, a failure to hold framing, stay quiet or settle back at the portrait switches the next attempt to 105 frames. A weak or blink-only performance gets another full-length chance. After two misses all adaptive retries use the shorter performance. Studio still chooses the cut after filming. Custom directions, tightly timed gestures and older engines keep their existing timing. The guided nod and head shake continue to use depth guides. This processing happens during authoring and adds no work to calls.
 
+For repeated framing failures on standard listening idles, Studio changes to a webcam listening prompt for both passes. To limit a push toward the camera during the return, it can use a fixed two-pass shot with 41 + 55 or 57 + 63 frames. The first pass is still free to move. The second targets the final visible frame. See `short_bridge` and `direction` in the take history. Guided batches keep a successful direction for subsequent listening clips. If short returns repeatedly fail, Studio can revisit a previously successful adaptive direction with fresh seeds.
+
+A motion jump confined to the return can trigger a second alignment from the raw take over the last six frames. Studio checks all six intervals against the same cutoff, keeps the original frame count and rejects holds or failed face alignment. An abrupt start still rejects the take.
+
 **Rest and accents**
 
 - **Rest** cycles through four quiet performances in shuffled order. A blink alone is insufficient. Studio checks the lower face and shoulders, rejects freezes and caps apparent zoom at 2%. Bright hair and textured clothing can change many pixels during a small turn. For large appearance changes, Studio also checks how quickly the face shifts over six frames, how far the head turns and how close the face gets to its starting point before the blend.

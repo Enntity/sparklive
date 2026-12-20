@@ -63,7 +63,7 @@ def _registered(a, b, t, *, check=False):
     return cv.addWeighted(left, 1 - t, right, t, 0)
 
 
-def aligned(frames, home, *, directed=False, imported=False):
+def aligned(frames, home, *, directed=False, imported=False, landing_span=3):
     """Fit whole playback chunks without padding the portrait or slowing the action."""
     if len(frames) < 24:
         raise ValueError("Clip shorter than one chunk")
@@ -115,8 +115,9 @@ def aligned(frames, home, *, directed=False, imported=False):
             pixels = _registered(pixels, frames[lo + 1], t - lo)
         if not intro and i < 4:
             pixels = _registered(home, pixels, i / 4, check=True)
-        elif not outro and remaining < 3:
-            pixels = _registered(pixels, home, 1 - (remaining + 0.4) / 3.4, check=True)
+        elif not outro and remaining < landing_span:
+            t = 1 - (remaining + 0.4) / (landing_span + 0.4)
+            pixels = _registered(pixels, home, t ** 1.5 if landing_span > 3 else t, check=True)
         yield pixels
     for j in range(outro):
         yield _registered(frames[-1], home, (j + 1) / (outro + 0.5), check=True)
