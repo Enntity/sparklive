@@ -150,7 +150,7 @@ def test_offline_idle_uses_studio_without_installing_or_changing_the_active_bank
         patch("studio.motions.motion_miss", side_effect=["held its framing", ""]),
         patch("studio.motions.add_bank_clip") as install,
     ):
-        result = forge.film_source_idle(home, trial, 331, on_review=review_log.append)
+        result = forge.film_source_motion(home, trial, 331, on_review=review_log.append)
         install.assert_not_called()
     assert not result["compiled"]
     assert [take["seed"] for take in review_log] == [331, 332]
@@ -160,7 +160,7 @@ def test_offline_idle_uses_studio_without_installing_or_changing_the_active_bank
         assert body["image_path"] == str(home)
         assert body["decoupled_return"] and body["bookend_frame"] == 84
     with pytest.raises(ValueError):
-        forge.film_source_idle(home, trial, 331)
+        forge.film_source_motion(home, trial, 331)
 
 
 def test_prepared_idle_cannot_change_before_finish(tmp_path):
@@ -201,3 +201,132 @@ def test_partial_rebuild_keeps_studio_take_history_in_the_source():
     assert saved["review"]["takes"] == takes
     assert "review" not in clip_metadata(saved)
     assert "review" not in generated_entry("nod")
+
+
+def test_face_can_fail_before_a_matching_last_frame():
+    from studio.motion_review import motion_miss
+
+    q = dict(seam_db=48, residual=0.12, face_return=0.01, zoom=0.01, held=False, motion=0.03, posture=0.04)
+    for name in ("laugh", "smile"):
+        assert not motion_miss(q, one_shot=True, clip_id=name)
+        for change in (dict(residual=0.37), dict(face_return=0.027), dict(zoom=0.08)):
+            assert motion_miss({**q, **change}, one_shot=True, clip_id=name)
+    assert not motion_miss({**q, "residual": 0.37}, one_shot=True, clip_id="wave")
+
+
+def test_studio_laugh_returns_in_two_passes(tmp_path):
+    from studio.motions import MotionForgeManager
+
+    home = tmp_path / "portrait.png"
+    home.touch()
+    clip = tmp_path / "laugh.mp4"
+
+    def request(url, payload=None, timeout=None):
+        if url.endswith("/health"):
+            return {"capabilities": {"motion_forge": True}}
+        assert payload["frames"] == 120 and payload["gesture_frames"] == 57
+        assert payload["pass_latents"] == 10 and payload["bookend_frame"] == 60
+        assert payload["decoupled_return"] and payload["tail_blend_frames"] == 10
+        clip.write_bytes(b"movie")
+        return dict(
+            latent_b64="AA==",
+            decoupled_return=True,
+            total_frames=120,
+            gesture_frames=57,
+            return_frames=63,
+            bookend_frame=60,
+        )
+
+    with (
+        patch("studio.motions._http_json", side_effect=request),
+        patch("studio.motions.ensure_ltx_prompt", return_value="encoded"),
+        patch("studio.motions.clip_quality", return_value={"frames": 120}),
+        patch("studio.motions.motion_miss", side_effect=["settled", ""]),
+    ):
+        result = MotionForgeManager(
+            "http://example.invalid", tmp_path, tmp_path / "banks"
+        ).film_source_motion(home, clip, 123)
+    assert [t["seed"] for t in result["review"]["takes"]] == [123, 124]
+
+
+def test_export_and_install_selected_studio_pack(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from zipfile import ZipFile
+    from studio.guided.bundle import export
+    from studio.builder import adopt_shipped_avatars
+
+    monkeypatch.delenv("SPARKLIVE_RUNTIME_BINDINGS", raising=False)
+    folder = tmp_path / "pack"
+    src = folder / "source"
+    banks = folder / "banks"
+    src.mkdir(parents=True)
+    banks.mkdir()
+    (folder / "preview.mp4").write_bytes(b"preview")
+    (folder / "review.json").write_text(json.dumps({"accepted": {"nod": {"after": {"frames": 96}}}}))
+    (src / "manifest.json").write_text(
+        json.dumps(dict(entityId="test", home="crop.png", clips=[dict(id="nod", video="nod.mp4")]))
+    )
+    (src / "crop.png").write_bytes(b"portrait")
+    (src / "nod.mp4").write_bytes(b"nod")
+    (src / "private.txt").write_bytes(b"discard")
+    (banks / "test_wander_manifest.json").write_text(
+        json.dumps(dict(entity="test", clips=[dict(id="nod", num_frames_25fps=96)], pack_tier="core"))
+    )
+    (banks / "test_wander_bank.safetensors").write_bytes(b"latents")
+    minds = tmp_path / "profiles.json"
+    minds.write_text(
+        json.dumps(
+            {"test": {"persona": "Loves poetry", "private": "discard"}, "other": {"persona": "discard"}}
+        )
+    )
+    out = tmp_path / "out.zip"
+    export([folder], out, minds)
+    with ZipFile(out) as archive:
+        assert not any(b"discard" in archive.read(file) for file in archive.namelist())
+        archive.extractall(tmp_path / "box")
+    state = tmp_path / "state"
+    cli = [sys.executable, str(tmp_path / "box/install.py"), "--state-dir", str(state)]
+    subprocess.run([*cli, "--check", "all"], check=True)
+    assert not state.exists()
+    pins = state / "runtime-identities"
+    pins.mkdir(parents=True)
+    pin = pins / "test.pin"
+    pin.touch()
+    assert subprocess.run([*cli, "all"]).returncode
+    pin.unlink()
+    subprocess.run([*cli, "test"], check=True)
+    assert json.loads((state / "minds.json").read_text())["test"]["persona"] == "Loves poetry"
+    assert (state / "avatars/test-avatar/identity/home.png").read_bytes() == b"portrait"
+    adopt_shipped_avatars(state / "avatars", tmp_path / "assets/banks")
+    assert (tmp_path / "assets/banks/test_wander_bank.safetensors").read_bytes() == b"latents"
+    assert subprocess.run([*cli, "all"]).returncode
+    (tmp_path / "box/test-avatar/nod.mp4").write_bytes(b"bad")
+    assert subprocess.run([*cli, "--check", "all"]).returncode
+
+
+def test_only_a_weak_nod_changes_guide(tmp_path):
+    from studio.guided.pipeline import render
+    from studio.guided.models import digest
+    from studio.motion_review import WEAK_NOD
+
+    assert motion("nod", emphatic=True)[:, 0].max() > motion("nod")[:, 0].max()
+    guide = tmp_path / "nod-clear.latent"
+    guide.write_bytes(b"stronger")
+    job = {"clips": ["nod", "head-shake"], "seed": 3, "clear_nod": digest(guide)}
+    args = argparse.Namespace(work=tmp_path, renderer="render", ltx_pack="pack", resume=False, attempts=2)
+    calls = []
+
+    def generate(argv, check):
+        calls.append(argv[5:])
+        for name in argv[5:]:
+            (tmp_path / (name + ".rgb")).write_text(name)
+
+    with (
+        patch("subprocess.run", side_effect=generate),
+        patch("studio.guided.pipeline.validate_take", side_effect=[ValueError(WEAK_NOD), None, None]),
+    ):
+        render(args, job)
+    assert calls == [["nod", "head-shake"], ["nod-clear"]]
+    assert (tmp_path / "nod.rgb").read_text() == "nod-clear"
+    assert json.loads((tmp_path / "takes.json").read_text())["nod"][-1]["guide"] == "nod-clear"

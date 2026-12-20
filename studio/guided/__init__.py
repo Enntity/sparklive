@@ -4,12 +4,17 @@
 from pathlib import Path
 
 IDLES = ("idle-warm", "idle-warm-b", "idle-warm-c", "idle-warm-d")
+FILMED = (*IDLES, "laugh")
 GESTURES = ("nod", "head-shake")
 DEFAULTS = (*IDLES, *GESTURES)
 
 
 def configure(parser):
     sub = parser.add_subparsers(dest="guided_action", required=True)
+    bundle = sub.add_parser("bundle", help="Export compiled Studio packs as one installable ZIP")
+    bundle.add_argument("packs", type=Path, nargs="+", help="Finished directories with source/ and banks/")
+    bundle.add_argument("--output", required=True, type=Path)
+    bundle.add_argument("--minds", type=Path, help="Include only the selected avatars' persona text")
     for command in ("setup", "prepare", "render", "finish"):
         p = sub.add_parser(command)
         if command in ("setup", "prepare"):
@@ -23,7 +28,7 @@ def configure(parser):
             prompt = p.add_mutually_exclusive_group()
             prompt.add_argument("--prompt-cache", type=Path)
             prompt.add_argument("--prompt", type=Path)
-            p.add_argument("--clips", nargs="+", choices=DEFAULTS, default=DEFAULTS)
+            p.add_argument("--clips", nargs="+", choices=(*FILMED, *GESTURES), default=DEFAULTS)
             p.add_argument("--seed", type=int, default=12917)
         if command == "render":
             p.add_argument(

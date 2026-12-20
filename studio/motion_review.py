@@ -122,6 +122,7 @@ def portrait_motion(small: Any, landing: int) -> dict[str, float]:
         "dip": float(dip.max()),
         "tilt": float(np.ptp(left_face[1] - right_face[1])),
         "landing_offset": float(np.hypot(x[-1], y[-1])),
+        "face_return": float(np.linalg.norm(face[:, :, -1], axis=1).max()),
         "sway": float(np.ptp(x)),
         "turn": float(turn),
         "vertical": float(np.ptp(y)),
@@ -195,6 +196,9 @@ def clip_quality(mp4_path: Path) -> dict[str, Any] | None:
     }
 
 
+WEAK_NOD = "dipped the chin and lifted it again"
+
+
 def motion_miss(
     quality: dict[str, Any], *, one_shot: bool = False, rest: bool = False, clip_id: str = ""
 ) -> str:
@@ -203,6 +207,14 @@ def motion_miss(
         return "closed the loop"
     if quality["residual"] > (GESTURE_RESIDUAL_OK if one_shot else HOME_RESIDUAL_OK):
         return "came back to the portrait"
+    # A hand may still be moving as a gesture ends. In a facial performance
+    # that tolerance can produce two sets of eyes during the final blend.
+    # Check both cheeks independently: a tilt can cancel in the mean.
+    if clip_id in {"laugh", "smile"}:
+        if quality["residual"] > HOME_RESIDUAL_OK or quality.get("face_return", quality.get("landing_offset", 1.0)) > 0.018:
+            return "settled the expression before the final blend"
+        if quality["zoom"] > ZOOM_OK:
+            return "held its framing"
     if clip_id in {"nod", "head-shake"}:
         if quality["landing_offset"] > HEAD_OFFSET_OK:
             return "returned the face before the final blend"
@@ -242,7 +254,7 @@ def motion_miss(
     if clip_id in {"wave", "thumbs-up", "peace", "shrug", "laugh"} and quality["posture"] < 0.008:
         return "moved beyond a blink"
     if clip_id == "nod" and quality["dip"] < max(0.02, quality["sway"], quality["tilt"]):
-        return "dipped the chin and lifted it again"
+        return WEAK_NOD
     # A centered nod can be more emphatic. Combining a deep dip with
     # large sideways movement or tilt reads as a bow much sooner.
     if clip_id == "nod" and quality["dip"] + max(quality["sway"], quality["tilt"]) > 0.15:

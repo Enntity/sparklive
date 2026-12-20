@@ -18,7 +18,7 @@ FPS = 25
 CHANNELS = ("pitch", "yaw", "roll")
 
 
-def motion(clip: str) -> np.ndarray:
+def motion(clip: str, *, emphatic=False) -> np.ndarray:
     """Return the head rotation vector in degrees for each gesture frame."""
     t = np.arange(frame_count(clip)) / FPS
 
@@ -32,6 +32,10 @@ def motion(clip: str) -> np.ndarray:
         )
         keys[:, 1] = 1.4 * beat(1.43, 0.47)
         keys[:, 2] = 3 * beat(1.2, 0.55)
+        if emphatic:
+            # On some faces LTX turns the first guide into a sideways
+            # glance. Keep its beat but put more travel into pitch.
+            keys *= (1.50, 0.5, 0.35)
     elif clip == "head-shake":
         yaw = 16 * beat(0.69, 0.17) - 17 * beat(1.14, 0.17) + 13 * beat(1.58, 0.17) - 9 * beat(2.01, 0.19)
         keys[:, 0] = 2 * beat(1.24, 0.72)
@@ -52,19 +56,28 @@ class Portrait:
             raise ValueError("Expected a finite depth map")
         depth = cv.resize(normalized_depth.astype("f"), (768, 768))
         y, x = np.mgrid[:768, :768].astype("f") / 3
-        fg = depth > 0.39
+        # Depth Anything gives relative depth. The nearest thing in the
+        # image can be a collar or a shoulder. Put the near cheek at the
+        # same depth across portraits before separating head and room.
+        cheek = float(np.percentile(depth[210:423, 270:495], 95))
+        if cheek <= 0.0:
+            raise ValueError("Expected a foreground face")
+        depth = np.minimum(depth * (0.90 / cheek), 1.0)
+        fg = depth > 0.56
         if not 0.1 < fg.mean() < 0.85 or not fg[320, 384]:
             raise ValueError("Use a centered head-and-shoulders portrait against a clear background")
         # Find the neck at the narrowest point below the face.
-        spans = fg[480:630, :].sum(axis=1)
-        neck = (480 + int(np.argmin(np.convolve(spans, np.ones(9), mode="valid"))) + 4) / 3
+        spans = fg[435:630, :].sum(axis=1)
+        neck = (435 + int(np.argmin(np.convolve(spans, np.ones(9), mode="valid"))) + 4) / 3
         left, right = np.percentile(x[fg & (y > 54) & (y < 136)], (1, 99))
         self.cx = float((left + right) / 2)
         radius = float((right - left) / 2)
         if not 42 < radius < 120 or not 90 < self.cx < 166:
             raise ValueError("Center and crop the head so shoulders and both sides of the face are visible")
         self.pivot = np.array([self.cx, neck - radius, 0], "f")
-        self.scale = 2 * radius
+        # The size of the face on screen varies more than its physical
+        # depth. Preserve a readable pitch and yaw for wider portraits.
+        self.scale = max(132.0, 2 * radius)
         head = (
             fg
             & (y < neck)

@@ -24,7 +24,7 @@ Provide either your own assets or let Glitter generate them on-demand:
 
 ### How Studio films motion
 
-For repeatable listening idles, nods and head shakes, use the [guided motion CLI](GUIDED_MOTION.md). It can preserve existing footage, replace individual takes and check every decoded transition before building a new bank.
+For repeatable listening idles, nods, head shakes, laughs and installable ZIP exports, use the [guided motion CLI](GUIDED_MOTION.md). It can preserve existing footage, replace individual takes and check every decoded transition before building a new bank.
 
 In the browser’s LTX-2.5 forge, every standard idle and gesture starts from the portrait. The first pass has **no target end frame**. The second pass continues from the first pass’s actual motion and returns to the portrait. Only the last ten frames ease onto the shared pose. This keeps the transition predictable without asking the model to hold the same picture at both ends of the performance. Every retry follows the same rule.
 

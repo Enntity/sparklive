@@ -8,8 +8,9 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from ..motion_review import WEAK_NOD
 from ..source_pack import face_crop, home_image, read_manifest, resolve_pack_dir
-from . import DEFAULTS, GESTURES, IDLES
+from . import FILMED, GESTURES
 from .models import digest, encode, project_weights, verify
 
 PROMPT = "Static camera. A silent portrait. The person breathes slowly, looking steadily at the viewer with a calm expression. Only subtle natural movement."
@@ -69,9 +70,9 @@ def prepare(args):
         shutil.copyfile(path, work / name)
     # Let Studio perform the whole idle. The depth adapter guides deliberate
     # gestures only. An idle-only rebuild needs no adapter or renderer.
-    idles = [name for name in args.clips if name in IDLES]
+    performances = [name for name in args.clips if name in FILMED]
     filmed = {}
-    if idles:
+    if performances:
         from ..motions import MotionForgeManager
 
         portrait = work / "portrait.png"
@@ -84,13 +85,13 @@ def prepare(args):
 
         def record_review(take):
             print(take["seed"], take["missed"] or "accepted", flush=True)
-            with (work / "idle-takes.jsonl").open("a") as log:
+            with (work / ("idle-takes.jsonl" if name != "laugh" else "laugh-takes.jsonl")).open("a") as log:
                 log.write(json.dumps({"clip": name, **take}) + "\n")
 
-        for name in idles:
+        for name in performances:
             print("Filming", name, flush=True)
             path = work / (name + ".mp4")
-            result = manager.film_source_idle(portrait, path, args.seed or 1, on_review=record_review)
+            result = manager.film_source_motion(portrait, path, args.seed or 1, on_review=record_review)
             filmed[name] = {"sha256": digest(path), "takes": result["review"]["takes"]}
             print("Accepted", name, filmed[name]["takes"][-1]["seed"], flush=True)
     if gestures:
@@ -98,6 +99,7 @@ def prepare(args):
         encode(args.models, work, home, gestures)
     record = {
         "version": 3,
+        "clear_nod": digest(work / "nod-clear.latent") if "nod" in gestures else None,
         "filmed": filmed,
         "clips": args.clips,
         "seed": args.seed,
@@ -150,8 +152,21 @@ def render(args, job):
         seed = (job["seed"] + attempt * 7919) % (2**32)
         needed = [c for c in pending if offset or c not in cached or digest(work / (c + ".rgb")) != cached[c]]
         cached = {}
+        guides = {c: c for c in pending}
+        if "nod" in needed and job.get("clear_nod") and history["nod"]:
+            previous = history["nod"][-1]
+            if WEAK_NOD in previous["rejection"]:
+                if digest(work / "nod-clear.latent") != job["clear_nod"]:
+                    raise ValueError("Prepared guide changed")
+                guides["nod"] = "nod-clear"
         if needed:
-            subprocess.run([args.renderer, args.ltx_pack, work, str(seed), "gesture", *needed], check=True)
+            subprocess.run(
+                [args.renderer, args.ltx_pack, work, str(seed), "gesture", *(guides[c] for c in needed)],
+                check=True,
+            )
+            for c in needed:
+                if guides[c] != c:
+                    (work / (guides[c] + ".rgb")).replace(work / (c + ".rgb"))
         for c in pending.copy():
             reason = ""
             try:
@@ -160,7 +175,9 @@ def render(args, job):
                 reason = str(exc)
             else:
                 pending.remove(c)
-            history[c].append({"seed": seed, "rejection": reason, "sha256": digest(work / (c + ".rgb"))})
+            history[c].append(
+                {"guide": guides[c], "seed": seed, "rejection": reason, "sha256": digest(work / (c + ".rgb"))}
+            )
             print(c, seed, reason or "accepted", flush=True)
         log.write_text(json.dumps(history, indent=2))
         if not pending:
@@ -170,7 +187,11 @@ def render(args, job):
 
 
 def run(args):
-    if args.guided_action == "setup":
+    if args.guided_action == "bundle":
+        from .bundle import export
+
+        export(args.packs, args.output, args.minds)
+    elif args.guided_action == "setup":
         verify(args.models, download=True)
     elif args.guided_action == "prepare":
         prepare(args)
@@ -180,8 +201,8 @@ def run(args):
         if (
             job["version"] != 3
             or not job["clips"]
-            or not set(job["clips"]) <= set(DEFAULTS)
-            or set(job["filmed"]) != set(job["clips"]).intersection(IDLES)
+            or not set(job["clips"]) <= set((*FILMED, *GESTURES))
+            or set(job["filmed"]) != set(job["clips"]).intersection(FILMED)
             or any(digest(work / (c + ".mp4")) != item["sha256"] for c, item in job["filmed"].items())
             or digest(work / "home.raw") != job["home_sha256"]
             or any(

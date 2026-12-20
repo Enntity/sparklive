@@ -145,8 +145,9 @@ def encode(models, work, home, clips):
     torch.cuda.set_per_process_memory_fraction(0.14)
     model = video_encoder(models)
     with torch.inference_mode():
-        for name in clips:
-            frames = np.stack([portrait.render(row) for row in motion(name)])
+        for name in [*clips, *(["nod-clear"] if "nod" in clips else [])]:
+            track = motion("nod", emphatic=True) if name == "nod-clear" else motion(name)
+            frames = np.stack([portrait.render(row) for row in track])
             x = torch.tensor(frames, device="cuda", dtype=torch.bfloat16) / 127.5 - 1
             out = model(x[None, None].expand(1, 3, -1, -1, -1).contiguous())
             if out.shape != (1, 128, 1 + (len(frames) - 1) // 8, 8, 8) or not out.isfinite().all():

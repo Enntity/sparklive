@@ -70,3 +70,29 @@ python tools/compile_entity_pack.py --pack take-01/source.tar.gz --glitter-url "
 Pass `--clips idle-warm-b --seed 7301` to prepare and use the previous export as `--pack`. The other IDs are retained if they pass review. Compatible H.264 clips with matching bookends can be retained byte for byte. Any failed import stops the build by default. To intentionally omit failed imports pass `--skip-rejected-imports` to finish and check the rejection list. If a guided clip exhausts its attempts the build stops. Check `takes.json` in the work directory for the seed and reason for each rejection. The input and active banks remain untouched.
 
 Use `python bin/sparklive guided prepare --help` for the supported IDs. The current guide assumes a stationary, centered portrait. Long hair covering the collar, strong occlusion, non-frontal poses and extreme proportions can confuse depth or motion estimates. Check the eyes, jaw, neck, silhouette and background in the preview.
+
+### Film a fresh laugh
+
+The browser and CLI use the same standard laugh. The first 57 frames give the expression room to develop. The second pass has 63 frames for the return. Studio checks the face on both sides just before the last ten frames blend into the portrait. This catches a double exposure that a perfect final frame can hide. The result can be a quiet smile or a larger laugh. Review the performance in context.
+
+```bash
+python bin/sparklive guided prepare --pack take-01/source --work work-02 \
+  --clips laugh --seed 7301 --glitter-url "$ENGINE"
+python bin/sparklive guided finish --work work-02 --output take-02 --glitter-url "$ENGINE"
+```
+
+For nods and head shakes, Studio estimates depth relative to the center of the face. This helps when a shoulder is closer to the camera. If the first nod lacks a clear dip and recovery, the next attempt uses a stronger pitch with less sideways tilt. Both guides use the same timing and acceptance checks. The selected guide and seed for each attempt appear in `takes.json`. Re-run prepare in a new directory to enable the alternate guide on an older project.
+
+### Share a selection
+
+Bundle one or more finished directories after compilation. Each must contain `source/`, `banks/`, `review.json` and `preview.mp4`. Keep each build together. The exporter compares clip IDs and lengths but cannot detect a different recording of the same length. Check the source manifest, review records, voices and persona for material you want to share. The optional `--minds /path/to/minds.json` reads only the selected avatars' persona text for export. Omit it to use the source persona, if present.
+
+```bash
+python bin/sparklive guided bundle --output avatars.zip take-02 another-finished-pack
+unzip avatars.zip -d avatars
+cd avatars
+python3 install.py --state-dir /path/to/deploy/state --check all
+python3 install.py --state-dir /path/to/deploy/state all
+```
+
+Only run installers from trusted sources. Checksums detect damaged files, not who sent them. Stop Studio before installing. Use the same runtime bindings environment as the server and pass `--banks-dir` if the server uses a custom bank directory. Replace `all` with individual avatar IDs to install a subset. The installer checks for conflicts, adds local direct-chat profiles and copies the selected packs. Studio adopts their compiled banks at startup. No runtime identities or service credentials are provisioned. The preview movies play the motion clips at 25 fps without audio.
