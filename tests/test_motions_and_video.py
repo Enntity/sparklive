@@ -314,12 +314,11 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             self.assertFalse(clip["one_shot"])
             # a mood is an excursion from the portrait, not a different still
             self.assertTrue(clip["image_path"].endswith("identity/home.png"))
-        # an accent is 4.8 s. A clip to rest on is 7.7 s, so rest takes longer to come round again:
-        # one longer free pass (14 latent frames, 105 frames) and its bridge, never passes chained
+        # Both run for 4.8 s. Rest gives more time to the return.
         accent, rest = filmed["idle-curious"], filmed["idle-warm"]
         self.assertEqual((accent["frames"], accent["gesture_frames"]), (120, 73))
         self.assertNotIn("pass_latents", accent)
-        self.assertEqual((rest["frames"], rest["gesture_frames"], rest["pass_latents"]), (192, 105, 14))
+        self.assertEqual((rest["frames"], rest["gesture_frames"], rest["pass_latents"]), (120, 33, 14))
         self.assertEqual([p for p, _ in self.glitter_requests if p == "/v1/images/edits"], [])
         # each idle is directed in its own words; the camera is described, never a zoom to avoid
         directions = [t for t in encoded if "Static camera" in t]
@@ -380,10 +379,10 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         tensors = _read_safetensors(bank)
         # the bank keeps its faces and gains each clip as latents, the form hand-made packs use
         self.assertEqual(tensors["anchor.curious"][2], tensors["anchor.neutral"][2])
-        self.assertEqual(tensors["clip.idle-warm"], ("BF16", [128, 40, 16, 16], _clip_latents("idle-warm", 192)))
+        self.assertEqual(tensors["clip.idle-warm"], ("BF16", [128, 25, 16, 16], _clip_latents("idle-warm", 120)))
         easy = filmed["idle-warm-b"]
         self.assertEqual((easy["frames"], easy["gesture_frames"], easy["pass_latents"], easy["bookend_frame"]),
-                         (120, 17, 16, 100))
+                         (120, 33, 14, 84))
         self.assertEqual(tensors["clip.idle-warm-b"], ("BF16", [128, 25, 16, 16], _clip_latents("idle-warm-b", 120)))
         self.assertEqual(tensors["clip.idle-breath"], ("BF16", [128, 25, 16, 16], _clip_latents("idle-breath", 120)))
         self.assertEqual(tensors["clip.nod"], ("BF16", [128, 10, 16, 16], _clip_latents("nod", 48)))
@@ -392,7 +391,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertEqual({k for k in tensors if k.startswith("clip.")}, {f"clip.{cid}" for cid in clips})
         warm = clips["idle-warm"]
         self.assertEqual((warm["mood"], warm["one_shot"], warm["is_base_idle"], warm["bookended"]), ("warm", False, True, True))
-        self.assertEqual((warm["num_frames_25fps"], warm["num_latents"], warm["num_chunks"]), (192, 40, 8))
+        self.assertEqual((warm["num_frames_25fps"], warm["num_latents"], warm["num_chunks"]), (120, 25, 5))
         # a clip to rest on stays near the portrait, so the engine may leave it part-way for a
         # gesture or a change of mood; a gesture is left as the engine plays gestures
         self.assertEqual(warm["anchor_mood"], "neutral")
@@ -505,7 +504,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         await self._build_nova_bank()
         await self._film_idle_with_takes([(0.30, 0.015)] * (REST_TAKES - 2) + [(0.08, 0.003), (0.08, 0.012)])
         takes = [b for path, b in self.glitter_requests if path == "/v1/live/forge_gesture"]
-        self.assertEqual([b["frames"] for b in takes], [192, 192, 144, 144, 120, 120, 168, 144])
+        self.assertEqual([b["frames"] for b in takes], [120, 144, 120, 144])
         self.assertTrue(all(s["decoupled"] for s in STANDARD_MOTION_CATALOG))
         for take in takes:
             self.assertTrue(take["decoupled_return"] and take["bookend_home"])
@@ -514,20 +513,16 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             self.assertTrue(take["return_prompt"])
             self.assertLess(take["gesture_frames"], take["frames"])
 
-    async def test_repeated_camera_push_uses_a_compact_take_and_rejects_agreement(self):
+    async def test_repeated_camera_push_keeps_listening_with_fresh_seeds(self):
         await self._build_nova_bank()
         camera = {**GOOD_TAKE, "zoom": 0.06}
-        quiet = {**GOOD_TAKE, "dip": 0.006, "turn": 0.009}
-        with unittest.mock.patch(
-            "studio.motions.clip_quality",
-            side_effect=[camera, camera, {**quiet, "dip": 0.02}, {**quiet, "turn": 0.019}, quiet],
-        ):
+        with unittest.mock.patch("studio.motions.clip_quality", side_effect=[camera, camera, GOOD_TAKE]):
             await self._stream(clips=["idle-warm"], force=True, seed=12345)
         takes = [b for path, b in self.glitter_requests if path == "/v1/live/forge_gesture"]
-        self.assertEqual([b["seed"] for b in takes], [12345, 12346, 12345, 12346, 12347])
-        self.assertNotEqual(takes[0]["prompt"], takes[2]["prompt"])
-        for take in takes[2:]:
-            self.assertEqual((take["frames"], take["gesture_frames"], take["bookend_frame"]), (96, 41, 63))
+        self.assertEqual([b["seed"] for b in takes], [12345, 12346, 12347])
+        for take in takes:
+            self.assertEqual(take["prompt"], takes[0]["prompt"])
+            self.assertEqual(take["return_prompt"], take["prompt"])
             self.assertFalse(take["one_shot"])
             self.assertTrue(take["decoupled_return"])
 
@@ -1518,9 +1513,16 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
 def test_quiet_listening_can_move_detailed_hair_without_a_gesture():
     from studio.motion_review import motion_miss
 
-    q = {**GOOD_TAKE, "frames": 192, "reach": 0.48, "tilt": 0.064, "face_step_6": 0.016}
+    # A real slow change of angle against a detailed portrait, rounded
+    # to frame fractions. The old appearance cutoffs rejected this take.
+    q = {
+        **GOOD_TAKE, "frames": 144, "reach": 0.516, "tilt": 0.080, "face_step_6": 0.027,
+        "sway": 0.058, "landing_offset": 0.006, "face_return": 0.012, "motion": 0.031,
+        "zoom": 0.016, "dip": 0.001, "turn": 0.005, "residual": 0.105,
+    }
     assert not motion_miss(q, rest=True)
     for key, value in [
+        ("dip", 0.022), ("turn", 0.025), ("face_return", 0.024),
         ("face_step_6", 0.04), ("landing_offset", 0.022), ("tilt", 0.10),
         ("sway", 0.08), ("motion", 0.04), ("reach", 0.63), ("frames", 72),
         ("zoom", 0.03), ("residual", 0.2), ("held", True),

@@ -136,8 +136,8 @@ def test_offline_idle_uses_studio_without_installing_or_changing_the_active_bank
         return {
             "decoupled_return": True,
             "latent_b64": "AA==",
-            "total_frames": 192,
-            "gesture_frames": 105,
+            "total_frames": payload["frames"],
+            "gesture_frames": payload["gesture_frames"],
             "return_frames": 87,
             "bookend_frame": 84,
         }
@@ -146,7 +146,7 @@ def test_offline_idle_uses_studio_without_installing_or_changing_the_active_bank
     with (
         patch("studio.motions._http_json", side_effect=request),
         patch("studio.motions.ensure_ltx_prompt", return_value="encoded"),
-        patch("studio.motions.clip_quality", return_value={"frames": 192}),
+        patch("studio.motions.clip_quality", side_effect=[{"frames": 120}, {"frames": 144}]),
         patch("studio.motions.motion_miss", side_effect=["held its framing", ""]),
         patch("studio.motions.add_bank_clip") as install,
     ):
@@ -161,6 +161,38 @@ def test_offline_idle_uses_studio_without_installing_or_changing_the_active_bank
         assert body["decoupled_return"] and body["bookend_frame"] == 84
     with pytest.raises(ValueError):
         forge.film_source_motion(home, trial, 331)
+
+
+def test_offline_rest_uses_spare_attempts_without_repeating_seeds(tmp_path):
+    from pathlib import Path
+    from studio.motions import MotionForgeManager, REST_TAKES
+
+    home = tmp_path / "home.png"
+    home.write_bytes(b"portrait")
+    manager = MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks")
+    seeds = []
+    spare = []
+
+    def request(url, payload=None, timeout=None):
+        if url.endswith("/health"):
+            return {"capabilities": {"motion_forge": True}}
+        seeds.append(payload["seed"])
+        Path(payload["export_mp4_path"]).write_bytes(b"test")
+        return dict(decoupled_return=True, latent_b64="AA==", total_frames=payload["frames"],
+                    gesture_frames=payload["gesture_frames"], return_frames=87, bookend_frame=84)
+
+    with (
+        patch("studio.motions._http_json", side_effect=request),
+        patch("studio.motions.ensure_ltx_prompt", return_value="encoded"),
+        patch("studio.motions.clip_quality", side_effect=lambda _: {"frames": 120 if len(seeds) == 1 or len(seeds) % 2 == 0 else 144}),
+        patch("studio.motions.motion_miss", side_effect=["", *(["zoom"] * REST_TAKES), ""]),
+    ):
+        manager.film_source_motion(home, tmp_path / "idle-warm.mp4", 129, spare_rest_seeds=spare)
+        assert spare == [130, 131, 132]
+        manager.film_source_motion(home, tmp_path / "idle-warm-b.mp4", 129, spare_rest_seeds=spare)
+    assert seeds == [129, 133, 134, 135, 136, 130]
+    assert spare == [131, 132]
+    assert len(set(seeds + spare)) == 2 * REST_TAKES
 
 
 def test_prepared_idle_cannot_change_before_finish(tmp_path):

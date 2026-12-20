@@ -97,10 +97,13 @@ def prepare(args):
             with (work / ("idle-takes.jsonl" if name != "laugh" else "laugh-takes.jsonl")).open("a") as log:
                 log.write(json.dumps({"clip": name, **take}) + "\n")
 
+        spare_rest_seeds = []
         for name in performances:
             print("Filming", name, flush=True)
             path = work / (name + ".mp4")
-            result = manager.film_source_motion(portrait, path, args.seed or 1, on_review=record_review)
+            result = manager.film_source_motion(
+                portrait, path, args.seed or 1, on_review=record_review, spare_rest_seeds=spare_rest_seeds
+            )
             filmed[name] = {"sha256": digest(path), "takes": result["review"]["takes"]}
             print("Accepted", name, filmed[name]["takes"][-1]["seed"], flush=True)
     if gestures:

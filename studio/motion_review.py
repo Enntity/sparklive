@@ -18,6 +18,8 @@ MIN_MOTION = 0.008  # weak pixel change needs corroboration across the head
 # Appearance change above this threshold needs additional motion checks.
 # A textured portrait can easily exceed it while barely turning.
 REST_REACH_OK = 0.30
+# Allow three cells on the 80 x 80 review grid in a quarter second.
+REST_FACE_STEP_OK = 3 / 80
 # The video model sometimes pushes its camera in, 6-7%, and pulls back as the clip comes home. The
 # clips of hand-made packs zoom under 3%, a lean towards the camera included, and takes filmed
 # here are either under 1.5% or pushed in. A clip to rest on is held closer than an accent.
@@ -267,14 +269,19 @@ def motion_miss(
             quality["reach"] < 0.40 and travel <= 0.035
             and quality["zoom"] <= 0.01 and quality["residual"] <= 0.12
         )
+        # A slow change of head angle can move both cheeks a long way
+        # over five seconds. Check the speed and actual gesture beats
+        # separately from the total excursion and the final landing.
         quiet = (
             quality.get("frames", 0) >= 120
-            and quality["reach"] <= 0.52
-            and quality.get("face_step_6", 1) <= 0.025
-            and max(quality["sway"], quality["vertical"], quality["head_travel"]) <= 0.055
-            and travel <= 0.08
-            and quality["landing_offset"] <= 0.01
-            and quality["motion"] <= 0.03
+            and quality["reach"] <= 0.56
+            and quality.get("face_step_6", 1) <= REST_FACE_STEP_OK
+            and max(quality["dip"], quality["turn"]) < 0.02
+            and max(quality["sway"], quality["vertical"], quality["head_travel"]) <= 0.065
+            and travel <= 0.098
+            and quality["landing_offset"] <= 0.012
+            and quality.get("face_return", 1) <= 0.018
+            and quality["motion"] <= 0.036
         )
         if not (small or quiet):
             return "stayed quiet"

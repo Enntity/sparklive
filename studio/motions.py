@@ -29,7 +29,7 @@ import urllib.error
 import urllib.request
 from typing import Any, AsyncIterator, Callable
 
-from .motion_review import LANDING_FRAMES, REST_ZOOM_OK, clip_is_natural as clip_is_natural, clip_quality, motion_miss
+from .motion_review import LANDING_FRAMES, clip_is_natural as clip_is_natural, clip_quality, motion_miss
 from .source_pack import CLIP_SECTIONS, source_clips
 from .builder import (
     IDLE_MOODS,
@@ -52,10 +52,9 @@ from .builder import (
 # there. A mood is an excursion from the same face, not a different still. Nothing plays backwards.
 PERFORMANCE_FRAMES = 120  # 4.8 s: a free performance, then a bridge back to the portrait
 PERFORMANCE_FREE_FRAMES = 73  # the performance itself, filmed with no end frame so it moves freely
-# A clip to rest on is longer, 7.7 s, so rest takes longer to come round again. It is still one free
-# pass and one bridge, the free pass a longer one: a bridge after passes chained together does not
-# come home.
-REST_PASS_LATENTS = 14  # the free pass in the video model's latent frames: 105 frames, 4.2 s
+# Keep the full model context, but start the return before the subject
+# has time to leave the shot. Both passes describe the same performance.
+REST_PASS_LATENTS = 14
 # Naming a zoom, even to forbid one, makes the video model zoom: say only what the camera does.
 _CAMERA = " Static camera, same framing and lighting throughout."
 
@@ -65,36 +64,18 @@ _CAMERA = " Static camera, same framing and lighting throughout."
 MAX_TAKES = 3
 # Keep the same 87-frame return and full model context. On repeated
 # excursions, hand off earlier while the subject is still listening.
-REST_FREE_FRAMES = (105, 105, 57, 57, 33, 33, 81, 57)
+REST_FREE_FRAMES = (33, 57, 33, 57)
 REST_RETURN_FRAMES = 87
-REST_FRAMES = REST_FREE_FRAMES[0] + REST_RETURN_FRAMES
+REST_FULL_PASS = 8 * (REST_PASS_LATENTS - 1) + 1
 REST_TAKES = len(REST_FREE_FRAMES)
 
 
-# What an avatar rests on: quiet presence with no move a viewer would know again. The video model
-# performs whatever a direction names, so this one names only small things. Every rest clip is
-# filmed from it; they differ by their seed, which decides the motion far more than the words do.
-# It names no expression: the face keeps the portrait's own. A smile named here is performed, over
-# and over, through the whole of an avatar's rest, and strained on a portrait that already smiles.
 _REST = (
-    "A calm, attentive person listens quietly, eyes on the camera. "
-    "Subtle natural micro-movements: quiet breathing, a quick blink, the slightest sway."
+    "Static camera. A silent portrait. The person breathes slowly, looking steadily at the viewer "
+    "with a calm expression. Only subtle natural movement."
 )
-# Pass two carries nine frames. Aim for home before the ten-frame blend
-# begins, so it only has to settle the last small differences in texture.
+# Pass two carries nine frames. Settle before the ten-frame blend.
 REST_BOOKEND = 84
-# One quieter variation helps break up a repeated motion, particularly
-# the tendency to straighten from a tilted starting portrait. Give its
-# model-generated return more time. No target on the opening pass.
-EASY_TIMING = {"frames": 120, "gesture_frames": 17, "pass_latents": 16, "bookend_frame": 100}
-# A long cinematic push can persist across seeds. A brief response to
-# another person gives the model an action within the fixed frame.
-LISTENING_CUE = "A natural friendly nod of acknowledgement while keeping relaxed eye contact."
-LISTENING_TIMING = {"frames": 96, "gesture_frames": 41, "pass_latents": 10, "bookend_frame": 63}
-REST_RETURN = (
-    "Same static shot. They keep listening with a quiet, warm expression, looking into the lens. "
-    "Very little movement, lips gently closed."
-)
 DIRECTION_MAX = 600  # characters of a direction somebody writes for a clip
 
 
@@ -114,7 +95,7 @@ def _idle(
         "is_base_idle": rest,
         "decoupled": True,
         "aliases": aliases,
-        "prompt": direction + _CAMERA,
+        "prompt": direction if rest else direction + _CAMERA,
     }
 
 
@@ -831,7 +812,8 @@ class MotionForgeManager:
             return res
 
     def film_source_motion(
-        self, home: Path, trial: Path, seed: int, *, on_review: Callable[[dict[str, Any]], None] | None = None
+        self, home: Path, trial: Path, seed: int, *, on_review: Callable[[dict[str, Any]], None] | None = None,
+        spare_rest_seeds: list[int] | None = None,
     ) -> dict[str, Any]:
         """Offline Studio take. Never install footage in the running avatar or a bank."""
         if trial.stem not in (*_REST_IDS, "laugh") or trial.exists() or not home.is_file():
@@ -839,7 +821,7 @@ class MotionForgeManager:
         with self._filming:
             return self._film_take(
                 "studio-preview", _CATALOG_BY_ID[trial.stem], trial=trial,
-                seed=seed, engine="ltx25", source_home=home, on_review=on_review,
+                seed=seed, engine="ltx25", source_home=home, on_review=on_review, spare_rest_seeds=spare_rest_seeds,
             )
 
     def _film_take(
@@ -849,6 +831,7 @@ class MotionForgeManager:
         *,
         trial: Path,
         source_home: Path | None = None,
+        spare_rest_seeds: list[int] | None = None,
         on_review: Callable[[dict[str, Any]], None] | None = None,
         seed: int = 0,
         engine: str = "auto",
@@ -905,8 +888,8 @@ class MotionForgeManager:
                     if one_shot
                     else {
                         "bookend_settle": False,
-                        "frames": REST_FRAMES,
-                        "gesture_frames": 8 * (REST_PASS_LATENTS - 1) + 1,
+                        "frames": REST_FULL_PASS + REST_RETURN_FRAMES,
+                        "gesture_frames": REST_FULL_PASS,
                         "pass_latents": REST_PASS_LATENTS,
                     }
                     if rest
@@ -932,7 +915,7 @@ class MotionForgeManager:
             if decoupled:
                 if rest and standard:
                     payload["bookend_frame"] = REST_BOOKEND
-                    ret_key = ensure_ltx_prompt(self._base(), REST_RETURN)
+                    ret_key = resolved_key
                 else:
                     ret_key = ensure_ltx_prompt(
                         self._base(), RETURN_HOME_PROMPT_TEXT, prompt_key_hint=RETURN_HOME_PROMPT_KEY
@@ -955,36 +938,23 @@ class MotionForgeManager:
                 payload.update(timing, bookend_settle=False)
             retry_prompt = standard.get("retry_prompt")
             most = REST_TAKES if rest else standard.get("max_takes", MAX_TAKES)
-            recovery_start = None
-            for take in range(most):
+            # The four base idles share a direction. In an offline batch, try
+            # each clip's normal seeds first, then unused seeds from earlier
+            # successes. A batch of N idles never costs more than N * REST_TAKES.
+            seeds = [(eff_seed - 1 + i) % 2_147_483_646 + 1 for i in range(most)]
+            pool = spare_rest_seeds if rest and standard and source_home else None
+            if pool is not None:
+                seeds.extend(pool)
+                pool.clear()
+            for take, take_seed in enumerate(seeds):
                 previous = history[-1]["missed"] if history else ""
                 if on_take:
-                    on_take(take + 1, most, previous)
-                request = {**payload, "seed": eff_seed + take}
+                    on_take(take + 1, len(seeds), previous)
+                request = {**payload, "seed": take_seed}
                 direction = prompt_text
                 if rest and standard and decoupled:
-                    free = REST_FREE_FRAMES[take]
+                    free = REST_FREE_FRAMES[take % REST_TAKES]
                     request.update(gesture_frames=free, frames=free + REST_RETURN_FRAMES)
-                    if cid == "idle-warm-b" and take < 2:
-                        request.update(EASY_TIMING)
-                    # Only sustained camera drift changes the standard direction.
-                    # Replay the original noise with the new shot, so the
-                    # comparison is reproducible and other idle seeds stay separate.
-                    if recovery_start is None and len(history) >= 2 and all(
-                        t["quality"]["zoom"] > REST_ZOOM_OK for t in history[-2:]
-                    ):
-                        recovery_start = take
-                    if recovery_start is not None:
-                        cue = ensure_ltx_prompt(self._base(), LISTENING_CUE)
-                        home = ensure_ltx_prompt(
-                            self._base(), RETURN_HOME_PROMPT_TEXT, prompt_key_hint=RETURN_HOME_PROMPT_KEY
-                        )
-                        if not cue or not home:
-                            raise RuntimeError("The engine could not prepare the listening cue.")
-                        direction = LISTENING_CUE
-                        request.update(
-                            LISTENING_TIMING, prompt=cue, return_prompt=home, seed=eff_seed + take - recovery_start
-                        )
                 if take and retry_prompt:
                     key = ensure_ltx_prompt(self._base(), retry_prompt)
                     if key:
@@ -1026,8 +996,6 @@ class MotionForgeManager:
                 if quality is None:
                     raise RuntimeError("Could not decode the filmed clip for motion review.")
                 missed = motion_miss(quality, one_shot=one_shot, rest=rest, clip_id=cid)
-                if not missed and recovery_start is not None and max(quality["dip"], quality["turn"]) >= 0.015:
-                    missed = "listened without a head gesture"
                 history.append({
                     "seed": request["seed"], "prompt": request["prompt"], "direction": direction, "missed": missed,
                     "free_frames": res.get("gesture_frames"), "return_frames": res.get("return_frames"),
@@ -1038,6 +1006,8 @@ class MotionForgeManager:
                 if on_review:
                     on_review(history[-1])
                 if not missed:
+                    if pool is not None:
+                        pool.extend(seeds[take + 1:])
                     break
             else:
                 # A rejected take never replaces the published clip or enters
