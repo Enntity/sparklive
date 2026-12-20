@@ -225,6 +225,35 @@ def test_browser_uses_selected_pixels_on_shared_mount(tmp_path, monkeypatch):
     install.assert_not_called()
 
 
+@pytest.mark.parametrize("error", [TimeoutError, ConnectionResetError])
+def test_late_export_cannot_overwrite_resumed_take(tmp_path, error):
+    source = tmp_path / "pack"
+    source.mkdir()
+    Image.fromarray(pattern()).save(source / "input.png")
+    (source / "manifest.json").write_text(json.dumps({"home": "input.png"}))
+    job = tmp_path / "job"
+    exports = []
+
+    def film(home, path, seed, **kwargs):
+        exports.append(path)
+        if len(exports) == 1:
+            path.write_bytes(b"partial")
+            raise error()
+        path.write_bytes(b"good")
+        return {"review": {"takes": [{"seed": seed, "missed": ""}]}}
+
+    args = ["prepare", "--pack", source, "--work", job, "--clips", "laugh"]
+    with patch.object(MotionForgeManager, "film_source_motion", side_effect=film):
+        with pytest.raises(RuntimeError, match="filming laugh.*--resume"):
+            run(cli(*args))
+        assert not (job / "laugh.mp4").exists()
+        run(cli(*args, "--resume"))
+    assert exports[0] != exports[1]
+    exports[0].parent.mkdir(exist_ok=True)
+    exports[0].write_bytes(b"late")
+    assert (job / "laugh.mp4").read_bytes() == b"good"
+
+
 def test_resume_preserves_calibration_and_verified_motion(tmp_path):
     source = tmp_path / "pack"
     source.mkdir()

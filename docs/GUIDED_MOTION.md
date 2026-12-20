@@ -30,6 +30,8 @@ This runs the browser's Studio recipe on the cropped portrait. LTX generates the
 
 If filming stops after Studio has written `WORK/filming.json`, repeat the same `guided prepare` command with `--resume`. Keep the original source, work folder, seed, clip order, reference option and prompt. Studio checks the source files, selected frame, prompt and completed videos against their hashes. It keeps accepted clips and the frame selection, moves incomplete takes aside and starts missing performances with fresh seeds. Rejected takes remain in the review history. An audition cannot resume.
 
+If the connection drops mid-take, the server may still be rendering. Wait for that job to finish or recover the engine before resuming. Studio gives the new request its own export path so a late response cannot replace the resumed take.
+
 A failed calibration produces no checkpoint. Check the portrait and start in a fresh work folder. Once `prepared.json` exists, resume at `guided render --resume` with the same renderer and LTX pack. Only missing or rejected gestures need another render. A new pack still goes through all normal motion and transition checks.
 
 ## Install gesture tools once

@@ -6,7 +6,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+from http.client import IncompleteRead
 from pathlib import Path
+from urllib.error import URLError
 
 from ..motion_review import WEAK_NOD, backdrop_detail
 from ..source_pack import face_crop, home_image, read_manifest, resolve_pack_dir, source_clips
@@ -180,11 +182,28 @@ def prepare(args):
             previous = list(state["misses"].get(name, []))
             rest_history = [t for c, f in filmed.items() if c in IDLES for t in f["takes"]]
             print("Filming", name, flush=True)
-            result = manager.film_source_motion(
-                portrait, path, seed, on_review=record_review, spare_rest_seeds=spare_rest_seeds,
-                audition=audition,
-                rest_history=rest_history + previous if name in IDLES else None,
-            )
+            # The server can finish writing after the client times out. Never
+            # give a late export the same destination as a resumed take.
+            with tempfile.TemporaryDirectory(dir=work, prefix="filming-") as tmp:
+                trial = Path(tmp) / path.name
+                try:
+                    result = manager.film_source_motion(
+                        portrait, trial, seed, on_review=record_review, spare_rest_seeds=spare_rest_seeds,
+                        audition=audition,
+                        rest_history=rest_history + previous if name in IDLES else None,
+                    )
+                except (ConnectionError, TimeoutError, URLError, IncompleteRead) as exc:
+                    if audition:
+                        raise
+                    raise RuntimeError(
+                        f"Lost engine response filming {name}. Saved {len(filmed)} completed clips in {work}. "
+                        "Once the engine is ready, repeat guided prepare with --resume."
+                    ) from exc
+                except RuntimeError:
+                    if trial.is_file():
+                        trial.replace(path)  # preserve the last rejected take for inspection
+                    raise
+                trial.replace(path)
             filmed[name] = {"sha256": digest(path), "takes": previous + result["review"]["takes"]}
             if not audition:
                 state["misses"].pop(name, None)
