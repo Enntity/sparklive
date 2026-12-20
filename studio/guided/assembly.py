@@ -169,9 +169,14 @@ def check_joins(edges):
     return scores
 
 
-def generated_entry(name):
+def generated_entry(name, filmed=None):
     spec = find_standard_motion(name)
-    return {k: spec[k] for k in ("id", "title", "category", "mood", "one_shot", "is_base_idle")}
+    entry = {k: spec[k] for k in ("id", "title", "category", "mood", "one_shot", "is_base_idle")}
+    if filmed:
+        # Source-level provenance survives subsequent partial rebuilds. Only
+        # playback metadata is copied into the compiled bank.
+        entry["review"] = {"version": 1, "takes": filmed["takes"]}
+    return entry
 
 
 def assemble(args, job, out):
@@ -205,7 +210,7 @@ def assemble(args, job, out):
         report["takes"] = json.loads((work / "takes.json").read_text())
     edges = {}
     paths = {}
-    generated = [generated_entry(c) for c in job["clips"]]
+    generated = [generated_entry(c, job["filmed"].get(c)) for c in job["clips"]]
     for entry in generated + [e for e in original if e["id"] not in job["clips"]]:
         name = entry["id"]
         guided = name in job["clips"]

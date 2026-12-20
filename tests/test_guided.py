@@ -189,3 +189,15 @@ def test_source_idle_reviews_actual_files_without_an_intermediate_encode(tmp_pat
         process(generated_entry("idle-warm"), pixels, pixels[0], dst, True, src)
     assert [call.args[0] for call in inspect.call_args_list] == [src, dst]
     encode.assert_called_once()
+
+
+def test_partial_rebuild_keeps_studio_take_history_in_the_source():
+    from studio.guided.assembly import generated_entry
+    from studio.source_pack import clip_metadata, source_clips
+
+    takes = [{"seed": 321, "missed": "held its framing"}, {"seed": 322, "missed": ""}]
+    entry = generated_entry("idle-warm", {"takes": takes})
+    saved = next(source_clips(json.loads(json.dumps({"clips": [entry]}))))
+    assert saved["review"]["takes"] == takes
+    assert "review" not in clip_metadata(saved)
+    assert "review" not in generated_entry("nod")

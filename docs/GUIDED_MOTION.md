@@ -16,7 +16,7 @@ python bin/sparklive guided prepare --pack "$SOURCE" --work listener \
 python bin/sparklive guided finish --work listener --output listener-pack --source-only
 ```
 
-This runs the browser's Studio recipe on the cropped portrait. LTX generates the whole movement, including hair, clothing and breath. Preparation requests isolated takes and records each verdict in `idle-takes.jsonl`. No depth weights, guide renderer or service switch are needed for these clips. Finish checks the joins with retained clips and writes a preview and source archive. Omit `--source-only` and supply `--glitter-url "$ENGINE"` to compile on a Studio engine with both encoders. Source packs are reusable across versions. Start a new work directory when upgrading from the older depth-based idle recipe.
+This runs the browser's Studio recipe on the cropped portrait. LTX generates the whole movement, including hair, clothing and breath. Preparation requests isolated takes and records each verdict in `idle-takes.jsonl`. The source manifest keeps the take history for each filmed idle, including after a partial rebuild. No depth weights, guide renderer or service switch are needed for these clips. Finish checks the joins with retained clips and writes a preview and source archive. Omit `--source-only` and supply `--glitter-url "$ENGINE"` to compile on a Studio engine with both encoders. Source packs are reusable across versions. Start a new work directory when upgrading from the older depth-based idle recipe.
 
 ## Install gesture tools once
 

@@ -29,7 +29,7 @@ import urllib.error
 import urllib.request
 from typing import Any, AsyncIterator, Callable
 
-from .motion_review import LANDING_FRAMES, clip_is_natural as clip_is_natural, clip_quality, motion_miss
+from .motion_review import LANDING_FRAMES, REST_ZOOM_OK, clip_is_natural as clip_is_natural, clip_quality, motion_miss
 from .source_pack import CLIP_SECTIONS, source_clips
 from .builder import (
     IDLE_MOODS,
@@ -87,6 +87,10 @@ REST_BOOKEND = 84
 # the tendency to straighten from a tilted starting portrait. Give its
 # model-generated return more time. No target on the opening pass.
 EASY_TIMING = {"frames": 120, "gesture_frames": 17, "pass_latents": 16, "bookend_frame": 100}
+# A long cinematic push can persist across seeds. A brief response to
+# another person gives the model an action within the fixed frame.
+LISTENING_CUE = "A natural friendly nod of acknowledgement while keeping relaxed eye contact."
+LISTENING_TIMING = {"frames": 96, "gesture_frames": 41, "pass_latents": 10, "bookend_frame": 63}
 REST_RETURN = (
     "Same static shot. They keep listening with a quiet, warm expression, looking into the lens. "
     "Very little movement, lips gently closed."
@@ -947,6 +951,7 @@ class MotionForgeManager:
                 payload.update(timing, bookend_settle=False)
             retry_prompt = standard.get("retry_prompt")
             most = REST_TAKES if rest else standard.get("max_takes", MAX_TAKES)
+            recovery_start = None
             for take in range(most):
                 previous = history[-1]["missed"] if history else ""
                 if on_take:
@@ -958,6 +963,24 @@ class MotionForgeManager:
                     request.update(gesture_frames=free, frames=free + REST_RETURN_FRAMES)
                     if cid == "idle-warm-b" and take < 2:
                         request.update(EASY_TIMING)
+                    # Only sustained camera drift changes the standard direction.
+                    # Replay the original noise with the new shot, so the
+                    # comparison is reproducible and other idle seeds stay separate.
+                    if recovery_start is None and len(history) >= 2 and all(
+                        t["quality"]["zoom"] > REST_ZOOM_OK for t in history[-2:]
+                    ):
+                        recovery_start = take
+                    if recovery_start is not None:
+                        cue = ensure_ltx_prompt(self._base(), LISTENING_CUE)
+                        home = ensure_ltx_prompt(
+                            self._base(), RETURN_HOME_PROMPT_TEXT, prompt_key_hint=RETURN_HOME_PROMPT_KEY
+                        )
+                        if not cue or not home:
+                            raise RuntimeError("The engine could not prepare the listening cue.")
+                        direction = LISTENING_CUE
+                        request.update(
+                            LISTENING_TIMING, prompt=cue, return_prompt=home, seed=eff_seed + take - recovery_start
+                        )
                 if take and retry_prompt:
                     key = ensure_ltx_prompt(self._base(), retry_prompt)
                     if key:
@@ -994,6 +1017,8 @@ class MotionForgeManager:
                 if quality is None:
                     raise RuntimeError("Could not decode the filmed clip for motion review.")
                 missed = motion_miss(quality, one_shot=one_shot, rest=rest, clip_id=cid)
+                if not missed and recovery_start is not None and max(quality["dip"], quality["turn"]) >= 0.015:
+                    missed = "listened without a head gesture"
                 history.append({
                     "seed": request["seed"], "prompt": request["prompt"], "direction": direction, "missed": missed,
                     "free_frames": res.get("gesture_frames"), "return_frames": res.get("return_frames"),

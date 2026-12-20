@@ -514,6 +514,23 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             self.assertTrue(take["return_prompt"])
             self.assertLess(take["gesture_frames"], take["frames"])
 
+    async def test_repeated_camera_push_uses_a_compact_take_and_rejects_agreement(self):
+        await self._build_nova_bank()
+        camera = {**GOOD_TAKE, "zoom": 0.06}
+        quiet = {**GOOD_TAKE, "dip": 0.006, "turn": 0.009}
+        with unittest.mock.patch(
+            "studio.motions.clip_quality",
+            side_effect=[camera, camera, {**quiet, "dip": 0.02}, {**quiet, "turn": 0.019}, quiet],
+        ):
+            await self._stream(clips=["idle-warm"], force=True, seed=12345)
+        takes = [b for path, b in self.glitter_requests if path == "/v1/live/forge_gesture"]
+        self.assertEqual([b["seed"] for b in takes], [12345, 12346, 12345, 12346, 12347])
+        self.assertNotEqual(takes[0]["prompt"], takes[2]["prompt"])
+        for take in takes[2:]:
+            self.assertEqual((take["frames"], take["gesture_frames"], take["bookend_frame"]), (96, 41, 63))
+            self.assertFalse(take["one_shot"])
+            self.assertTrue(take["decoupled_return"])
+
     async def test_the_studio_says_when_no_take_held_its_framing(self):
         _, manifest = await self._build_nova_bank()
         await self._film_idle_with_takes([(0.10, 0.015, 0.20, 0.06)] * REST_TAKES, expect_ok=False, clip="idle-warm-c")

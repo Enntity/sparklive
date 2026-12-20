@@ -57,8 +57,9 @@ def prepare(args):
         raise ValueError("Provide a readable home portrait")
     height, width = bgr.shape[:2]
     x, y, r, b = face_crop(manifest, "")
+    crop = bgr[int(y * height) : int(b * height), int(x * width) : int(r * width)]
     home = cv.resize(
-        bgr[int(y * height) : int(b * height), int(x * width) : int(r * width)],
+        crop,
         (512, 512),
         interpolation=cv.INTER_AREA,
     )
@@ -74,7 +75,10 @@ def prepare(args):
         from ..motions import MotionForgeManager
 
         portrait = work / "portrait.png"
-        if not cv.imwrite(str(portrait), cv.cvtColor(home, cv.COLOR_RGB2BGR)):
+        # Send the same square portrait pixels as the browser. Let the
+        # engine resize once. The bank still uses the 512px shared crop.
+        pixels = crop if crop.shape[0] == crop.shape[1] else cv.cvtColor(home, cv.COLOR_RGB2BGR)
+        if not cv.imwrite(str(portrait), pixels):
             raise ValueError("Cannot write the cropped portrait")
         manager = MotionForgeManager(args.glitter_url, work, work / "banks")
 
