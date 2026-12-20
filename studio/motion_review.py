@@ -62,6 +62,8 @@ def _tracks(small: Any) -> Any:
     return np.stack([
         band(16, 37, 24, 56), band(35, 54, 24, 56), band(53, 75, 14, 66),
         band(23, 45, 21, 39), band(23, 45, 41, 59),
+        # Outer clavicles, below the hair and away from the moving jaw.
+        band(60, 78, 3, 25), band(60, 78, 55, 77),
     ])
 
 
@@ -83,7 +85,11 @@ def portrait_motion(small: Any, landing: int) -> dict[str, float]:
     # A short median removes isolated decoder glitches and one-frame jumps.
     padded = np.pad(tracks, ((0, 0), (0, 0), (2, 2)), mode="edge")
     tracks = np.median(np.lib.stride_tricks.sliding_window_view(padded, 5, axis=2), axis=-1)
-    brow, jaw, shoulders, left_face, right_face = tracks
+    brow, jaw, shoulders, left_face, right_face, left_arm, right_arm = tracks
+    # Both shoulders must rise and settle before the landing. A tilt or
+    # one-sided shrug alone does not count as a complete breath.
+    arms = np.maximum(left_arm[1], right_arm[1])
+    shoulder_lift = min(float(arms[0]), float(arms[-1])) - float(arms.min())
     x, y = (brow + jaw) / 2
     # Count a dip only when both parts of the head participate. A blink
     # moves the upper region alone. A glance can move much farther sideways.
@@ -106,6 +112,7 @@ def portrait_motion(small: Any, landing: int) -> dict[str, float]:
     common = (np.linalg.norm(brow + jaw, axis=0) - np.linalg.norm(brow - jaw, axis=0)) / 2
     return {
         "head_travel": float(common.max()),
+        "shoulder_lift": shoulder_lift,
         "posture": float(np.linalg.norm(tracks[1:3], axis=1).max()),
         "dip": float(dip.max()),
         "tilt": float(np.ptp(left_face[1] - right_face[1])),

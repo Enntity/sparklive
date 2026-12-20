@@ -24,7 +24,9 @@ Provide either your own assets or let Glitter generate them on-demand:
 
 ### How Studio films motion
 
-On LTX-2.5, every standard idle and gesture starts from the portrait. The first pass has **no target end frame**. The second pass continues from the first pass’s actual motion and returns to the portrait. Only the last ten frames ease onto the shared pose. This keeps the transition predictable without asking the model to hold the same picture at both ends of the performance. Every retry follows the same rule.
+For repeatable listening idles, nods and head shakes, use the [guided motion CLI](GUIDED_MOTION.md). It can preserve existing footage, replace individual takes and check every decoded transition before building a new bank.
+
+In the browser’s LTX-2.5 forge, every standard idle and gesture starts from the portrait. The first pass has **no target end frame**. The second pass continues from the first pass’s actual motion and returns to the portrait. Only the last ten frames ease onto the shared pose. This keeps the transition predictable without asking the model to hold the same picture at both ends of the performance. Every retry follows the same rule.
 
 The first two rest attempts allow 4.2 seconds of free movement in a 7.7 second clip. Accents and the third rest attempt allow 2.9 seconds in a 4.8 second clip. The last two standard rest attempts allow 17 free frames in a 72-frame clip to keep a small breath from becoming a conspicuous turn. Gesture timing depends on the action. All clips play forward at normal speed.
 

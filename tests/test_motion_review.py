@@ -80,7 +80,7 @@ class MotionReviewTests(unittest.TestCase):
         from studio.motion_review import portrait_motion
 
         grid = np.zeros((96, 80, 80))
-        tracks = np.zeros((5, 2, 86))
+        tracks = np.zeros((7, 2, 86))
         beat = np.sin(np.linspace(0, np.pi, 36)) ** 2
         # Brow and jaw drop together, but the right cheek rises as the left drops.
         tracks[[0, 1], 1, :36] = 0.03 * beat

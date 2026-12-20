@@ -1,0 +1,59 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+# Local guided motion for Avatar Studio
+
+Start with a [Studio source pack](AVATAR_STUDIO.md) containing a home portrait and a voice. Both manifest formats work. Use a square, centered head-and-shoulders view with a visible collar, distinct background and relaxed mouth. Check `framing.faceCrop` first. A full-frame portrait uses `[0,0,1,1]`. The legacy default crops into the center.
+
+This optional CLI workflow generates four listening idles, a nod and a head shake. It also accepts existing footage from other generators. The browser's prompt-based motion forge remains available.
+
+## Install once
+
+Use the Linux CUDA/TensorRT build of Glitter with the `ltx25-22b-nvfp4` pack, its prompt encoder and the 512×512 video plans. Build the matching offline executable from an already configured Glitter checkout. The Studio engine needs FlashHead clip encoding and the voice encoder for compilation. Use a separate Python 3.12 environment so these authoring dependencies stay out of the call server.
+
+Run from the SparkLive checkout. Set `GLITTER` to the Glitter source directory and `PACKS` to your installed model directory.
+
+```bash
+cmake --build "$GLITTER/build" --target glitter-guided-motion -j4
+python3.12 -m venv .venv-guided
+source .venv-guided/bin/activate
+python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cu130
+python -m pip install -r studio/guided/requirements.txt
+mkdir -p "$HOME/.cache/sparklive-guided"
+CACHE="$HOME/.cache/sparklive-guided"
+git clone https://github.com/Lightricks/LTX-2.git "$CACHE/LTX-2"
+git -C "$CACHE/LTX-2" checkout c3a7efb18256cba2d76cc32f5b47811d7c9ad642
+export PYTHONPATH="$CACHE/LTX-2/packages/ltx-core/src${PYTHONPATH:+:$PYTHONPATH}"
+python bin/sparklive guided setup --models "$CACHE/models"
+```
+
+The tested torch build uses CUDA 13.0. Use a CUDA build compatible with your device. Setup checks SHA-256 for every download, including the two byte ranges containing the header and video encoder. A server ignoring byte ranges is rejected. Weights come from [Depth Anything V2 Small](https://huggingface.co/onnx-community/depth-anything-v2-small), [Union Control](https://huggingface.co/Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control) and [LTX-2.3](https://huggingface.co/Lightricks/LTX-2.3). Review their terms before use. The exported pack contains no model weights. Preparation and rendering use local inference.
+
+## Make a pack
+
+Set `SOURCE` to a clean, trusted source folder or tar archive. Only include material intended for the output, since Studio preserves auxiliary files and voice registers. Set `SCENE_CACHE` to the engine's scene cache on the host. Use a new scratch directory and a new output directory for each build.
+
+```bash
+ENGINE=http://127.0.0.1:8791
+python bin/sparklive guided prepare --models "$CACHE/models" \
+  --pack "$SOURCE" --work work-01 --glitter-url "$ENGINE" \
+  --prompt-cache "$SCENE_CACHE/ltx_prompts"
+python bin/sparklive guided render --work work-01 \
+  --ltx-pack "$PACKS/ltx25-22b-nvfp4" --renderer "$GLITTER/build/glitter-guided-motion"
+python bin/sparklive guided finish --work work-01 --output take-01 --glitter-url "$ENGINE"
+```
+
+1. **Prepare** snapshots the source, encodes the prompts and creates depth guides. For offline preparation use `--prompt gesture.glit --idle-prompt idle.glit` instead of `--prompt-cache`. Use the cached prompt files from a prior job with the same model. The default seed is 12917. The portrait digest and seed vary the relative timing of breathing, attention and balance. The motion tracks contain no reference footage.
+2. **Render** uses a separate CUDA process. On a memory-constrained machine, drain calls and pause the engine between prepare and render, then restart it before finish. No service is stopped by the CLI. Studio reviews each take and retries only failed IDs with a new seed. The default limit is three takes per clip. Set `--attempts 1` for a single pass, or run render again with `--resume` to keep successful clips and retry misses. The adapter applies to the offline process only. Scratch space includes raw RGB, guides and a packed adapter. Allow several GB.
+3. **Finish** reviews motion before and after easing the quiet edges onto a shared portrait. It checks for held poses, blink-only idles, bilateral shoulder movement, direction, framing, return and abrupt cuts. Every decoded last frame must match every first frame and the shared portrait at 35 dB PSNR or better. These checks cannot certify realism. Inspect `preview.mp4` at normal speed and review `review.json` before distribution.
+
+The output includes `source/`, `source.tar.gz` and compiled `banks/`. Each clip runs at 25 fps in multiples of 24 frames. The preview alternates idles with actions. There are no fades between clips. Use `--source-only` to finish without an engine. If compilation fails, the reviewed export remains available. Compile it later on a Studio engine that supports `/v1/live/encode_clip` and `/v1/audio/encode`.
+
+```bash
+python tools/compile_entity_pack.py --pack take-01/source.tar.gz --check-motion
+python tools/compile_entity_pack.py --pack take-01/source.tar.gz --glitter-url "$ENGINE" --out-dir take-01/banks
+```
+
+### Replace a single take
+
+Pass `--clips idle-warm-b --seed 7301` to prepare and use the previous export as `--pack`. The other IDs are retained if they pass review. Compatible H.264 clips with matching bookends can be retained byte for byte. Any failed import stops the build by default. To intentionally omit failed imports pass `--skip-rejected-imports` to finish and check the rejection list. If a guided clip exhausts its attempts the build stops. Check `takes.json` in the work directory for the seed and reason for each rejection. The input and active banks remain untouched.
+
+Use `python bin/sparklive guided prepare --help` for the supported IDs. The current guide assumes a stationary, centered portrait. Long hair covering the collar, strong occlusion, non-frontal poses and extreme proportions can confuse depth or motion estimates. Check the eyes, jaw, neck, silhouette and background in the preview.

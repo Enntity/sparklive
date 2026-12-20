@@ -391,6 +391,8 @@ def main() -> int:
 
     from deploy.mira_demo import register as register_demo
     register_demo(sub)
+    from studio.guided import configure as configure_guided
+    configure_guided(sub.add_parser("guided", help="Render, review and compile a local motion pack"))
 
     sub.add_parser("profiles", help="List modular GPU profiles").set_defaults(func=cmd_profiles)
 
