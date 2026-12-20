@@ -49,11 +49,11 @@ DEFAULT_VOICE_SEED_TEXT = (
 )
 
 PORTRAIT_VARIATIONS: list[str] = [
-    "soft natural window daylight, neutral studio background, crisp 85mm lens",
-    "warm golden rim lighting, clean minimalist indoor bokeh, relaxed natural expression",
+    "soft diffused daylight, crisp 85mm lens",
+    "warm golden rim lighting, soft frontal fill, relaxed natural expression",
     "editorial diffused softbox lighting, subtle depth of field, authentic candid warmth",
     "cool airy daylight portrait, soft neutral tones, natural skin texture, sharp eye contact",
-    "cinematic warm key light, calm approachable presence, softly blurred modern room",
+    "cinematic warm key light, calm approachable presence, subtle fill light",
     "gentle overcast daylight, balanced contrast, natural relaxed posture, 50mm portrait",
 ]
 
@@ -294,10 +294,15 @@ _STYLE_RE = re.compile(
 def portrait_prompt(prompt: str, variation: str = "") -> str:
     """The full image prompt for an avatar face: photorealistic unless the description names a style."""
     look, light = ("Centered", "") if _STYLE_RE.search(prompt) else ("Photorealistic centered", "soft natural studio lighting, ")
+    # Requests from the original browser may already specify a backdrop.
+    # Keep explicit palette choices, including light and stylized portraits.
+    color = "" if re.search(r"\b(?:background|backdrop)\b", prompt, re.I) else "deep charcoal "
     var_clause = f" {variation.strip()}." if variation.strip() else ""
     return (
         f"{look} head-and-shoulders portrait of an adult looking naturally at camera, "
-        f"calm closed-mouth warm expression, {light}clean softly blurred background."
+        f"calm closed-mouth warm expression, {light}soft rim light. "
+        f"Plain seamless {color}studio backdrop, one smooth uninterrupted field of color "
+        "filling the entire space behind the subject. Fixed studio lighting."
         f"{var_clause} {prompt.strip()}"
     )
 
@@ -1399,7 +1404,6 @@ def build_avatar_pack(
     #    Prefer zero-PyTorch native compilation via Glitter `/v1/live/encode_anchor` + Drama 3 `codes`!
     compiled = False
     bank_file = banks_dir / f"{slug}_wander_bank.safetensors"
-    manifest_file = banks_dir / f"{slug}_wander_manifest.json"
     voice_ref_file = banks_dir / f"{slug}_voice_ref.json"
     compiler = _COMPILER
 

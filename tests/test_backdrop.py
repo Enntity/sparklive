@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Offline tests for portrait edits and backdrop review."""
+
+import base64
+import io
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import AioHTTPTestCase
+from PIL import Image
+
+from studio.api import mount_studio_routes
+from studio.backdrop import edit_portrait, edit_reference
+from studio.builder import PORTRAIT_VARIATIONS, portrait_prompt
+from studio.motion_review import backdrop_detail, backdrop_drift
+
+
+def png(color):
+    buffer = io.BytesIO()
+    Image.new("RGB", (512, 512), color).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def test_default_backdrop_applies_to_all_portrait_paths():
+    for variation in ["", *PORTRAIT_VARIATIONS]:
+        prompt = portrait_prompt("A cook in a red apron", variation)
+        assert "seamless deep charcoal studio backdrop" in prompt
+        assert "room" not in prompt and "bokeh" not in prompt
+    assert "deep charcoal" not in portrait_prompt("woman against a pearl backdrop")
+
+
+def test_green_screen_uses_reference_and_rejects_unchanged_or_wrong_color():
+    reference = png("white")
+    edited = png("green")
+    with patch("studio.backdrop._http_json") as call:
+        call.return_value = {"data": [{"b64_json": base64.b64encode(edited).decode()}]}
+        assert edit_portrait("http://engine/", reference, "green") == (edited, 42)
+        url, body = call.call_args.args
+        assert url == "http://engine/v1/images/edits"
+        assert base64.b64decode(body["image_b64"]) == reference
+        assert body["prompt"] == "just the person in front of a green screen"
+        assert body["seed"] == 42
+        with pytest.raises(ValueError, match="unmodified"):
+            edit_portrait("http://engine", edited, "green")
+        call.return_value = {"data": [{"b64_json": base64.b64encode(png("gray")).decode()}]}
+        with pytest.raises(ValueError, match="green screen"):
+            edit_portrait("http://engine", reference, "green")
+        edit_reference("http://engine", reference, "silver earrings", 7)
+        assert call.call_args.args[1]["prompt"] == "silver earrings"
+
+
+def test_bad_inputs_never_reach_engine():
+    with patch("studio.backdrop._http_json") as call:
+        for image, color in [(b"not an image", "green"), (png("white"), "invalid")]:
+            with pytest.raises(ValueError):
+                edit_portrait("http://engine", image, color)
+        call.assert_not_called()
+
+
+def test_side_motion_ignores_face_and_uniform_exposure():
+    frames = np.zeros((24, 160, 160), dtype="f")
+    frames[4:18] += 8
+    frames[4:18, :, 40:120] = 128
+    assert backdrop_drift(frames) == 0
+    frames[4:18, ::3, :19] += 64
+    assert backdrop_drift(frames) == 0
+    frames[4:18, ::3, -19:] += 64
+    assert backdrop_detail(frames[5]) > 2.5
+    assert backdrop_drift(frames) > 5
+
+
+class StudioBackdrop(AioHTTPTestCase):
+    async def get_application(self):
+        app = web.Application()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.busy = False
+        root = Path(tmp.name)
+        mount_studio_routes(
+            app,
+            engine_url="http://engine",
+            web_root=root,
+            packs_root=root / "packs",
+            banks_dir=root / "banks",
+            is_live_active=lambda: self.busy,
+        )
+        return app
+
+    async def test_preview_only(self):
+        body = {"portrait_b64": "data:image/png;base64,YWJj", "color": "pearl"}
+        with patch("studio.api.edit_portrait", return_value=(b"candidate", 42)) as edit:
+            request = await self.client.post("/v1/studio/backdrop", json=body)
+            self.assertEqual(request.status, 200)
+            self.assertEqual(base64.b64decode((await request.json())["image_b64"]), b"candidate")
+            self.busy = True
+            self.assertEqual((await self.client.post("/v1/studio/backdrop", json=body)).status, 409)
+            edit.assert_called_once_with("http://engine", b"abc", "pearl", 42)

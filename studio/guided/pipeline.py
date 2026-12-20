@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from ..motion_review import WEAK_NOD
+from ..motion_review import WEAK_NOD, backdrop_detail
 from ..source_pack import face_crop, home_image, read_manifest, resolve_pack_dir
 from . import FILMED, GESTURES
 from .models import digest, encode, project_weights, verify
@@ -64,6 +64,15 @@ def prepare(args):
         (512, 512),
         interpolation=cv.INTER_AREA,
     )
+    if (
+        backdrop_detail(
+            cv.resize(cv.cvtColor(home, cv.COLOR_BGR2GRAY), (160, 160), interpolation=cv.INTER_AREA)
+        )
+        > 2.5
+    ):
+        print(
+            "Both sides of this portrait look busy. Consider 'sparklive backdrop' before filming.", flush=True
+        )
     home = cv.cvtColor(home, cv.COLOR_BGR2RGB)
     home.tofile(work / "home.raw")
     for name, path in prompts.items():

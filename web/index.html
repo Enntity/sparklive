@@ -116,6 +116,9 @@ h1 { margin: 0; font-size: clamp(19px, 2vw, 25px); font-weight: 400; color: var(
 
 /* ---- face ---- */
 #face { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 18px; padding: 0 20px 5.5vh; }
+#backdropHint { font-size: 14px; text-align: center; max-width: min(460px, 88vw); }
+#backdropTools { display: flex; align-items: center; gap: 12px; }
+#backdropColor { border: 1px solid var(--line); border-radius: 16px; padding: 5px 10px; color: inherit; background: #1a1c24; }
 #face h1 { position: absolute; top: 13vh; }
 .thumbs { display: flex; gap: 14px; min-height: 66px; max-width: 92vw; overflow-x: auto; padding: 2px; scrollbar-width: none; }
 .thumb { flex: none; width: 62px; height: 62px; border-radius: 50%; overflow: hidden; padding: 0;
@@ -404,7 +407,16 @@ body.drawer #result, body.drawer #job { display:none; }
       placeholder="A calm woman in her late twenties, short dark bob, charcoal knit" />
     <button type="submit" id="askGo" aria-label="Create faces" title="Create faces"></button>
   </form>
-  <button class="link" id="photoLink">or drop a photo</button>
+  <div class="quiet" id="backdropHint">Describe the person and clothing. A plain, still backdrop works best for video.</div>
+  <div id="backdropTools">
+    <button class="link" id="photoLink">Use photo</button>
+    <select id="backdropColor" aria-label="Backdrop color" hidden>
+      <option value="charcoal">Charcoal</option><option value="slate">Slate</option>
+      <option value="stone">Stone</option><option value="teal">Teal</option>
+      <option value="pearl">Pearl</option><option value="green">Green screen</option>
+    </select>
+    <button class="link" id="tryBackdrop" hidden>Try backdrop</button>
+  </div>
   <input type="file" id="photoFile" accept="image/*" hidden />
   <button class="next" id="faceNext" hidden>Continue</button>
 </section>
@@ -490,8 +502,6 @@ const I = {
   x: svg('<path d="M6 6l12 12M18 6 6 18"/>'),
   bin: svg('<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5M10 10.5v6M14 10.5v6"/>'),
 };
-// The engine paints a head-and-shoulders portrait; this keeps it sitting in the dark room.
-const ROOM_LOOK = " Deep charcoal studio backdrop, soft rim light.";
 const STEPS = ["face", "voice", "mind", "call"];
 
 const S = {
@@ -746,7 +756,11 @@ function renderThumbs() {
   $("thumbs").innerHTML = d.portraits.map((p, i) => p
     ? `<button class="thumb${i === d.pick ? " sel" : ""}" data-i="${i}" aria-label="Face ${i + 1}"><img src="${p}" alt="" /></button>`
     : `<span class="thumb wait"></span>`).join("");
-  $("faceNext").hidden = d.pick < 0;
+  $("faceNext").hidden = d.pick < 0 || d.editingBackdrop;
+  $("backdropHint").hidden = d.pick >= 0;
+  $("backdropColor").hidden = $("tryBackdrop").hidden = d.pick < 0;
+  $("photoLink").disabled = $("backdropColor").disabled = $("tryBackdrop").disabled = d.busyFace;
+  $("tryBackdrop").textContent = d.editingBackdrop ? "Editing…" : "Try backdrop";
   $("ask").classList.toggle("busy", d.busyFace);
   $("askGo").disabled = d.busyFace;
 }
@@ -771,7 +785,7 @@ $("ask").addEventListener("submit", async (e) => {
   motes.start();
   let first = true;
   try {
-    await readSSE("/v1/studio/generate-portraits-stream", { prompt: prompt + ROOM_LOOK, count: 3, size: "768x768" }, (ev) => {
+    await readSSE("/v1/studio/generate-portraits-stream", { prompt, count: 3, size: "768x768" }, (ev) => {
       if (ev.type === "portrait") {
         d.portraits[base + ev.index] = `data:image/png;base64,${ev.image_b64}`;
         if (first) { first = false; pickFace(base + ev.index, true); } else renderThumbs();
@@ -784,8 +798,27 @@ $("ask").addEventListener("submit", async (e) => {
   motes.stop();
   renderThumbs();
 });
+$("tryBackdrop").addEventListener("click", async () => {
+  const d = S.draft;
+  if (!d || d.busyFace || !d.portraits[d.pick]) return;
+  const original = d.portraits[d.pick];
+  d.editingBackdrop = d.busyFace = true;
+  renderThumbs();
+  const result = await send("/v1/studio/backdrop", {
+    portrait_b64: original, color: $("backdropColor").value,
+  });
+  if (S.draft !== d) return;
+  d.editingBackdrop = d.busyFace = false;
+  if (!result.ok || !result.image_b64) {
+    renderThumbs();
+    return toast(result.error || "Could not edit this portrait.");
+  }
+  d.portraits.push("data:image/png;base64," + result.image_b64);
+  if (S.scene === "face" && d.portraits[d.pick] === original) pickFace(d.portraits.length - 1, true);
+  else renderThumbs();
+});
 function usePhoto(file) {
-  if (!S.draft || !file || !file.type.startsWith("image/")) return;
+  if (!S.draft || S.draft.busyFace || !file || !file.type.startsWith("image/")) return;
   const r = new FileReader();
   r.onload = () => { S.draft.portraits.push(String(r.result)); pickFace(S.draft.portraits.length - 1, true); };
   r.readAsDataURL(file);

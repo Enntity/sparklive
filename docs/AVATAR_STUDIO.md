@@ -7,6 +7,22 @@ In the browser the studio is four steps in one room: **Face** (describe someone 
 
 ---
 
+## Choose a backdrop before filming
+
+Keep personality in the face, styling and voice. A window, moving water, a detailed room or even out-of-focus lights can change from clip to clip. Use a centered portrait on a plain, evenly lit studio backdrop. Describe the subject and clothing in your prompt. Studio requests charcoal by default unless you name a background or backdrop.
+
+From **Face**, select an uploaded or generated portrait, choose a color and click **Try backdrop**. This adds a separate candidate. Select the original thumbnail again before trying a second color to avoid editing an edit. Check the hairline, facial features, expression and clothing before continuing. The model can change them. A green screen is an opaque green image and will stay visible in the call.
+
+The same edit is available from the SparkLive checkout with a local engine supporting reference images, such as Qwen-Image 2.1 Turbo. Use a square portrait at least 256 pixels wide. Start with the original home image. These commands only write new PNG files.
+
+```bash
+python bin/sparklive backdrop --glitter-url "$ENGINE" --image home.png --color slate --output slate.png
+python bin/sparklive portrait-edit --glitter-url "$ENGINE" --image slate.png --seed 42 \
+  --prompt "Add small polished silver circuit traces at the temples." --output detail.png
+```
+
+The backdrop colors are charcoal, pearl, slate, stone, teal and green. Both commands default to seed 42. Backdrop checks for remaining texture on both sides of the frame. The guided workflow warns about busy source portraits. Its clip reports include `backdrop_detail` and `backdrop_drift`, measured in grayscale levels across the quieter side above shoulder height. They can miss central objects and single-sided motion. Review the actual clips before shipping. A changed portrait needs a new set of matching motion clips.
+
 ## Tier 0 — Face and voice (100% local)
 
 Provide either your own assets or let Glitter generate them on-demand:

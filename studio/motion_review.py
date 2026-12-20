@@ -158,6 +158,31 @@ def _peak_zoom(small: Any) -> float:
     return float(np.abs(np.linalg.lstsq(basis, change, rcond=None)[0][0]).max())
 
 
+def _margins(gray: Any) -> Any:
+    """Side strips above shoulder height on the 160px review grid."""
+    import numpy as np
+
+    return np.stack((gray[..., 10:91, :19], gray[..., 10:91, -19:]), axis=-3).astype("f", copy=False)
+
+
+def backdrop_detail(frame: Any) -> float:
+    """Texture on the quieter side, so hair along one edge can pass."""
+    import numpy as np
+
+    sides = _margins(frame)
+    return float(min(sum(np.abs(np.diff(sides, axis=i)).mean(axis=(1, 2)) for i in (1, 2))))
+
+
+def backdrop_drift(gray: Any) -> float:
+    """Persistent side detail changing relative to home, ignoring exposure shifts."""
+    import numpy as np
+
+    sides = _margins(gray)
+    delta = sides - sides[0]
+    delta -= np.median(delta, axis=(2, 3), keepdims=True)
+    return float(np.percentile(np.abs(delta).mean(axis=(2, 3)), 90, axis=0).min())
+
+
 def clip_quality(mp4_path: Path) -> dict[str, Any] | None:
     """How a filmed clip moves, how far its camera zooms, and how nearly it is back on its first
     frame when its landing starts. None when the file cannot be read."""
@@ -186,6 +211,8 @@ def clip_quality(mp4_path: Path) -> dict[str, Any] | None:
     held = len(steps) >= 25 and np.convolve(steps, np.ones(25) / 25, mode="valid").min() < 0.001
     return {
         "held": bool(held),
+        "backdrop_detail": backdrop_detail(gray[0]),
+        "backdrop_drift": backdrop_drift(gray),
         **portrait_motion(small, LANDING_FRAMES),
         "seam_db": float(10 * np.log10(255 ** 2 / max(1e-6, mse))),
         "frames": len(gray),

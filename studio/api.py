@@ -17,15 +17,14 @@ from typing import Any, Callable
 
 from aiohttp import web
 
+from .backdrop import edit_portrait
 from .builder import (
     adopt_shipped_avatars,
     can_clone_voice,
     DEFAULT_VOICE_SEED_TEXT,
-    MOTION_CLIP_SPECS,
     PORTRAIT_VARIATIONS,
     VOICE_STYLE_PRESETS,
     build_avatar_pack,
-    generate_local_motion_clips,
     generate_portrait,
     list_studio_avatars,
     mint_expressive_voice_registers,
@@ -232,6 +231,26 @@ def mount_studio_routes(
                 ],
             }
         )
+
+    async def api_backdrop(req: web.Request) -> web.Response:
+        if is_live_active is not None and is_live_active():
+            return web.json_response({"ok": False, "error": "Please wait until the call ends."}, status=409)
+        try:
+            body = await req.json()
+            if not isinstance(body, dict) or not body.get("portrait_b64"):
+                raise ValueError("Select a portrait first")
+            raw = _decode_b64_payload(body["portrait_b64"])
+            color = str(body.get("color", "charcoal"))
+            seed = int(body.get("seed", 42))
+            edited, seed = await asyncio.to_thread(edit_portrait, engine_url, raw, color, seed)
+        except (ValueError, TypeError) as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error": "Could not edit the portrait. Check the local image model."},
+                status=502,
+            )
+        return web.json_response({"ok": True, "seed": seed, "image_b64": base64.b64encode(edited).decode("ascii")})
 
     async def api_generate_portrait(req: web.Request) -> web.Response:
         try:
@@ -808,6 +827,7 @@ def mount_studio_routes(
     app.router.add_post("/v1/live/motion_clips/ensure", api_ensure_motions)
     app.router.add_post("/v1/videos/avatar", api_render_avatar_video)
     app.router.add_post("/v1/videos/compose", api_compose_open_video)
+    app.router.add_post("/v1/studio/backdrop", api_backdrop)
     app.router.add_post("/v1/studio/generate-portrait", api_generate_portrait)
     app.router.add_post("/v1/studio/generate-portraits-stream", api_generate_portraits_stream)
     app.router.add_post("/v1/studio/roll-voice", api_roll_voice)
