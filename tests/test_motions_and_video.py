@@ -21,7 +21,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from studio.api import mount_studio_routes  # noqa: E402
-from studio.motions import STANDARD_MOTION_CATALOG, canon_motion_id  # noqa: E402
+from studio.motions import REST_TAKES, STANDARD_MOTION_CATALOG, canon_motion_id  # noqa: E402
 
 
 # The HTTP fixture returns placeholder bytes. Real decoded motion is exercised
@@ -381,6 +381,10 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         # the bank keeps its faces and gains each clip as latents, the form hand-made packs use
         self.assertEqual(tensors["anchor.curious"][2], tensors["anchor.neutral"][2])
         self.assertEqual(tensors["clip.idle-warm"], ("BF16", [128, 40, 16, 16], _clip_latents("idle-warm", 192)))
+        easy = filmed["idle-warm-b"]
+        self.assertEqual((easy["frames"], easy["gesture_frames"], easy["pass_latents"], easy["bookend_frame"]),
+                         (120, 17, 16, 100))
+        self.assertEqual(tensors["clip.idle-warm-b"], ("BF16", [128, 25, 16, 16], _clip_latents("idle-warm-b", 120)))
         self.assertEqual(tensors["clip.idle-breath"], ("BF16", [128, 25, 16, 16], _clip_latents("idle-breath", 120)))
         self.assertEqual(tensors["clip.nod"], ("BF16", [128, 10, 16, 16], _clip_latents("nod", 48)))
         meta = json.loads(manifest.read_text())
@@ -499,23 +503,20 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
 
     async def test_even_the_last_retry_has_a_free_performance_and_its_own_return(self):
         await self._build_nova_bank()
-        await self._film_idle_with_takes([(0.30, 0.015)] * 3 + [(0.08, 0.003), (0.08, 0.012)])
+        await self._film_idle_with_takes([(0.30, 0.015)] * (REST_TAKES - 2) + [(0.08, 0.003), (0.08, 0.012)])
         takes = [b for path, b in self.glitter_requests if path == "/v1/live/forge_gesture"]
-        self.assertEqual([b["frames"] for b in takes], [192, 192, 120, 72, 72])
+        self.assertEqual([b["frames"] for b in takes], [192, 192, 144, 144, 120, 120, 168, 144])
         self.assertTrue(all(s["decoupled"] for s in STANDARD_MOTION_CATALOG))
         for take in takes:
             self.assertTrue(take["decoupled_return"] and take["bookend_home"])
-            if take["frames"] == 72:
-                self.assertEqual((take["gesture_frames"], take["bookend_frame"]), (17, 47))
-                self.assertNotIn("pass_latents", take)
-            else:
-                self.assertNotIn("bookend_frame", take)
+            self.assertEqual((take["frames"] - take["gesture_frames"], take["bookend_frame"]), (87, 84))
+            self.assertEqual(take["pass_latents"], 14)
             self.assertTrue(take["return_prompt"])
             self.assertLess(take["gesture_frames"], take["frames"])
 
     async def test_the_studio_says_when_no_take_held_its_framing(self):
         _, manifest = await self._build_nova_bank()
-        await self._film_idle_with_takes([(0.10, 0.015, 0.20, 0.06)] * 5, expect_ok=False, clip="idle-warm-c")
+        await self._film_idle_with_takes([(0.10, 0.015, 0.20, 0.06)] * REST_TAKES, expect_ok=False, clip="idle-warm-c")
         self.assertIn("held its framing", self.filming["errors"][0]["error"])
 
     def test_clip_quality_measures_a_zoom_apart_from_a_move(self):
@@ -549,9 +550,9 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
 
     async def test_a_bank_goes_without_a_rest_clip_that_never_stays_quiet(self):
         _, manifest = await self._build_nova_bank()
-        # about half of the longer takes stay quiet, so a rest clip gets five where an accent gets three
-        seeds = await self._film_idle_with_takes([(0.10, 0.015, 0.40)] * 5, expect_ok=False, clip="idle-warm-c")
-        self.assertEqual(len(seeds), 5)
+        # Even after exhausting the rest budget, keep the bank unchanged.
+        seeds = await self._film_idle_with_takes([(0.10, 0.015, 0.40)] * REST_TAKES, expect_ok=False, clip="idle-warm-c")
+        self.assertEqual(len(seeds), REST_TAKES)
         self.assertIn("stayed quiet", self.filming["errors"][0]["error"])
         self.assertEqual(json.loads(manifest.read_text())["clips"], [])
 
@@ -1495,6 +1496,19 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         hub.note_engine_chunk_frames(24)
         self.assertEqual(hub._speak_target_frames(), SPEAK_TARGET_FRAMES)
         self.assertEqual(hub._idle_target_frames(), IDLE_TARGET_FRAMES)
+
+
+def test_quiet_listening_can_move_detailed_hair_without_a_gesture():
+    from studio.motion_review import motion_miss
+
+    q = {**GOOD_TAKE, "frames": 192, "reach": 0.48, "tilt": 0.064, "face_step_6": 0.016}
+    assert not motion_miss(q, rest=True)
+    for key, value in [
+        ("face_step_6", 0.04), ("landing_offset", 0.022), ("tilt", 0.10),
+        ("sway", 0.08), ("motion", 0.04), ("reach", 0.63), ("frames", 72),
+        ("zoom", 0.03), ("residual", 0.2), ("held", True),
+    ]:
+        assert motion_miss({**q, key: value}, rest=True), key
 
 
 if __name__ == "__main__":

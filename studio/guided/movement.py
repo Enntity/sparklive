@@ -5,19 +5,21 @@ from __future__ import annotations
 
 import numpy as np
 
-from . import IDLES
+from . import GESTURES
 
 
 def frame_count(clip):
-    return 121 if clip in IDLES else 89
+    if clip not in GESTURES:
+        raise ValueError(f"Unknown gesture {clip}")
+    return 89
 
 
 FPS = 25
-CHANNELS = ("pitch", "yaw", "roll", "breath", "weight", "shoulder", "balance", "lift")
+CHANNELS = ("pitch", "yaw", "roll")
 
 
-def motion(clip: str, variant: int = 0) -> np.ndarray:
-    """Return head rotation vector (degrees) and chest rise, shift and shoulder difference in 256px units."""
+def motion(clip: str) -> np.ndarray:
+    """Return the head rotation vector in degrees for each gesture frame."""
     t = np.arange(frame_count(clip)) / FPS
 
     def beat(at, width):
@@ -35,12 +37,6 @@ def motion(clip: str, variant: int = 0) -> np.ndarray:
         keys[:, 0] = 2 * beat(1.24, 0.72)
         keys[:, 1] = yaw
         keys[:, 2] = -0.075 * yaw + 3 * beat(1.3, 0.67)
-    elif clip in IDLES:
-        from .tracks import presence
-
-        keys = presence(IDLES.index(clip), t, variant)
-    else:
-        raise ValueError(f"Unknown motion {clip}")
     keys -= keys[0].copy()
     keys -= keys[-1] * (t / t[-1])[:, None]
     return keys
@@ -75,8 +71,7 @@ class Portrait:
             & ~((abs(x - self.cx) < 0.38 * radius) & (y > neck - 0.39 * radius) & (depth < 0.79))
         )
         self.xyz = np.column_stack((x[head], y[head], (0.56 - depth[head]) * self.scale)) - self.pivot
-        # Continue the neck behind the jaw. Shoulder seams move independently
-        # of the skull, with displacement falling away toward the bottom.
+        # Continue the neck behind the jaw and keep the torso stationary.
         torso = fg & (y >= neck)
         torso |= (y >= neck - 0.60 * radius) & (y < neck) & (abs(x - self.cx) < 0.46 * radius)
         top = np.maximum(np.rint(y[torso] * 3).astype(int), round(3 * neck))
@@ -100,25 +95,11 @@ class Portrait:
     def render(self, row: np.ndarray) -> np.ndarray:
         import cv2 as cv
 
-        rise, shift, lean, balance, lift_head = row[3:]
-        rot = cv.Rodrigues(np.deg2rad(row[:3]))[0].astype("f")
+        rot = cv.Rodrigues(np.deg2rad(row))[0].astype("f")
         points = self.xyz @ rot.T + self.pivot
         out = self.bg.copy()
-        x, y, z = self.torso
-        arm = np.clip((x - self.cx) / 78, -1, 1)
-        lift = rise * (0.56 + 0.44 * abs(arm)) + arm * lean
-        self.project(
-            out,
-            x + shift * 0.72 + arm * 0.22 * rise,
-            y - lift * np.clip((256 - y) / 35, 0, 1),
-            z + 0.006 * rise * (1 - 0.55 * abs(arm)),
-        )
-        self.project(
-            out,
-            points[:, 0] + shift + balance,
-            points[:, 1] - 0.33 * rise - lift_head,
-            0.56 - points[:, 2] / self.scale,
-        )
+        self.project(out, *self.torso)
+        self.project(out, points[:, 0], points[:, 1], 0.56 - points[:, 2] / self.scale)
         out = cv.morphologyEx(out, cv.MORPH_CLOSE, np.ones((5, 5), np.uint8))
         throat = out[self.throat]
         closed = cv.morphologyEx(

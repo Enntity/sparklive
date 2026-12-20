@@ -127,7 +127,7 @@ def video_encoder(models):
     return model.to(device="cuda", dtype=torch.bfloat16).eval()
 
 
-def encode(models, work, home, clips, variant):
+def encode(models, work, home, clips):
     import cv2 as cv
     import onnxruntime as ort
     import torch
@@ -146,7 +146,7 @@ def encode(models, work, home, clips, variant):
     model = video_encoder(models)
     with torch.inference_mode():
         for name in clips:
-            frames = np.stack([portrait.render(row) for row in motion(name, variant)])
+            frames = np.stack([portrait.render(row) for row in motion(name)])
             x = torch.tensor(frames, device="cuda", dtype=torch.bfloat16) / 127.5 - 1
             out = model(x[None, None].expand(1, 3, -1, -1, -1).contiguous())
             if out.shape != (1, 128, 1 + (len(frames) - 1) // 8, 8, 8) or not out.isfinite().all():

@@ -12,7 +12,6 @@ from ..source_pack import face_crop, home_image, read_manifest, resolve_pack_dir
 from . import DEFAULTS, GESTURES, IDLES
 from .models import digest, encode, project_weights, verify
 
-IDLE_PROMPT = "Locked camera, candid video portrait. The person listens quietly to a friend just behind the lens. Their smile softens into an attentive expression. A fleeting glance, a natural blink, then a little warmth returns to their eyes. Silent, lips together, the same framing throughout."
 PROMPT = "Static camera. A silent portrait. The person breathes slowly, looking steadily at the viewer with a calm expression. Only subtle natural movement."
 
 
@@ -27,7 +26,11 @@ def prepare(args):
         raise ValueError("Use a separate work directory and unique clip IDs")
     if not 0 <= args.seed < 2**32:
         raise ValueError("Seed must fit uint32")
-    verify(args.models)
+    gestures = [name for name in args.clips if name in GESTURES]
+    if gestures:
+        if not args.models or not (args.prompt or args.prompt_cache):
+            raise ValueError("Gestures need --models and either --prompt-cache or --prompt")
+        verify(args.models)
 
     def resolve(text):
         name = ensure_ltx_prompt(args.glitter_url, text)
@@ -36,12 +39,8 @@ def prepare(args):
         return args.prompt_cache / (name + ".glit")
 
     prompts = {}
-    if set(args.clips).intersection(GESTURES):
+    if gestures:
         prompts["prompt.glit"] = resolve(PROMPT) if args.prompt_cache else args.prompt
-    if set(args.clips).intersection(IDLES):
-        prompts["idle.glit"] = args.idle_prompt or (
-            resolve(IDLE_PROMPT) if args.prompt_cache else args.prompt
-        )
     for prompt in prompts.values():
         if not prompt.is_file():
             raise ValueError(f"Missing cached prompt {prompt}")
@@ -67,19 +66,44 @@ def prepare(args):
     home.tofile(work / "home.raw")
     for name, path in prompts.items():
         shutil.copyfile(path, work / name)
-    project_weights(args.models, work)
-    variant = int(digest(work / "home.raw")[:8], 16) ^ args.seed
-    encode(args.models, work, home, args.clips, variant)
+    # Let Studio perform the whole idle. The depth adapter guides deliberate
+    # gestures only. An idle-only rebuild needs no adapter or renderer.
+    idles = [name for name in args.clips if name in IDLES]
+    filmed = {}
+    if idles:
+        from ..motions import MotionForgeManager
+
+        portrait = work / "portrait.png"
+        if not cv.imwrite(str(portrait), cv.cvtColor(home, cv.COLOR_RGB2BGR)):
+            raise ValueError("Cannot write the cropped portrait")
+        manager = MotionForgeManager(args.glitter_url, work, work / "banks")
+
+        def record_review(take):
+            print(take["seed"], take["missed"] or "accepted", flush=True)
+            with (work / "idle-takes.jsonl").open("a") as log:
+                log.write(json.dumps({"clip": name, **take}) + "\n")
+
+        for name in idles:
+            print("Filming", name, flush=True)
+            path = work / (name + ".mp4")
+            result = manager.film_source_idle(portrait, path, args.seed or 1, on_review=record_review)
+            filmed[name] = {"sha256": digest(path), "takes": result["review"]["takes"]}
+            print("Accepted", name, filmed[name]["takes"][-1]["seed"], flush=True)
+    if gestures:
+        project_weights(args.models, work)
+        encode(args.models, work, home, gestures)
     record = {
-        "version": 2,
+        "version": 3,
+        "filmed": filmed,
         "clips": args.clips,
         "seed": args.seed,
-        "variant": variant,
         "prompts": {name: digest(work / name) for name in prompts},
         "home_sha256": digest(work / "home.raw"),
         "manifest_sha256": digest(root / "manifest.json"),
     }
     (work / "prepared.json").write_text(json.dumps(record, indent=2))
+    if not gestures:
+        (work / "rendered.json").write_text("{}")
 
 
 def validate_take(work, name):
@@ -99,8 +123,8 @@ def render(args, job):
     work = args.work
     receipt = work / "rendered.json"
     log = work / "takes.json"
-    history = {c: [] for c in job["clips"]}
-    pending = job["clips"].copy()
+    history = {c: [] for c in job["clips"] if c in GESTURES}
+    pending = list(history)
     cached = {}
     if args.resume and receipt.exists():
         cached = json.loads(receipt.read_text())
@@ -122,10 +146,8 @@ def render(args, job):
         seed = (job["seed"] + attempt * 7919) % (2**32)
         needed = [c for c in pending if offset or c not in cached or digest(work / (c + ".rgb")) != cached[c]]
         cached = {}
-        for mode, ids in (("idle", IDLES), ("gesture", GESTURES)):
-            clips = [c for c in needed if c in ids]
-            if clips:
-                subprocess.run([args.renderer, args.ltx_pack, work, str(seed), mode, *clips], check=True)
+        if needed:
+            subprocess.run([args.renderer, args.ltx_pack, work, str(seed), "gesture", *needed], check=True)
         for c in pending.copy():
             reason = ""
             try:
@@ -138,7 +160,7 @@ def render(args, job):
             print(c, seed, reason or "accepted", flush=True)
         log.write_text(json.dumps(history, indent=2))
         if not pending:
-            receipt.write_text(json.dumps({c: history[c][-1]["sha256"] for c in job["clips"]}))
+            receipt.write_text(json.dumps({c: history[c][-1]["sha256"] for c in history}))
             return
     raise ValueError("No passing take for " + ", ".join(pending) + ". See takes.json.")
 
@@ -152,12 +174,14 @@ def run(args):
         work = args.work
         job = json.loads((work / "prepared.json").read_text())
         if (
-            job["version"] != 2
+            job["version"] != 3
             or not job["clips"]
             or not set(job["clips"]) <= set(DEFAULTS)
+            or set(job["filmed"]) != set(job["clips"]).intersection(IDLES)
+            or any(digest(work / (c + ".mp4")) != item["sha256"] for c, item in job["filmed"].items())
             or digest(work / "home.raw") != job["home_sha256"]
             or any(
-                name not in ("idle.glit", "prompt.glit") or digest(work / name) != value
+                name != "prompt.glit" or digest(work / name) != value
                 for name, value in job["prompts"].items()
             )
             or digest(work / "input/manifest.json") != job["manifest_sha256"]
@@ -169,6 +193,8 @@ def run(args):
         else:
             from .assembly import finish
 
-            if json.loads(receipt.read_text()) != {c: digest(work / (c + ".rgb")) for c in job["clips"]}:
+            if json.loads(receipt.read_text()) != {
+                c: digest(work / (c + ".rgb")) for c in job["clips"] if c in GESTURES
+            }:
                 raise ValueError("Rendered files changed")
             finish(args, job)

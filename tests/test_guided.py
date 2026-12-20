@@ -8,7 +8,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-from studio.guided import DEFAULTS, IDLES, configure
+from studio.guided import DEFAULTS, GESTURES, IDLES, configure
 from studio.guided.assembly import (
     aligned,
     can_reuse,
@@ -29,20 +29,13 @@ def test_default_recipe():
         ["prepare", "--pack", "source", "--work", "new", "--models", "models", "--prompt", "p.glit"]
     )
     assert args.clips == DEFAULTS
-    for name in DEFAULTS:
+    for name in IDLES:
+        with pytest.raises(ValueError, match="Unknown gesture"):
+            motion(name)
+    for name in GESTURES:
         a = motion(name)
-        assert a.shape == (121 if name in IDLES else 89, 8)
+        assert a.shape == (89, 3)
         np.testing.assert_allclose(a[[0, -1]], 0, atol=1e-7)
-        if name in IDLES:
-            assert np.ptp(a[:, 3]) > 3
-            assert np.ptp(a[:, 4]) > 3
-            assert 5.5 < np.ptp(a[:, 4] + a[:, 6] - 0.53 * a[:, 1]) <= 6.66
-            # Weight and breath have different timing. A new portrait gets
-            # a distinct performance but the same portrait and seed repeat.
-            assert abs(np.corrcoef(a[:, 3], a[:, 4])[0, 1]) < 0.9
-            assert not np.allclose(a, motion(name, 12917))
-            np.testing.assert_array_equal(a, motion(name, 0))
-            assert abs(a[:, 3].argmax() - np.argmax(abs(a[:, 2]))) > 4
     assert motion("nod")[:, 0].max() > 12
     assert np.ptp(motion("head-shake")[:, 1]) > 30
     with pytest.raises(ValueError):
@@ -78,7 +71,7 @@ def test_reuse_and_frozen_clip_gate(tmp_path):
     assert can_reuse(path, frames, home)
     assert not can_reuse(path, frames, home - 80)
     with pytest.raises(ValueError, match="Motion check"):
-        review(path, {"id": "idle-warm", "one_shot": False, "is_base_idle": True}, True)
+        review(path, {"id": "idle-warm", "one_shot": False, "is_base_idle": True})
 
 
 def test_reject_damaged_models_without_network(tmp_path):
@@ -98,7 +91,7 @@ def test_reject_stale_render_before_invoking_native(tmp_path):
 def test_only_failed_takes_are_retried_and_valid_takes_resume(tmp_path):
     from studio.guided.pipeline import render
 
-    job = {"clips": ["idle-warm", "idle-warm-b", "nod"], "seed": 234}
+    job = {"clips": ["idle-warm", "head-shake", "nod"], "seed": 234}
     args = argparse.Namespace(work=tmp_path, renderer="renderer", ltx_pack="pack", resume=False, attempts=2)
     calls = []
 
@@ -108,7 +101,7 @@ def test_only_failed_takes_are_retried_and_valid_takes_resume(tmp_path):
             (tmp_path / (name + ".rgb")).write_text(argv[3])
 
     def check(work, name):
-        if name == "idle-warm-b" and (work / (name + ".rgb")).read_text() == "234":
+        if name == "head-shake" and (work / (name + ".rgb")).read_text() == "234":
             raise ValueError("camera motion")
 
     with (
@@ -116,10 +109,83 @@ def test_only_failed_takes_are_retried_and_valid_takes_resume(tmp_path):
         patch("subprocess.run", side_effect=generate),
     ):
         render(args, job)
-        assert calls == [["idle-warm", "idle-warm-b"], ["nod"], ["idle-warm-b"]]
+        assert calls == [["head-shake", "nod"], ["head-shake"]]
         before = (tmp_path / "takes.json").read_text()
         args.resume = True
         render(args, job)
-        assert len(calls) == 3
+        assert len(calls) == 2
         assert (tmp_path / "takes.json").read_text() == before
         assert (tmp_path / "rendered.json").exists()
+
+
+def test_offline_idle_uses_studio_without_installing_or_changing_the_active_bank(tmp_path, monkeypatch):
+    from studio.motions import MotionForgeManager
+
+    monkeypatch.setenv("SPARKLIVE_ENGINE_AVATARS_DIR", "/deployed")
+    calls = []
+    home = tmp_path / "portrait.png"
+    home.write_bytes(b"portrait")
+    trial = tmp_path / "idle-warm.mp4"
+    review_log = []
+
+    def request(url, payload=None, timeout=None):
+        if url.endswith("/health"):
+            return {"capabilities": {"motion_forge": True}}
+        calls.append(payload)
+        trial.write_bytes(b"video")
+        return {
+            "decoupled_return": True,
+            "latent_b64": "AA==",
+            "total_frames": 192,
+            "gesture_frames": 105,
+            "return_frames": 87,
+            "bookend_frame": 84,
+        }
+
+    forge = MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks")
+    with (
+        patch("studio.motions._http_json", side_effect=request),
+        patch("studio.motions.ensure_ltx_prompt", return_value="encoded"),
+        patch("studio.motions.clip_quality", return_value={"frames": 192}),
+        patch("studio.motions.motion_miss", side_effect=["held its framing", ""]),
+        patch("studio.motions.add_bank_clip") as install,
+    ):
+        result = forge.film_source_idle(home, trial, 331, on_review=review_log.append)
+        install.assert_not_called()
+    assert not result["compiled"]
+    assert [take["seed"] for take in review_log] == [331, 332]
+    assert review_log == result["review"]["takes"]
+    for body in calls:
+        assert body["bank_latents"] and not body["enqueue"]
+        assert body["image_path"] == str(home)
+        assert body["decoupled_return"] and body["bookend_frame"] == 84
+    with pytest.raises(ValueError):
+        forge.film_source_idle(home, trial, 331)
+
+
+def test_prepared_idle_cannot_change_before_finish(tmp_path):
+    from studio.guided.models import digest
+
+    path = tmp_path / "idle-warm.mp4"
+    path.write_bytes(b"filmed")
+    job = {"version": 3, "clips": ["idle-warm"], "filmed": {"idle-warm": {"sha256": digest(path)}}}
+    (tmp_path / "prepared.json").write_text(json.dumps(job))
+    path.write_bytes(b"replacement")
+    with pytest.raises(ValueError, match="changed"):
+        run(argparse.Namespace(guided_action="finish", work=tmp_path))
+
+
+def test_source_idle_reviews_actual_files_without_an_intermediate_encode(tmp_path):
+    from studio.guided.assembly import generated_entry, process
+
+    pixels = np.full((24, 512, 512, 3), 127, dtype=np.uint8)
+    src = tmp_path / "source.mp4"
+    dst = tmp_path / "done.mp4"
+    with (
+        patch("studio.guided.assembly.can_reuse", return_value=False),
+        patch("studio.guided.assembly.review", return_value={"frames": 24}) as inspect,
+        patch("studio.guided.assembly.write_movie", wraps=write_movie) as encode,
+    ):
+        process(generated_entry("idle-warm"), pixels, pixels[0], dst, True, src)
+    assert [call.args[0] for call in inspect.call_args_list] == [src, dst]
+    encode.assert_called_once()

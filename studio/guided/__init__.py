@@ -13,19 +13,16 @@ def configure(parser):
     for command in ("setup", "prepare", "render", "finish"):
         p = sub.add_parser(command)
         if command in ("setup", "prepare"):
-            p.add_argument("--models", type=Path, required=True)
+            p.add_argument("--models", type=Path, required=command == "setup")
         if command != "setup":
             p.add_argument("--work", type=Path, required=True)
         if command in ("prepare", "finish"):
             p.add_argument("--glitter-url", default="http://127.0.0.1:8791")
         if command == "prepare":
             p.add_argument("--pack", type=Path, required=True)
-            prompt = p.add_mutually_exclusive_group(required=True)
+            prompt = p.add_mutually_exclusive_group()
             prompt.add_argument("--prompt-cache", type=Path)
             prompt.add_argument("--prompt", type=Path)
-            p.add_argument(
-                "--idle-prompt", type=Path, help="Optional separate cached prompt for idle performances"
-            )
             p.add_argument("--clips", nargs="+", choices=DEFAULTS, default=DEFAULTS)
             p.add_argument("--seed", type=int, default=12917)
         if command == "render":

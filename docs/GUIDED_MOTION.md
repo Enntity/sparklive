@@ -5,7 +5,20 @@ Start with a [Studio source pack](AVATAR_STUDIO.md) containing a home portrait a
 
 This optional CLI workflow generates four listening idles, a nod and a head shake. It also accepts existing footage from other generators. The browser's prompt-based motion forge remains available.
 
-## Install once
+## Rebuild listening clips with the Studio engine
+
+Run this on the engine host with the local LTX-2.5 motion forge and prompt encoder available. Use the Studio Python environment with NumPy, PyAV, Pillow and OpenCV installed. The scratch directory must be visible to Glitter. If you use a container, mount it at the same absolute path. Set `SOURCE` to your Studio folder or source archive. Start with unused work and output directories.
+
+```bash
+ENGINE=http://127.0.0.1:8791
+python bin/sparklive guided prepare --pack "$SOURCE" --work listener \
+  --glitter-url "$ENGINE" --clips idle-warm idle-warm-b idle-warm-c idle-warm-d
+python bin/sparklive guided finish --work listener --output listener-pack --source-only
+```
+
+This runs the browser's Studio recipe on the cropped portrait. LTX generates the whole movement, including hair, clothing and breath. Preparation requests isolated takes and records each verdict in `idle-takes.jsonl`. No depth weights, guide renderer or service switch are needed for these clips. Finish checks the joins with retained clips and writes a preview and source archive. Omit `--source-only` and supply `--glitter-url "$ENGINE"` to compile on a Studio engine with both encoders. Source packs are reusable across versions. Start a new work directory when upgrading from the older depth-based idle recipe.
+
+## Install gesture tools once
 
 Use the Linux CUDA/TensorRT build of Glitter with the `ltx25-22b-nvfp4` pack, its prompt encoder and the 512×512 video plans. Build the matching offline executable from an already configured Glitter checkout. The Studio engine needs FlashHead clip encoding and the voice encoder for compilation. Use a separate Python 3.12 environment so these authoring dependencies stay out of the call server.
 
@@ -41,9 +54,9 @@ python bin/sparklive guided render --work work-01 \
 python bin/sparklive guided finish --work work-01 --output take-01 --glitter-url "$ENGINE"
 ```
 
-1. **Prepare** snapshots the source, encodes the prompts and creates depth guides. For offline preparation use `--prompt gesture.glit --idle-prompt idle.glit` instead of `--prompt-cache`. Use the cached prompt files from a prior job with the same model. The default seed is 12917. The portrait digest and seed vary the relative timing of breathing, attention and balance. The motion tracks contain no reference footage.
-2. **Render** uses a separate CUDA process. On a memory-constrained machine, drain calls and pause the engine between prepare and render, then restart it before finish. No service is stopped by the CLI. Studio reviews each take and retries only failed IDs with a new seed. The default limit is three takes per clip. Set `--attempts 1` for a single pass, or run render again with `--resume` to keep successful clips and retry misses. The adapter applies to the offline process only. Scratch space includes raw RGB, guides and a packed adapter. Allow several GB.
-3. **Finish** reviews motion before and after easing the quiet edges onto a shared portrait. It checks for held poses, blink-only idles, bilateral shoulder movement, direction, framing, return and abrupt cuts. Every decoded last frame must match every first frame and the shared portrait at 35 dB PSNR or better. These checks cannot certify realism. Inspect `preview.mp4` at normal speed and review `review.json` before distribution.
+1. **Prepare** snapshots the source, films the requested listening clips with Studio and creates depth guides only for the nod and head shake. For gestures, a cached `--prompt gesture.glit` from the same model can replace `--prompt-cache`. For a fully offline prepare step, also pass `--clips nod head-shake`. The default seed is 12917. Keep the portrait, crop, model build, seed and review file together to reproduce a build.
+2. **Render** uses a separate CUDA process for gestures. Skip it for an idle-only build. On a memory-constrained machine, drain calls and pause the engine between prepare and render, then restart it before finish. No service is stopped by the CLI. Studio reviews each take and retries only failed IDs with a new seed. The default limit is three takes per clip. Set `--attempts 1` for a single pass, or run render again with `--resume` to keep successful clips and retry misses. The adapter applies to the offline process only. Scratch space includes raw RGB, guides and a packed adapter. Allow several GB.
+3. **Finish** reviews motion before and after easing the quiet edges onto a shared portrait. It checks for held poses, blink-only idles, head and shoulder movement, direction, framing, return and abrupt cuts. Every decoded last frame must match every first frame and the shared portrait at 35 dB PSNR or better. These checks cannot certify realism. Inspect `preview.mp4` at normal speed and review `review.json` before distribution.
 
 The output includes `source/`, `source.tar.gz` and compiled `banks/`. Each clip runs at 25 fps in multiples of 24 frames. The preview alternates idles with actions. There are no fades between clips. Use `--source-only` to finish without an engine. If compilation fails, the reviewed export remains available. Compile it later on a Studio engine that supports `/v1/live/encode_clip` and `/v1/audio/encode`.
 

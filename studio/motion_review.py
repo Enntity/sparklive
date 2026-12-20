@@ -15,8 +15,8 @@ GESTURE_RESIDUAL_OK = 0.45
 # gesture a displacement over 3% of the frame can leave two sets of eyes.
 HEAD_OFFSET_OK = 0.03
 MIN_MOTION = 0.008  # weak pixel change needs corroboration across the head
-# How far from the portrait a clip to rest on may go. Past this it is a move a viewer would know
-# again. The rest clips of hand-made packs reach 0.22-0.25 in five seconds.
+# Appearance change above this threshold needs additional motion checks.
+# A textured portrait can easily exceed it while barely turning.
 REST_REACH_OK = 0.30
 # The video model sometimes pushes its camera in, 6-7%, and pulls back as the clip comes home. The
 # clips of hand-made packs zoom under 3%, a lean towards the camera included, and takes filmed
@@ -91,6 +91,10 @@ def portrait_motion(small: Any, landing: int) -> dict[str, float]:
     arms = np.maximum(left_arm[1], right_arm[1])
     shoulder_lift = min(float(arms[0]), float(arms[-1])) - float(arms.min())
     x, y = (brow + jaw) / 2
+    # Maximum displacement in a quarter second (Studio runs at 25 fps).
+    # Include both cheeks so rotating around the nose cannot hide a quick turn.
+    face = np.stack([(brow + jaw) / 2, left_face, right_face])
+    speed = np.linalg.norm(face[..., 6:] - face[..., :-6], axis=1)
     # Count a dip only when both parts of the head participate. A blink
     # moves the upper region alone. A glance can move much farther sideways.
     # Require relative movement against the shoulders so an entire picture
@@ -111,6 +115,7 @@ def portrait_motion(small: Any, landing: int) -> dict[str, float]:
     # blink in one band alone contributes nothing.
     common = (np.linalg.norm(brow + jaw, axis=0) - np.linalg.norm(brow - jaw, axis=0)) / 2
     return {
+        "face_step_6": float(speed.max(initial=0)),
         "head_travel": float(common.max()),
         "shoulder_lift": shoulder_lift,
         "posture": float(np.linalg.norm(tracks[1:3], axis=1).max()),
@@ -215,11 +220,24 @@ def motion_miss(
     if not one_shot and quality["zoom"] > (REST_ZOOM_OK if rest else ZOOM_OK):
         return "held its framing"
     if rest and quality["reach"] > REST_REACH_OK:
-        # Textured hair can change many pixels during a small movement.
-        # Require quiet posture, steady framing and a close return together
-        # before allowing any extra appearance change.
+        # Bright hair and detailed clothing can change many pixels even
+        # in a slow breath. Require evidence from the full performance and
+        # both sides of the face before admitting a larger appearance change.
         travel = max(quality[k] for k in ("head_travel", "posture", "sway", "vertical", "tilt"))
-        if quality["reach"] >= 0.40 or travel > 0.035 or quality["zoom"] > 0.01 or quality["residual"] > 0.12:
+        small = (
+            quality["reach"] < 0.40 and travel <= 0.035
+            and quality["zoom"] <= 0.01 and quality["residual"] <= 0.12
+        )
+        quiet = (
+            quality.get("frames", 0) >= 120
+            and quality["reach"] <= 0.52
+            and quality.get("face_step_6", 1) <= 0.025
+            and max(quality["sway"], quality["vertical"], quality["head_travel"]) <= 0.055
+            and travel <= 0.08
+            and quality["landing_offset"] <= 0.01
+            and quality["motion"] <= 0.03
+        )
+        if not (small or quiet):
             return "stayed quiet"
     if clip_id in {"wave", "thumbs-up", "peace", "shrug", "laugh"} and quality["posture"] < 0.008:
         return "moved beyond a blink"

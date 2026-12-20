@@ -55,7 +55,6 @@ PERFORMANCE_FREE_FRAMES = 73  # the performance itself, filmed with no end frame
 # A clip to rest on is longer, 7.7 s, so rest takes longer to come round again. It is still one free
 # pass and one bridge, the free pass a longer one: a bridge after passes chained together does not
 # come home.
-REST_FRAMES = 192
 REST_PASS_LATENTS = 14  # the free pass in the video model's latent frames: 105 frames, 4.2 s
 # Naming a zoom, even to forbid one, makes the video model zoom: say only what the camera does.
 _CAMERA = " Static camera, same framing and lighting throughout."
@@ -64,7 +63,12 @@ _CAMERA = " Static camera, same framing and lighting throughout."
 # own contrast; the clips of a hand-made pack come home to about 0.08 and move at 0.012-0.022, and
 # an idle filmed here comes home to about 0.06 once it is on the portrait's tones.
 MAX_TAKES = 3
-REST_TAKES = 5  # about half of the longer takes stay quiet and come home
+# Keep the same 87-frame return and full model context. On repeated
+# excursions, hand off earlier while the subject is still listening.
+REST_FREE_FRAMES = (105, 105, 57, 57, 33, 33, 81, 57)
+REST_RETURN_FRAMES = 87
+REST_FRAMES = REST_FREE_FRAMES[0] + REST_RETURN_FRAMES
+REST_TAKES = len(REST_FREE_FRAMES)
 
 
 # What an avatar rests on: quiet presence with no move a viewer would know again. The video model
@@ -74,7 +78,18 @@ REST_TAKES = 5  # about half of the longer takes stay quiet and come home
 # and over, through the whole of an avatar's rest, and strained on a portrait that already smiles.
 _REST = (
     "A calm, attentive person listens quietly, eyes on the camera. "
-    "With an easy breath the shoulders shift a little and the head follows, eyes staying on the viewer."
+    "Subtle natural micro-movements: quiet breathing, a quick blink, the slightest sway."
+)
+# Pass two carries nine frames. Aim for home before the ten-frame blend
+# begins, so it only has to settle the last small differences in texture.
+REST_BOOKEND = 84
+# One quieter variation helps break up a repeated motion, particularly
+# the tendency to straighten from a tilted starting portrait. Give its
+# model-generated return more time. No target on the opening pass.
+EASY_TIMING = {"frames": 120, "gesture_frames": 17, "pass_latents": 16, "bookend_frame": 100}
+REST_RETURN = (
+    "Same static shot. They keep listening with a quiet, warm expression, looking into the lens. "
+    "Very little movement, lips gently closed."
 )
 DIRECTION_MAX = 600  # characters of a direction somebody writes for a clip
 
@@ -807,12 +822,26 @@ class MotionForgeManager:
                 self._update_pack_manifest_clip(slug, cid, {**spec, "review": res.get("review")})
             return res
 
+    def film_source_idle(
+        self, home: Path, trial: Path, seed: int, *, on_review: Callable[[dict[str, Any]], None] | None = None
+    ) -> dict[str, Any]:
+        """Offline Studio take. Never install footage in the running avatar or a bank."""
+        if trial.stem not in _REST_IDS or trial.exists() or not home.is_file():
+            raise ValueError("Expected a portrait and an unused standard idle path")
+        with self._filming:
+            return self._film_take(
+                "studio-preview", _CATALOG_BY_ID[trial.stem], trial=trial,
+                seed=seed, engine="ltx25", source_home=home, on_review=on_review,
+            )
+
     def _film_take(
         self,
         slug: str,
         spec: dict[str, Any],
         *,
         trial: Path,
+        source_home: Path | None = None,
+        on_review: Callable[[dict[str, Any]], None] | None = None,
         seed: int = 0,
         engine: str = "auto",
         enqueue: bool = False,
@@ -838,7 +867,10 @@ class MotionForgeManager:
             eff_seed = (eff_seed - 1 + _REST_IDS.index(cid) * REST_TAKES) % 2_147_483_646 + 1
 
         out_mp4 = trial
-        home_png = self._pack_dir(slug) / "identity" / "home.png"
+        home_png = source_home or self._pack_dir(slug) / "identity" / "home.png"
+        # A scratch job uses its own shared absolute path. The deployed
+        # avatar directory mapping applies only to hosted packs.
+        mapped_root = None if source_home else self.packs_root
 
         health = _http_json(f"{self._base()}/health", timeout=8.0)
         caps = health.get("capabilities") or {}
@@ -879,24 +911,28 @@ class MotionForgeManager:
                 "seed": eff_seed,
                 "entity": slug,  # whose clip it is: the engine may have another avatar on stage
                 "enqueue": enqueue,
-                "export_mp4_path": _engine_visible_avatar_path(out_mp4, self.packs_root),
+                "export_mp4_path": _engine_visible_avatar_path(out_mp4, mapped_root),
                 # A bank the studio built takes the clip as latents; an engine from before clips
                 # were compiled, or a hand-made pack, keeps it as filmed. So does a gesture that shares a
                 # mood's name: in a bank its name would take the mood's.
                 **(
                     {"bank_latents": True}
-                    if bank_takes_clips(self.banks_dir, slug) and not (one_shot and cid in IDLE_MOODS)
+                    if source_home or (bank_takes_clips(self.banks_dir, slug) and not (one_shot and cid in IDLE_MOODS))
                     else {}
                 ),
             }
             if decoupled:
-                ret_key = ensure_ltx_prompt(
-                    self._base(), RETURN_HOME_PROMPT_TEXT, prompt_key_hint=RETURN_HOME_PROMPT_KEY
-                )
+                if rest and standard:
+                    payload["bookend_frame"] = REST_BOOKEND
+                    ret_key = ensure_ltx_prompt(self._base(), REST_RETURN)
+                else:
+                    ret_key = ensure_ltx_prompt(
+                        self._base(), RETURN_HOME_PROMPT_TEXT, prompt_key_hint=RETURN_HOME_PROMPT_KEY
+                    )
                 if ret_key:
                     payload["return_prompt"] = ret_key
             if home_png.is_file():
-                payload["image_path"] = _engine_visible_avatar_path(home_png, self.packs_root)
+                payload["image_path"] = _engine_visible_avatar_path(home_png, mapped_root)
             # If Glitter runs in a container with different filesystem view, request inline MP4 too
             if os.environ.get("SPARKLIVE_ENGINE_AVATARS_DIR"):
                 payload["return_b64_mp4"] = True
@@ -904,9 +940,7 @@ class MotionForgeManager:
             if not resolved_key or (decoupled and not payload.get("return_prompt")):
                 raise RuntimeError("The engine could not prepare the motion direction. Check the LTX text encoder.")
 
-            # A retry always gives the performance room to move. Only the
-            # separate return uses the home image as a target. Shorten a long
-            # rest after two misses, retaining the same camera and direction.
+            # Retry with fresh noise, leaving the entire return intact.
             history: list[dict[str, Any]] = []
             timing = standard.get("timing") if decoupled else None
             if timing:
@@ -919,13 +953,11 @@ class MotionForgeManager:
                     on_take(take + 1, most, previous)
                 request = {**payload, "seed": eff_seed + take}
                 direction = prompt_text
-                if rest and take >= 2:
-                    request.update(frames=PERFORMANCE_FRAMES, gesture_frames=PERFORMANCE_FREE_FRAMES)
-                    request.pop("pass_latents", None)
-                    # A long first pass can turn a breath into a head turn.
-                    # Keep the last two standard retries small and forward.
-                    if standard and take >= 3:
-                        request.update(frames=72, gesture_frames=17, bookend_frame=47)
+                if rest and standard and decoupled:
+                    free = REST_FREE_FRAMES[take]
+                    request.update(gesture_frames=free, frames=free + REST_RETURN_FRAMES)
+                    if cid == "idle-warm-b" and take < 2:
+                        request.update(EASY_TIMING)
                 if take and retry_prompt:
                     key = ensure_ltx_prompt(self._base(), retry_prompt)
                     if key:
@@ -939,6 +971,8 @@ class MotionForgeManager:
                 )
                 if res.get("already_forging") or (res.get("queued") and not res.get("ready_now")):
                     raise RuntimeError(f"Still filming {slug}/{cid}. Wait for the current take to finish.")
+                if source_home and (not res.get("latent_b64") or res.get("enqueued") or not res.get("decoupled_return")):
+                    raise RuntimeError("This engine did not isolate the offline take.")
                 if not out_mp4.is_file() and res.get("b64_mp4"):
                     out_mp4.write_bytes(base64.b64decode(res["b64_mp4"]))
                 if decoupled and (res.get("decoupled_return") is False or res.get("return_frames") == 0):
@@ -950,9 +984,9 @@ class MotionForgeManager:
                         "return_frames": request["frames"] - request["gesture_frames"],
                         "bookend_frame": request["bookend_frame"],
                     }
-                    for field, value in expected.items():
-                        if field in res and res[field] != value:
-                            raise RuntimeError(f"The engine changed the requested {field}.")
+                    for key, value in expected.items():
+                        if key in res and res[key] != value:
+                            raise RuntimeError(f"The engine changed the requested {key}.")
                 for key in ("prompt", "return_prompt"):
                     if request.get(key) and key in res and res[key] != request[key]:
                         raise RuntimeError(f"The engine substituted the requested {key}.")
@@ -963,9 +997,12 @@ class MotionForgeManager:
                 history.append({
                     "seed": request["seed"], "prompt": request["prompt"], "direction": direction, "missed": missed,
                     "free_frames": res.get("gesture_frames"), "return_frames": res.get("return_frames"),
-                    "bookend_frame": res.get("bookend_frame"),
+                    "bookend_frame": res.get("bookend_frame"), "return_prompt": request.get("return_prompt"),
+                    "pass_latents": request.get("pass_latents"),
                     "quality": quality,
                 })
+                if on_review:
+                    on_review(history[-1])
                 if not missed:
                     break
             else:
@@ -976,7 +1013,7 @@ class MotionForgeManager:
                     closest = min(entry["quality"]["residual"] for entry in history)
                     reason += f" (closest {closest:.2f})"
                 raise RuntimeError(f"no take of '{spec.get('title') or cid}' {reason}")
-            compiled = bool(res.get("latent_b64"))
+            compiled = source_home is None and bool(res.get("latent_b64"))
             if compiled:
                 add_bank_clip(
                     self.banks_dir,
