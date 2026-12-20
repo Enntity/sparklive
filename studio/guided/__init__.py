@@ -15,6 +15,13 @@ def configure(parser):
     bundle.add_argument("packs", type=Path, nargs="+", help="Finished directories with source/ and banks/")
     bundle.add_argument("--output", required=True, type=Path)
     bundle.add_argument("--minds", type=Path, help="Include only the selected avatars' persona text")
+    ref = sub.add_parser("reference", help="Prepare a fresh source from an LTX frame or one VAE round trip")
+    ref.add_argument("--pack", type=Path, required=True)
+    ref.add_argument("--output", type=Path, required=True)
+    mode = ref.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--video", type=Path, help="Select a sharp interior frame from an existing listening take")
+    mode.add_argument("--ltx-pack", type=Path, help="Use this LTX pack's video encoder and decoder")
+    ref.add_argument("--renderer", default="glitter-guided-motion")
     for command in ("setup", "prepare", "render", "finish", "repair"):
         p = sub.add_parser(command)
         if command in ("setup", "prepare"):
@@ -28,8 +35,13 @@ def configure(parser):
             prompt = p.add_mutually_exclusive_group()
             prompt.add_argument("--prompt-cache", type=Path)
             prompt.add_argument("--prompt", type=Path)
-            p.add_argument("--clips", nargs="+", choices=(*FILMED, *GESTURES), default=DEFAULTS)
+            selection = p.add_mutually_exclusive_group()
+            selection.add_argument("--clips", nargs="+", choices=(*FILMED, *GESTURES), default=DEFAULTS)
             p.add_argument("--seed", type=int, default=12917)
+            selection.add_argument(
+                "--audition", action="store_true",
+                help="One compact idle and one nod, no retries, preview only",
+            )
         if command == "render":
             p.add_argument(
                 "--attempts",

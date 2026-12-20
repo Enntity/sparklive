@@ -834,7 +834,7 @@ class MotionForgeManager:
 
     def film_source_motion(
         self, home: Path, trial: Path, seed: int, *, on_review: Callable[[dict[str, Any]], None] | None = None,
-        spare_rest_seeds: list[int] | None = None,
+        spare_rest_seeds: list[int] | None = None, audition: bool = False,
     ) -> dict[str, Any]:
         """Offline Studio take. Never install footage in the running avatar or a bank."""
         if trial.stem not in (*_REST_IDS, "laugh") or trial.exists() or not home.is_file():
@@ -843,6 +843,7 @@ class MotionForgeManager:
             return self._film_take(
                 "studio-preview", _CATALOG_BY_ID[trial.stem], trial=trial,
                 seed=seed, engine="ltx25", source_home=home, on_review=on_review, spare_rest_seeds=spare_rest_seeds,
+                audition=audition,
             )
 
     def _film_take(
@@ -852,6 +853,7 @@ class MotionForgeManager:
         *,
         trial: Path,
         source_home: Path | None = None,
+        audition: bool = False,
         spare_rest_seeds: list[int] | None = None,
         on_review: Callable[[dict[str, Any]], None] | None = None,
         seed: int = 0,
@@ -863,6 +865,8 @@ class MotionForgeManager:
         """Synchronously forge one idle/emotion/gesture clip via resident LTX-2.5 (or Wan fallback).
         `on_take` hears of each take as it starts: its number, how many there may be, and what the
         take before it never did."""
+        if audition and (source_home is None or enqueue):
+            raise ValueError("Auditions are offline only")
         cid = trial.stem
         category = str(spec.get("category") or "gesture")
         mood = str(spec.get("mood") or "warm")
@@ -992,7 +996,7 @@ class MotionForgeManager:
                     request.update(adaptive_cut=True, bookend_settle=False)
                     for key in ("frames", "gesture_frames", "pass_latents", "bookend_frame"):
                         request.pop(key, None)
-                    if take >= 2:
+                    if audition or take >= 2:
                         request["pass_latents"] = REST_PASS_LATENTS
                 clean = bool(request.get("adaptive_cut") and caps.get("studio_landing") and not enqueue)
                 if clean:
@@ -1031,7 +1035,7 @@ class MotionForgeManager:
                 if quality is None:
                     raise RuntimeError("Could not decode the filmed clip for motion review.")
                 if request.get("adaptive_cut"):
-                    _validate_adaptive_cut(res, one_shot, quality["frames"], compact=take >= 2, clean=clean)
+                    _validate_adaptive_cut(res, one_shot, quality["frames"], compact=audition or take >= 2, clean=clean)
                 landing = {}
                 missed = ""
                 if clean:
@@ -1039,7 +1043,7 @@ class MotionForgeManager:
                     # test belongs after correction; the movement must already pass.
                     landing["raw_quality"] = quality
                     missed = motion_miss({**quality, "seam_db": 35}, one_shot=one_shot, rest=rest, clip_id=cid)
-                if clean and not missed:
+                if clean and (not missed or audition):
                     from .guided.assembly import finish_take
 
                     try:
@@ -1064,6 +1068,10 @@ class MotionForgeManager:
                 })
                 if on_review:
                     on_review(history[-1])
+                if audition:
+                    # Keep the first verdict, including misses, for the preview.
+                    # No bank update, seed substitution or claim of acceptance.
+                    return {"ok": not missed, "review": {"version": 1, "takes": history}}
                 if not missed:
                     if pool is not None:
                         pool.extend(seeds[take + 1:])

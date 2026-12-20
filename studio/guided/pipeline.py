@@ -21,6 +21,11 @@ def prepare(args):
 
     from ..motions import ensure_ltx_prompt
 
+    audition = getattr(args, "audition", False)
+    if audition:
+        if not 1 <= args.seed <= 2_147_483_646:
+            raise ValueError("Audition seed must be between 1 and 2147483646")
+        args.clips = ["idle-warm", "nod"]
     work = args.work.resolve()
     pack = args.pack.resolve()
     if work.is_relative_to(pack) or len(set(args.clips)) != len(args.clips):
@@ -102,15 +107,17 @@ def prepare(args):
             print("Filming", name, flush=True)
             path = work / (name + ".mp4")
             result = manager.film_source_motion(
-                portrait, path, args.seed or 1, on_review=record_review, spare_rest_seeds=spare_rest_seeds
+                portrait, path, args.seed or 1, on_review=record_review, spare_rest_seeds=spare_rest_seeds,
+                audition=audition,
             )
             filmed[name] = {"sha256": digest(path), "takes": result["review"]["takes"]}
-            print("Accepted", name, filmed[name]["takes"][-1]["seed"], flush=True)
+            print("Audition" if audition else "Accepted", name, filmed[name]["takes"][-1]["seed"], flush=True)
     if gestures:
         project_weights(args.models, work)
         encode(args.models, work, home, gestures)
     record = {
         "version": 3,
+        "audition": audition,
         "clear_nod": digest(work / "nod-clear.latent") if "nod" in gestures else None,
         "filmed": filmed,
         "clips": args.clips,
@@ -199,7 +206,11 @@ def render(args, job):
 
 
 def run(args):
-    if args.guided_action == "bundle":
+    if args.guided_action == "reference":
+        from .reference import build_reference
+
+        build_reference(args)
+    elif args.guided_action == "bundle":
         from .bundle import export
 
         export(args.packs, args.output, args.minds)
@@ -234,7 +245,15 @@ def run(args):
         ):
             raise ValueError("Prepared job changed")
         receipt = work / "rendered.json"
-        if args.guided_action == "render":
+        if job.get("audition"):
+            if args.guided_action != "render" or job["clips"] != ["idle-warm", "nod"]:
+                raise ValueError("Auditions are preview only. Prepare a production job to build a pack.")
+            if args.resume:
+                raise ValueError("Auditions have one take and cannot be resumed")
+            from .reference import audition_preview
+
+            audition_preview(args, job)
+        elif args.guided_action == "render":
             render(args, job)
         else:
             from .assembly import finish

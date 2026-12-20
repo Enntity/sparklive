@@ -65,6 +65,32 @@ python tools/compile_entity_pack.py --pack take-01/source.tar.gz --check-motion
 python tools/compile_entity_pack.py --pack take-01/source.tar.gz --glitter-url "$ENGINE" --out-dir take-01/banks
 ```
 
+### Compare a video frame with a reconstructed portrait
+
+If skin or hair suddenly gets sharper on the way back to the portrait, try two different home images before making the pack. Start both from the same original Studio source without clips or banks. Studio copies the source, preserves the original portrait and voice, and sets the new home's crop to the full 512 × 512 frame. Find the method and hashes under `studio_reference` in each new manifest.
+
+* **Video frame** needs a matching square LTX listening take at the same crop, ideally an unblended take at 25 fps. Studio skips the first eight and last twelve frames. It ranks the remaining frames by resemblance to the portrait, eye area, local movement and detail. Check the chosen expression and identity yourself. The score is a visual heuristic.
+* **VAE** runs the cropped portrait once through the LTX video encoder and decoder. This requires a build of the guided renderer with the `reference` command. It uses no diffusion or extra filmed take.
+
+```bash
+LTX="$PACKS/ltx25-22b-nvfp4"
+RENDERER="$GLITTER/build/glitter-guided-motion"
+python bin/sparklive guided reference --pack "$SOURCE" --output from-frame --video listening.mp4
+python bin/sparklive guided reference --pack "$SOURCE" --output from-vae \
+  --ltx-pack "$LTX" --renderer "$RENDERER"
+for src in from-frame from-vae; do
+  python bin/sparklive guided prepare --audition --seed 12919 --pack "$src" \
+    --models "$CACHE/models" --work "$src-test" --glitter-url "$ENGINE" \
+    --prompt-cache "$SCENE_CACHE/ltx_prompts"
+done
+# On memory-constrained hosts, free the Studio engine's GPU memory before render.
+for src in from-frame from-vae; do
+  python bin/sparklive guided render --work "$src-test" --ltx-pack "$LTX" --renderer "$RENDERER"
+done
+```
+
+Watch both `audition.mp4` files at 1×. Each contains one listening performance and one guided nod at 25 fps. With adaptive cuts Studio requests a compact performance. Glitter can try another return from the same footage, so the join time can differ. Studio never substitutes a new seed in an audition. A failed take stays visible for diagnosis. Check `audition.json` for misses and raw footage before judging the transition. Auditions cannot be finished into packs. To build, use the preferred source folder in a fresh normal prepare step.
+
 ### Repair existing transitions
 
 Run this locally with NumPy, Pillow, PyAV and `opencv-python-headless`. Supply the source directory, an extracted avatar folder with its MP4 clips, or a source tar archive. Use an unused output path outside the input. A compiled bank alone lacks the source frames.
