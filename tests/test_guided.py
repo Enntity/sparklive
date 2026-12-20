@@ -163,6 +163,77 @@ def test_offline_idle_uses_studio_without_installing_or_changing_the_active_bank
         forge.film_source_motion(home, trial, 331)
 
 
+@pytest.mark.parametrize("accent,keep,bridge,frames", [(False, 137, 79, 249), (True, 65, 55, 185)])
+def test_studio_records_adaptive_cut_and_validates_output(tmp_path, accent, keep, bridge, frames):
+    from studio.motions import MotionForgeManager, _validate_adaptive_cut
+
+    home = tmp_path / "portrait.png"
+    home.write_bytes(b"portrait")
+    output = tmp_path / ("laugh.mp4" if accent else "idle-warm.mp4")
+    response = dict(
+        total_frames=keep + bridge, gesture_frames=keep, return_frames=bridge,
+        bookend_frame=bridge - 3, performance_frames=frames, return_attempts=2,
+        latent_b64="AA==", decoupled_return=True,
+    )
+
+    def request(url, payload=None, timeout=None):
+        if url.endswith("/health"):
+            return {"capabilities": {"motion_forge": True, "adaptive_cut": True}}
+        assert payload["adaptive_cut"] and not payload["enqueue"]
+        assert not {"bookend_frame", "frames", "gesture_frames", "pass_latents"}.intersection(payload)
+        output.write_bytes(b"video")
+        return response
+
+    manager = MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks")
+    with (
+        patch("studio.motions._http_json", side_effect=request),
+        patch("studio.motions.ensure_ltx_prompt", return_value="encoded"),
+        patch("studio.motions.clip_quality", return_value={"frames": keep + bridge}),
+        patch("studio.motions.motion_miss", return_value=""),
+    ):
+        take, = manager.film_source_motion(home, output, 133)["review"]["takes"]
+    assert (take["free_frames"], take["return_frames"]) == (keep, bridge)
+    assert take["return_attempts"] == 2 and take["performance_frames"] == frames
+    for key in ("performance_frames", "bookend_frame", "return_attempts",
+                "return_frames", "gesture_frames", "total_frames"):
+        with pytest.raises(RuntimeError, match="chosen cut"):
+            _validate_adaptive_cut({**response, key: 0}, accent, keep + bridge)
+    with pytest.raises(RuntimeError, match="chosen cut"):
+        _validate_adaptive_cut(response, accent, keep + bridge - 24)
+
+
+def test_adaptive_cut_retry_shortens_the_performance_without_fixing_the_cut(tmp_path):
+    from studio.motions import MotionForgeManager
+
+    home = tmp_path / "portrait.png"
+    home.write_bytes(b"portrait")
+    output = tmp_path / "idle-warm.mp4"
+    calls = []
+
+    def request(url, payload=None, timeout=None):
+        if url.endswith("/health"):
+            return {"capabilities": {"motion_forge": True, "adaptive_cut": True}}
+        calls.append(payload)
+        assert payload["adaptive_cut"] and "gesture_frames" not in payload
+        output.write_bytes(b"video")
+        compact = len(calls) == 3
+        return dict(
+            total_frames=144 if compact else 216, performance_frames=105 if compact else 249,
+            gesture_frames=65 if compact else 137, return_frames=79, bookend_frame=76,
+            return_attempts=1, latent_b64="AA==", decoupled_return=True,
+        )
+
+    manager = MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks")
+    with (
+        patch("studio.motions._http_json", side_effect=request),
+        patch("studio.motions.ensure_ltx_prompt", return_value="encoded"),
+        patch("studio.motions.clip_quality", side_effect=[{"frames": n} for n in (216, 216, 144)]),
+        patch("studio.motions.motion_miss", side_effect=["zoom", "zoom", ""]),
+    ):
+        manager.film_source_motion(home, output, 11)
+    assert [req.get("pass_latents") for req in calls] == [None, None, 14]
+
+
 def test_offline_rest_uses_spare_attempts_without_repeating_seeds(tmp_path):
     from pathlib import Path
     from studio.motions import MotionForgeManager, REST_TAKES

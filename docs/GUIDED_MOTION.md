@@ -16,7 +16,7 @@ python bin/sparklive guided prepare --pack "$SOURCE" --work listener \
 python bin/sparklive guided finish --work listener --output listener-pack --source-only
 ```
 
-This runs the browser's Studio recipe on the cropped portrait. LTX generates the whole movement, including hair, clothing and breath. Preparation requests isolated takes and records each verdict in `idle-takes.jsonl`. The source manifest keeps the take history for each filmed idle, including after a partial rebuild. No depth weights, guide renderer or service switch are needed for these clips. Finish checks the joins with retained clips and writes a preview and source archive. Omit `--source-only` and supply `--glitter-url "$ENGINE"` to compile on a Studio engine with both encoders. Source packs are reusable across versions. Start a new work directory when upgrading from the older depth-based idle recipe.
+This runs the browser's Studio recipe on the cropped portrait. LTX generates the whole movement, including hair, clothing and breath. Preparation requests isolated takes and records each verdict in `idle-takes.jsonl`. For [adaptive cuts](AVATAR_STUDIO.md#choosing-the-cut), compare `performance_frames` with `free_frames` to see how much was kept. A second return attempt reuses the same performance. The source manifest keeps the take history for each filmed idle, including after a partial rebuild. No depth weights, guide renderer or service switch are needed for these clips. Finish checks the joins with retained clips and writes a preview and source archive. Omit `--source-only` and supply `--glitter-url "$ENGINE"` to compile on a Studio engine with both encoders. Source packs are reusable across versions. Start a new work directory when upgrading from the older depth-based idle recipe.
 
 ## Install gesture tools once
 
@@ -73,7 +73,7 @@ Use `python bin/sparklive guided prepare --help` for the supported IDs. The curr
 
 ### Film a fresh laugh
 
-The browser and CLI use the same standard laugh. The first 57 frames give the expression room to develop. The second pass has 63 frames for the return. Studio checks the face on both sides just before the last ten frames blend into the portrait. This catches a double exposure that a perfect final frame can hide. The result can be a quiet smile or a larger laugh. Review the performance in context.
+The browser and CLI use the same standard laugh. On engines with [adaptive cuts](AVATAR_STUDIO.md#choosing-the-cut), Studio chooses the cut from the generated performance and gives the laugh 47 to 63 frames to return. Older engines use a 57-frame opening and a 63-frame return. Studio checks the face on both sides just before the last ten frames blend into the portrait. This catches a double exposure that a perfect final frame can hide. The result can be a quiet smile or a larger laugh. Review the performance in context.
 
 ```bash
 python bin/sparklive guided prepare --pack take-01/source --work work-02 \

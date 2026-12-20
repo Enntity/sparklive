@@ -1530,5 +1530,26 @@ def test_quiet_listening_can_move_detailed_hair_without_a_gesture():
         assert motion_miss({**q, key: value}, rest=True), key
 
 
+def test_long_listener_checks_the_actual_landing_and_bilateral_motion():
+    from studio.motion_review import motion_miss
+
+    q = {
+        **GOOD_TAKE, "frames": 240, "reach": 0.49, "tilt": 0.08, "face_step_6": 0.039,
+        "sway": 0.058, "landing_offset": 0.03, "face_return": 0.031, "motion": 0.025,
+        "from_center": 0.053, "end_center": 0.004, "end_cheeks": 0.006, "face_step_p95": 0.018, "both_step_6": 0.022,
+        "dip": 0.005, "turn": 0.004,
+    }
+    assert not motion_miss(q, rest=True)
+    assert not motion_miss(q, one_shot=True, clip_id="laugh")
+    assert motion_miss({**q, "end_cheeks": 0.03}, one_shot=True, clip_id="laugh")
+    assert motion_miss({**q, "residual": 0.2}, one_shot=True, clip_id="laugh")
+    for key, value in [
+        ("from_center", 0.08), ("end_center", 0.02), ("end_cheeks", 0.03), ("face_step_p95", 0.034),
+        ("both_step_6", 0.038), ("face_step_6", 0.06), ("dip", 0.026), ("turn", 0.04),
+        ("held", True), ("zoom", 0.024), ("residual", 0.22),
+    ]:
+        assert motion_miss({**q, key: value}, rest=True), key
+
+
 if __name__ == "__main__":
     unittest.main()

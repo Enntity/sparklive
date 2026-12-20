@@ -97,6 +97,19 @@ def portrait_motion(small: Any, landing: int) -> dict[str, float]:
     # Include both cheeks so rotating around the nose cannot hide a quick turn.
     face = np.stack([(brow + jaw) / 2, left_face, right_face])
     speed = np.linalg.norm(face[..., 6:] - face[..., :-6], axis=1)
+    # Integrated flow can drift several pixels over a ten-second shot.
+    # For a loop we can also measure displacement from the known home
+    # pose backwards across just the final easing interval. Corroborate
+    # that with a direct two-frame measurement against the opening pose.
+    before = max(1, len(small) - landing - 1)
+    back = _tracks(small[before:][::-1])[:, :, -1]
+    direct = _tracks(small[[0, before]])[:, :, -1]
+    ends = np.stack([back, direct])
+    center = (ends[:, 0] + ends[:, 1]) / 2
+    cheeks = ends[:, 3:5]
+    # Blinks can spike either cheek track for a frame. Bound sustained
+    # motion and the largest simultaneous step on both sides separately.
+    both = np.minimum(speed[1], speed[2])
     # Count a dip only when both parts of the head participate. A blink
     # moves the upper region alone. A glance can move much farther sideways.
     # Require relative movement against the shoulders so an entire picture
@@ -117,6 +130,10 @@ def portrait_motion(small: Any, landing: int) -> dict[str, float]:
     # blink in one band alone contributes nothing.
     common = (np.linalg.norm(brow + jaw, axis=0) - np.linalg.norm(brow - jaw, axis=0)) / 2
     return {
+        "face_step_p95": float(np.percentile(speed, 95)) if speed.size else 0.0,
+        "both_step_6": float(both.max(initial=0)),
+        "end_center": float(np.linalg.norm(center, axis=-1).max()),
+        "end_cheeks": float(np.linalg.norm(cheeks, axis=-1).max()),
         "face_step_6": float(speed.max(initial=0)),
         "head_travel": float(common.max()),
         "shoulder_lift": shoulder_lift,
@@ -126,6 +143,7 @@ def portrait_motion(small: Any, landing: int) -> dict[str, float]:
         "landing_offset": float(np.hypot(x[-1], y[-1])),
         "face_return": float(np.linalg.norm(face[:, :, -1], axis=1).max()),
         "sway": float(np.ptp(x)),
+        "from_center": float(np.hypot(x, y).max()),
         "turn": float(turn),
         "vertical": float(np.ptp(y)),
     }
@@ -240,7 +258,10 @@ def motion_miss(
     # that tolerance can produce two sets of eyes during the final blend.
     # Check both cheeks independently: a tilt can cancel in the mean.
     if clip_id in {"laugh", "smile"}:
-        if quality["residual"] > HOME_RESIDUAL_OK or quality.get("face_return", quality.get("landing_offset", 1.0)) > 0.018:
+        returned = quality.get("face_return", quality.get("landing_offset", 1.0))
+        if quality.get("frames", 0) >= 192 and "end_cheeks" in quality:
+            returned = max(quality["end_center"], quality["end_cheeks"])
+        if quality["residual"] > HOME_RESIDUAL_OK or returned > 0.018:
             return "settled the expression before the final blend"
         if quality["zoom"] > ZOOM_OK:
             return "held its framing"
@@ -283,7 +304,26 @@ def motion_miss(
             and quality.get("face_return", 1) <= 0.018
             and quality["motion"] <= 0.036
         )
-        if not (small or quiet):
+        # For a long idle, avoid treating accumulated tracking error as
+        # failure to come home. Keep the same framing and residual gates.
+        # A lateral beat must be large relative to the entire movement
+        # to read as a shake, as in the head-shake test below.
+        listening = (
+            quality.get("frames", 0) >= 192
+            and quality.get("end_center", 1) <= 0.012
+            and quality.get("end_cheeks", 1) <= 0.018
+            and quality["reach"] <= 0.56 and quality["motion"] <= 0.036
+            and quality["face_step_6"] <= 4 / 80
+            and quality["both_step_6"] <= REST_FACE_STEP_OK
+            and quality["face_step_p95"] <= 2.5 / 80
+            # A slow lean to either side can span twice the departure
+            # from home. Limit displacement from home throughout the take.
+            and quality["from_center"] <= 0.065
+            and quality["tilt"] <= 0.098 and quality["posture"] <= 0.12
+            and quality["dip"] < 0.02
+            and quality["turn"] < max(0.02, 0.7 * quality["vertical"], 0.4 * quality["sway"])
+        )
+        if not (small or quiet or listening):
             return "stayed quiet"
     if clip_id in {"wave", "thumbs-up", "peace", "shrug", "laugh"} and quality["posture"] < 0.008:
         return "moved beyond a blink"

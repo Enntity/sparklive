@@ -467,6 +467,24 @@ def ensure_ltx_prompt(
 _FILMING = threading.Lock()
 
 
+def _validate_adaptive_cut(result: dict[str, Any], accent: bool, decoded_frames: int, *, compact: bool = False) -> None:
+    """Check the completed take before it can replace a clip in the bank."""
+    performance = 105 if compact else (185 if accent else 249)
+    minimum = 41 if accent else (33 if compact else 65)
+    keep = result.get("gesture_frames")
+    bridge = result.get("return_frames")
+    if not (
+        result.get("performance_frames") == performance
+        and type(keep) is int and keep in range(minimum, performance - 7, 8)
+        and bridge in ((47, 55, 63) if accent else (71, 79, 87))
+        and result.get("bookend_frame") == bridge - 3
+        and result.get("return_attempts") in (1, 2)
+        and result.get("total_frames") == keep + bridge == decoded_frames
+        and decoded_frames % 24 == 0
+    ):
+        raise RuntimeError("Studio could not verify the chosen cut, carry and return lengths.")
+
+
 @dataclass
 class MotionForgeManager:
     """Coordinates automatic missing-motion backfill and on-demand Avatar Studio clip forging."""
@@ -962,6 +980,17 @@ class MotionForgeManager:
                         direction = retry_prompt
                     if take == 2:
                         request.update(frames=PERFORMANCE_FRAMES, gesture_frames=PERFORMANCE_FREE_FRAMES)
+                # Keep explicit user timing, tightly timed head gestures and
+                # legacy engines on the fixed recipe. If a portrait repeatedly
+                # moves out of frame, try a shorter free performance.
+                if (standard and decoupled and (rest or cid == "laugh")
+                        and caps.get("adaptive_cut") and request.get("image_path")
+                        and request.get("bank_latents")):
+                    request.update(adaptive_cut=True, bookend_settle=False)
+                    for key in ("frames", "gesture_frames", "pass_latents", "bookend_frame"):
+                        request.pop(key, None)
+                    if take >= 2:
+                        request["pass_latents"] = REST_PASS_LATENTS
                 out_mp4.unlink(missing_ok=True)
                 res = _http_json(
                     f"{self._base()}/v1/live/forge_gesture", request, timeout=300.0
@@ -995,12 +1024,16 @@ class MotionForgeManager:
                 quality = clip_quality(out_mp4)
                 if quality is None:
                     raise RuntimeError("Could not decode the filmed clip for motion review.")
+                if request.get("adaptive_cut"):
+                    _validate_adaptive_cut(res, one_shot, quality["frames"], compact=take >= 2)
                 missed = motion_miss(quality, one_shot=one_shot, rest=rest, clip_id=cid)
                 history.append({
                     "seed": request["seed"], "prompt": request["prompt"], "direction": direction, "missed": missed,
                     "free_frames": res.get("gesture_frames"), "return_frames": res.get("return_frames"),
                     "bookend_frame": res.get("bookend_frame"), "return_prompt": request.get("return_prompt"),
                     "pass_latents": request.get("pass_latents"),
+                    **({"performance_frames": res["performance_frames"],
+                        "return_attempts": res["return_attempts"]} if request.get("adaptive_cut") else {}),
                     "quality": quality,
                 })
                 if on_review:
