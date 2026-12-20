@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 cv = pytest.importorskip("cv2")
-from tools.check_call_motion import audit, read_pairs  # noqa: E402
+from tools.check_call_motion import audit, flow, read_pairs  # noqa: E402
 
 
 def _scene(dx):
@@ -42,3 +42,34 @@ def test_no_false_pass_with_idle_only_or_partial_audio(tmp_path):
     stem.with_suffix(".mjpg").write_bytes(b"")
     with pytest.raises(ValueError, match="speech pair"):
         list(read_pairs(stem))
+
+
+def test_settle_reduces_a_pose_jump_and_expires_after_three_slices():
+    from gateway.settle import settle_slice
+
+    def portrait(dx):
+        return cv.cvtColor(cv.resize(_scene(dx), (512, 512)), cv.COLOR_GRAY2RGB)
+
+    last = portrait(0)
+    carry = None
+    original = np.stack([portrait(18)] * 3)
+    previous = last
+    for k in range(3):
+        result, carry = settle_slice(last if k == 0 else None, carry, original)
+        assert result is not original
+        for f in result:
+            assert flow(previous[::2, ::2, 0], f[::2, ::2, 0]) < 6
+            previous = f
+    assert carry is None
+    assert np.array_equal(original[0], portrait(18))
+    assert settle_slice(None, carry, original)[0] is original
+    assert settle_slice(original[-1], None, original)[0] is original
+
+
+def test_settle_skips_untrackable_and_unrelated_scenes():
+    from gateway.settle import settle_slice
+
+    frames = np.zeros((3, 512, 512, 3), dtype=np.uint8)
+    assert settle_slice(frames[0], None, frames)[0] is frames
+    prev = np.random.default_rng(42).integers(0, 255, (512, 512, 3), dtype=np.uint8)
+    assert settle_slice(prev, None, frames)[0] is frames

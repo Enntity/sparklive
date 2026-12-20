@@ -83,6 +83,14 @@ refill budget trades some latency for fewer holds. Check `idle_trim_frames_total
 For mobile GPUs, try `GLITTER_LIVE_SHORT_ONSET=paced` if multiple
 16-frame blocks starve playback.
 
+The gateway image includes OpenCV. With a custom gateway installation,
+install `opencv-python-headless` to enable the additional check on the
+silent return. When enough features agree on a sudden pose shift, the
+gateway adjusts sampling coordinates for the first nine silent frames
+and counts one `settle_corrections_total` event in `/health`. This does
+not add frames or change PCM. Missing OpenCV, unreliable feature matches,
+scene switches and explicit cuts bypass the adjustment.
+
 ### Replaying a transition check
 
 Use a test session with permission to record. In a paired WebSocket receiver,

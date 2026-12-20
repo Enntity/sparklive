@@ -447,6 +447,7 @@ class GlitterMediaHub:
         # Uncached renderers keep the smaller draft refill budget. Only an
         # explicit zero opts back into the old latency-first cut.
         self._keep_motion_window = handoff is None or self._handoff_frames > 0
+        self._settle_corrections = 0
         self._idle_trimmed = 0
         self._idle_holds = 0
         self._last_broadcast_was_speaking: bool = False
@@ -1392,6 +1393,8 @@ class GlitterMediaHub:
             v_idx += 1
 
     async def _pull_loop(self):
+        from gateway.settle import settle_slice
+        speech_end = correction = generation = None
         loop = asyncio.get_running_loop()
         assert self._http is not None
 
@@ -1429,6 +1432,7 @@ class GlitterMediaHub:
         while True:
             try:
                 if not self.has_active_viewers():
+                    speech_end = correction = generation = None
                     # Zero avatar video generation when no call / viewer is connected!
                     if self._tail_task is not None:
                         self._tail_task.cancel()
@@ -1591,6 +1595,31 @@ class GlitterMediaHub:
                     frames_rgb = arr.reshape(n_frames, VIDEO_H, VIDEO_W, 3)
                     if is_speaking and n_frames >= 24:
                         self.note_engine_chunk_frames(n_frames)
+                # The final speech pose and generated silent return can still
+                # disagree. Only correct a continuous studio handoff, never a
+                # scene switch, interrupt, overlay or a spoken frame.
+                stamp = (barge_gen, flush_gen, scene_gen)
+                if (generation != stamp or cut_trans_ms or scene_changed_on_engine
+                        or self._active_chunk_frames != 24 or self._live_world_mode
+                        or self._has_overlay_media() or frames_rgb is None):
+                    speech_end = correction = None
+                generation = stamp
+                if is_speaking:
+                    correction = None
+                    speech_end = (frames_rgb[-1].copy() if frames_rgb is not None
+                                  and self._active_chunk_frames == 24 and not self._live_world_mode
+                                  and not self._has_overlay_media() else None)
+                elif speech_end is not None or correction is not None:
+                    original = frames_rgb
+                    frames_rgb, correction = await loop.run_in_executor(
+                        self._encode_pool, settle_slice, speech_end, correction, frames_rgb
+                    )
+                    if stamp != (self._barge_gen, self._flush_gen, self._scene_gen):
+                        speech_end = correction = None
+                        continue
+                    if speech_end is not None and frames_rgb is not original:
+                        self._settle_corrections += 1
+                    speech_end = None
                 off += rgb_len
                 p44 = (
                     np.frombuffer(blob, dtype=np.int16, count=pcm_len // 2, offset=off).copy()
@@ -2645,6 +2674,7 @@ def create_app(
                 data["video_active"] = hub.has_active_viewers()
                 data["overlay"] = hub.overlay_status()
                 data["pull_chunks_total"] = hub.pull_chunks_total
+                data["settle_corrections_total"] = hub._settle_corrections
                 data["idle_trim_frames_total"] = hub._idle_trimmed
                 data["idle_hold_frames_total"] = hub._idle_holds
                 data["speech_gap_frames_total"] = hub.speech_gap_frames_total
