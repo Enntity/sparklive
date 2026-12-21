@@ -1455,6 +1455,7 @@ class VoiceCallBridge:
             if not plan.text:
                 return False
             self._speaking_live = True
+            prefill = requested and hasattr(self.hub, "begin_speech_prefill") and self.hub.begin_speech_prefill()
             try:
                 async with http.post(
                     f"{self.engine_url}/v1/live/speak",
@@ -1485,6 +1486,8 @@ class VoiceCallBridge:
                 await self.broadcast({"type": "assistant.proactive", "text": text if followup else plan.text})
                 return True
             finally:
+                if prefill:
+                    self.hub.end_speech_prefill()
                 self._speaking_live = False
 
     async def _on_background_task_finished(self, _task: BackgroundTask) -> None:
@@ -1693,7 +1696,11 @@ class VoiceCallBridge:
                     try:
                         if await self._speak_proactive_text(line, requested=True, followup=True, tone=delivery.freeze()):
                             self._pause_cooldown = 2
-                            await adapter.pause_request("pause_spoken", token)
+                            receipt = await adapter.pause_request("pause_spoken", token)
+                            # Accepted speech extended the session prefix. Refresh it
+                            # after playout, without scheduling another continuation.
+                            if receipt.get("ok") and ws is self._call_owner and self.adapter is adapter:
+                                self._track_aux(self._on_playback_drained("", "", False))
                     except (aiohttp.ClientError, TimeoutError, ConnectionError, RuntimeError):
                         return
 

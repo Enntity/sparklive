@@ -877,16 +877,21 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
 
         async def request(op, token=""):
             self.requests.append((op, token))
+            if op == "pause_spoken":
+                return {"ok": True}
             return {"line": "The picture would make a great card.", "id": "candidate"}
         self.bridge.adapter.pause_request = request
         return ws
 
     async def test_one_directed_pause_without_a_new_caller_turn(self):
         self._enable_pauses()
+        warmed = asyncio.Event()
+        self.bridge._fire_kv_warm = warmed.set
         self.bridge._pause_after = .8
         self.bridge._consider_pause()
         await self.bridge._pause_task
         await self.bridge._turn_task
+        await asyncio.wait_for(warmed.wait(), 1)
         self.assertEqual(self.requests, [("pause", ""), ("pause_spoken", "candidate")])
         self.assertEqual(len(self.spoken_calls), 1)
         self.assertEqual(self.bridge.history, [])  # The session owns its transcript.
