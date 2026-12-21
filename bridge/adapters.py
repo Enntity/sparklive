@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import ipaddress
 import json
 import os
 import shlex
+import urllib.parse
 import uuid
 from typing import Any, AsyncIterator
 
@@ -145,6 +147,7 @@ class OpenAISSEAdapter(BotAdapter):
         # For local Glitter Q4 voice calls, default to `reasoning_effort="off"` unless explicitly
         # overridden, eliminating 300-600 ms of silent `<think>` tokens before speech onset.
         self.reasoning_effort = reasoning_effort or ("off" if is_local_glitter else "")
+        self.default_extra_body: dict[str, Any] = {}
         self._session: aiohttp.ClientSession | None = None
 
     async def _http(self) -> aiohttp.ClientSession:
@@ -310,6 +313,7 @@ class OpenAISSEAdapter(BotAdapter):
             payload["tools"] = tools
             if tool_choice is not None:
                 payload["tool_choice"] = tool_choice
+        payload.update(self.default_extra_body)
         if extra_body:
             payload.update(extra_body)
 
@@ -957,6 +961,18 @@ def _configured_key(cfg: dict[str, Any], usual_env: str) -> str:
 LOCAL_KINDS = ("local", "local-glitter", "local_glitter", "glitter")  # the language model on this box
 
 
+def on_this_network(base_url: str) -> bool:
+    """Whether a model's address is this box or the local network (a self-hosted server, not a cloud API)."""
+    host = urllib.parse.urlparse(base_url).hostname or ""
+    if host == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return addr.is_loopback or addr.is_private
+
+
 def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http://127.0.0.1:8791", agent_ws: AgentWSAdapter | None = None) -> BotAdapter:
     kind = str(cfg.get("kind") or "local-glitter").strip().lower()
     sys_prompt = str(cfg.get("system_prompt") or DEFAULT_VOICE_SYSTEM_PROMPT)
@@ -972,14 +988,20 @@ def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http:/
         )
     if kind in ("openai", "openai-sse", "openai_sse", "hermes", "openclaw", "ollama", "vllm"):
         api_key = _configured_key(cfg, "OPENAI_API_KEY")
-        return OpenAISSEAdapter(
-            base_url=str(cfg.get("base_url") or "https://api.openai.com/v1"),
+        base_url = str(cfg.get("base_url") or "https://api.openai.com/v1")
+        adapter = OpenAISSEAdapter(
+            base_url=base_url,
             model=str(cfg.get("model") or "gpt-4o-mini"),
             api_key=api_key,
             system_prompt=sys_prompt,
             temperature=float(cfg.get("temperature", 0.7)),
             max_tokens=int(cfg.get("max_tokens", 256)),
         )
+        if on_this_network(base_url) and str(cfg.get("reasoning_effort") or "off") == "off":
+            # A self-hosted thinking model (Qwen3/Qwen4 on vLLM, SGLang, llama.cpp) thinks before its first word
+            # unless its chat template is told not to. A cloud API is sent nothing it may not know.
+            adapter.default_extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
+        return adapter
     if kind in ("anthropic", "claude", "claude-api", "claude_api"):
         api_key = _configured_key(cfg, "ANTHROPIC_API_KEY")
         return AnthropicSSEAdapter(
