@@ -1520,7 +1520,7 @@ async function startCall(slug) {
   drawTag();
   setLive("busy", "Connecting");
   setCaption("");
-  const client = (S.client = new SparkLiveClient({ url: ORIGIN, entity: slug }));
+  const client = (S.client = new SparkLiveClient({ url: ORIGIN, entity: slug, autoGainControl: false }));
   wire(client);
   const show = () => { video.classList.add("on"); setLive("ok", "Live"); countFrames(video); };
   let reached = true;
@@ -1545,7 +1545,15 @@ async function startCall(slug) {
   S.cam = false;
   drawDock();
   video.muted = false;
-  video.play().catch(() => { video.muted = true; video.play().catch(() => {}); setCaption("Click anywhere to hear them", { you: true }); });
+  const startingStream = video.srcObject;
+  video.play().catch(() => {
+    // ICE fallback replaces srcObject, rejecting the old stream's pending play().
+    // An abandoned WebRTC attempt must never mute the new Web Audio output.
+    if (S.client !== client || video.srcObject !== startingStream) return;
+    video.muted = true;
+    video.play().catch(() => {});
+    setCaption("Click anywhere to hear them", { you: true });
+  });
   if (!S.mic) openSay();
   if (reached && !canTalk()) toast(talkHere() ? `To talk, open ${talkHere()}: browsers allow the microphone only over https. Here you can type.`
     : "Browsers allow the microphone only over https or on localhost. Here you can type.");

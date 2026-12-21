@@ -15,11 +15,12 @@
 const PAIRED_AUDIO_LEAD_S = 2 / 25 + 0.008;
 
 export class SparkLiveClient extends EventTarget {
-  constructor({ url = "", entity = "", mic = false, camera = false, pairedAhead = true } = {}) {
+  constructor({ url = "", entity = "", mic = false, camera = false, pairedAhead = true, autoGainControl = true } = {}) {
     super();
     this.url = String(url || globalThis.location?.origin || "http://127.0.0.1:8790").replace(/\/+$/, "");
     this.entity = String(entity || "").trim();
     this.pairedAhead = Boolean(pairedAhead);
+    this.autoGainControl = Boolean(autoGainControl);
     this.micEnabled = Boolean(mic);
     this.cameraEnabled = Boolean(camera);
     this.pc = null;
@@ -98,7 +99,7 @@ export class SparkLiveClient extends EventTarget {
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
-          autoGainControl: true,
+          autoGainControl: this.autoGainControl,
           channelCount: 1,
         },
         video: false,

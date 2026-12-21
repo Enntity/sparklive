@@ -16,6 +16,14 @@ Gateway default port: **`:8790`** (proxies engine endpoints to Glitter on **`:87
   - This option also accepts an ordered `{"type":"stream.flush"}` text message. Stop queued audio and clear decoded and outstanding video on receipt. The web SDK handles this automatically. Use `pairedAhead: false` in the client options to request the original pacing. Older servers ignore the query option.
   - For each speech run, compare each arrival time to the first pair plus 40 ms per subsequent frame. Bursts can produce longer inter-packet gaps while every pair still arrives before its deadline.
 
+### Speakerphone audio
+
+The browser stage requests mono audio with echo cancellation and noise suppression. It leaves automatic gain off to avoid amplifying speaker spill. Custom clients can set `new SparkLiveClient({ autoGainControl: false })`. The SDK keeps the previous default of `true` for existing integrations.
+
+The gateway compares incoming speech with the last second of outgoing sound before turn detection. Matching frames become silence of the same length. No recording is written. This works with WebRTC and paired WebSocket media. `GET /health` reports `echo_guard` and the cumulative `echo_suppressed_frames_total` in 20 ms frames. Set `SPARKLIVE_ECHO_GUARD=0` to disable the check. For hybrid VAD, `SPARKLIVE_BARGE_IN_RMS_RATIO` multiplies the speech threshold during playback only. The default is 1.35. Try 2 on a laptop speakerphone, then reduce it if quiet interruptions get missed.
+
+Check `webrtc_enabled` before diagnosing network problems. Setting `SPARKLIVE_ENABLE_WEBRTC=0` or missing WebRTC dependencies disables the offer endpoint. An established peer increments `webrtc_peers` while a paired viewer increments `ws_viewers`. Even with WebRTC media, a tool-enabled session uses its authenticated call socket for microphone input, so a control WebSocket alone does not indicate fallback.
+
 ## Live Avatar Control
 - `POST /v1/live/speak` — Queue expressive speech + synchronized 25 fps video:
   `{ "entity", "voice_register", "text", "mood", "queue", "reset_conversation", "continue_conversation", "temperature", "top_p", "top_k", "tower_temperature", "tower_top_p", "cfg_gamma" }`

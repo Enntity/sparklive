@@ -485,6 +485,7 @@ class GlitterMediaHub:
         self.audio_subscribers: dict[int, deque[np.ndarray]] = {}
         self._webrtc_av_pairs: dict[int, tuple[deque[np.ndarray], deque[np.ndarray]]] = {}
         self.ws_clients: dict[web.WebSocketResponse, WsClient] = {}
+        self.echo_guard = None
         self._peer_seq = 0
         self._encode_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="sal-jpeg")
         self._pull_wake = asyncio.Event()
@@ -672,6 +673,8 @@ class GlitterMediaHub:
     def _standby_if_no_viewers(self) -> None:
         if self.has_active_viewers():
             return
+        if self.echo_guard is not None:
+            self.echo_guard.reset()
         self._flush_gen += 1
         self._broadcast_wake.set()
         if self._tail_task is not None and not self._tail_task.done():
@@ -1354,6 +1357,8 @@ class GlitterMediaHub:
                 advance_video=True,
                 need_rgb=bool(self.video_subscribers),
             )
+            if self.echo_guard is not None:
+                self.echo_guard.playback(pcm44)
             # Only a stream tick counts. Snapshot and health probes cannot establish display.
             if self._has_overlay_media() and self._overlay_alpha >= 0.5:
                 self._overlay_composited = True
@@ -2003,6 +2008,9 @@ def create_app(
     extra_portrait_roots = [resolved_avatars_root]
 
     hub = GlitterMediaHub(engine_url)
+    if os.environ.get("SPARKLIVE_ECHO_GUARD", "1") != "0":
+        from gateway.echo import PlaybackEchoGuard
+        hub.echo_guard = PlaybackEchoGuard()
     engine_url = engine_url.rstrip("/")
     voice_bridge_key = None
     from bridge.minds import MindStore
@@ -2686,6 +2694,8 @@ def create_app(
                 data["idle_hold_frames_total"] = hub._idle_holds
                 data["speech_gap_frames_total"] = hub.speech_gap_frames_total
                 data["webrtc_enabled"] = ENABLE_WEBRTC
+                data["echo_guard"] = hub.echo_guard is not None
+                data["echo_suppressed_frames_total"] = hub.echo_guard.rejected_frames if hub.echo_guard else 0
                 data["auth_enabled"] = auth_manager.enabled
                 data["https_port"] = req.app[HTTPS_KEY]["port"]  # where a page on plain http can find the microphone
                 gone = req.app[avatars_gone_key]() if avatars_gone_key in req.app else ()

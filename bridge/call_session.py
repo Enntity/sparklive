@@ -307,6 +307,7 @@ class VoiceCallBridge:
         )
         self._default_vad = not (initial_config and "turn_detector" in initial_config) and "SPARKLIVE_TURN_DETECTOR" not in os.environ
         self.fast_vad = HybridFastVAD(
+            barge_in_rms_ratio=float(os.environ.get("SPARKLIVE_BARGE_IN_RMS_RATIO", "1.35")),
             eager_hangover_frames=int(os.environ.get("SPARKLIVE_VAD_EAGER_MS", "240")) // 20,
             commit_hangover_frames=int(os.environ.get("SPARKLIVE_VAD_COMMIT_MS", "520")) // 20,
         )
@@ -1289,6 +1290,11 @@ class VoiceCallBridge:
         """Feed live 16 kHz mono int16 mic PCM (from WebRTC uplink or `/ws/call`)."""
         if self._call_owner is not None and getattr(self.adapter, "on_job", None) and owner is not self._call_owner:
             return
+        guard = getattr(self.hub, "echo_guard", None)
+        if guard is not None:
+            pcm_bytes = guard.filter(pcm_bytes)
+            if not pcm_bytes:
+                return
         mode = str(self.config.get("turn_detector") or "auto").strip().lower()
         if mode == "energy_vad":
             # Legacy pure EnergyVAD path if explicitly requested
@@ -2606,6 +2612,9 @@ def mount_bridge_routes(
         finally:
             bridge.call_clients.discard(ws)
             if not bridge.call_clients:
+                guard = getattr(bridge.hub, "echo_guard", None)
+                if guard is not None:
+                    guard.reset()
                 if capabilities and not exclusive:
                     adapter.on_job = None
                     await adapter.close()

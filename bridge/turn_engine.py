@@ -98,7 +98,11 @@ class HybridFastVAD:
         self.noise_floor_ratio = noise_floor_ratio
 
         self._residual = bytearray()
-        self._pre_roll: deque[bytes] = deque(maxlen=max(pre_roll_frames, self.barge_in_onset_frames + 4))
+        self._normal_pre_roll = max(pre_roll_frames, self.barge_in_onset_frames + 4)
+        # During playback a short first word and a pause may precede the
+        # sustained speech required to interrupt. Retain that already-filtered
+        # audio for STT without waiting any longer to trigger speech_start.
+        self._pre_roll: deque[bytes] = deque(maxlen=max(self._normal_pre_roll, 700 // frame_ms))
         self._noise_floor: float = 0.0
         self._active = False
         self._eager_pending = False
@@ -183,6 +187,8 @@ class HybridFastVAD:
                         self._resume_run = 0
                         self._barge_in_burst_frames = 0
                         self._utt_frames = list(self._pre_roll)
+                        if not playing:
+                            self._utt_frames = self._utt_frames[-self._normal_pre_roll:]
                         events.append(
                             TurnEvent(
                                 kind="speech_start",

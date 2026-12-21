@@ -5,6 +5,7 @@ export interface SparkLiveOptions {
   entity?: string;
   mic?: boolean;
   camera?: boolean;
+  autoGainControl?: boolean;
 }
 
 export interface DirectOptions {

@@ -171,3 +171,30 @@ test("idle jitter fits inside the existing speech lead without reordering poses"
   const onset = client._schedulePairedAudio(1.494, .04);
   assert.ok(onset > last && Math.abs(onset - 1.582) < 1e-8);
 });
+
+test("an aborted WebRTC play cannot mute its WebSocket replacement", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { runInNewContext } = await import("node:vm");
+  const page = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+  const start = page.slice(page.indexOf("async function startCall("), page.indexOf("async function endCall("));
+  const noop = () => {};
+  const pending = Promise.withResolvers();
+  const video = {
+    classList: { remove: noop }, removeAttribute: noop, muted: true,
+    srcObject: {}, paused: true, play: () => pending.promise,
+  };
+  const startCall = runInNewContext(start + "\nstartCall", {
+    S: {}, ORIGIN: "http://localhost", $: () => video, j: async () => ({}),
+    drawTag: noop, go: noop, setLive: noop, setCaption: noop, setStill: noop, portraitOf: noop,
+    drawDock: noop, wire: noop, canTalk: () => true,
+    SparkLiveClient: class {
+      constructor(options) { assert.equal(options.autoGainControl, false); }
+      async connect() { this.localMicStream = {}; }
+    },
+  });
+  await startCall("demo");
+  video.srcObject = {};
+  pending.reject(new Error("old player stopped"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(video.muted, false);
+});
