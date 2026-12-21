@@ -16,11 +16,11 @@ Gateway default port: **`:8790`** (proxies engine endpoints to Glitter on **`:87
   - This option also accepts an ordered `{"type":"stream.flush"}` text message. Stop queued audio and clear decoded and outstanding video on receipt. The web SDK handles this automatically. Use `pairedAhead: false` in the client options to request the original pacing. Older servers ignore the query option.
   - For each speech run, compare each arrival time to the first pair plus 40 ms per subsequent frame. Bursts can produce longer inter-packet gaps while every pair still arrives before its deadline.
 
-### Optional 1024 × 1024 output
+### 1024 × 1024 output
 
-Set `SPARKLIVE_GLITTER_SCALE=2` on the **gateway** and restart it to request 2× output from a CUDA build of Glitter with live detail support. The default is 512 × 512. An older or CPU-only engine continues at 512. This applies to every avatar on that gateway. No pack rebuild, browser filter or extra model is required.
+The gateway requests 2× output by default from a CUDA build of Glitter with live detail support. Set `SPARKLIVE_GLITTER_SCALE=1` on the gateway and restart it to use native 512 × 512 output. An older or CPU-only engine continues at 512. This applies to every avatar on that gateway. No pack rebuild, browser filter or extra model is required.
 
-Glitter applies a spatial luminance filter and cubic reconstruction before encoding. It preserves the native frames used for motion, the 25 fps clock and all audio samples. The gateway can start playing a long speech block after three frames arrive. The local uncompressed RGB path moves 75 MiB/s instead of 18.75 MiB/s per active stream. Measure CPU use and drops with the actual encoder and viewer count before enabling it on a busy machine.
+Glitter applies a spatial luminance filter and cubic reconstruction before encoding. It preserves the native frames used for motion, the 25 fps clock and all audio samples. The gateway can start playing a long speech block after three frames arrive. The local uncompressed RGB path moves 75 MiB/s instead of 18.75 MiB/s per active stream. On a busy machine, check encoder CPU use and dropped frames with the expected viewer count.
 
 During a call, check `GET /health` → `live_detail.side` and the received video width. The cumulative `kernel_ms` and `engine_ms` cover only `profiled_frames` (the head of progressive blocks, all frames for other enlarged blocks). The latter includes GPU scheduling and transfers. `read_ms` measures time awaiting packet data at the gateway. These counters do not measure browser playout.
 

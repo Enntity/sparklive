@@ -175,40 +175,35 @@ STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
         "idle-curious",
         "Curious Idle",
         "curious",
-        "The person tilts their head slightly with interest, eyebrows lifting a little, eyes bright and on "
-        "the camera as if listening closely, blinks, then straightens up again.",
+        "Static webcam portrait. The person listens with quiet curiosity and steady eye contact. Only subtle natural movement.",
         ["idle_curious", "curious", "curious_a"],
     ),
     _idle(
         "idle-think",
         "Thoughtful Idle",
         "think",
-        "The person glances up and to the side for a moment as if recalling an idea, brow slightly knit, "
-        "lips pressed lightly together, then blinks slowly and looks back at the camera.",
+        "Static webcam portrait. The person quietly listens, thoughtful and attentive. Only subtle natural movement.",
         ["idle_think", "think", "think_a", "ponder"],
     ),
     _idle(
         "idle-smug",
         "Playful Idle",
         "smug",
-        "The person gives a quick playful closed-mouth grin and a small amused shake of the head, then looks "
-        "back at the camera and blinks.",
+        "Static webcam portrait. The person listens with an amused expression. Only subtle natural movement.",
         ["idle_smug", "smug", "smug_a"],
     ),
     _idle(
         "idle-smile",
         "Smiling Idle",
         "smile",
-        "The person smiles warmly for a moment, a gentle closed-mouth smile with soft eye crinkles, then the "
-        "smile fades, they relax and blink.",
+        _REST.replace("a calm expression", "a gentle, amused smile"),
         ["idle_smile", "happy_idle"],
     ),
     _idle(
         "idle-amped",
         "Excited Idle",
         "amped",
-        "The person's face lights up with a bright delighted smile, eyebrows lifting, with a small eager "
-        "shift forward, then they settle back and blink.",
+        "Static webcam portrait. The person listens with a delighted smile. Only subtle natural movement.",
         ["idle_amped", "amped", "excited"],
     ),
     {
@@ -1039,7 +1034,7 @@ class MotionForgeManager:
             if pool is not None:
                 seeds.extend(pool)
                 pool.clear()
-            listening_keys = {_REST: resolved_key}
+            listening_keys = {_REST: resolved_key} if rest else {}
             for take, take_seed in enumerate(seeds):
                 previous = history[-1]["missed"] if history else ""
                 if on_take:
@@ -1069,9 +1064,22 @@ class MotionForgeManager:
                 # legacy engines on the fixed recipe. If a portrait repeatedly
                 # moves out of frame, try a shorter free performance.
                 short_bridge = False
-                if (standard and decoupled and (rest or cid == "laugh")
+                # Mood idles also return to the live portrait. A fixed return
+                # followed by a dissolve can hide an unfinished expression.
+                accent = (not one_shot and not rest and not enqueue and not timing
+                          and caps.get("studio_landing"))
+                if (standard and decoupled and (rest or accent or cid == "laugh")
                         and caps.get("adaptive_cut") and request.get("image_path")
                         and request.get("bank_latents")):
+                    if accent:
+                        # A shorter free pass keeps an expressive beat brief.
+                        # Return to listening instead of performing it again.
+                        compact = True
+                        if _REST not in listening_keys:
+                            listening_keys[_REST] = ensure_ltx_prompt(self._base(), _REST)
+                        if key := listening_keys[_REST]:
+                            request["return_prompt"] = key
+                        short_bridge = take > 0
                     if rest and not (audition or reference_only) and caps.get("studio_landing"):
                         recent = [*(rest_history or ()), *history]
                         # A shorter first pass alone still leaves 71-87 frames

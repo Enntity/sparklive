@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from studio.builder import _encode_anchor, _write_safetensors
-from studio.source_pack import face_crop, home_image, read_manifest, source_videos
+from studio.source_pack import face_crop, home_image, idle_families, read_manifest, source_videos
 
 FLASHHEAD_ROOT = os.environ.get(
     "FLASHHEAD_ROOT", "/workspace/sparklive/eval/SoulX-FlashHead"
@@ -252,7 +252,7 @@ def main():
         "resolution": 512,
         "crop": list(box),
         "vae": "LTX-Video-Causal",
-        "idle_mood_families": manifest.get("idle_mood_families") or manifest.get("idleMoodFamilies") or {},
+        "idle_mood_families": idle_families(manifest, clips_meta),
         "anchors": sorted([k.split(".", 1)[1] for k in tensors if k.startswith("anchor.")]),
         "clips": clips_meta,
     }

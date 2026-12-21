@@ -661,12 +661,30 @@ def test_extend_verified_bundle_without_replacing_old_motion(tmp_path):
         patch("tools.build_wander_bank.decode_mp4_exact_25fps", return_value=(range(24), 1)),
         patch("tools.build_wander_bank.native_clip", return_value=tensor),
     ):
-        result = extend(original, output, ["lookup-phone", "lookup-scroll"], "http://unused")
+        result = extend(original, output, ["lookup-phone", "lookup-scroll", "idle-curious"], "http://unused")
     verify_export("test", tmp_path)
     verify_export("test", output)
     tensors = _read_safetensors(result / "bank/test_wander_bank.safetensors")
-    assert set(tensors) == {"clip.nod", "clip.lookup-phone", "clip.lookup-scroll"}
+    assert set(tensors) == {"clip.nod", "clip.lookup-phone", "clip.lookup-scroll", "clip.idle-curious"}
     assert tensors["clip.nod"] == tensor
     info = json.loads((result / "bank/test_wander_manifest.json").read_bytes())
     assert info["pack_tier"] == "full"
+    assert info["idle_mood_families"] == {"curious": ["curious"]}
     assert not (original / "clips").exists()
+
+
+def test_idle_families_preserve_anchors_and_explicit_choices():
+    from studio.source_pack import idle_families
+    clips = [
+        dict(mood="warm", bookended=True, is_base_idle=True),
+        dict(mood="smile", bookended=True),
+        dict(mood="awake", bookended=True, anchor_mood="awake"),
+        dict(mood="think", bookended=True),
+        dict(mood="laugh", bookended=True, one_shot=True),
+    ]
+    manifest = {"idleMoodFamilies": {"think": ["think"]}}
+    assert idle_families(manifest, clips) == {
+        "neutral": ["warm"], "smile": ["smile", "warm"],
+        "awake": ["awake"], "think": ["think"],
+    }
+    assert list(manifest["idleMoodFamilies"]) == ["think"]

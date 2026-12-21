@@ -44,7 +44,7 @@ restart the gateway. This applies to all avatars served by that gateway.
 Both staged and immediate speech start from the avatar's warm reference
 for each segment. The bridge carries no synthesized audio history into
 the next segment. Text context, facial direction and gestures still work.
-Automatic soft and excited cues become `[gently]` and `[happy]`.
+Automatic soft and excited cues become `[gently]` and `[thrilled]`.
 Explicit cues keep their wording. Whispers keep their own register.
 
 Leave the setting at `anchored` (default) for Studio-calibrated references.
@@ -181,8 +181,15 @@ python -m studio.guided.extend ./sable-avatar ./reviewed lookup-phone lookup-scr
   --engine http://127.0.0.1:8080
 ```
 
+You can also add listening clips, for example `idle-curious idle-think
+idle-smile`, in place of the phone gestures. Use canonical IDs that the
+bank does not already contain. A mood on the home portrait shares the
+quiet base clips. Its own listening clip adds occasional movement when
+the expression changes. One-shot actions stay out of this rotation.
+Explicit `idle_mood_families` entries take precedence.
+
 The output directory must be new. The command films, reviews and encodes
-the gestures, checks the output pack and leaves the original unchanged.
+the motions, checks the output pack and leaves the original unchanged.
 Preview the MP4s in `reviewed/sable-avatar/clips` before installing. Motion
 checks cannot guarantee a believable hand or prop. A registered pack still
 requires an offline operator update with a verified digest. The bridge

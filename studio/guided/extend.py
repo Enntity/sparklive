@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Film additional gestures in a new copy of a verified Studio export."""
+"""Film additional listening clips and gestures in a new copy of a verified Studio export."""
 import argparse
 import hashlib
 import json
@@ -26,12 +26,12 @@ def extend(source, dest, clips, engine, seed=0):
     specs = []
     for cid in clips:
         spec = find_standard_motion(cid)
-        if not spec or not spec.get("one_shot") or spec["id"] in existing or spec["id"] != cid:
-            raise ValueError(f"Expected an additional standard one-shot, got {cid}")
+        if not spec or spec["id"] in existing or spec["id"] != cid:
+            raise ValueError(f"Expected an additional standard motion, got {cid}")
         specs.append(spec)
         existing.add(cid)
     if not specs or bank["entity"] != slug:
-        raise ValueError("Missing gestures or mismatched bank")
+        raise ValueError("Missing motions or mismatched bank")
     from tools.build_wander_bank import decode_mp4_exact_25fps, native_clip
 
     dest.parent.mkdir(parents=True, exist_ok=True)

@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from studio.builder import _write_safetensors, encode_voice
 from studio.source_pack import (
-    face_crop, home_image, pack_file, read_manifest, resolve_pack_dir, source_clips, source_videos, voice_registers,
+    face_crop, home_image, idle_families, pack_file, read_manifest, resolve_pack_dir, source_clips, source_videos, voice_registers,
 )
 
 SPARKDRAMA_CODEC_ROOT = os.environ.get(
@@ -223,7 +223,7 @@ def compile_pack(args, pack_dir: Path):
         "crop": list(box),
         "vae": "LTX-Video-Causal",
         "voice_ref_file": voice_ref_file,
-        "idle_mood_families": manifest.get("idle_mood_families") or manifest.get("idleMoodFamilies") or {"neutral": ["warm"]},
+        "idle_mood_families": idle_families(manifest, clips_meta) or {"neutral": ["warm"]},
         "anchors": sorted([k.split(".", 1)[1] for k in tensors if k.startswith("anchor.")]),
         "clips": clips_meta,
     }

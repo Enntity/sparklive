@@ -144,3 +144,20 @@ def test_progressive_onset_matches_whole_correction(side):
     tail, carry = settle_slice(None, carry, frames[7:])
     assert carry is None
     assert np.array_equal(np.concatenate([head, middle, tail]), align_onset(last, frames))
+
+
+@pytest.mark.parametrize("side", [512, 1024])
+def test_release_softens_local_expression_without_holding_a_frame(side):
+    from gateway.settle import release_expression
+    prev = cv.cvtColor(cv.resize(_scene(0), (side, side)), cv.COLOR_GRAY2RGB)
+    frames = np.repeat(prev[None], 5, axis=0)
+    frames[:, side//2:3*side//4, side//3:2*side//3] //= 2
+    original = frames.copy()
+    result = release_expression(prev, frames)
+    np.testing.assert_array_equal(original, frames)
+    np.testing.assert_array_equal(original[3:], result[3:])
+    change = [np.abs(im.astype(float) - prev).mean() for im in result]
+    assert 0 < change[0] < change[1] < change[2] < change[3]
+    assert change[0] < change[3] / 2
+    unrelated = np.zeros_like(frames)
+    assert release_expression(prev, unrelated) is unrelated

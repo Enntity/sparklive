@@ -104,3 +104,52 @@ def align_head(last_idle, frames, total_frames):
     except cv.error:
         pass
     return frames, None
+
+
+def release_expression(previous, frames):
+    """Resolve the last phoneme into the incoming listening expression.
+
+    A global pose fit alone misses a twitch in the lips, eyes or cheeks.
+    Follow local motion on the first three silent frames only. A small
+    inverse flow puts both faces in the same coordinates before mixing.
+    No hold, lookahead or change to the audio timeline.
+    """
+    if cv is None or previous is None or not len(frames) or previous.shape != frames[0].shape:
+        return frames
+    side = previous.shape[0]
+    if side not in (512, 1024) or previous.shape != (side, side, 3):
+        return frames
+
+    def luma(rgb):
+        return cv.cvtColor(cv.resize(rgb, (192, 192), interpolation=cv.INTER_AREA), cv.COLOR_RGB2GRAY)
+
+    before = luma(previous)
+    result = None
+    grid = None
+    for i, mix in enumerate((.24, .55, .84)[:len(frames)]):
+        after = luma(frames[i])
+        if not 1.2 < cv.mean(cv.absdiff(before, after))[0] < 24:
+            break
+        back = cv.calcOpticalFlowFarneback(after, before, None, .5, 3, 15, 3, 5, 1.1, 0)
+        if np.percentile(np.linalg.norm(back, axis=2), 95) > 11:
+            break
+        if result is None:
+            result = frames.copy()
+            y, x = np.indices((side, side), dtype=np.float32)
+            grid = np.stack((x, y), axis=-1)
+        delta = cv.resize(back * (side / 192), (side, side))
+        src = cv.remap(previous, cv.addWeighted(grid, 1, delta, mix, 0), None, cv.INTER_LINEAR, borderMode=cv.BORDER_REPLICATE)
+        dst = cv.remap(frames[i], cv.addWeighted(grid, 1, delta, mix - 1, 0), None, cv.INTER_LINEAR, borderMode=cv.BORDER_REPLICATE)
+        result[i] = cv.addWeighted(src, 1 - mix, dst, mix, 0)
+    return frames if result is None else result
+
+
+def release_slice(previous, carry, frames):
+    """Pose continues across slices. Expression release is confined to the first idle slice."""
+    aligned, carry = settle_slice(previous, carry, frames)
+    if previous is not None and cv is not None:
+        try:
+            aligned = release_expression(previous, aligned)
+        except cv.error:
+            pass
+    return aligned, carry

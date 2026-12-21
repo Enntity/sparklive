@@ -48,6 +48,28 @@ def clip_metadata(entry: dict) -> dict:
     }
 
 
+def idle_families(manifest: dict, clips: list[dict]) -> dict:
+    """Expose compiled listening moods, preserving explicit artist choices.
+
+    A mood without a separate portrait can share the neutral listening
+    takes. A one-shot never establishes an ambient mood.
+    """
+    families = dict(manifest.get("idle_mood_families") or manifest.get("idleMoodFamilies") or {})
+    rest = list(dict.fromkeys(
+        c["mood"] for c in clips if c.get("is_base_idle") and not c.get("one_shot")
+        and c.get("mood") in ("warm", "neutral") and c.get("anchor_mood", "neutral") == "neutral"
+    ))
+    if rest:
+        families.setdefault("neutral", rest)
+    for clip in clips:
+        mood = clip.get("mood")
+        if not mood or mood in ("neutral", "warm") or clip.get("one_shot") or not clip.get("bookended"):
+            continue
+        shared = rest if clip.get("anchor_mood", "neutral") == "neutral" else []
+        families.setdefault(mood, [mood, *shared])
+    return families
+
+
 def pack_file(root: Path, name: str) -> Path:
     if not isinstance(name, str) or not name or Path(name).is_absolute():
         raise ValueError(f"Expected a relative pack path, got {name!r}")

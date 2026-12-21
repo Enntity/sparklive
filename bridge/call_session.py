@@ -295,6 +295,7 @@ class VoiceCallBridge:
         self.history: list[dict[str, str]] = []
         self._call_job_id = ""
         self._motion_job = ""
+        self._recent_reactions: deque[str] = deque(maxlen=2)
         self._call_profile: str | None = None
         self._call_owner: web.WebSocketResponse | None = None
         self._http_active = False
@@ -875,13 +876,17 @@ class VoiceCallBridge:
                 # A new prefix drops the previous line's acoustic history. Repeat
                 # its tone once, never the preceding laugh, sigh or other action.
                 cue = REGISTER_PROFILES[plan.voice_register]["cue"]
+                if plan.voice_register == "playful" and self._direction_enabled(entity):
+                    # Use the same direction as the first autonomic segment.
+                    # [playful] can ask FlashHead for a different expression.
+                    cue = "[smiling]"
                 plan.text = f"{cue} {plan.text}".strip()
             if mode == "single_reference" and plan.source not in {"inline-cue", "held-cue", "explicit-tone"}:
                 # Keep the director's intent without prompting a new vocal
                 # character. Caller-written cues and actions stay verbatim.
-                for original, lighter in (("[softly]", "[gently]"), ("[excited]", "[happy]")):
+                for original, automatic in (("[softly]", "[gently]"), ("[excited]", "[thrilled]")):
                     if plan.text.startswith(original):
-                        plan.text = lighter + plan.text[len(original):]
+                        plan.text = automatic + plan.text[len(original):]
             # Keep inline direction even when the policy requests the main voice.
             inflect = mode == "single_reference" or self._direction_enabled(entity)
             if not inflect and (plan.source.startswith("mirror-") or plan.source == "sparkscore-tone"):
@@ -1040,6 +1045,9 @@ class VoiceCallBridge:
                     draft.tone_task = self._track_aux(self._classify_draft(
                         draft.user_text, draft.delivery_hint, draft.delivery
                     ))
+                    # Let Bank 2 dispatch before the preview acquires the shared
+                    # Q4 scratch space. Yield one loop turn, never await the vote.
+                    await asyncio.sleep(0)
                 elif classifier is not False and self._should_run_sparkscore_before_llm():
                     draft.tone_task = asyncio.create_task(
                         self._ask_sparkscore_voice_tone(draft.user_text, draft.delivery_hint)
@@ -1343,6 +1351,14 @@ class VoiceCallBridge:
 
         if not choices or not current():
             return False
+        # Space out optional reactions across listening turns. The director
+        # can choose rest. Explicit directions and work motions are unfiltered.
+        if not job:
+            for recent in self._recent_reactions:
+                choices.pop(recent, None)
+            self._recent_reactions.append("")
+            if not choices:
+                return False
         try:
             http = await self._session()
             payload = {
@@ -1370,6 +1386,8 @@ class VoiceCallBridge:
                                  timeout=aiohttp.ClientTimeout(total=3)) as r:
                 if r.status != 200:
                     return False
+                if not job and current() and self._recent_reactions:
+                    self._recent_reactions[-1] = gesture
                 if hasattr(self.hub, "trim_idle_for_gesture"):
                     self.hub.trim_idle_for_gesture()
             return True
@@ -1956,6 +1974,7 @@ class VoiceCallBridge:
             if delivery is None and (self._runtime_classifier() == "qwen4-bank2" or self._can_direct_draft(entity)):
                 delivery = DraftTone(prior=recent)
                 tone_task = self._track_aux(self._classify_draft(user_text, delivery_hint, delivery))
+                await asyncio.sleep(0)  # same dispatch order as eager turns
             after_opening = False
             next_direction = ""
 
@@ -2481,6 +2500,7 @@ def mount_bridge_routes(
             raise web.HTTPConflict(text="This runtime supports one call at a time")
         if exclusive:
             bridge._call_owner = ws
+            bridge._recent_reactions.clear()
         try:
             if bridge.config.get("_registration"):
                 await bridge.adapter._ready()

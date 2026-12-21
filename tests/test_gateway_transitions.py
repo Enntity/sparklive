@@ -461,7 +461,7 @@ def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(mon
     import struct
     from gateway.webrtc_gateway import PCM44_SAMPLES_PER_FRAME, resample_i16_44k_to_48k
 
-    monkeypatch.setenv("SPARKLIVE_GLITTER_SCALE", "2")
+    monkeypatch.delenv("SPARKLIVE_GLITTER_SCALE", raising=False)
 
     async def run(interrupt):
         hub = GlitterMediaHub("http://127.0.0.1:1")
@@ -581,3 +581,10 @@ def test_paired_sender_reports_use_one_media_clock_and_echo_the_right_id(monkeyp
     report = SimpleNamespace(sender_info=SimpleNamespace(ntp_timestamp=0, rtp_timestamp=123))
     asyncio.run(video._send_rtcp([report]))
     assert report.sender_info.rtp_timestamp == 123
+
+def test_gateway_native_resolution_opt_out(monkeypatch):
+    monkeypatch.setenv("SPARKLIVE_GLITTER_SCALE", "1")
+    hub = GlitterMediaHub("http://127.0.0.1:1")
+    assert not hub._detail
+    assert hub.output_side == 512
+    hub._encode_pool.shutdown()

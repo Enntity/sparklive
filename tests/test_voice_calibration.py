@@ -206,17 +206,21 @@ class PackDirection(unittest.TestCase):
         self.b._drama_has_history = True
         self.b._drama_last_register = "warm"
         self.b._drama_last_entity = "alex"
-        for words, cue in (("You did it!", "[happy] "), ("I'm sorry.", "[gently] "),
+        for words, cue in (("You did it!", "[thrilled] "), ("I'm sorry.", "[gently] "),
                            ("[normal] The train left.", ""), ("[excited] Yes!", "[excited] ")):
-            plan = self.plan("alex", words, knee_tone="excited" if cue == "[happy] " else "soft", directed=True)
+            plan = self.plan("alex", words, knee_tone="excited" if cue == "[thrilled] " else "soft", directed=True)
             self.assertEqual(plan.voice_register, "warm")
             self.assertEqual(plan.text, cue + words.split("] ")[-1])
             self.assertTrue(plan.reset_conversation)
             self.assertFalse(plan.record_history or plan.continue_conversation)
         self.assertEqual(self.plan("alex", "Hey.", explicit_tone="soft").text, "[softly] Hey.")
         self.assertEqual(self.plan("alex", "[whispering] Wait.").voice_register, "whisper")
+        smile = self.plan("alex", "Of course.", knee_tone="playful", directed=True)
+        follow = self.plan("alex", "Very funny.", previous=smile)
+        self.assertEqual((smile.mood, follow.mood), ("smile", "smile"))
+        self.assertEqual(follow.text, "[smiling] Very funny.")
         held = self.plan("alex", "You did it!", knee_tone="excited", directed=True)
-        self.assertEqual(self.plan("alex", "Really.", previous=held).text, "[happy] Really.")
+        self.assertEqual(self.plan("alex", "Really.", previous=held).text, "[thrilled] Really.")
 
     def test_director_uses_audition_cues_and_classifier_provenance(self):
         for mood, text in (("excited", "You did it!"), ("curious", "Did it work?"), ("soft", "I'm sorry."),

@@ -578,7 +578,9 @@ def _save_bank(banks_dir: Path, slug: str, tensors: dict[str, Any], manifest: di
     """Write a bank that holds these clips and no others, and the manifest that names them."""
     bank_path, manifest_path = _bank_files(banks_dir, slug)
     _write_safetensors(bank_path, {n: t for n, t in tensors.items() if not n.startswith("clip.") or n[5:] in clips})
+    from .source_pack import idle_families
     manifest["clips"] = list(clips.values())
+    manifest["idle_mood_families"] = idle_families(manifest, manifest["clips"])
     tmp = manifest_path.with_name(manifest_path.name + ".tmp")  # swapped in whole, like the bank
     tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, manifest_path)

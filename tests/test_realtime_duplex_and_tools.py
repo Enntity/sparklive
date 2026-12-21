@@ -889,6 +889,18 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertFalse(await self.bridge._choose_motion(ws, "After disconnect"))
         self.assertEqual(self.motion_calls, ["lookup-note"])
 
+    async def test_autonomic_reactions_have_a_per_call_rotation(self):
+        ws = self._enable_phone_clips()
+        self.bridge.config["presentation"]["avatar"]["gestures"] = ["nod", "shrug"]
+        self.score_choice = "nod"
+        self.assertTrue(await self.bridge._choose_motion(ws, "First"))
+        self.assertFalse(await self.bridge._choose_motion(ws, "Next"))
+        options = self.score_request["questions"]["gesture"]["criteria"]
+        self.assertEqual(set(options), {"none", "shrug"})
+        self.assertFalse(await self.bridge._choose_motion(ws, "Another"))
+        self.assertTrue(await self.bridge._choose_motion(ws, "Later"))
+        self.assertEqual(self.motion_calls, ["nod", "nod"])
+
     async def test_uncommitted_workspace_draft_never_moves_avatar(self):
         self._enable_phone_clips()
 
@@ -945,6 +957,8 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             await asyncio.Event().wait()
 
         async def reply(_text, **kwargs):
+            if kwargs.get("commit_event"):
+                self.assertEqual(calls, ["playful"])  # score dispatched before preview
             yield BotEvent(kind="text_delta", text=text)
             yield BotEvent(kind="speech_complete")
             if kwargs.get("commit_event"):
