@@ -37,6 +37,8 @@ Any bot exposing an OpenAI-compatible `/v1/chat/completions` streaming endpoint 
 
 For authenticated cloud/proxy endpoints, set `OPENAI_API_KEY` in the gateway environment (or pass `--api-key`).
 
+A model served on this box or the local network (a loopback or private address) is asked not to think before it answers (`chat_template_kwargs: {"enable_thinking": false}`), so Qwen3 and Qwen4 on vLLM, SGLang or llama.cpp say their first word sooner. To let it think, set `reasoning_effort` to anything but `off` with `POST /v1/bridge/config`.
+
 ---
 
 ## 2. Anthropic Messages API (Direct Claude SSE)
