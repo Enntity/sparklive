@@ -239,6 +239,11 @@ body.nocc #caption { display: none; }
 body.typing #caption { bottom: 28vh; }
 body[data-scene=voice] #caption { left: 35vw; max-width: 44vw; bottom: 14vh; }
 body[data-scene=call].drawer #caption { left: 37vw; max-width: 52vw; }
+/* In a call the caption sits right of the face, never over it; narrow screens keep it below. */
+@media (min-width: 861px) {
+  body[data-scene=call]:not(.drawer) #caption { left: auto; right: 3vw; top: 50%; bottom: auto; transform: translateY(-50%);
+    width: auto; max-width: min(28vw, 460px); text-align: left; }
+}
 #dock { position: absolute; left: 50%; bottom: 4.5vh; transform: translateX(-50%); display: flex; gap: 12px; padding: 10px;
   border-radius: 40px; background: rgba(28,32,44,.62); border: 1px solid var(--line); backdrop-filter: blur(24px); }
 .db { width: 52px; height: 52px; border-radius: 50%; background: rgba(255,255,255,.13); display: grid; place-items: center;
