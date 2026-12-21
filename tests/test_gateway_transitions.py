@@ -519,3 +519,65 @@ def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(mon
 
     asyncio.run(run(False))
     asyncio.run(run(True))
+
+
+def test_paired_sender_limits_encoder_backlog_without_delaying_the_other_track():
+    from collections import deque
+    from gateway.webrtc_gateway import _bound_av_skew
+
+    # Four frames of encoder backlog left from startup. Audio is on time.
+    video, audio = deque(range(5)), deque([8, 9])
+    _bound_av_skew(video, audio)
+    assert list(video) == [3, 4]
+    assert list(audio) == [8, 9]
+
+    for images in range(1, 7):
+        for packets in range(2, 13):
+            video = deque(range(images))
+            audio = deque(range(packets))
+            _bound_av_skew(video, audio)
+            assert abs(2 * len(video) - len(audio)) <= 2
+            assert video[-1] == images - 1 and audio[-1] == packets - 1
+            if abs(2 * images - packets) <= 2:
+                assert len(video) == images and len(audio) == packets
+
+
+def test_paired_sender_reports_use_one_media_clock_and_echo_the_right_id(monkeypatch):
+    import asyncio
+    import sys
+    from types import SimpleNamespace
+    from gateway import webrtc_gateway as gateway
+
+    now = iter([0.0, 0.25, 1.25, 2.25, 3.25, 4.25])
+    monkeypatch.setattr(gateway, "_media_time", lambda: next(now))
+    epoch = 123456789 << 32
+    wall = iter([epoch])   # A second wall clock read would fail.
+    monkeypatch.setitem(sys.modules, "aiortc.clock", SimpleNamespace(current_ntp_time=lambda: next(wall)))
+
+    class Sender:
+        track = SimpleNamespace(_t0=0)
+        _RTCRtpSender__lsr = 0
+
+        async def _send_rtcp(self, packets):
+            self.packets = packets
+
+    video, audio = Sender(), Sender()
+    gateway._pair_report_clocks(video, audio)
+    for track, elapsed in [(video, 0.25), (audio, 1.25)]:
+        report = SimpleNamespace(sender_info=SimpleNamespace(ntp_timestamp=0, rtp_timestamp=456))
+        goodbye = SimpleNamespace()
+        asyncio.run(track._send_rtcp([report, goodbye]))
+        expected = epoch + int(elapsed * (1 << 32))
+        assert track.packets == [report, goodbye]
+        assert report.sender_info.ntp_timestamp == expected
+        assert report.sender_info.rtp_timestamp == 456
+        assert track._RTCRtpSender__lsr == (expected >> 16) & 0xffffffff
+
+    for track, rate in ((video, 90000), (audio, 48000)):
+        report = SimpleNamespace(sender_info=SimpleNamespace(ntp_timestamp=0, rtp_timestamp=999))
+        asyncio.run(track._send_rtcp([report]))
+        assert report.sender_info.rtp_timestamp == 456 + 2 * rate
+    video.track._t0 += 1
+    report = SimpleNamespace(sender_info=SimpleNamespace(ntp_timestamp=0, rtp_timestamp=123))
+    asyncio.run(video._send_rtcp([report]))
+    assert report.sender_info.rtp_timestamp == 123

@@ -340,6 +340,68 @@ def _mix_pcm16_arr(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.clip(a.astype(np.int32) + b.astype(np.int32), -32768, 32767).astype(np.int16)
 
 
+def _pair_report_clocks(video_sender, audio_sender):
+    """Use one sample clock for both WebRTC sender reports on a slewing VM.
+
+    RTP advances with the raw media clock. Sampling wall time anew for each
+    RTCP report can disagree by hundreds of ms across the two tracks. Keep
+    this adapter local to the peer, leaving system time and other users of
+    aiortc unchanged. Versions without the sender hook retain stock RTCP.
+    """
+    if _media_time is time.monotonic:
+        return
+    from aiortc.clock import current_ntp_time
+    if not all(callable(getattr(s, "_send_rtcp", None)) and hasattr(s, "_RTCRtpSender__lsr")
+               for s in (video_sender, audio_sender)):
+        return
+    ntp = current_ntp_time()
+    started = _media_time()
+    def bind(sender, rate):
+        original = sender._send_rtcp
+        origin = None
+        track_start = None
+
+        async def send(packets):
+            nonlocal origin, track_start
+            for packet in packets:
+                info = getattr(packet, "sender_info", None)
+                if info is None:
+                    continue
+                elapsed = _media_time() - started
+                ticks = round(elapsed * rate)
+                # aiortc extrapolates from the last encode completion. Only
+                # sample that mapping once per uninterrupted track timeline.
+                # Subsequent reports advance at the actual RTP sample rate,
+                # even when a large keyframe takes longer to compress.
+                epoch = getattr(sender.track, "_t0", None)
+                if origin is None or epoch != track_start:
+                    origin = info.rtp_timestamp - ticks
+                    track_start = epoch
+                info.rtp_timestamp = (origin + ticks) & 0xffffffff
+                info.ntp_timestamp = ntp + round(elapsed * (1 << 32))
+                # Match the report ID echoed by the remote peer for RTT.
+                sender._RTCRtpSender__lsr = (info.ntp_timestamp >> 16) & 0xffffffff
+            return await original(packets)
+
+        sender._send_rtcp = send
+
+    bind(video_sender, 90_000)
+    bind(audio_sender, OPUS_SR)
+
+
+def _bound_av_skew(video: deque, audio: deque) -> None:
+    """Bound sender backlog in either direction to one presentation tick.
+
+    A slow video encoder can leave several old frames queued even after it
+    recovers to 25 fps. Each image spans two Opus packets. Keep the newest
+    complete pair and allow the two track clocks to straddle a tick.
+    """
+    while len(audio) > 2 * len(video) + 2:
+        audio.popleft()
+    while 2 * len(video) > len(audio) + 2:
+        video.popleft()
+
+
 def prepare_frame_slice(
     frames_rgb: np.ndarray | None,
     p44: np.ndarray,
@@ -1402,9 +1464,7 @@ class GlitterMediaHub:
                 aq.append(pkts48[1])
             # Keep paired WebRTC audio/video queues strictly phase-locked (<= 40 ms skew)
             for vq, aq in list(self._webrtc_av_pairs.values()):
-                max_a = max(2, len(vq) * 2 + 2)
-                while len(aq) > max_a:
-                    aq.popleft()
+                _bound_av_skew(vq, aq)
 
             if self.ws_clients and out_jpeg:
                 self.frame_seq = (self.frame_seq + 1) & 0xFFFFFFFF
@@ -2262,8 +2322,9 @@ def create_app(
         hub._start_peer_task(pc, _ice_connect_timeout, f"sparklive-ice-{pid}")
 
         try:
-            pc.addTrack(v_track)
-            pc.addTrack(a_track)
+            video_sender = pc.addTrack(v_track)
+            audio_sender = pc.addTrack(a_track)
+            _pair_report_clocks(video_sender, audio_sender)
             try:
                 v_caps = get_capabilities("video").codecs
                 h264_first = [c for c in v_caps if c.mimeType == "video/H264"] + [

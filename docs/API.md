@@ -24,6 +24,10 @@ Glitter applies a spatial luminance filter and cubic reconstruction before encod
 
 During a call, check `GET /health` → `live_detail.side` and the received video width. The cumulative `kernel_ms` and `engine_ms` cover only `profiled_frames` (the head of progressive blocks, all frames for other enlarged blocks). The latter includes GPU scheduling and transfers. `read_ms` measures time awaiting packet data at the gateway. These counters do not measure browser playout.
 
+### WebRTC timing
+
+The gateway limits the difference between queued audio and video to one 40 ms frame. On hosts with a raw media clock, paired RTCP sender reports use that same clock. This keeps wall-clock corrections from changing how the receiver synchronizes the tracks. The adapter is local to each pair of senders. It uses aiortc's internal sender report hook (tested with 1.17.2) and falls back to standard RTCP when that hook or the report ID field is absent. Recheck decoded sync when upgrading aiortc. A stable frame rate alone cannot reveal skew.
+
 ### Speakerphone audio
 
 The browser stage requests mono audio with echo cancellation and noise suppression. It leaves automatic gain off to avoid amplifying speaker spill. Custom clients can set `new SparkLiveClient({ autoGainControl: false })`. The SDK keeps the previous default of `true` for existing integrations.
