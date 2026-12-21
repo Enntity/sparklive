@@ -161,3 +161,46 @@ def test_release_softens_local_expression_without_holding_a_frame(side):
     assert change[0] < change[3] / 2
     unrelated = np.zeros_like(frames)
     assert release_expression(prev, unrelated) is unrelated
+
+
+def test_dense_pose_recovers_tilt_without_matching_a_different_subject():
+    from gateway.settle import _dense_pose
+
+    src = cv.GaussianBlur(_scene(0), (13, 13), 3)
+    tilted = cv.warpAffine(src, cv.getRotationMatrix2D((128, 130), 12, 1), src.shape,
+                           borderMode=cv.BORDER_REFLECT)
+    field = _dense_pose(src, tilted)
+    assert field is not None
+    assert _dense_pose(src, np.flipud(src).copy()) is None
+    assert _dense_pose(src, src) is None
+
+
+@pytest.mark.parametrize("side", [512, 1024])
+def test_short_final_speech_block_has_continuous_pose_and_no_extra_frames(side):
+    from gateway.settle import align_continuation, settle_slice
+
+    last = cv.cvtColor(cv.resize(_scene(0), (side, side)), cv.COLOR_GRAY2RGB)
+    frames = np.stack([np.roll(last, 18 * side // 512, axis=1)] * 9)
+    frames.setflags(write=False)
+    head, carry = align_continuation(last, frames[:3], 9)
+    assert carry is not None
+    tail, carry = settle_slice(None, carry, frames[3:])
+    assert carry is None
+    joined = np.concatenate((head, tail))
+    assert joined.shape == frames.shape
+    assert np.abs(joined[0].astype(float) - last).mean() < np.abs(frames[0].astype(float) - last).mean()
+    assert align_continuation(frames[0], frames, 9)[0] is frames
+    assert align_continuation(last, frames, 8)[0] is frames
+
+
+def test_onset_softens_pose_but_keeps_the_new_articulation():
+    from gateway.settle import release_expression
+
+    prev = np.full((512, 512, 3), 140, np.uint8)
+    frames = np.full((4, 512, 512, 3), 128, np.uint8)
+    frames[:, 304:326, 216:286] = 40
+    frames.setflags(write=False)
+    result = release_expression(prev, frames, onset=True)
+    assert 140 > result[0, 160, 240, 0] > result[1, 160, 240, 0] > result[2, 160, 240, 0] > 128
+    assert np.all(result[:, 315, 250, :] == 40)
+    np.testing.assert_array_equal(result[3], frames[3])

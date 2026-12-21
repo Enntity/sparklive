@@ -1492,7 +1492,7 @@ class GlitterMediaHub:
             v_idx += 1
 
     async def _pull_loop(self):
-        from gateway.settle import align_head, release_slice, settle_slice
+        from gateway.settle import align_continuation, align_head, release_slice, settle_slice
         idle_end = speech_end = correction = generation = None
         loop = asyncio.get_running_loop()
         assert self._http is not None
@@ -1737,6 +1737,10 @@ class GlitterMediaHub:
                         if idle_end is not None and self._keep_motion_window:
                             frames_rgb, onset_carry = await loop.run_in_executor(
                                 self._encode_pool, align_head, idle_end, frames_rgb, n_frames
+                            )
+                        elif speech_end is not None:
+                            frames_rgb, onset_carry = await loop.run_in_executor(
+                                self._encode_pool, align_continuation, speech_end, frames_rgb, n_frames
                             )
                     elif speech_end is not None or correction is not None:
                         frames_rgb, correction = await loop.run_in_executor(
