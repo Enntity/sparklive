@@ -80,10 +80,14 @@ services:
       SPARKLIVE_ADMIN_TOKEN: ${SPARKLIVE_ADMIN_TOKEN:-}
       SPARKLIVE_ENNTITY_RUNTIME_CMD: ${SPARKLIVE_ENNTITY_RUNTIME_CMD:-}
       ENNTITY_RUNTIME_TOKEN: ${ENNTITY_RUNTIME_TOKEN:-}
+      SPARKLIVE_SEARCH_URL: ${SPARKLIVE_SEARCH_URL:-}
+      SPARKLIVE_FILE_ROOTS: ${SPARKLIVE_SHARED_DIR:+/shared}
     volumes:
       - ${SPARKLIVE_STATE_DIR:-./state}:/state:rw
       - ${SPARKLIVE_PACKS_DIR:-./packs}:/packs:rw
       - ${SPARKLIVE_ASSETS_DIR:-./assets}:/assets:rw
+      # Read-only: a mind may search and read this folder, never change it.
+      - ${SPARKLIVE_SHARED_DIR:-./shared}:/shared:ro
     command:
       - python3
       - /app/gateway/webrtc_gateway.py

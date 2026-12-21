@@ -55,6 +55,7 @@ from .embodiment import (
     VISION_EMOTION_CRITERIA,
     VOICE_TONE_CRITERIA,
 )
+from .lookup_tools import LookupTools
 from .tool_runner import BackgroundTask, BackgroundToolManager
 from .turn_engine import AtdTurnDetector, HybridFastVAD, TurnEvent
 
@@ -320,6 +321,8 @@ class VoiceCallBridge:
             on_event=self.broadcast,
             on_task_finished=self._on_background_task_finished,
         )
+        self.lookup_tools = LookupTools.from_env()
+        self.lookup_tools.sync(self.tool_manager, self.adapter)
 
         self._http: aiohttp.ClientSession | None = None
         self._turn_task: asyncio.Task[Any] | None = None
@@ -493,6 +496,7 @@ class VoiceCallBridge:
             candidate.pop("_registration", None)
         adapter = create_adapter_from_config(candidate, engine_url=self.engine_url, agent_ws=self.agent_ws)
         self.config, self.adapter = candidate, adapter
+        self.lookup_tools.sync(self.tool_manager, adapter)
         self._set_draft_window()
         if old_adapter is not self.agent_ws and old_adapter is not self.adapter:
             await old_adapter.close()
