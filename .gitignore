@@ -28,6 +28,7 @@ docs/assets/social-preview.png
 deploy/.env
 deploy/packs/
 deploy/assets/
+deploy/shared/
 
 # Local release assets, model cache and private demo state
 /release/

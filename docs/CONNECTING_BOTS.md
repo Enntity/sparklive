@@ -37,6 +37,15 @@ Any bot exposing an OpenAI-compatible `/v1/chat/completions` streaming endpoint 
 
 For authenticated cloud/proxy endpoints, set `OPENAI_API_KEY` in the gateway environment (or pass `--api-key`).
 
+A model served on this box or the local network (a loopback or private address) is asked not to think before it answers (`chat_template_kwargs: {"enable_thinking": false}`), so Qwen3 and Qwen4 on vLLM, SGLang or llama.cpp say their first word sooner. Set `SPARKLIVE_REASONING_EFFORT` to anything but `off` to let it think.
+
+Such a model can also look things up while it talks. Set either in `deploy/.env`:
+
+- `SPARKLIVE_SEARCH_URL`: a [SearXNG](https://docs.searxng.org) instance with the JSON format on. The model gets `web_search`.
+- `SPARKLIVE_SHARED_DIR`: one folder, mounted read-only. The model gets `search_files` (ripgrep) and `read_file`, which reads nothing outside that folder.
+
+The lookups run as background tools: the avatar says a short line, keeps talking, and tells the result when it comes. A cloud model is never offered them, so your files are not sent to a provider.
+
 ---
 
 ## 2. Anthropic Messages API (Direct Claude SSE)
