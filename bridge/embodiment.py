@@ -156,35 +156,6 @@ _CUE_WORDS_RE = re.compile(r"[a-z][a-z' -]{1,30}", re.I)  # a direction, not a f
 _MARKDOWN_STRIP_RE = re.compile(r"```[\s\S]*?```|`([^`]+)`|\*\*([^*]+)\*\*|\*([^*]+)\*|\[([^\]]+)\]\([^)]+\)")
 _EMOJI_RE = re.compile(r"[\U00010000-\U0010ffff]")
 _ABBREV_END_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|Jr|Sr|St|vs|etc|e\.g|i\.e)\.$", re.I)
-_LAUGH_TEXT_RE = re.compile(r"\b(?:ha(?:ha)+|he(?:he)+|heh)\b", re.I)
-
-_SOFT_RE = re.compile(
-    r"\b(?:take a breath|i'm right here|i'm sorry|so sorry|sounds rough|hard day|rough day|"
-    r"no rush|take your time|must hurt|that hurts|that's heavy|be gentle|quietly|softly|whisper|breathe)\b",
-    re.I,
-)
-_PLAYFUL_RE = re.compile(
-    r"\b(?:come on,|real talk|caught you|red-handed|don't tell me|plot twist|fair enough|"
-    r"guilty as charged|just kidding|teasing you|haha|hehe|heh)\b",
-    re.I,
-)
-_EXCITED_RE = re.compile(
-    r"\b(?:look at this|you have to see|first try|changes everything|oh,?\s*nice|hell yeah|"
-    r"no way|whoa|amazing|incredible|awesome|so cool|crushed it|nailed it|i'm excited|"
-    r"love that|can't wait|there (?:he|she|you) (?:is|are)|welcome back|you're back)\b",
-    re.I,
-)
-_EXCITED_NEG_RE = re.compile(r"\b(?:sorry|ouch|ugh|dammit|damn|stop|careful|watch out|hurts?|worried|sad|hate)\b", re.I)
-_CURIOUS_RE = re.compile(
-    r"^(?:wait(?: a second)?|hold on|hang on|curious|wait,\s*really|seriously\?|"
-    r"have you noticed|how did|what if|why does|could we|would you)\b",
-    re.I,
-)
-_THOUGHTFUL_RE = re.compile(
-    r"\b(?:honestly,|i've been thinking|the truth is|sitting with|makes sense|on paper|from the inside)\b",
-    re.I,
-)
-
 VOICE_TONE_CRITERIA: dict[str, str] = {
     "warm": "Warm, friendly, appreciative, greeting, or glad to talk",
     "curious": "Curious, interested, asking or exploring ideas",
@@ -496,146 +467,6 @@ def _written_tone(text: str) -> tuple[str, str | None, str]:
     return tone, sound, to_say
 
 
-_AFFIRM_RE = re.compile(
-    r"^(?:oh[,! ]+)?(?:of course (?:he|she|they|you) (?:did|would)|good (?:call|idea|point)|"
-    r"nice (?:try|one|touch)|you got me|i love (?:that|it)|"
-    r"that['’]s (?:so |pretty |really )?(?:cute|sweet|adorable|funny|hilarious)|"
-    r"aww+|there you go|there (?:he|she) is|look at (?:him|her|that))\b", re.I,
-)
-_CONCERN_RE = re.compile(
-    r"\b(?:oh no(?!\s+way)|are you (?:okay|all right)|everything okay|worried|scary|sad|i['’]m sorry|"
-    r"sorry (?:to hear|about)|terrible|awful|devastating|lost (?:my|your)|passed away|hurts?)\b", re.I,
-)
-_TEASE_RE = re.compile(r"^(?:ha|hah|oh,? you would|let me guess)\b|,\s*(?:obviously|of course)[.!]?$", re.I)
-_REFLECT_RE = re.compile(
-    r"^(?:(?:oh|yeah|mm+|i know|i get (?:it|that))\b|that (?:little|tiny|sound|feeling|memory)\b)|"
-    r"\b(?:miss (?:him|her|them|that)|remember|meant a lot|hold on to|stays with you)\b", re.I,
-)
-
-
-# The previous delivery is weak evidence. A short reaction must also refer back
-# to the exchange. A number, new task or subject change breaks the connection.
-_TOPIC_BREAK_RE = re.compile(
-    r"\b(?:anyway|unrelated|changing (?:the )?subject|different (?:topic|question)|"
-    r"new (?:topic|question)|on another note|by the way|in other news|forget that|"
-    r"on a serious note|seriously though|back to work|switching gears)\b|"
-    r"^(?:please\s+)?(?:(?:can|could|would|will) you|tell me|look up|find|search|"
-    r"check|show me|make me|how (?:much|many|did)|what time|(?:where|when) (?:is|does|did))\b", re.I,
-)
-_FACT_RE = re.compile(
-    r"\d|\b(?:o['’]clock|costs?|percent|dollars?|minutes?|hours?|tomorrow|"
-    r"yesterday|last (?:week|night|month)|at (?:noon|midnight)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|opens?|closes?|"
-    r"starts?|scheduled|according to|address|price|forecast|temperature|results?|"
-    r"kilometers?|miles?|https?)\b|^(?:let me|i['’]ll|i will|you (?:should|can|need to))\b", re.I,
-)
-# A pronoun-led observation with a short second beat, an emphatic echo,
-# or an elliptical reaction. Sentence length alone never supplies a mood.
-_CALLBACK_RE = re.compile(
-    r"^(?:he|she|they|you|we|it|that|this|those|the)\b.{1,65}(?:[.,]\s+|\s+[—–-]\s+)\w+(?:[ '’]\w+){0,3}[.!]?$|"
-    r"^(?:(?:oh|yeah|wow|well|so|and|but)[, ]+)?(?:he|she|they|you|we|it|that|this)\b"
-    r"(?:['’](?:s|d|re|ve)| (?:is|was|were|did|had|has|got))?\s+"
-    r"(?:really|actually|finally|absolutely|totally|still|just|even|never|always|definitely|exactly)\b|"
-    r"^(?:exactly|absolutely|oh my|of course|i (?:can|could) (?:see|picture|imagine) (?:it|that)|"
-    r"that (?:would|must|had to) (?:be|have|feel)|"
-    r"(?:he|she|they|you|we) (?:did|would|do|were|will)(?=[.!]?$))\b|"
-    # A judgment of what we just heard, not a bare identification or location.
-    r"^(?:(?:oh|okay|ok|yeah|now|wow|well|so|and|but)[, ]+)?(?:that|this|it)(?:['’]s| is| was) "
-    r"(?:such|so|quite|really|pretty|some|one (?:of|way)|the (?:kind|sort|best|worst)|"
-    r"an? (?:whole|good|great|lovely|nice|sweet|wild|brilliant|perfect|beautiful|bold|clever|smart))\b", re.I,
-)
-# A short retelling can refer to a person in the caller's story without
-# punctuation or an intensifier. Only use the current turn to resolve it.
-_REACTION_ACTION = re.compile(
-    r"^(?:(?:oh|yeah|wow|well|so|and|but)[, ]+)?(he|she|they|you|we) "
-    r"(?:(?:got|was|were|had|has|have|just|even|already) ){0,2}"
-    r"(?:[a-z]{2,}ed|did|went|made|took|kept|put|gave|won)\b", re.I,
-)
-_REFERENTS = {
-    "he": re.compile(r"\b(?:he|him|his)\b", re.I),
-    "she": re.compile(r"\b(?:she|her|hers)\b", re.I),
-    "they": re.compile(r"\b(?:they|them|their)\b", re.I),
-    "you": re.compile(r"\b(?:i|me|we|us)\b", re.I),
-    "we": re.compile(r"\b(?:we|us)\b", re.I),
-}
-_CONTRAST_RE = re.compile(
-    r"\b(?:actually no|bad news|not funny|no joke|no longer|died|death|funeral|"
-    r"miss (?:him|her|you|them|my)|grief|rough|painful|tragic|wrong|lost (?:his|her|their) (?:job|life)|"
-    r"hospital|cancer|fired|accident|injured|hurt|broke up|serious|scared|upset|failed)\b", re.I,
-)
-_MOOD_REACTIONS = {
-    "soft": _REFLECT_RE,
-    "thoughtful": re.compile(r"^(?:maybe|perhaps|i wonder|i suppose|i guess|so (?:that|it)|in a way)\b", re.I),
-    "curious": re.compile(r"^(?:so (?:that|it|he|she|they)|well now|now i|there['’]s more|that explains)\b", re.I),
-    "playful": re.compile(r"^(?:what a|the (?:nerve|audacity)|i bet|sounds like|of course)\b", re.I),
-    "excited": re.compile(r"^(?:you did it|we did it|finally|so happy|what a|i knew (?:it|you))\b", re.I),
-}
-
-
-def _fits_followup(text: str, recent: str, caller: str) -> bool:
-    if recent not in _MOOD_REACTIONS or len(text) > 100:
-        return False
-    if not (_CALLBACK_RE.search(text) or _MOOD_REACTIONS[recent].search(text)):
-        action = _REACTION_ACTION.match(text)
-        if not action or "?" in caller or not _REFERENTS[action[1].lower()].search(caller):
-            return False
-    if _FACT_RE.search(text) or _TOPIC_BREAK_RE.search(text):
-        return False
-    return recent not in ("excited", "playful") or not _CONTRAST_RE.search(text)
-
-
-def _reply_direction(text: str, hint: str, role: str, recent: str, reg: str, caller: str) -> tuple[str, str, str] | None:
-    """Make the final decision on the words about to be spoken, without another inference.
-
-    A role describes the source of this segment. It never grants permission
-    to run a tool. Inline and explicit direction have already been resolved.
-    """
-    if reg == "soft" or _CONCERN_RE.search(text) or hint == "soft":
-        return "soft", "reply-care", "[softly]"
-    if role == "generate_image":
-        return "playful", "image-opening", "[smiling]"
-    if role in ("research", "workspace_shell", "restyle_chart"):
-        return "warm", "tool-opening", ""
-    if role == "result" and "?" in text:
-        return "curious", "result-question", "[curious]"
-    if (_AFFIRM_RE.search(text) or _TEASE_RE.search(text)) and hint not in ("excited", "playful"):
-        return "playful", "reply-smile", "[smiling]"
-    if reg == "excited":
-        return "excited", "reply-delight", "[excited]"
-    if reg == "playful":
-        return "playful", "reply-banter", "[playful]"
-    if hint in ("excited", "playful", "surprised"):
-        return None  # Retain the confident caller signal and its original attribution.
-    if reg == "curious" or (hint == "curious" and "?" in text):
-        return "curious", "reply-question", "[curious]"
-    if not hint and not reg and role == "reply" and _fits_followup(text, recent, caller):
-        return recent, "reply-followup", REGISTER_PROFILES[recent]["followup_cue"]
-    if reg == "thoughtful" or hint == "thoughtful":
-        return "thoughtful", "reply-reflection", "[thoughtful]"
-    if hint == "curious":
-        # A statement to a curious caller is not necessarily a question.
-        return "warm", "reply-statement", ""
-    return None
-
-
-def infer_segment_register(text: str) -> tuple[str, str] | None:
-    s = text.strip()
-    if len(s) < 2:
-        return None
-    has_exclaim = "!" in s
-    has_question = "?" in s
-    if _SOFT_RE.search(s):
-        return ("soft", "pragmatic_soft")
-    if _PLAYFUL_RE.search(s):
-        return ("playful", "pragmatic_playful")
-    if _EXCITED_RE.search(s) or (has_exclaim and len(s) <= 96 and not _EXCITED_NEG_RE.search(s)):
-        return ("excited", "pragmatic_excited")
-    if _CURIOUS_RE.search(s) or (has_question and not re.search(r"\b(?:want me to|should i|okay\?$)\b", s, re.I)):
-        return ("curious", "pragmatic_curious")
-    if _THOUGHTFUL_RE.search(s):
-        return ("thoughtful", "pragmatic_thoughtful")
-    return None
-
-
 @dataclass
 class ProsodyObservation:
     observed_at: float
@@ -718,10 +549,6 @@ class HumanProsodyTracker:
 
         tags: list[str] = []
         mind_phrases: list[str] = []
-        if text.strip() and _LAUGH_TEXT_RE.search(text):
-            tags.append("laughing")
-            mind_phrases.append("laughing")
-
         is_whispered = (voicing_pct > 0 and voicing_pct < 30 and rms_db < -27.0) or (
             brightness_db is not None and brightness_db >= -3.5 and voicing_pct < 40 and rms_db < -27.0
         )
@@ -829,16 +656,12 @@ class EmbodimentDirector:
 
     def remember_delivery(self, entity: str, tone: str) -> None:
         """Keep only a committed mood, never speaker audio or conversation text."""
-        self.last_delivery = (tone if tone in _MOOD_REACTIONS else "", time.monotonic())
+        self.last_delivery = (tone if tone in VOICE_TONE_CRITERIA else "", time.monotonic())
         self._delivery_entity = entity
 
     def recent_delivery(self, entity: str, caller: str) -> str:
         tone, when = self.last_delivery
         if not tone or entity != self._delivery_entity or time.monotonic() - when >= 12:
-            return ""
-        if len(caller) > 240 or _TOPIC_BREAK_RE.search(caller) or (tone == "soft" and _EXCITED_RE.search(caller)):
-            return ""
-        if tone in ("excited", "playful") and (_CONCERN_RE.search(caller) or _CONTRAST_RE.search(caller)):
             return ""
         return tone
 
@@ -1008,27 +831,15 @@ class EmbodimentDirector:
             nothing.holds = held
             return nothing
 
-        # What the wording of the segment and the person's own tone suggest: the bot's own clause
-        # (exclamations, questions, warmth, banter), then the SparkScore knee-jerk tone (the user's
-        # words, voice and face), then the soft mirror of how they sound, else warm.
+        # Prose and punctuation are never direction. The autonomic vote
+        # is frozen once for staged playback and the committed segment.
         def unprompted() -> tuple[str, str, str]:
-            prag = infer_segment_register(cleaned)
             knee_key = knee_tone.strip().lower()
-            if reply_role:
-                decision = _reply_direction(
-                    cleaned, knee_key, reply_role, recent_tone, prag[0] if prag else "", caller_text,
-                )
-                if decision:
-                    return decision
-            knee_dir = TONE_TO_DIRECTIVE.get(knee_key) if knee_key and knee_key != "neutral" else None
-            # A current, confident caller signal outranks punctuation in the
-            # generated reply. Inline cues and explicit direction still win.
-            if directed and knee_dir and not (prag and prag[0] == "soft"):
-                return knee_dir["voice_register"], "q4-tone" if directed else "sparkscore-tone", knee_dir["cue"]
-            if prag and (knee_dir is None or prag[0] in ("soft", "playful", "excited")):
-                return prag[0], prag[1], REGISTER_PROFILES[prag[0]]["cue"]
+            knee_dir = TONE_TO_DIRECTIVE.get(knee_key) if knee_key != "neutral" else None
             if knee_dir:
-                return knee_dir["voice_register"], "q4-tone" if directed else "sparkscore-tone", knee_dir["cue"]
+                # Studio auditions the playful register with this exact Drama cue.
+                cue = "[smiling]" if directed and knee_tone == "playful" else knee_dir["cue"]
+                return knee_dir["voice_register"], "q4-tone" if directed else "sparkscore-tone", cue
             reg = mirror_register if mirror_register in REGISTER_PROFILES else "warm"
             if reg == "warm":
                 return reg, "default-warm", ""
@@ -1056,7 +867,7 @@ class EmbodimentDirector:
         if held:
             return plan(held[0], "held-register")
 
-        # 5. A reply that begins with a sound (`[laughs]`, `[sighs]`), then what its wording suggests
+        # 5. A reply that begins with a sound (`[laughs]`, `[sighs]`), then the autonomic vote
         if sound:
             return plan(sound, "inline-cue")
         register, source, cue = unprompted()

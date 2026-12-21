@@ -1590,7 +1590,7 @@ function wire(client) {
     else if (ev.type === "call.job") showJob(client, ev.job).catch(() => toast("Couldn’t display result"));
     else if (ev.type === "call.receipt" && ev.op === "upload") toast(ev.ok ? "Added " + ev.path : "Couldn’t add file");
     else if (ev.type === "assistant.proactive") setCaption(spoken(ev.text), {fade:7000});
-    else if (ev.type === "call.tool" && ev.tool?.name === "show_palette" && ev.tool.ok) showPalette(ev.tool.colors);
+    else if (ev.type === "call.tool" && ev.tool?.ok && Array.isArray(ev.tool.colors)) showPalette(ev.tool.colors);
     else if (ev.type === "call.error") toast(ev.error);
     else if (ev.type === "bridge.agent_connected" || ev.type === "bridge.agent_disconnected") refreshRuntime();
   });

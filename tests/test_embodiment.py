@@ -50,10 +50,10 @@ class EmbodimentTests(unittest.TestCase):
         self.assertEqual(p2.voice_register, "thoughtful")
         self.assertEqual(p2.source, "explicit-tone")
 
-        # 3. Pragmatic exclamation catches short punchy greetings even with neutral knee
+        # 3. Punctuation cannot override a neutral classifier
         p3 = d.plan_segment("Hey there he is!", knee_tone="neutral")
-        self.assertEqual(p3.voice_register, "excited")
-        self.assertTrue(p3.text.startswith("[excited]"))
+        self.assertEqual(p3.voice_register, "warm")
+        self.assertEqual(p3.text, "Hey there he is!")
 
         # 4. SparkScore knee_tone steers neutral prose
         p4 = d.plan_segment("Yeah, I see what you mean.", knee_tone="soft")
@@ -130,8 +130,8 @@ class EmbodimentTests(unittest.TestCase):
         # Each sentence used to be given a tone of its own from its wording: a greeting excited, a
         # question curious, the rest warm, each on another voice reference and at another loudness.
         plans = self._reply("Oh, hey! I was just thinking about you.", "How did the interview go this morning?", "Honestly, I hope it went well.")
-        self.assertEqual([p.voice_register for p in plans], ["excited"] * 3)
-        self.assertTrue(plans[0].text.startswith("[excited]"))  # the opening is still read as it was
+        self.assertEqual([p.voice_register for p in plans], ["warm"] * 3)
+        self.assertEqual(plans[0].text, "Oh, hey! I was just thinking about you.")
         self.assertEqual([p.text for p in plans[1:]], ["How did the interview go this morning?", "Honestly, I hope it went well."])
         # the caller's tone goes on as before: its cue on every sentence
         first, then = self._reply("Come and look at this.", "It is right over here.", explicit_tone="curious")

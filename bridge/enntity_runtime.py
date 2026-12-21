@@ -404,7 +404,7 @@ class EnntityRuntimeAdapter(BotAdapter):
                 tone = umeta.get("enntity/voiceTone")
                 opening = umeta.get("enntity/toolOpening")
                 hint = {"opening": opening} if getattr(self, "autonomic", False) and opening in (
-                    "generate_image", "research", "workspace_shell", "restyle_chart") else {}
+                    "generate_image", "research", "workspace_shell", "restyle_chart", "chart", "sample_palette") else {}
                 yield BotEvent(kind="text_delta", text=text, tone=tone if isinstance(tone, str) else "", meta=hint)
             if umeta.get("enntity/speechComplete"):
                 yield BotEvent(kind="speech_complete")

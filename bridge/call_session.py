@@ -31,7 +31,7 @@ import struct
 import time
 import uuid
 import wave
-from typing import Any, Callable
+from typing import Any
 
 import aiohttp
 from .call_contract import policy, wire_event, incoming_event, delivery_override, register_override
@@ -173,9 +173,7 @@ class DraftTone:
             self.selected = ""
             if self.status == "pending":
                 self.status = "late"
-            elif self.status == "ready" and self.confidence <= 1.0 and (
-                self.confidence >= (0.55 if self.choice == "soft" else 0.70)
-            ):
+            elif self.status == "ready" and 0 <= self.confidence <= 1:
                 if self.choice in ("warm", "neutral"):
                     # An intentional return to neutral differs from a weak or missing vote.
                     self.prior = ""
@@ -286,7 +284,6 @@ class VoiceCallBridge:
                 "reasoning_effort": os.environ.get("SPARKLIVE_REASONING_EFFORT", "off"),
                 "voice_consistency_mode": os.environ.get("SPARKLIVE_VOICE_CONSISTENCY_MODE", "anchored"),
                 "max_history_frames": int(os.environ.get("SPARKLIVE_MAX_HISTORY_FRAMES", "180")),
-                "tool_ack_phrase": "On it — I'll check that in the background.",
             }
         )
         self.adapter: BotAdapter = create_adapter_from_config(
@@ -297,8 +294,7 @@ class VoiceCallBridge:
         self._aux_tasks: set[asyncio.Task[Any]] = set()
         self.history: list[dict[str, str]] = []
         self._call_job_id = ""
-        self._call_motion = 0
-        self._call_job_started = 0.0
+        self._motion_job = ""
         self._call_profile: str | None = None
         self._call_owner: web.WebSocketResponse | None = None
         self._http_active = False
@@ -760,7 +756,7 @@ class VoiceCallBridge:
         return self.voice_profiles.get(entity, ((), ()))
 
     def _can_direct_draft(self, entity: str) -> bool:
-        # Use existing telemetry only. Smaller installations can still direct from the reply itself.
+        # Only use a configured local classifier. Missing votes leave the anchor unchanged.
         caps = (getattr(self.hub, "telemetry", None) or {}).get("capabilities") or {}
         return (self._direction_enabled(entity) and self._should_run_sparkscore_post_turn()
                 and caps.get("scorer_backend", "qwen4-bank2") == "qwen4-bank2")
@@ -774,7 +770,7 @@ class VoiceCallBridge:
                 and not self._is_assistant_playing()
                 and window - (time.monotonic() - draft.started_at) >= 0.270)
 
-    async def _classify_draft(self, user_text: str, hint: str, delivery: DraftTone) -> str:
+    async def _classify_draft(self, user_text: str, hint: str, delivery: DraftTone, *, reply: str = "") -> str:
         """Run alongside speech. No dependency from the text or audio path to this task."""
         started = time.monotonic()
         try:
@@ -785,7 +781,7 @@ class VoiceCallBridge:
             state = f"Previous mood: {previous}\n" if previous else ""
             if hint:
                 state += f"Delivery: {hint[:80]}\n"
-            state += f"Caller now: {user_text[:240]}"
+            state += f"Your reply: {reply[:350]}" if reply else f"Caller now: {user_text[:240]}"
             payload = {
                 "priority": "interactive", "model": "qwen4-bank2",
                 "state": state, "remember": False,
@@ -887,18 +883,8 @@ class VoiceCallBridge:
                     if plan.text.startswith(original):
                         plan.text = lighter + plan.text[len(original):]
             # Keep inline direction even when the policy requests the main voice.
-            inflect = not self._casual_delivery() and policy(self.adapter).get("preview") == "draft" and plan.source in {
-                "pragmatic_playful", "pragmatic_soft", "pragmatic_excited"
-            }
-            if mode == "single_reference" or self._direction_enabled(entity):
-                # The director has already resolved the spoken cue. Anchoring
-                # the speaker must not strip questions or other vocal intent.
-                inflect = True
-            if not inflect and (
-                plan.source.startswith("pragmatic_")
-                or plan.source.startswith("mirror-")
-                or plan.source == "sparkscore-tone"
-            ):
+            inflect = mode == "single_reference" or self._direction_enabled(entity)
+            if not inflect and (plan.source.startswith("mirror-") or plan.source == "sparkscore-tone"):
                 stripped = _AUTO_SYNTH_CUE_PREFIX_RE.sub("", plan.text).strip()
                 if stripped:
                     plan.text = stripped
@@ -1344,17 +1330,39 @@ class VoiceCallBridge:
         else:
             self._track_aux(self.broadcast(msg))
 
-    async def _call_phone_glance(self, ws: web.WebSocketResponse) -> bool:
-        """Only use ready phone clips from the current avatar. Motion is best effort."""
-        if ws is not self._call_owner or ws.closed:
-            return False
+    async def _choose_motion(self, ws: web.WebSocketResponse, state: str, *, job: str = "") -> bool:
+        """One optional autonomic decision on committed events. Never block playback."""
         avatar = (self.config.get("presentation") or {}).get("avatar") or {}
-        ready = avatar.get("gestures") or ()
-        choices = [g for g in ("lookup-phone", "lookup-scroll") if g in ready]
-        if not choices:
+        choices = {g: g.replace("-", " ") for g in avatar.get("gestures") or ()
+                   if isinstance(g, str) and g and g != "none"}
+        epoch = self._barge_epoch
+
+        def current() -> bool:
+            return (ws is self._call_owner and not ws.closed and self._barge_epoch == epoch
+                    and not self._is_user_speaking() and (not job or job == self._motion_job))
+
+        if not choices or not current():
             return False
-        gesture = choices[self._call_motion % len(choices)]
-        self._call_motion += 1
+        try:
+            http = await self._session()
+            payload = {
+                "priority": "interactive", "model": "qwen4-bank2", "remember": False,
+                "state": state[:480],
+                "questions": {"gesture": {
+                    "type": "choice", "instructions": "What silent gesture fits now? Prefer none in ordinary conversation. Use a prop only while working.",
+                    "criteria": {"none": "natural resting movement", **choices},
+                }},
+            }
+            async with http.post(f"{self.engine_url}/v1/systemone", json=payload,
+                                 timeout=aiohttp.ClientTimeout(total=0.45)) as r:
+                if r.status != 200:
+                    return False
+                data = await r.json()
+            gesture = data["answers"]["gesture"]["choice"]
+            if data.get("backend") != "qwen4-bank2" or gesture not in choices or not current():
+                return False
+        except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, ValueError, TypeError):
+            return False
         try:
             http = await self._session()
             async with http.post(f"{self.engine_url}/v1/live/direct",
@@ -1368,29 +1376,6 @@ class VoiceCallBridge:
         except (aiohttp.ClientError, asyncio.TimeoutError):
             return False
 
-    # A phone clip is nearly four seconds. Skip ordinary single-command
-    # waits so speech does not cut straight from a raised phone to talking.
-    _SHELL_GLANCE_DELAYS = (5.0, 8.5)
-
-    async def _call_shell_glances(
-        self, ws: web.WebSocketResponse, epoch: int, cancel: asyncio.Event,
-        *, settling: Callable[[], bool] | None = None,
-    ) -> None:
-        """Shell work runs within the committed turn and has no background job events."""
-        for delay in self._SHELL_GLANCE_DELAYS:
-            await asyncio.sleep(delay)
-            # _speaking_live spans the entire turn, even the silent tool wait.
-            # The hub tracks actual speech, including a queued opening line.
-            while True:
-                if (self._barge_epoch != epoch or cancel.is_set() or ws is not self._call_owner
-                        or ws.closed or self._is_user_speaking()):
-                    return
-                if not getattr(self.hub, "speaking_hint", False) and not (settling and settling()):
-                    break
-                await asyncio.sleep(0.08)
-            if not await self._call_phone_glance(ws):
-                return
-
     async def _call_job(self, ws: web.WebSocketResponse, job: dict[str, Any]) -> None:
         """Only the initiating call can receive results. Keep the microphone free."""
         if ws is not self._call_owner or ws.closed:
@@ -1398,18 +1383,18 @@ class VoiceCallBridge:
         jid, stage = job["id"], job["stage"]
         first = self._call_job_id != jid
         self._call_job_id = "" if stage == "answered" else jid
-        if first:
-            self._call_job_started = time.monotonic()
+        self._motion_job = jid if stage == "progress" else ""
         await ws.send_json(wire_event(ws, {"type": "call.job", "job": job}))
-        if stage == "progress" and first and job.get("name") in ("research", "generate_image"):
-            await self._call_phone_glance(ws)
+        if first and stage == "progress" and self._direct_delivery():
+            self._track_aux(self._choose_motion(ws, f"Working on: {job.get('label', '')}", job=jid))
         if stage not in ("done", "error") or not job.get("message"):
             return
         quiet = time.monotonic()
-        # The hub finishes a little before playout. Leave room to interject
-        # after an opening line and let the queued glance begin before speech.
-        opening = quiet - self._call_job_started < 4.5 and job.get("name") in ("research", "generate_image")
-        pause = 1.55 if opening else 0.36
+        # Overlap the director with the existing playout drain, never await it.
+        delivery = DraftTone()
+        if self._runtime_classifier() == "qwen4-bank2" or self._direct_delivery():
+            self._track_aux(self._classify_draft("", "", delivery, reply=job["message"]))
+        pause = 0.36
         while ws is self._call_owner and not ws.closed and self._call_job_id == jid:
             if (self._is_user_speaking() or self._is_assistant_playing() or self._turn_lock.locked()
                     or (self._turn_task and not self._turn_task.done())):
@@ -1418,29 +1403,30 @@ class VoiceCallBridge:
                     pause = 0.42
             elif time.monotonic() - quiet > pause:
                 async def deliver() -> None:
-                    await self._speak_proactive_text(job["message"][:350], requested=True)
-                    if ws is self._call_owner and not ws.closed:
+                    spoken = await self._speak_proactive_text(job["message"][:350], requested=True, tone=delivery.freeze())
+                    if spoken and ws is self._call_owner and not ws.closed and self._call_job_id == jid:
                         await self.adapter.control_job("spoken", {"id": jid})
                 self._turn_task = self._track_aux(deliver())
                 return
             await asyncio.sleep(0.06)
 
-    async def _speak_proactive_text(self, text: str, *, tone: str = "", requested: bool = False) -> None:
+    async def _speak_proactive_text(self, text: str, *, tone: str = "", requested: bool = False) -> bool:
         if self._is_user_speaking() or self._turn_lock.locked():
-            return
+            return False
         cancel_ev = asyncio.Event()
         self._cancel_event = cancel_ev
         async with self._turn_lock:
             if self._is_user_speaking() or cancel_ev.is_set():
-                return
+                return False
             entity = await self._resolve_entity()
             http = await self._session()
             plan = self.embodiment.plan_segment(
-                text, explicit_tone=tone, reply_role="result" if requested and self._direction_enabled(entity) else ""
+                text, explicit_tone="" if requested else tone, knee_tone=tone if requested else "",
+                directed=requested, reply_role="result" if requested and self._direction_enabled(entity) else "",
             )
             plan = self._finalize_speech_plan(plan, entity=entity)
             if not plan.text:
-                return
+                return False
             self._speaking_live = True
             try:
                 async with http.post(
@@ -1449,7 +1435,7 @@ class VoiceCallBridge:
                     timeout=aiohttp.ClientTimeout(total=30.0),
                 ) as sr:
                     if requested and (sr.status != 200 or cancel_ev.is_set()):
-                        return
+                        return False
                     if sr.status == 200:
                         self.embodiment.clear_delivery()
                         self._note_drama_spoken(entity, plan)
@@ -1457,6 +1443,8 @@ class VoiceCallBridge:
                             voice_key, cache_hit = self._voice_receipt(sr)
                         if requested and hasattr(self.hub, "trim_idle_for_speech_onset"):
                             self.hub.trim_idle_for_speech_onset()
+                if cancel_ev.is_set():
+                    return False
                 if requested:
                     await self.broadcast({
                         "type": "assistant.speak_segment", "text": plan.text, "source": "call_job",
@@ -1467,6 +1455,7 @@ class VoiceCallBridge:
                 self.history.append({"role": "assistant", "content": plan.text})
                 self._trim_history()
                 await self.broadcast({"type": "assistant.proactive", "text": plan.text})
+                return True
             finally:
                 self._speaking_live = False
 
@@ -1614,7 +1603,7 @@ class VoiceCallBridge:
                 self._fire_kv_warm()
             return {"ok": True, "delivered_tasks": [t.task_id for t in pending], "reply_text": reply_text}
 
-    async def _on_playback_drained(self, user_text: str, delivery_hint: str, score: bool) -> None:
+    async def _on_playback_drained(self, user_text: str, delivery_hint: str, score: bool, reply: str = "") -> None:
         # The model usually finishes long before the renderer. Glitter rejects
         # background work while speech is active. Abandon stale turns on barge-in.
         epoch, owner = self._barge_epoch, self._turn_task
@@ -1626,6 +1615,8 @@ class VoiceCallBridge:
             await asyncio.sleep(0.05)
         else:
             return
+        if reply and self._call_owner is not None and not self._motion_job and self._direct_delivery():
+            self._track_aux(self._choose_motion(self._call_owner, f"Caller: {user_text[:180]}\nJust said: {reply[:260]}"))
         if score:
             await self._ask_sparkscore_voice_tone(user_text, delivery_hint)
         if epoch == self._barge_epoch and owner is self._turn_task:
@@ -1962,7 +1953,7 @@ class VoiceCallBridge:
             if role and same_avatar:
                 recent = (speculative_draft.recent_tone if speculative_draft else
                           self.embodiment.recent_delivery(entity, user_text))
-            if delivery is None and self._runtime_classifier() == "qwen4-bank2":
+            if delivery is None and (self._runtime_classifier() == "qwen4-bank2" or self._can_direct_draft(entity)):
                 delivery = DraftTone(prior=recent)
                 tone_task = self._track_aux(self._classify_draft(user_text, delivery_hint, delivery))
             after_opening = False
@@ -2115,8 +2106,7 @@ class VoiceCallBridge:
                 # Only a fresh, accepted conversational delivery can seed another turn.
                 # A held segment belongs to the same thought, so it never renews a carry.
                 if accepted and plan.source not in ("held-register", "held-cue"):
-                    next_direction = (plan.holds[0] if conversational and plan.holds
-                                      and plan.source != "reply-followup" else "")
+                    next_direction = plan.holds[0] if conversational and plan.holds else ""
                 spoken_regs.append(plan.voice_register)
                 await self.broadcast(
                     {
@@ -2170,20 +2160,6 @@ class VoiceCallBridge:
                     ):
                         yield ev
 
-            # Never arm during speculative drafting. A single timer belongs to
-            # the whole shell turn, even if the agent runs several commands.
-            shell_motion: asyncio.Task[Any] | None = None
-            shell_settle_until = 0.0
-
-            def start_shell_motion() -> None:
-                nonlocal shell_motion
-                owner = self._call_owner
-                if shell_motion is None and owner is not None and policy(self.adapter).get("preview") == "draft":
-                    shell_motion = self._track_aux(self._call_shell_glances(
-                        owner, turn_barge_epoch, cancel_ev,
-                        settling=lambda: time.monotonic() < shell_settle_until,
-                    ))
-
             try:
                 async for ev in _iter_events():
                     if cancel_ev.is_set():
@@ -2193,10 +2169,6 @@ class VoiceCallBridge:
                     if t_llm_ttft_ms is None and ev.kind in ("text_delta", "tool_call"):
                         t_llm_ttft_ms = round((time.monotonic() - t0) * 1000.0, 1)
                     if ev.kind == "text_delta" and ev.text:
-                        if ev.meta.get("opening") == "workspace_shell":
-                            start_shell_motion()
-                        elif shell_motion is not None:
-                            shell_motion.cancel()
                         full_reply_parts.append(ev.text)
                         if role and ev.meta.get("opening"):
                             role = ev.meta["opening"]
@@ -2217,28 +2189,12 @@ class VoiceCallBridge:
                                 origin_user_text=user_text,
                             )
                             spawned_tasks.append(task)
-                        # If the model emitted a bare background tool call with zero spoken text,
-                        # give a brief natural cue so the caller never sits in dead silence.
-                        if not full_reply_parts and any(t.background and t.status == "running" for t in spawned_tasks):
-                            ack = str(self.config.get("tool_ack_phrase") or "").strip()
-                            if ack:
-                                full_reply_parts.append(ack)
-                                await self.broadcast({"type": "assistant.text_delta", "text": ack})
-                                await _speak_segment(ack, tone_override=explicit_tone)
                     elif ev.kind == "speech_complete" and (policy(self.adapter).get("preview") == "draft" or policy(self.adapter).get("disconnect") == "detach"):
                         # The user has committed this turn. A short prepared
                         # opening can play while the model finishes arguments.
                         for seg in splitter.flush():
                             await _speak_segment(seg, tone_override=explicit_tone)
                     elif ev.kind == "call_tool":
-                        if ev.meta.get("name") == "workspace_shell":
-                            # A display or spoken answer often follows the receipt.
-                            # Give it priority over starting a new movement.
-                            shell_settle_until = time.monotonic() + 1.5
-                            # Non-autonomic adapters may omit the opening metadata.
-                            start_shell_motion()
-                        elif shell_motion is not None and ev.meta.get("name") == "show_palette":
-                            shell_motion.cancel()
                         await self.broadcast({"type": "call.tool", "tool": ev.meta})
                     elif ev.kind == "direct":
                         dpayload: dict[str, Any] = {"source": "bot"}
@@ -2293,8 +2249,6 @@ class VoiceCallBridge:
                         speculative_draft.task.cancel()
                 return {"ok": True, "cancelled": True}
             finally:
-                if shell_motion is not None:
-                    shell_motion.cancel()
                 self._speaking_live = False
                 if tone_task is not None and not tone_task.done():
                     tone_task.cancel()
@@ -2364,7 +2318,7 @@ class VoiceCallBridge:
                     )
                 score = self._should_run_sparkscore_post_turn() and tone_task is None
                 if score or (reply_text and self.config.get("enable_kv_warm", True)):
-                    self._track_aux(self._on_playback_drained(user_text, delivery_hint, score))
+                    self._track_aux(self._on_playback_drained(user_text, delivery_hint, score, reply_text))
 
             timing_out = {
                 "stt_ms": t_stt_ms,
@@ -2611,7 +2565,7 @@ def mount_bridge_routes(
                     elif mtype == "bridge.clear_history":
                         if exclusive:
                             await bridge.barge_in(reason="history_clear")
-                            bridge._call_job_id = ""
+                            bridge._call_job_id = bridge._motion_job = ""
                             await bridge.adapter.close()
                             tools_enabled = await authorize()
                         bridge.history.clear()
@@ -2630,7 +2584,7 @@ def mount_bridge_routes(
                 bridge.embodiment.clear_delivery()
                 bridge.clear_camera()
             if exclusive:
-                bridge._call_job_id = ""
+                bridge._call_job_id = bridge._motion_job = ""
                 bridge._call_profile = None
                 try:
                     await bridge.barge_in(reason="call_closed")

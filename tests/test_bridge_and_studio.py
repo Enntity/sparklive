@@ -303,10 +303,10 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         self.assertEqual(data["segments"], 2)
         self.assertEqual(len(self.spoken_calls), 2)
         # Anchored voice consistency keeps Drama 3 on one steady voice ("warm") with acoustic
-        # continuation across segments while still steering FlashHead's facial mood ("smile").
+        # continuation across segments without guessing a mood from the words.
         self.assertEqual(self.spoken_calls[0]["voice_register"], "warm")
         self.assertEqual(self.spoken_calls[1]["voice_register"], "warm")
-        self.assertEqual(self.spoken_calls[0]["mood"], "smile")
+        self.assertEqual(self.spoken_calls[0]["mood"], "warm")
         self.assertNotIn("[", self.spoken_calls[1]["text"])
         self.assertTrue(self.spoken_calls[0]["reset_conversation"])
         self.assertFalse(self.spoken_calls[0]["continue_conversation"])

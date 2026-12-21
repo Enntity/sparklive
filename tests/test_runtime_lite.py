@@ -43,6 +43,20 @@ class LiteConfig(unittest.TestCase):
 @unittest.skipUnless(CLI.is_file() and shutil.which("node"), "requires a local Runtime Lite checkout and Node 22")
 class LiteStdio(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_then_promote_memory_command_in_real_child(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        async def respond(request):
+            payload = await request.json()
+            self.assertIn("completed memory operation", payload["messages"][-1]["content"])
+            return web.Response(text='data: {"choices":[{"delta":{"content":"Noted."}}]}\n\ndata: [DONE]\n\n',
+                                content_type="text/event-stream")
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", respond)
+        server = TestServer(app)
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {
             "SPARKLIVE_LITE_AVATAR": "sample", "LITE_MEMORY": str(Path(root) / "test.db"),
             "SPARKLIVE_LITE_CMD": shlex.join([shutil.which("node"), str(CLI), "acp"]),
@@ -50,25 +64,26 @@ class LiteStdio(unittest.IsolatedAsyncioTestCase):
             Registry(root).enroll("sample", "lite", "sample", shlex.split(os.environ["SPARKLIVE_LITE_CMD"]))
             store = MindStore(root)
             mind = store.put("sample", {"brain": {"mode": "runtime"}})
-            adapter = create_adapter_from_config(adapter_config_for(mind, store), engine_url="http://127.0.0.1:1")
+            adapter = create_adapter_from_config(adapter_config_for(mind, store), engine_url=str(server.make_url("/")))
             try:
                 await adapter._ready()
                 async def run(text, gate, cancel):
                     return [e async for e in adapter.stream_turn(text, profile="a"*64, commit_event=gate, cancel_event=cancel)]
                 gate, cancel = asyncio.Event(), asyncio.Event()
-                task = asyncio.create_task(run("Remember the cancelled idea.", gate, cancel))
+                task = asyncio.create_task(run("Remember that the cancelled idea.", gate, cancel))
                 await asyncio.sleep(.08)
                 self.assertFalse(task.done())
                 cancel.set()
                 self.assertEqual(await asyncio.wait_for(task, 2), [])
                 gate, cancel = asyncio.Event(), asyncio.Event()
-                task = asyncio.create_task(run("Remember the final idea.", gate, cancel))
+                task = asyncio.create_task(run("Remember that the final idea.", gate, cancel))
                 await asyncio.sleep(.08)
                 self.assertFalse(task.done())
                 gate.set()
                 events = await asyncio.wait_for(task, 2)
                 self.assertEqual(events[0].meta, {"name": "remember", "ok": True, "durable": True})
                 self.assertEqual(events[-1].kind, "turn_end")
+                self.assertEqual("".join(e.text for e in events if e.kind == "text_delta"), "Noted.")
                 with sqlite3.connect(os.environ["LITE_MEMORY"]) as db:
                     self.assertEqual(db.execute("SELECT fact FROM notes").fetchall(), [("the final idea",)])
                 db.close()
@@ -91,7 +106,7 @@ class LiteDelivery(unittest.TestCase):
             self.assertEqual([chunk for ch in sentence for chunk in splitter.push(ch)], [])
             self.assertEqual(splitter.flush(), [sentence])
         director = EmbodimentDirector()
-        plan = director.plan_segment("No way!")
+        plan = director.plan_segment("No way!", knee_tone="excited")
         mood = plan.mood
         self.assertTrue(plan.text.startswith("["))
         plan = bridge._finalize_speech_plan(plan, entity="sample")
@@ -124,7 +139,7 @@ class LiteDelivery(unittest.TestCase):
                          ["An orange cat against green is beautiful,"])
         director = EmbodimentDirector()
         for words in ("No way!", "I'm sorry you had a rough day.", "Guilty as charged."):
-            plan = bridge._finalize_speech_plan(director.plan_segment(words), entity="sample")
+            plan = bridge._finalize_speech_plan(director.plan_segment(words, knee_tone="soft", directed=True), entity="sample")
             self.assertEqual(plan.voice_register, "warm")
             self.assertTrue(plan.text.startswith("["))
         plan = director.plan_segment("[laughs softly] Hardly.")
@@ -187,7 +202,7 @@ class AutonomicSpeech(unittest.TestCase):
         late.status, late.choice, late.confidence = "ready", "amused", .98
         self.assertEqual(late.freeze(), "")
         for choice, confidence, expected in (
-            ("warm", 1, ""), ("amused", .21, ""), ("playful", .49, ""), ("playful", .75, "playful"),
+            ("warm", 1, ""), ("amused", .21, "playful"), ("playful", .49, "playful"), ("playful", .75, "playful"),
             ("amused", .72, "playful"), ("excited", .9, "excited"), ("invented", .97, ""),
         ):
             self.assertEqual(DraftTone(status="ready", choice=choice, confidence=confidence).freeze(), expected)
@@ -200,7 +215,7 @@ class AutonomicSpeech(unittest.TestCase):
         b.config["voice_consistency_mode"] = "anchored"
         b.adapter = SimpleNamespace(is_lite=True, casual=True, autonomic=True)
         for line, tone, expected in (
-            ("Good call, that'll help", "playful", "[playful] Good call, that'll help"),
+            ("Good call, that'll help", "playful", "[smiling] Good call, that'll help"),
             ("No way!", "excited", "[excited] No way!"),
             ("[chuckles] Really?", "playful", "[chuckles] Really?"),
             ("[normal] Really?", "playful", "Really?"),
@@ -254,41 +269,21 @@ class ExpressiveDelivery(unittest.TestCase):
         plan = self.bridge.embodiment.plan_segment(text, knee_tone=hint, directed=True, reply_role=role, **kw)
         return self.bridge._finalize_speech_plan(plan, entity="sam")
 
-    def test_reply_words_and_role_direct_the_voice(self):
-        from bridge.call_session import DraftTone
-        self.assertEqual(DraftTone(status="ready", choice="curious", confidence=.94).freeze(), "curious")
-        for words, hint, role, reg, cue in (
-            ("Of course she did.", "curious", "reply", "playful", "[smiling]"),
-            ("Good call, that'll help.", "", "reply", "playful", "[smiling]"),
-            ("That's so funny.", "", "reply", "playful", "[smiling]"),
-            ("Oh no way!", "", "reply", "excited", "[excited]"),
-            ("What did they say?", "", "reply", "curious", "[curious]"),
-            ("Oh no, are you okay?", "playful", "reply", "soft", "[softly]"),
-            ("I’m sorry.", "excited", "reply", "soft", "[softly]"),
-            ("You did it!", "", "reply", "excited", "[excited]"),
-            ("I'll check.", "playful", "research", "warm", ""),
-            ("Let me try.", "", "generate_image", "playful", "[smiling]"),
-            ("Is that closer?", "", "result", "curious", "[curious]"),
-            ("There you go.", "", "result", "playful", "[smiling]"),
-            ("It starts at nine.", "curious", "reply", "warm", ""),
-            ("It starts at nine.", "", "reply", "warm", ""),
-        ):
-            with self.subTest(words=words):
-                plan = self.plan(words, hint, role)
-                self.assertEqual(plan.voice_register, reg)
-                self.assertEqual(plan.text, (cue+" "+words).strip())
+    def test_same_vote_across_words_and_tools(self):
+        for role in ("reply", "result", "research", "generate_image", "workspace_shell"):
+            for words in ("Good call, that'll help.", "Oh no!", "Is that closer?", "I’m sorry.", "It starts at nine."):
+                with self.subTest(role=role, words=words):
+                    self.assertEqual(self.plan(words, "", role).text, words)
+                    for mood, cue in (("playful", "[smiling]"), ("curious", "[curious]"), ("soft", "[softly]")):
+                        plan = self.plan(words, mood, role)
+                        self.assertEqual((plan.voice_register, plan.text), (mood, cue+" "+words))
 
     def test_whisper_normal_and_explicit_are_authoritative(self):
         self.assertEqual(self.plan("[whispering] Really?", "excited").voice_register, "whisper")
         self.assertEqual(self.plan("[normal] Really?", "playful").text, "Really?")
         self.assertEqual(self.plan("[chuckles] Really?", "playful").text, "[chuckles] Really?")
         self.assertEqual(self.plan("Really?", "excited", explicit_tone="soft").text, "[softly] Really?")
-        self.assertEqual(self.plan("Oh yes.", recent_tone="soft").voice_register, "soft")
-        self.assertEqual(self.plan("That tiny sound.", recent_tone="soft").voice_register, "soft")
-        self.assertEqual(self.plan("It starts at six.", recent_tone="soft").voice_register, "warm")
-        self.assertEqual(self.plan("Ha, you would.", recent_tone="soft").voice_register, "playful")
-        self.assertEqual(self.plan("The blue one, obviously.", recent_tone="soft").voice_register, "playful")
-        self.assertEqual(self.plan("I'm sorry, of course.", recent_tone="soft").voice_register, "soft")
+        self.assertEqual(self.plan("Oh yes.", recent_tone="soft").voice_register, "warm")
         smile = self.plan("[smiling] That figures.", "curious")
         self.assertEqual((smile.voice_register, smile.text), ("playful", "[smiling] That figures."))
 
@@ -304,5 +299,5 @@ class ExpressiveDelivery(unittest.TestCase):
             b._note_drama_spoken("sam", reaction)
         self.assertFalse(self.plan("We could go.").continue_conversation)
         b.adapter.expressive_registers = set()
-        reaction = self.plan("Did it work?")
+        reaction = self.plan("Did it work?", "curious")
         self.assertEqual((reaction.voice_register, reaction.text), ("warm", "[curious] Did it work?"))

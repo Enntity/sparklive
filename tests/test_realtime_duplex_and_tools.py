@@ -347,6 +347,8 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             self.systemone_calls += 1
             self.score_request = await _req.json()
             self.call_order.append("systemone")
+            if "gesture" in self.score_request.get("questions", {}):
+                return web.json_response({"backend": "qwen4-bank2", "answers": {"gesture": {"choice": self.score_choice}}})
             return web.json_response({"ok": True, "backend": "qwen4-bank2", "answers": {"voiceTone": {"choice": self.score_choice, "confidence": 0.8}}})
 
         mock_app.router.add_get("/health", m_health)
@@ -593,7 +595,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         )
 
         self.chat_script = [
-            # Bare tool call with NO spoken text -> bridge injects automatic brief ack so zero silence!
+            # Bare tool call remains silent.
             {"text_chunks": [], "tool_calls": [{"id": "call_c1", "name": "lookup_calendar", "arguments": {}}]},
             # Next foreground turn after user finishes speaking -> receives folded result!
             {"text_chunks": ["Sure! Also your calendar just came back — Design Review is at 2 PM. "]},
@@ -601,7 +603,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
 
         res1 = await self.bridge.run_turn(text="Check my calendar.")
         self.assertTrue(res1["ok"])
-        self.assertTrue(any("checking in the background" in c["text"] for c in self.spoken_calls))
+        self.assertFalse(self.spoken_calls)
         spoken_before = len(self.spoken_calls)
 
         # Simulate user currently speaking when calendar lookup finishes
@@ -862,106 +864,30 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
     def _enable_phone_clips(self):
         self._enable_autonomic_lite()
         self.bridge.config["presentation"] = {"avatar": {"gestures": ["lookup-note", "lookup-scroll", "lookup-phone"]}}
-        self.bridge._SHELL_GLANCE_DELAYS = (.02, .04)
         self.bridge._call_owner = SimpleNamespace(closed=False, send_json=self._ignore_job)
         return self.bridge._call_owner
 
     async def _ignore_job(self, event):
         pass
 
-    async def test_phone_motion_rotation_uses_available_clips_only(self):
+    async def test_motion_only_on_current_pack_vote(self):
         ws = self._enable_phone_clips()
-        for i, name in enumerate(("research", "generate_image", "research")):
-            job = dict(stage="progress", id=str(i), name=name)
-            await self.bridge._call_job(ws, job)
-            await self.bridge._call_job(ws, job)  # multiple progress events, one glance
-        self.assertEqual(self.motion_calls, ["lookup-phone", "lookup-scroll", "lookup-phone"])
-        self.bridge.config["presentation"]["avatar"]["gestures"] = ["lookup-note"]
-        self.assertFalse(await self.bridge._call_phone_glance(ws))
-        self.bridge.config["presentation"]["avatar"]["gestures"] = ["lookup-phone"]
-        self.assertTrue(await self.bridge._call_phone_glance(ws))
-        self.assertEqual(self.motion_calls[-1], "lookup-phone")
-        self.assertNotIn("lookup-note", self.motion_calls)
-
-    async def test_long_shell_motion_follows_actual_playback_without_blocking_speech(self):
-        self._enable_phone_clips()
-        # Wait for the gateway to process the HTTP response, not just for the
-        # mock engine to receive the request.
-        hub = self.bridge.hub = SimpleNamespace(
-            speaking_hint=True, trim_idle_for_gesture=Mock(side_effect=self.motion_seen.set),
-        )
-        entered = asyncio.Event()
-        finish = asyncio.Event()
-
-        async def shell(_text, **kw):
-            yield BotEvent(kind="text_delta", text="Give me a second.", meta={"opening": "workspace_shell"})
-            yield BotEvent(kind="speech_complete")
-            entered.set()
-            await finish.wait()
-            for _ in range(6):
-                yield BotEvent(kind="call_tool", meta={"name": "workspace_shell", "ok": True})
-            yield BotEvent(kind="text_delta", text="I hit my limit for that one.")
-            yield BotEvent(kind="turn_end")
-
-        self.bridge.adapter.stream_turn = shell
-        turn = asyncio.create_task(self.bridge.run_turn(text="Can you use Python?"))
-        try:
-            await asyncio.wait_for(entered.wait(), 1)
-            await asyncio.sleep(.05)
-            self.assertEqual(self.motion_calls, [])
-            hub.speaking_hint = False
-            await asyncio.wait_for(self.motion_seen.wait(), 1)
-            self.motion_seen.clear()
-            await asyncio.wait_for(self.motion_seen.wait(), 1)
-            self.assertFalse(turn.done())
-            self.assertEqual(self.motion_calls, ["lookup-phone", "lookup-scroll"])
-            self.assertEqual(hub.trim_idle_for_gesture.call_count, 2)
-        finally:
-            finish.set()
-        result = await asyncio.wait_for(turn, 1)
-        self.assertTrue(result["ok"])
-        self.assertEqual(len(self.spoken_calls), 2)
+        self.score_choice = "lookup-note"
+        job = dict(stage="progress", id="a", name="background", label="Running")
+        await self.bridge._call_job(ws, job)
+        await self.bridge._call_job(ws, job)
         await asyncio.sleep(.08)
-        self.assertEqual(len(self.motion_calls), 2)
-
-    async def test_shell_receipt_near_timer_leaves_room_for_display(self):
-        self._enable_phone_clips()
-
-        async def sample(_text, **kw):
-            yield BotEvent(kind="text_delta", text="Let me see.", meta={"opening": "workspace_shell"})
-            yield BotEvent(kind="speech_complete")
-            yield BotEvent(kind="call_tool", meta={"name": "workspace_shell", "ok": True})
-            await asyncio.sleep(.06)
-            yield BotEvent(kind="call_tool", meta={"name": "show_palette", "ok": True})
-            yield BotEvent(kind="text_delta", text="There you go.")
-            yield BotEvent(kind="turn_end")
-
-        self.bridge.adapter.stream_turn = sample
-        await self.bridge.run_turn(text="Show me the colors.")
-        self.assertEqual(self.motion_calls, [])
-        self.assertEqual(len(self.spoken_calls), 2)
-
-    async def test_no_late_shell_motion_after_answer_interrupt_or_disconnect(self):
-        ws = self._enable_phone_clips()
-
-        async def quick(_text, **kw):
-            yield BotEvent(kind="text_delta", text="Let me see.", meta={"opening": "workspace_shell"})
-            yield BotEvent(kind="speech_complete")
-            yield BotEvent(kind="call_tool", meta={"name": "workspace_shell", "ok": True})
-            yield BotEvent(kind="text_delta", text="Done.")
-            await asyncio.sleep(.06)
-            yield BotEvent(kind="turn_end")
-
-        self.bridge.adapter.stream_turn = quick
-        await self.bridge.run_turn(text="Quick calculation")
-        ev = asyncio.Event()
-        epoch = self.bridge._barge_epoch
-        await self.bridge._call_shell_glances(ws, epoch - 1, ev)
-        ev.set()
-        await self.bridge._call_shell_glances(ws, epoch, ev)
+        self.assertEqual(self.motion_calls, ["lookup-note"])
+        self.assertEqual(self.systemone_calls, 1)
+        for choice in ("none", "unknown"):
+            self.score_choice = choice
+            self.assertFalse(await self.bridge._choose_motion(ws, "Continuing"))
+        self.score_choice = "lookup-phone"
+        await self.bridge._call_job(ws, dict(job, stage="done"))
+        self.assertFalse(await self.bridge._choose_motion(ws, "Stale", job="a"))
         ws.closed = True
-        await self.bridge._call_shell_glances(ws, epoch, asyncio.Event())
-        self.assertEqual(self.motion_calls, [])
+        self.assertFalse(await self.bridge._choose_motion(ws, "After disconnect"))
+        self.assertEqual(self.motion_calls, ["lookup-note"])
 
     async def test_uncommitted_workspace_draft_never_moves_avatar(self):
         self._enable_phone_clips()
@@ -995,7 +921,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         await asyncio.wait_for(draft.stage_ack.wait(), timeout=1)
         self.assertEqual(len(self.stage_calls), 1)
         staged = self.stage_calls[0]
-        self.assertEqual(staged["text"], "[playful] Good call, that'll help")
+        self.assertEqual(staged["text"], "[smiling] Good call, that'll help")
         self.assertEqual((staged["voice_register"], staged["mood"]), ("warm", "smile"))
         self.assertFalse(self.spoken_calls or self.commit_staged_calls)
         await self.bridge.ingest_mic_pcm16k(make_silence(0.58))
@@ -1035,8 +961,8 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         await asyncio.wait_for(draft.stage_ack.wait(), timeout=1)
         self.assertEqual(calls, ["playful"])
         self.assertEqual(draft.delivery.status, "late")
-        self.assertEqual(self.stage_calls[0]["voice_register"], "playful")
-        self.assertEqual(self.stage_calls[0]["text"], "[playful] " + text)
+        self.assertEqual(self.stage_calls[0]["voice_register"], "warm")
+        self.assertEqual(self.stage_calls[0]["text"], text)
         # Expiration between staging and confirmation must not trigger another synthesis.
         self.bridge.embodiment.last_delivery = ("playful", 0)
         await self.bridge.ingest_mic_pcm16k(make_silence(0.58))
@@ -1045,7 +971,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertEqual(self.commit_staged_calls[0]["text"], self.stage_calls[0]["text"])
         planner.assert_called_once()
         self.assertFalse(self.spoken_calls)
-        self.assertEqual(self.bridge.embodiment.last_delivery[0], "")
+        self.assertEqual(self.bridge.embodiment.last_delivery[0], "warm")
         await self.bridge.run_turn(text="Another round.")
         self.assertEqual(self.spoken_calls[0]["voice_register"], "warm")
 
@@ -1097,7 +1023,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertEqual(self.commit_staged_calls[0]["text"], self.stage_calls[0]["text"])
         self.assertEqual(len(self.spoken_calls), 1)
         result = self.spoken_calls[0]
-        self.assertEqual((result["text"], result["voice_register"]), ("[curious] Is that closer?", "curious"))
+        self.assertEqual((result["text"], result["voice_register"]), ("Is that closer?", "warm"))
         self.assertTrue(result["queue"])
         self.assertFalse(result["continue_conversation"])
 
@@ -1120,8 +1046,8 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.text_ready.set()
         await asyncio.wait_for(self.bridge._turn_task, timeout=1)
         self.assertTrue(stopped.is_set())
-        # Without a classifier result the wording still supplies a smile.
-        self.assertEqual(self.spoken_calls[0]["text"], "[smiling] Good call, that'll help")
+        # A missing vote leaves the voice alone.
+        self.assertEqual(self.spoken_calls[0]["text"], "Good call, that'll help")
         self.assertEqual(self.spoken_calls[0]["voice_register"], "warm")
         self.assertFalse(self.stage_calls)
 
@@ -1231,9 +1157,9 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertTrue(res1["ok"])
         self.assertEqual(len(self.spoken_calls), 2)
         s0, s1 = self.spoken_calls[0], self.spoken_calls[1]
-        # Synthetic `[excited]` stripped, FlashHead mood preserved, Drama 3 anchored on warm
+        # No punctuation-based mood, Drama 3 stays anchored.
         self.assertEqual(s0["voice_register"], "warm")
-        self.assertEqual(s0["mood"], "smile")
+        self.assertEqual(s0["mood"], "warm")
         self.assertFalse(s0["text"].startswith("[excited]"))
         self.assertAlmostEqual(s0["temperature"], 0.80)
         self.assertAlmostEqual(s0["top_p"], 0.85)
@@ -1286,10 +1212,10 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertFalse(n_seg["continue_conversation"])
         self.assertTrue(n_seg["record_history"])
 
-        # Explicit opt-in `multi_register` mode still honors pragmatic register steering
+        # Explicit opt-in `multi_register` mode still honors explicit register steering
         self.bridge.config["voice_consistency_mode"] = "multi_register"
         self.bridge._reset_drama_voice_history()
-        self.chat_script = [{"text_chunks": ["Oh nice, everything compiled cleanly! "]}]
+        self.chat_script = [{"text_chunks": ["[excited] Oh nice, everything compiled cleanly! "]}]
         res5 = await self.bridge.run_turn(text="Did it compile?")
         self.assertTrue(res5["ok"])
         self.assertEqual(self.spoken_calls[6]["voice_register"], "excited")
