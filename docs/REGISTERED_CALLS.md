@@ -36,6 +36,21 @@ Inspect `stage_outcome`, `stage_lead_ms`, `stage_waiting_for`, `draft_token_ms`,
 
 For a dedicated DFlash2 host, set `GLITTER_SPARKQWEN_LIVE_GRAPHS=1` on the engine to exercise the decoder before the first call. The Mira demo enables it. It uses extra startup time and GPU memory. Set it to zero to skip this preparation. Keep the pack and classifier resident for the duration of the call.
 
+### Keeping one speaker reference
+
+When a pack's expressive recordings change the perceived speaker, set
+`SPARKLIVE_VOICE_CONSISTENCY_MODE=single_reference` on its gateway and
+restart the gateway. This applies to all avatars served by that gateway.
+Both staged and immediate speech start from the avatar's warm reference
+for each segment. The bridge carries no synthesized audio history into
+the next segment. Text context, facial direction and gestures still work.
+Automatic soft and excited cues become `[gently]` and `[happy]`.
+Explicit cues keep their wording. Whispers keep their own register.
+
+Leave the setting at `anchored` (default) for Studio-calibrated references.
+Compare recorded speech with the planned text before accepting a voice.
+A successful stage commit only confirms that the renderer accepted it.
+
 ## Updating the contract
 
 The source is `packages/runtime-core` in the public Lite checkout. There, run `node scripts/sync-core.mjs --check /path/to/sparklive`. Use `--write` for an intentional upgrade, review the schema and pin, then run both suites with `TEST_LITE_CLI` pointing at the matching Lite CLI. The gateway uses only the JSON contract. The Studio audition and live delivery paths share its sampling recipe.
@@ -124,3 +139,10 @@ must reach 1.5 pixels at 512 px width, so a single nod cannot disguise
 a still portrait. This is a review threshold, not a target for animation
 speed. Use `--idle-floor 0` for a deliberately still reference. Include
 a stretch of uninterrupted listening and judge it at playback speed.
+
+
+The tool also flags 18 consecutive speaking frames (720 ms) with less than
+0.2 px movement per frame. This can reveal a silent synthesis even with
+perfect packet delivery. Verify the waveform and spoken words. A deliberate
+still pose can also trigger this heuristic. Use `--frozen-frames 0` to
+disable just this check.

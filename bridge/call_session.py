@@ -738,11 +738,14 @@ class VoiceCallBridge:
                 return self._direct_delivery()
         # Opted-in bridge synthesis may direct the anchor on uncalibrated
         # packs. Alternative references still require the Studio allowlist.
-        return (entity in self.voice_profiles or self._feature("directedSpeech")) and self._voice_consistency_mode() == "anchored"
+        return (entity in self.voice_profiles or self._feature("directedSpeech")) and self._voice_consistency_mode() in {"anchored", "single_reference"}
 
     def _voice_policy(self, entity: str):
         if not self._direction_enabled(entity):
             return (), ()
+        if self._voice_consistency_mode() == "single_reference":
+            from studio.delivery import MOODS
+            return (), MOODS
         if policy(self.adapter).get("preview") == "draft" and (register_override() or entity not in self.voice_profiles):
             return getattr(self.adapter, "expressive_registers", ()), ()
         return self.voice_profiles.get(entity, ((), ()))
@@ -855,19 +858,30 @@ class VoiceCallBridge:
         if not plan.text:
             return plan
         clean_start = False
-        if self._voice_consistency_mode() == "anchored" and plan.voice_register != "whisper":
+        mode = self._voice_consistency_mode()
+        if mode in {"anchored", "single_reference"} and plan.voice_register != "whisper":
             approved, warm_cues = self._voice_policy(entity)
             clean_start = plan.voice_register in approved or plan.voice_register in warm_cues
+            if mode == "single_reference":
+                # Always start from the same installed prefix. Never condition
+                # a neutral reply on the last turn's generated acoustic codes.
+                clean_start = True
             if clean_start and plan.source == "held-register":
                 # A new prefix drops the previous line's acoustic history. Repeat
                 # its tone once, never the preceding laugh, sigh or other action.
                 cue = REGISTER_PROFILES[plan.voice_register]["cue"]
                 plan.text = f"{cue} {plan.text}".strip()
+            if mode == "single_reference" and plan.source not in {"inline-cue", "held-cue", "explicit-tone"}:
+                # Keep the director's intent without prompting a new vocal
+                # character. Caller-written cues and actions stay verbatim.
+                for original, lighter in (("[softly]", "[gently]"), ("[excited]", "[happy]")):
+                    if plan.text.startswith(original):
+                        plan.text = lighter + plan.text[len(original):]
             # Keep inline direction even when the policy requests the main voice.
             inflect = not self._casual_delivery() and policy(self.adapter).get("preview") == "draft" and plan.source in {
                 "pragmatic_playful", "pragmatic_soft", "pragmatic_excited"
             }
-            if self._direction_enabled(entity):
+            if mode == "single_reference" or self._direction_enabled(entity):
                 # The director has already resolved the spoken cue. Anchoring
                 # the speaker must not strip questions or other vocal intent.
                 inflect = True

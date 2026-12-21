@@ -121,3 +121,12 @@ def test_onset_leaves_normal_speech_and_truncated_openings_alone():
     short = frames[8:]
     assert align_onset(last, short) is short
     assert align_onset(None, frames) is frames
+
+
+
+def test_stalled_synthesis_is_visible_even_with_motion_on_both_sides():
+    scenes = [_scene(i*2) for i in range(12)]
+    pairs = [(40*i, 8 <= i < 34, scenes[min(i, 11) if i < 34 else max(0, 45-i)]) for i in range(46)]
+    with pytest.raises(ValueError, match="Near-static speech from frame 12"):
+        audit(pairs, 8)
+    assert audit(pairs, 8, frozen_frames=0) == []

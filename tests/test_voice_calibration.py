@@ -200,6 +200,24 @@ class PackDirection(unittest.TestCase):
         self.assertEqual(self.plan("alex", "[normal] You did it!").voice_register, "warm")
         self.assertEqual(self.plan("alex", "[whispering] Wait.").voice_register, "whisper")
 
+    def test_single_reference_keeps_the_speaker_and_directs_automatic_cues(self):
+        self.b.config["voice_consistency_mode"] = "single_reference"
+        self.assertEqual(self.b._voice_policy("alex"), ((), MOODS))
+        self.b._drama_has_history = True
+        self.b._drama_last_register = "warm"
+        self.b._drama_last_entity = "alex"
+        for words, cue in (("You did it!", "[happy] "), ("I'm sorry.", "[gently] "),
+                           ("[normal] The train left.", ""), ("[excited] Yes!", "[excited] ")):
+            plan = self.plan("alex", words)
+            self.assertEqual(plan.voice_register, "warm")
+            self.assertEqual(plan.text, cue + words.split("] ")[-1])
+            self.assertTrue(plan.reset_conversation)
+            self.assertFalse(plan.record_history or plan.continue_conversation)
+        self.assertEqual(self.plan("alex", "Hey.", explicit_tone="soft").text, "[softly] Hey.")
+        self.assertEqual(self.plan("alex", "[whispering] Wait.").voice_register, "whisper")
+        held = self.plan("alex", "You did it!")
+        self.assertEqual(self.plan("alex", "Really.", previous=held).text, "[happy] Really.")
+
     def test_director_uses_audition_cues_and_classifier_provenance(self):
         for mood, text in (("excited", "You did it!"), ("curious", "Did it work?"), ("soft", "I'm sorry."),
                            ("playful", "Good call."), ("thoughtful", "I've been thinking about it.")):

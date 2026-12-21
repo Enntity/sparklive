@@ -65,7 +65,7 @@ def listening_motion(images, flags):
             start = i
 
 
-def audit(pairs, limit, sheet=None, idle_floor=1.5):
+def audit(pairs, limit, sheet=None, idle_floor=1.5, frozen_frames=18):
     images, flags, times, moves = [], [], [], []
     for ms, spk, gray in pairs:
         moves.append(flow(images[-1], gray) if images else 0.)
@@ -93,6 +93,16 @@ def audit(pairs, limit, sheet=None, idle_floor=1.5):
                 cells.append(cell)
             rows.append(np.hstack(cells))
         cv.imwrite(str(sheet), np.vstack(rows))
+    # A stalled decoder can keep delivering distinct JPEGs and correctly
+    # sized packets of room tone. Check for a sustained still pose while
+    # the engine is actually claiming speech, separately from idle motion.
+    if frozen_frames > 0:
+        run = 0
+        for i, movement in enumerate(moves):
+            run = run + 1 if flags[i] and movement < .20 else 0
+            if run == frozen_frames:
+                raise ValueError(f"Near-static speech from frame {i-run+1} for at least {run} frames. "
+                                 "Check the audio and silent_decodes counter.")
     if idle_floor > 0:
         windows = list(listening_motion(images, flags))
         if len(windows) >= 6:
@@ -112,9 +122,11 @@ if __name__ == "__main__":
     parser.add_argument("--sheet", type=Path)
     parser.add_argument("--idle-floor", type=float, default=1.5,
                         help="Minimum median displacement over 12 idle intervals. Zero disables this check.")
+    parser.add_argument("--frozen-frames", type=int, default=18,
+                        help="Flag this many near-static speaking frames in a row. Zero disables.")
     args = parser.parse_args()
     try:
-        failures = audit(read_pairs(args.stem), args.limit, args.sheet, args.idle_floor)
+        failures = audit(read_pairs(args.stem), args.limit, args.sheet, args.idle_floor, args.frozen_frames)
     except ValueError as error:
         parser.exit(1, f"{error}\n")
     raise SystemExit(int(bool(failures)))
