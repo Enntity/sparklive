@@ -179,6 +179,15 @@ def _fit_pil_frame(img: Image.Image, fit: str = "cover") -> np.ndarray:
     return np.asarray(canvas, dtype=np.uint8).copy()
 
 
+def _match_raster(rgb: np.ndarray, target: np.ndarray) -> np.ndarray:
+    """Only fit an overlay or cross-resolution transition, never ordinary frames."""
+    if rgb.shape == target.shape:
+        return rgb
+    return np.asarray(Image.fromarray(rgb).resize(
+        (target.shape[1], target.shape[0]), Image.Resampling.BILINEAR
+    ), dtype=np.uint8)
+
+
 def _decode_jpeg_to_rgb(jpg: bytes) -> np.ndarray:
     with Image.open(io.BytesIO(jpg)) as im:
         return np.asarray(im.convert("RGB"), dtype=np.uint8).copy()
@@ -477,6 +486,10 @@ class GlitterMediaHub:
         self._pending_async_scene = False
         self._last_trans_rgb: np.ndarray | None = None
         self.pull_chunks_total = 0
+        self._detail = os.getenv("SPARKLIVE_GLITTER_SCALE") == "2"
+        self.output_side = VIDEO_W
+        self.detail_ms = self.detail_kernel_ms = self.detail_read_ms = 0.0
+        self.detail_frames = self.detail_profiled_frames = 0
         self.telemetry: dict = {"ok": False, "state": "booting"}
         self.datachannels: set = set()
         self.pcs: set = set()
@@ -628,7 +641,7 @@ class GlitterMediaHub:
         if alpha >= 0.995 or base_rgb is None:
             return ov_rgb.copy()
         return (
-            (1.0 - alpha) * base_rgb.astype(np.float32) + alpha * ov_rgb.astype(np.float32)
+            (1.0 - alpha) * base_rgb.astype(np.float32) + alpha * _match_raster(ov_rgb, base_rgb).astype(np.float32)
         ).clip(0, 255).astype(np.uint8)
 
     def _arm_frame_transition(self, frame: PreparedFrame, now_tick: float) -> None:
@@ -1157,7 +1170,7 @@ class GlitterMediaHub:
 
             ov_rgb = _decode_jpeg_to_rgb(ov_jpeg)
             blended = (
-                (1.0 - alpha) * base_rgb.astype(np.float32) + alpha * ov_rgb.astype(np.float32)
+                (1.0 - alpha) * base_rgb.astype(np.float32) + alpha * _match_raster(ov_rgb, base_rgb).astype(np.float32)
             ).clip(0, 255).astype(np.uint8)
             return blended, encode_jpeg_rgb(blended, quality=91, subsampling=0), out_pcm44, out_pkts48, out_speaking
 
@@ -1170,7 +1183,7 @@ class GlitterMediaHub:
         if alpha >= 0.998:
             return self._overlay_rgb, self._overlay_jpeg, base_pcm44, base_pkts48, base_speaking
         blended = (
-            (1.0 - alpha) * base_rgb.astype(np.float32) + alpha * self._overlay_rgb.astype(np.float32)
+            (1.0 - alpha) * base_rgb.astype(np.float32) + alpha * _match_raster(self._overlay_rgb, base_rgb).astype(np.float32)
         ).clip(0, 255).astype(np.uint8)
         return blended, encode_jpeg_rgb(blended, quality=93, subsampling=0), base_pcm44, base_pkts48, base_speaking
 
@@ -1201,8 +1214,9 @@ class GlitterMediaHub:
             if not jpg:
                 rgb_copy = rgb.copy()
                 jpg = await loop.run_in_executor(self._encode_pool, encode_jpeg_rgb, rgb_copy, 93, 0)
-            w = int(rgb.shape[1]) if (self.has_live_rgb and rgb is not None) else VIDEO_W
-            h = int(rgb.shape[0]) if (self.has_live_rgb and rgb is not None) else VIDEO_H
+            # The snapshot can be a 512 overlay, 1024 video or the last WS JPEG.
+            with Image.open(io.BytesIO(jpg)) as snapshot:
+                w, h = snapshot.size
             captured_iso = datetime.fromtimestamp(self.last_frame_at or time.time(), timezone.utc).isoformat().replace("+00:00", "Z")
             return {
                 "jpeg": jpg,
@@ -1357,7 +1371,7 @@ class GlitterMediaHub:
                         else _decode_jpeg_to_rgb(disp_jpeg)
                     )
                     disp_rgb = (
-                        (1.0 - alpha_tr) * self._trans_from_rgb.astype(np.float32)
+                        (1.0 - alpha_tr) * _match_raster(self._trans_from_rgb, new_rgb).astype(np.float32)
                         + alpha_tr * new_rgb.astype(np.float32)
                     ).clip(0, 255).astype(np.uint8)
                     self._last_trans_rgb = disp_rgb
@@ -1378,6 +1392,9 @@ class GlitterMediaHub:
             # Only a stream tick counts. Snapshot and health probes cannot establish display.
             if self._has_overlay_media() and self._overlay_alpha >= 0.5:
                 self._overlay_composited = True
+            if self.video_subscribers:
+                # Keep the H.264 encoder at the same raster through a full overlay.
+                out_rgb = _match_raster(out_rgb, disp_rgb)
             for q in list(self.video_subscribers.values()):
                 q.append(out_rgb)
             for aq in list(self.audio_subscribers.values()):
@@ -1415,7 +1432,7 @@ class GlitterMediaHub:
             v_idx += 1
 
     async def _pull_loop(self):
-        from gateway.settle import align_onset, settle_slice
+        from gateway.settle import align_head, settle_slice
         idle_end = speech_end = correction = generation = None
         loop = asyncio.get_running_loop()
         assert self._http is not None
@@ -1452,6 +1469,7 @@ class GlitterMediaHub:
                 self._pending_tail_frames = 0
 
         while True:
+            resp = None
             try:
                 if not self.has_active_viewers():
                     idle_end = speech_end = correction = generation = None
@@ -1519,22 +1537,46 @@ class GlitterMediaHub:
                     else eff_q
                 )
                 buf_qs = f"?buffered_frames={reported_buf_q}"
-                async with self._http.get(f"{self.engine_url}/v1/live/next_chunk{buf_qs}") as resp:
-                    if resp.status != 200:
-                        await asyncio.sleep(0.10)
-                        continue
-                    hdr_scene_gen = int(resp.headers.get("x-sparklive-scene-gen", "0") or 0)
-                    hdr_chunk_f = int(resp.headers.get("x-sparklive-chunk-frames", "0") or 0)
-                    hdr_live_world = resp.headers.get("x-sparklive-live-world", "")
-                    hdr_trans_ms = int(resp.headers.get("x-sparklive-transition-ms", "0") or 0)
-                    hdr_barge_aborted = resp.headers.get("x-sparklive-barge-aborted", "0") == "1"
-                    blob = await resp.read()
-                self.pull_chunks_total += 1
+                if self._detail:
+                    buf_qs += "&upscale=2&progressive=1"
+                resp = await self._http.get(f"{self.engine_url}/v1/live/next_chunk{buf_qs}")
+                if resp.status != 200:
+                    await asyncio.sleep(0.10)
+                    continue
+                side = int(resp.headers.get("x-sparklive-side", VIDEO_W))
+                if side not in (512, 1024):
+                    raise ValueError("Unsupported Glitter frame size")
+                self.output_side = side
+                frame_bytes = side * side * 3
+                detail_ms = float(resp.headers.get("x-glitter-detail-ms", 0))
+                kernel_ms = float(resp.headers.get("x-glitter-detail-kernel-ms", 0))
+                read_start = time.monotonic()
+                hdr_scene_gen = int(resp.headers.get("x-sparklive-scene-gen", "0") or 0)
+                hdr_chunk_f = int(resp.headers.get("x-sparklive-chunk-frames", "0") or 0)
+                hdr_live_world = resp.headers.get("x-sparklive-live-world", "")
+                hdr_trans_ms = int(resp.headers.get("x-sparklive-transition-ms", "0") or 0)
+                hdr_barge_aborted = resp.headers.get("x-sparklive-barge-aborted", "0") == "1"
                 if hdr_barge_aborted:
+                    self.pull_chunks_total += 1
                     continue
-                if len(blob) < 16 or blob[:4] != b"SAL1":
-                    await asyncio.sleep(0.05)
-                    continue
+                header = await resp.content.readexactly(16)
+                flags, rgb_len, pcm_len = struct.unpack_from("<III", header, 4)
+                progressive = header[:4] == b"SAL2"
+                if progressive:
+                    if (not self._detail or not (flags & 1) or side != 1024 or
+                            not 11 * frame_bytes <= rgb_len <= 64 * frame_bytes or
+                            pcm_len > 64 * PCM44_SAMPLES_PER_FRAME * 2):
+                        raise ValueError("Invalid progressive speech header")
+                    # One audio resample for the entire block, just as with SAL1.
+                    blob = await resp.content.readexactly(pcm_len + FIRST_BATCH_FRAMES * frame_bytes)
+                elif header[:4] == b"SAL1":
+                    blob = await resp.read()
+                    if len(blob) != rgb_len + pcm_len:
+                        raise ValueError("Invalid SAL1 lengths")
+                else:
+                    raise ValueError("Unknown live media packet")
+                read_ms = (time.monotonic() - read_start) * 1000
+                self.pull_chunks_total += 1
                 # Ensure previous chunk's pipelined tail finished and appended before pushing new head (strict FIFO!)
                 if self._tail_task is not None:
                     try:
@@ -1552,7 +1594,6 @@ class GlitterMediaHub:
                     if hdr_chunk_f > 0:
                         lw_opt = (hdr_live_world == "1") if hdr_live_world in ("0", "1") else None
                         self.note_engine_chunk_frames(hdr_chunk_f, live_world=lw_opt)
-                flags, rgb_len, pcm_len = struct.unpack_from("<III", blob, 4)
                 is_speaking = bool(flags & 1)
                 if rgb_len == 0 and pcm_len == 0:
                     continue
@@ -1603,13 +1644,22 @@ class GlitterMediaHub:
                         cut_trans_ms = 100 if self._active_chunk_frames < 32 else 120
                 if is_speaking or self._speak_gen == speak_gen:
                     self.speaking_hint = is_speaking
-                off = 16
+                onset_carry = None
                 frames_rgb = None
                 n_frames = CHUNK_FRAMES
-                if rgb_len > 0 and rgb_len % FRAME_BYTES == 0:
-                    n_frames = rgb_len // FRAME_BYTES
-                    arr = np.frombuffer(blob, dtype=np.uint8, count=rgb_len, offset=off)
-                    frames_rgb = arr.reshape(n_frames, VIDEO_H, VIDEO_W, 3)
+                if rgb_len % frame_bytes or pcm_len % 2:
+                    raise ValueError("Incomplete RGB frame or audio sample")
+                if rgb_len > 0:
+                    n_frames = rgb_len // frame_bytes
+                    self.detail_ms += detail_ms
+                    self.detail_kernel_ms += kernel_ms
+                    self.detail_read_ms += read_ms
+                    self.detail_frames += n_frames
+                    self.detail_profiled_frames += int(resp.headers.get("x-glitter-detail-frames", 0))
+                    received = FIRST_BATCH_FRAMES if progressive else n_frames
+                    arr = np.frombuffer(blob, dtype=np.uint8, count=received * frame_bytes,
+                                        offset=pcm_len if progressive else 0)
+                    frames_rgb = arr.reshape(received, side, side, 3)
                     if is_speaking and n_frames >= 24:
                         self.note_engine_chunk_frames(n_frames)
                 # Only align contiguous FlashHead blocks. Never bridge across
@@ -1625,8 +1675,8 @@ class GlitterMediaHub:
                     if is_speaking:
                         correction = None
                         if idle_end is not None and self._keep_motion_window:
-                            frames_rgb = await loop.run_in_executor(
-                                self._encode_pool, align_onset, idle_end, frames_rgb
+                            frames_rgb, onset_carry = await loop.run_in_executor(
+                                self._encode_pool, align_head, idle_end, frames_rgb, n_frames
                             )
                     elif speech_end is not None or correction is not None:
                         frames_rgb, correction = await loop.run_in_executor(
@@ -1642,7 +1692,7 @@ class GlitterMediaHub:
                             self._settle_corrections += 1
                     speech_end = frames_rgb[-1].copy() if is_speaking else None
                     idle_end = frames_rgb[-1].copy() if not is_speaking else None
-                off += rgb_len
+                off = 0 if progressive else rgb_len
                 p44 = (
                     np.frombuffer(blob, dtype=np.int16, count=pcm_len // 2, offset=off).copy()
                     if pcm_len > 0
@@ -1675,11 +1725,40 @@ class GlitterMediaHub:
                 if cut_trans_ms > 0 and head:
                     head[0].transition_ms = cut_trans_ms
                     head[0].clear_overlay_on_show = True
+                if progressive and stamp != (self._barge_gen, self._flush_gen, self._scene_gen):
+                    continue
                 if self._flush_gen == flush_gen and not (is_speaking and self._barge_gen != barge_gen):
                     self.frame_q.extend(head)
                     if head:
                         self._broadcast_wake.set()
-                    if first_n < n_frames:
+                    if progressive:
+                        # Keep this response open until the tail is drained. Never
+                        # admit pre-interruption frames back into the new call.
+                        for i in range(first_n, n_frames, 4):
+                            count = min(4, n_frames - i)
+                            started = time.monotonic()
+                            raw = await resp.content.readexactly(count * frame_bytes)
+                            self.detail_read_ms += (time.monotonic() - started) * 1000
+                            if stamp != (self._barge_gen, self._flush_gen, self._scene_gen):
+                                break
+                            part = np.frombuffer(raw, np.uint8).reshape(count, side, side, 3)
+                            if onset_carry is not None:
+                                part, onset_carry = await loop.run_in_executor(
+                                    self._encode_pool, settle_slice, None, onset_carry, part
+                                )
+                            batch = await loop.run_in_executor(
+                                self._encode_pool, prepare_frame_slice, part,
+                                p44[i * PCM44_SAMPLES_PER_FRAME:],
+                                p48_all[i * 2 * OPUS_SAMPLES_PER_PKT:], 0, count, True,
+                                need_jpeg, need_webrtc, max(0, keep_rgb_until - i)
+                            )
+                            if stamp != (self._barge_gen, self._flush_gen, self._scene_gen):
+                                break
+                            self.frame_q.extend(batch)
+                            self._broadcast_wake.set()
+                            if studio and i + count == n_frames:
+                                speech_end = part[-1].copy()
+                    elif first_n < n_frames:
                         self._pending_tail_frames = n_frames - first_n
                         self._tail_task = asyncio.create_task(
                             _finish_tail(
@@ -1703,8 +1782,12 @@ class GlitterMediaHub:
                     self._tail_task = None
                 raise
             except Exception as exc:
+                idle_end = speech_end = correction = generation = None
                 print(f"[Gateway] pull error: {exc}", flush=True)
                 await asyncio.sleep(0.20)
+            finally:
+                if resp is not None:
+                    resp.release()
 
     async def _telemetry_loop(self):
         assert self._http is not None
@@ -2699,6 +2782,13 @@ def create_app(
                 data["video_active"] = hub.has_active_viewers()
                 data["overlay"] = hub.overlay_status()
                 data["pull_chunks_total"] = hub.pull_chunks_total
+                data["live_detail"] = {
+                    "side": hub.output_side, "frames": hub.detail_frames,
+                    "profiled_frames": hub.detail_profiled_frames,
+                    "kernel_ms": round(hub.detail_kernel_ms, 3),
+                    "engine_ms": round(hub.detail_ms, 3),
+                    "read_ms": round(hub.detail_read_ms, 3),
+                }
                 data["onset_corrections_total"] = hub._onset_corrections
                 data["settle_corrections_total"] = hub._settle_corrections
                 data["idle_trim_frames_total"] = hub._idle_trimmed

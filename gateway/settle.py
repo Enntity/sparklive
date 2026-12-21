@@ -11,7 +11,7 @@ except (ImportError, OSError):
 
 def correction(last, first, minimum=4):
     """Estimate a coherent change of pose, ignoring local mouth/eye motion."""
-    if cv is None or last.shape != first.shape or last.shape != (512, 512, 3):
+    if cv is None or last.shape != first.shape or last.shape not in ((512, 512, 3), (1024, 1024, 3)):
         return None
 
     def gray(frame):
@@ -46,10 +46,12 @@ def correction(last, first, minimum=4):
     coarse = (weights @ delta) / (weights.sum(axis=2, keepdims=True) + .015)
     # Inverse sampling map from the outgoing pose into each generated frame.
     # Taper at the portrait edges so a stationary backdrop stays stationary.
-    y, x = np.indices((512, 512), dtype=np.float32)
+    side = last.shape[0]
+    scale = side / 512
+    y, x = np.indices((side, side), dtype=np.float32)
     grid = np.stack((x, y), -1)
-    field = cv.resize(coarse, (512, 512), interpolation=cv.INTER_CUBIC)
-    weight = np.clip(np.minimum(np.minimum(x, 511-x), np.minimum(y, 511-y)) / 94, 0, 1)
+    field = cv.resize(coarse, (side, side), interpolation=cv.INTER_CUBIC) * scale
+    weight = np.clip(np.minimum(np.minimum(x, side-1-x), np.minimum(y, side-1-y)) / (94*scale), 0, 1)
     field *= (weight * weight * (3 - 2 * weight))[..., None]
     return grid, field, 0
 
@@ -61,7 +63,7 @@ def settle_slice(previous, carry, frames):
     try:
         if previous is not None:
             carry = correction(previous, frames[0])
-        if carry is None:
+        if carry is None or carry[0].shape[:2] != frames.shape[1:3]:
             return frames, None
         grid, field, index = carry
         result = frames.copy()
@@ -83,17 +85,22 @@ def align_onset(last_idle, frames):
     snapping to a new pose. Never borrow a frame from the next block or
     apply a second correction on top of the first.
     """
-    if cv is None or last_idle is None or len(frames) < 11:
-        return frames
+    return align_head(last_idle, frames, len(frames))[0]
+
+
+def align_head(last_idle, frames, total_frames):
+    """Allow a three-frame head, carrying the same correction into the tail."""
+    if cv is None or last_idle is None or total_frames < 11 or len(frames) < 3:
+        return frames, None
     try:
         for i in range(3):
             prev = frames[i-1] if i else last_idle
             carry = correction(prev, frames[i], minimum=6)
             if carry is not None:
-                adjusted, _ = settle_slice(None, carry, frames[i:i+9])
+                adjusted, carry = settle_slice(None, carry, frames[i:i+9])
                 result = frames.copy()
                 result[i:i+9] = adjusted
-                return result
+                return result, carry
     except cv.error:
         pass
-    return frames
+    return frames, None

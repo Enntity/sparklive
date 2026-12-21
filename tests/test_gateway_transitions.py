@@ -454,3 +454,68 @@ def test_draft_and_speech_prefill_keep_streaming_world_buffered():
     assert not hub._pause_idle_for_voice(5)
     hub.end_speech_prefill()
     assert not hub._pause_idle_for_voice(30)
+
+
+def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(monkeypatch):
+    import asyncio
+    import struct
+    from gateway.webrtc_gateway import PCM44_SAMPLES_PER_FRAME, resample_i16_44k_to_48k
+
+    monkeypatch.setenv("SPARKLIVE_GLITTER_SCALE", "2")
+
+    async def run(interrupt):
+        hub = GlitterMediaHub("http://127.0.0.1:1")
+        hub.video_subscribers[1] = []
+        hub.last_jpeg = b"ready"
+        count = 12
+        size = 1024 * 1024 * 3
+        audio = np.arange(PCM44_SAMPLES_PER_FRAME * count, dtype=np.int16)
+        drained = asyncio.Event()
+
+        class Response:
+            status = 200
+            headers = {"x-sparklive-side": "1024"}
+
+            def __init__(self):
+                self.content = self
+                self.i = 0
+
+            async def readexactly(self, n):
+                if n == 16:
+                    return struct.pack("<4sIII", b"SAL2", 1, size * count, audio.nbytes)
+                if self.i == 3:
+                    assert len(hub.frame_q) == 3
+                    if interrupt:
+                        hub._barge_gen += 1
+                result = audio.tobytes() if self.i == 0 else b""
+                while len(result) < n:
+                    result += bytes([self.i]) * size
+                    self.i += 1
+                return result
+
+            def release(self):
+                drained.set()
+
+        class Session:
+            async def get(self, url):
+                assert "upscale=2&progressive=1" in url
+                if drained.is_set():
+                    await asyncio.Future()
+                return Response()
+
+        hub._http = Session()
+        task = asyncio.create_task(hub._pull_loop())
+        try:
+            await asyncio.wait_for(drained.wait(), timeout=5)
+            n = 3 if interrupt else count
+            assert [f.rgb[0, 0, 0] for f in hub.frame_q] == list(range(n))
+            assert b"".join(f.pcm44 for f in hub.frame_q) == audio[:n*PCM44_SAMPLES_PER_FRAME].tobytes()
+            opus = np.concatenate([pkt for f in hub.frame_q for pkt in f.pcm48_pkts])
+            assert np.array_equal(opus, resample_i16_44k_to_48k(audio)[:n*2*OPUS_SAMPLES_PER_PKT])
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            hub._encode_pool.shutdown()
+
+    asyncio.run(run(False))
+    asyncio.run(run(True))

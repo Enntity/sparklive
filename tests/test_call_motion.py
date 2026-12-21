@@ -130,3 +130,17 @@ def test_stalled_synthesis_is_visible_even_with_motion_on_both_sides():
     with pytest.raises(ValueError, match="Near-static speech from frame 12"):
         audit(pairs, 8)
     assert audit(pairs, 8, frozen_frames=0) == []
+
+
+@pytest.mark.parametrize("side", [512, 1024])
+def test_progressive_onset_matches_whole_correction(side):
+    from gateway.settle import align_head, align_onset, settle_slice
+
+    last = cv.cvtColor(cv.resize(_scene(0), (side, side)), cv.COLOR_GRAY2RGB)
+    frames = np.stack([last] * 2 + [np.roll(last, 18 * side // 512, axis=1)] * 9)
+    head, carry = align_head(last, frames[:3], len(frames))
+    assert carry is not None
+    middle, carry = settle_slice(None, carry, frames[3:7])
+    tail, carry = settle_slice(None, carry, frames[7:])
+    assert carry is None
+    assert np.array_equal(np.concatenate([head, middle, tail]), align_onset(last, frames))

@@ -380,7 +380,13 @@ export class SparkLiveClient extends EventTarget {
           this._wsPaintedSeq = chosen.seq;
           q.splice(0, drawIdx + 1);
           try {
-            this._wsCtx.drawImage(chosen.bmp, 0, 0, 512, 512);
+            // Present the decoded frame at its native size. No client scaling pass.
+            const canvas = this._wsCtx.canvas;
+            if (canvas && canvas.width !== chosen.bmp.width &&
+                chosen.bmp.width === chosen.bmp.height && [512,1024].includes(chosen.bmp.width)) {
+              canvas.width = canvas.height = chosen.bmp.width;
+            }
+            this._wsCtx.drawImage(chosen.bmp, 0, 0);
           } catch {}
           try { chosen.bmp?.close?.(); } catch {}
           if (!this._wsGotFirstFrame) {
