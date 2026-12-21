@@ -208,3 +208,21 @@ The dream is local stage direction. The avatar does not receive these
 words or see the scene. Describe it to your conversation partner if you
 want to tell a story together. Speech becomes a voiceover while the scene
 is on screen. Concurrent video generation uses GPU time and may slow replies.
+
+### Giving the caller space
+
+In an exclusive live call with direct delivery, a Lite runtime advertising
+`callPause` can offer one extra thought after a spoken reply. The bridge
+waits for queued speech to drain, then waits for quiet. The model can
+choose silence. A new turn cancels the pending decision. After a spoken
+continuation the bridge skips the next two eligible replies. A continuation
+cannot trigger another one. Tool jobs have their own completion path.
+
+Set `SPARKLIVE_CALL_PAUSE_SECONDS` on the gateway to change the quiet
+interval (default 1 second, minimum 0.8 seconds, 0 disables it). Generation,
+voice direction and playout take additional time. A local review marks the
+extra segment with source `call_pause`.
+
+On detailed video streams, the gateway spaces out large RTP bursts for
+each peer. Set `SPARKLIVE_RTP_PACING=0` to compare the transport's original
+behavior. This leaves the audio clock and frame rate unchanged.

@@ -295,6 +295,9 @@ class VoiceCallBridge:
         self.history: list[dict[str, str]] = []
         self._call_job_id = ""
         self._motion_job = ""
+        self._pause_task: asyncio.Task | None = None
+        self._pause_after = float(os.getenv("SPARKLIVE_CALL_PAUSE_SECONDS", "1.0"))
+        self._pause_cooldown = 0
         self._recent_reactions: deque[str] = deque(maxlen=2)
         self._call_profile: str | None = None
         self._call_owner: web.WebSocketResponse | None = None
@@ -612,6 +615,7 @@ class VoiceCallBridge:
         entity resumes speaking in the exact same established voice after the interruption, while
         immediately halting audio + talking video and transitioning into attentive listening.
         """
+        self._drop_pause()
         self._barge_epoch += 1
         self.embodiment.clear_delivery()
         self._cancel_speculative_draft(reason=reason)
@@ -829,8 +833,9 @@ class VoiceCallBridge:
             # A streaming Say can reach punctuation before its text argument
             # closes. Give a short second sentence room to arrive. The
             # speech_complete event still flushes a one-sentence Say at once.
-            minimum = 64 if self._feature("shortSpokenTurns") else 42
-            return StreamingSentenceSplitter(first_min_chars=minimum, first_clause_chars=max(88, limit),
+            minimum = 64 if self._feature("shortSpokenTurns") else 38
+            clause = 88 if self._feature("shortSpokenTurns") else 68
+            return StreamingSentenceSplitter(first_min_chars=minimum, first_clause_chars=max(clause, limit),
                                              min_clause_tail=18, join_short=True)
         if policy(self.adapter).get("preview") == "draft" and limit:
             return StreamingSentenceSplitter(first_min_chars=16, first_clause_chars=max(48, limit), min_clause_tail=12)
@@ -1243,6 +1248,7 @@ class VoiceCallBridge:
     async def _handle_turn_events(self, events: list[TurnEvent]) -> None:
         for ev in events:
             if ev.kind == "speech_start":
+                self._drop_pause()
                 self._cancel_speculative_draft(reason="speech_start")
                 if self._is_assistant_playing() or (self._turn_task and not self._turn_task.done()):
                     await self.barge_in(reason="mic_barge_in")
@@ -1424,11 +1430,13 @@ class VoiceCallBridge:
                     spoken = await self._speak_proactive_text(job["message"][:350], requested=True, tone=delivery.freeze())
                     if spoken and ws is self._call_owner and not ws.closed and self._call_job_id == jid:
                         await self.adapter.control_job("spoken", {"id": jid})
+                        if self._call_job_id == jid:
+                            self._call_job_id = ""
                 self._turn_task = self._track_aux(deliver())
                 return
             await asyncio.sleep(0.06)
 
-    async def _speak_proactive_text(self, text: str, *, tone: str = "", requested: bool = False) -> bool:
+    async def _speak_proactive_text(self, text: str, *, tone: str = "", requested: bool = False, followup: bool = False) -> bool:
         if self._is_user_speaking() or self._turn_lock.locked():
             return False
         cancel_ev = asyncio.Event()
@@ -1440,7 +1448,8 @@ class VoiceCallBridge:
             http = await self._session()
             plan = self.embodiment.plan_segment(
                 text, explicit_tone="" if requested else tone, knee_tone=tone if requested else "",
-                directed=requested, reply_role="result" if requested and self._direction_enabled(entity) else "",
+                directed=requested,
+                reply_role=("reply" if followup else "result") if requested and self._direction_enabled(entity) else "",
             )
             plan = self._finalize_speech_plan(plan, entity=entity)
             if not plan.text:
@@ -1465,14 +1474,15 @@ class VoiceCallBridge:
                     return False
                 if requested:
                     await self.broadcast({
-                        "type": "assistant.speak_segment", "text": plan.text, "source": "call_job",
+                        "type": "assistant.speak_segment", "text": plan.text, "source": "call_pause" if followup else "call_job",
                         "direction_source": plan.source, "voice_register": plan.voice_register,
                         "voice_key": voice_key, "prefix_cache_hit": cache_hit,
                         "continue_conversation": plan.continue_conversation,
                     })
-                self.history.append({"role": "assistant", "content": plan.text})
-                self._trim_history()
-                await self.broadcast({"type": "assistant.proactive", "text": plan.text})
+                if policy(self.adapter).get("retainTranscript", True):
+                    self.history.append({"role": "assistant", "content": plan.text})
+                    self._trim_history()
+                await self.broadcast({"type": "assistant.proactive", "text": text if followup else plan.text})
                 return True
             finally:
                 self._speaking_live = False
@@ -1621,6 +1631,86 @@ class VoiceCallBridge:
                 self._fire_kv_warm()
             return {"ok": True, "delivered_tasks": [t.task_id for t in pending], "reply_text": reply_text}
 
+    def _drop_pause(self) -> None:
+        if self._pause_task is not None and not self._pause_task.done():
+            self._pause_task.cancel()
+        self._pause_task = None
+
+    def _consider_pause(self) -> None:
+        # Only a negotiated, live session can offer a second thought. Never
+        # schedule from a job, proactive message, detached mind or HTTP prompt.
+        ws, adapter, owner = self._call_owner, self.adapter, self._turn_task
+        if (ws is None or ws.closed or self._pause_after <= 0 or self._call_job_id
+                or not self._feature("callPause") or not self._direct_delivery()
+                or not hasattr(adapter, "pause_request")):
+            return
+        if self._pause_cooldown:
+            self._pause_cooldown -= 1
+            return
+        epoch = self._barge_epoch
+
+        def valid():
+            return (ws is self._call_owner and not ws.closed and self.adapter is adapter
+                    and self._turn_task is owner and epoch == self._barge_epoch
+                    and not self._call_job_id and not self._is_user_speaking()
+                    and self._spec_draft is None)
+
+        def playing():
+            return (self._is_assistant_playing() or getattr(self.hub, "_last_broadcast_was_speaking", False)
+                    or any(f.is_speaking for f in getattr(self.hub, "frame_q", ())))
+
+        async def once():
+            attempted = False
+            try:
+                # speaking_hint can drop while the remaining audio is queued.
+                for _ in range(160):
+                    if not valid():
+                        return
+                    if not playing() and not self._turn_lock.locked():
+                        break
+                    await asyncio.sleep(.05)
+                else:
+                    return
+                await asyncio.sleep(max(.8, self._pause_after))
+                if not valid() or playing() or self._turn_lock.locked():
+                    return
+                attempted = True
+                started_at = time.monotonic()
+                decision = await adapter.pause_request("pause")
+                line, token = decision.get("line"), decision.get("id")
+                elapsed = (time.monotonic() - started_at) * 1000
+                print(f"[call] pause proposal={int(bool(line and token))} elapsed={elapsed:.0f}ms", flush=True)
+                if not line or not token or not valid() or playing():
+                    return
+                delivery = DraftTone()
+                await self._classify_draft("", "", delivery, reply=line)
+                if not valid() or playing() or self._turn_lock.locked():
+                    return
+
+                async def deliver():
+                    if ws is not self._call_owner or ws.closed or self._is_user_speaking() or playing():
+                        return
+                    try:
+                        if await self._speak_proactive_text(line, requested=True, followup=True, tone=delivery.freeze()):
+                            self._pause_cooldown = 2
+                            await adapter.pause_request("pause_spoken", token)
+                    except (aiohttp.ClientError, TimeoutError, ConnectionError, RuntimeError):
+                        return
+
+                self._turn_task = self._track_aux(deliver())
+                attempted = False
+            except (TimeoutError, ConnectionError, RuntimeError, ValueError):
+                pass
+            finally:
+                if attempted and self.adapter is adapter and ws is self._call_owner and not ws.closed:
+                    try:
+                        await adapter.pause_request("discard_pause")
+                    except (TimeoutError, ConnectionError, RuntimeError):
+                        pass
+
+        self._drop_pause()
+        self._pause_task = self._track_aux(once())
+
     async def _on_playback_drained(self, user_text: str, delivery_hint: str, score: bool, reply: str = "") -> None:
         # The model usually finishes long before the renderer. Glitter rejects
         # background work while speech is active. Abandon stale turns on barge-in.
@@ -1639,6 +1729,8 @@ class VoiceCallBridge:
             await self._ask_sparkscore_voice_tone(user_text, delivery_hint)
         if epoch == self._barge_epoch and owner is self._turn_task:
             self._fire_kv_warm()
+            if reply:
+                self._consider_pause()
 
     def _fire_kv_warm(self) -> None:
         if not self.config.get("enable_kv_warm", True):
@@ -1831,6 +1923,7 @@ class VoiceCallBridge:
         attach_camera: bool = False,
         speculative_draft: SpeculativeDraft | None = None,
     ) -> asyncio.Task[Any]:
+        self._drop_pause()
         if self._cancel_event is not None:
             self._cancel_event.set()
         if self._turn_task and not self._turn_task.done():
@@ -2336,7 +2429,7 @@ class VoiceCallBridge:
                         flush=True,
                     )
                 score = self._should_run_sparkscore_post_turn() and tone_task is None
-                if score or (reply_text and self.config.get("enable_kv_warm", True)):
+                if score or (reply_text and (self.config.get("enable_kv_warm", True) or self._feature("callPause"))):
                     self._track_aux(self._on_playback_drained(user_text, delivery_hint, score, reply_text))
 
             timing_out = {
@@ -2501,6 +2594,7 @@ def mount_bridge_routes(
         if exclusive:
             bridge._call_owner = ws
             bridge._recent_reactions.clear()
+            bridge._pause_cooldown = 0
         try:
             if bridge.config.get("_registration"):
                 await bridge.adapter._ready()

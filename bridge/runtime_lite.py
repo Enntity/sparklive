@@ -79,6 +79,12 @@ class LiteAdapter(EnntityRuntimeAdapter):
         if "liteDrafts" not in self.info["features"]:
             raise ConnectionError("Lite draft protocol unavailable")
 
+    async def pause_request(self, op: str, token: str = "") -> dict[str, Any]:
+        if not self.connected or "callPause" not in self.info.get("features", ()):
+            return {}
+        params = {"sessionId": self._session_id, "id": token}
+        return await asyncio.wait_for(await self._rpc("session/" + op, params), 1.6)
+
     async def warm_prefix(self, **kwargs: Any) -> bool:
         try:
             await self._ready()

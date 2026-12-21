@@ -588,3 +588,71 @@ def test_gateway_native_resolution_opt_out(monkeypatch):
     assert not hub._detail
     assert hub.output_side == 512
     hub._encode_pool.shutdown()
+
+
+def test_still_tail_retains_reference_and_never_skips_motion_audio_or_a_cut():
+    hub = GlitterMediaHub("http://127.0.0.1:1")
+    hub.has_live_rgb = True
+    hub._keep_motion_window = True
+    hub.last_rgb = _solid_rgb(100, 100, 100)
+    zero = np.zeros(OPUS_SAMPLES_PER_PKT, np.int16)
+
+    def frame():
+        return PreparedFrame(hub.last_rgb.copy(), b"", b"", (zero, zero), False)
+
+    for flag in ("speech", "audio", "blink", "cut", "missing", "overlay"):
+        hub.frame_q.clear()
+        a = frame()
+        hub.frame_q.extend([frame(), a, frame()])
+        if flag == "speech":
+            a.is_speaking = True
+        elif flag == "audio":
+            a.pcm44 = b"\x01\x00"
+        elif flag == "blink":
+            a.rgb[192:204, 192:224] = 0
+        elif flag == "cut":
+            a.transition_ms = 160
+        elif flag == "overlay":
+            a.clear_overlay_on_show = True
+        else:
+            a.rgb = None
+        assert hub._retire_still_tail() == 0
+        assert len(hub.frame_q) == 3
+
+    hub.frame_q.clear()
+    tail = frame()
+    hub.frame_q.extend([frame(), frame(), tail])
+    assert hub._retire_still_tail() == 2
+    assert len(hub.frame_q) == 1 and hub.frame_q[0] is tail
+    assert hub._retire_still_tail() == 0
+
+
+def test_pacing_yields_only_inside_large_video_bursts(monkeypatch):
+    import asyncio
+    import struct
+    from types import SimpleNamespace
+    from gateway import webrtc_gateway as gateway
+
+    data, waits = [], []
+
+    async def emit(packet):
+        data.append(packet)
+
+    async def wait(duration):
+        waits.append((len(data), duration))
+
+    transport = SimpleNamespace(_send_rtp=emit)
+    monkeypatch.setattr(gateway.asyncio, 'sleep', wait)
+    monkeypatch.setattr(gateway, '_media_time', lambda: 0)
+    gateway._pace_video_bursts(SimpleNamespace(transport=transport, _ssrc=36))
+    packets = [struct.pack('!BBHII', 128, pt, i, ts, src)
+               for pt, ts, src, n in [(97, 1, 36, 10), (111, 48, 11, 15),
+                                      (200, 1, 36, 5), (97, 1, 36, 1), (97, 2, 36, 10)]
+               for i in range(n)]
+
+    async def run():
+        for packet in packets:
+            await transport._send_rtp(packet)
+    asyncio.run(run())
+    assert data == packets
+    assert waits == [(30, .001)]

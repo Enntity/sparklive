@@ -340,6 +340,38 @@ def _mix_pcm16_arr(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.clip(a.astype(np.int32) + b.astype(np.int32), -32768, 32767).astype(np.int16)
 
 
+def _pace_video_bursts(sender):
+    """Break up large back-to-back video packet trains on one peer.
+
+    A large H.264 picture can fill a receiver socket in a single event-loop
+    iteration. Leave ordinary frames alone and yield to audio between bursts.
+    No sender queue, encoder change or retiming of RTP. Older aiortc builds
+    without these hooks keep their normal transport.
+    """
+    transport = getattr(sender, "transport", None)
+    send = getattr(transport, "_send_rtp", None)
+    ssrc = getattr(sender, "_ssrc", None)
+    if not callable(send) or not isinstance(ssrc, int):
+        return
+    last_stamp = None
+    count = 0
+    started = 0.
+
+    async def paced(data):
+        nonlocal last_stamp, count, started
+        if (len(data) >= 12 and not 192 <= data[1] <= 223
+                and int.from_bytes(data[8:12], "big") == ssrc):
+            stamp = data[4:8]
+            if stamp != last_stamp:
+                last_stamp, count, started = stamp, 0, _media_time()
+            if count and count % 10 == 0 and _media_time() - started < .008:
+                await asyncio.sleep(.001)
+            count += 1
+        return await send(data)
+
+    transport._send_rtp = paced
+
+
 def _pair_report_clocks(video_sender, audio_sender):
     """Use one sample clock for both WebRTC sender reports on a slewing VM.
 
@@ -886,6 +918,33 @@ class GlitterMediaHub:
         if self._trans_pending_cut or self._trans_pending_barge or self._force_scene_pull:
             return 0.0
         return PAIRED_AHEAD_FRAMES / VIDEO_FPS
+
+    def _retire_still_tail(self) -> int:
+        """Retire redundant silent pictures only when the speaking pairs are ready.
+
+        Preserve the exact outgoing frame that seeded motion. Bound both
+        overall and local change so a blink, nod or moving hand still plays.
+        """
+        if (not self._keep_motion_window or not self.has_live_rgb or self.last_rgb is None
+                or self._trans_from_rgb is not None or not 2 <= len(self.frame_q) <= 6):
+            return 0
+        prev = self.last_rgb
+        side = prev.shape[0]
+        if side not in (512, 1024) or prev.shape != (side, side, 3):
+            return 0
+        stride = side // 128
+        baseline = prev[::stride, ::stride, 1].astype(np.int16)
+        for pair in self.frame_q:
+            if (pair.is_speaking or pair.pcm44 or pair.transition_ms or pair.clear_overlay_on_show
+                    or pair.rgb is None or pair.rgb.shape != prev.shape):
+                return 0
+            delta = np.abs(pair.rgb[::stride, ::stride, 1] - baseline)
+            if delta.mean() > 1.65 or delta.reshape(16, 8, 16, 8).mean(axis=(1, 3)).max() > 10:
+                return 0
+        count = len(self.frame_q) - 1
+        for _ in range(count):
+            self.frame_q.popleft()
+        return count
 
     def _trim_speech_queue(self) -> int:
         """Trim only unplayed idle pairs when the first speaking pair is ready."""
@@ -1696,7 +1755,8 @@ class GlitterMediaHub:
                     self._idle_ping_dir = -1
                     if self.frame_q:
                         self.frame_q = deque((f for f in self.frame_q if f.is_speaking), maxlen=self.frame_q.maxlen)
-                if is_speaking and self._drop_silent_on_next_speech:
+                entering_speech = is_speaking and self._drop_silent_on_next_speech
+                if entering_speech:
                     self._drop_silent_on_next_speech = False
                     dropped_silent = self._trim_speech_queue()
                     self._idle_trimmed += dropped_silent
@@ -1792,6 +1852,8 @@ class GlitterMediaHub:
                 if progressive and stamp != (self._barge_gen, self._flush_gen, self._scene_gen):
                     continue
                 if self._flush_gen == flush_gen and not (is_speaking and self._barge_gen != barge_gen):
+                    if entering_speech and studio and not cut_trans_ms and head and self.has_live_rgb:
+                        self._idle_trimmed += self._retire_still_tail()
                     self.frame_q.extend(head)
                     if head:
                         self._broadcast_wake.set()
@@ -2342,6 +2404,8 @@ def create_app(
             await pc.setRemoteDescription(RTCSessionDescription(sdp=params["sdp"], type=params["type"]))
             ans = await pc.createAnswer()
             await pc.setLocalDescription(ans)
+            if hub._detail and os.getenv("SPARKLIVE_RTP_PACING", "1") == "1":
+                _pace_video_bursts(video_sender)
             clean_sdp = filter_answer_sdp(pc.localDescription.sdp)
         except (Exception, asyncio.CancelledError):
             await cleanup("offer_failed")

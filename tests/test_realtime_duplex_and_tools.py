@@ -870,6 +870,80 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
     async def _ignore_job(self, event):
         pass
 
+    def _enable_pauses(self):
+        ws = self._enable_phone_clips()
+        self.bridge.adapter.info = {"features": ["callPause"]}
+        self.requests = []
+
+        async def request(op, token=""):
+            self.requests.append((op, token))
+            return {"line": "The picture would make a great card.", "id": "candidate"}
+        self.bridge.adapter.pause_request = request
+        return ws
+
+    async def test_one_directed_pause_without_a_new_caller_turn(self):
+        self._enable_pauses()
+        self.bridge._pause_after = .8
+        self.bridge._consider_pause()
+        await self.bridge._pause_task
+        await self.bridge._turn_task
+        self.assertEqual(self.requests, [("pause", ""), ("pause_spoken", "candidate")])
+        self.assertEqual(len(self.spoken_calls), 1)
+        self.assertEqual(self.bridge.history, [])  # The session owns its transcript.
+        self.assertEqual(self.systemone_calls, 1)
+        for _ in range(2):
+            self.bridge._consider_pause()
+        self.assertEqual(len(self.requests), 2)
+
+    async def test_resumption_cancels_inflight_pause_and_prevents_delivery(self):
+        self._enable_pauses()
+        b = self.bridge
+        b._pause_after = .8
+        started = asyncio.Event()
+        discarded = asyncio.Event()
+
+        async def request(op, token=""):
+            if op == "pause":
+                started.set()
+                await asyncio.sleep(2)
+                return {"id": "late", "line": "Too late."}
+            self.assertEqual(op, "discard_pause")
+            discarded.set()
+        b.adapter.pause_request = request
+        b._consider_pause()
+        await asyncio.wait_for(started.wait(), 2)
+        await b.ingest_mic_pcm16k(make_sine(240, .18))
+        await asyncio.wait_for(discarded.wait(), 1)
+        self.assertEqual(self.spoken_calls, [])
+        self.assertEqual(self.barge_count, 0)
+
+    async def test_pause_respects_owner_caller_and_tool_boundaries(self):
+        ws = self._enable_pauses()
+        b = self.bridge
+        b._call_job_id = "active"
+        b._consider_pause()
+        self.assertIsNone(b._pause_task)
+        b._call_job_id = ""
+        b.adapter.info = {"features": []}
+        b._consider_pause()
+        self.assertIsNone(b._pause_task)
+        b.adapter.info = {"features": ["callPause"]}
+        b._pause_after = 0
+        b._consider_pause()
+        self.assertIsNone(b._pause_task)
+        b._pause_after = .8
+        b._consider_pause()
+        await asyncio.sleep(.02)
+        ws.closed = True
+        await b._pause_task
+        self.assertEqual(self.requests, [])
+        ws.closed = False
+        b._consider_pause()
+        await asyncio.sleep(.02)
+        await b.ingest_mic_pcm16k(make_sine(240, .18))
+        self.assertIsNone(b._pause_task)
+        self.assertEqual(self.spoken_calls, [])
+
     async def test_motion_only_on_current_pack_vote(self):
         ws = self._enable_phone_clips()
         self.score_choice = "lookup-note"

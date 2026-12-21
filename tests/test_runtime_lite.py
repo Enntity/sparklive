@@ -42,6 +42,57 @@ class LiteConfig(unittest.TestCase):
 
 @unittest.skipUnless(CLI.is_file() and shutil.which("node"), "requires a local Runtime Lite checkout and Node 22")
 class LiteStdio(unittest.IsolatedAsyncioTestCase):
+    async def test_pause_proposal_is_optional_and_only_acknowledged_speech_enters_the_call(self):
+        import json
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        prompts, decisions = [], []
+
+        async def respond(request):
+            payload = await request.json()
+            if request.headers.get("x-sparklive-bank") == "1":
+                decisions.append(payload)
+                self.assertNotIn("tools", payload)
+                self.assertNotIn("pauseOnly", payload)
+                self.assertEqual(request.headers["x-lloom-request-class"], "background")
+                reply = json.dumps({"line": "New thought " + str(len(decisions))})
+            else:
+                prompts.append(payload["messages"])
+                reply = "Answer."
+            data = json.dumps({"choices": [{"delta": {"content": reply}}]})
+            return web.Response(text="data: " + data + "\n\ndata: [DONE]\n\n", content_type="text/event-stream")
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", respond)
+        server = TestServer(app)
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {
+            "SPARKLIVE_LITE_AVATAR": "sample",
+            "SPARKLIVE_LITE_CMD": shlex.join([shutil.which("node"), str(CLI), "acp"]),
+        }):
+            Registry(root).enroll("sample", "lite", "sample", shlex.split(os.environ["SPARKLIVE_LITE_CMD"]))
+            store = MindStore(root)
+            mind = store.put("sample", {"brain": {"mode": "runtime"}})
+            adapter = create_adapter_from_config(adapter_config_for(mind, store), engine_url=str(server.make_url("/")))
+            try:
+                await adapter._ready()
+                for turn in range(3):
+                    events = [e async for e in adapter.stream_turn("Subject " + str(turn))]
+                    self.assertEqual(events[-1].kind, "turn_end")
+                    if turn < 2:
+                        candidate = await adapter.pause_request("pause")
+                        self.assertEqual(candidate["line"], "New thought " + str(turn+1))
+                        self.assertFalse((await adapter.pause_request("pause_spoken", "stale"))["ok"])
+                        await adapter.pause_request("discard_pause" if turn == 0 else "pause_spoken", candidate["id"])
+                        self.assertEqual(await adapter.pause_request("pause"), {})
+                answers = [m["content"] for m in prompts[-1] if m["role"] == "assistant"]
+                self.assertEqual(answers, ["Answer.", "Answer. New thought 2"])
+                self.assertEqual(len(decisions), 2)
+            finally:
+                await adapter.close()
+
     async def test_cancel_then_promote_memory_command_in_real_child(self):
         from aiohttp import web
         from aiohttp.test_utils import TestServer
