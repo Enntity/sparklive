@@ -1551,7 +1551,7 @@ class GlitterMediaHub:
             v_idx += 1
 
     async def _pull_loop(self):
-        from gateway.settle import align_continuation, align_head, release_slice, settle_slice
+        from gateway.settle import align_continuation, align_delayed_onset, align_head, release_slice, settle_slice
         idle_end = speech_end = correction = generation = None
         loop = asyncio.get_running_loop()
         assert self._http is not None
@@ -1765,6 +1765,7 @@ class GlitterMediaHub:
                 if is_speaking or self._speak_gen == speak_gen:
                     self.speaking_hint = is_speaking
                 onset_carry = None
+                check_delayed = False
                 frames_rgb = None
                 n_frames = CHUNK_FRAMES
                 if rgb_len % frame_bytes or pcm_len % 2:
@@ -1798,6 +1799,7 @@ class GlitterMediaHub:
                             frames_rgb, onset_carry = await loop.run_in_executor(
                                 self._encode_pool, align_head, idle_end, frames_rgb, n_frames
                             )
+                            check_delayed = progressive and frames_rgb is original
                         elif speech_end is not None:
                             frames_rgb, onset_carry = await loop.run_in_executor(
                                 self._encode_pool, align_continuation, speech_end, frames_rgb, n_frames
@@ -1872,6 +1874,13 @@ class GlitterMediaHub:
                                 part, onset_carry = await loop.run_in_executor(
                                     self._encode_pool, settle_slice, None, onset_carry, part
                                 )
+                            elif check_delayed and i == first_n:
+                                delayed, onset_carry = await loop.run_in_executor(
+                                    self._encode_pool, align_delayed_onset, frames_rgb[-1], part, n_frames - i
+                                )
+                                if delayed is not part:
+                                    self._onset_corrections += 1
+                                    part = delayed
                             batch = await loop.run_in_executor(
                                 self._encode_pool, prepare_frame_slice, part,
                                 p44[i * PCM44_SAMPLES_PER_FRAME:],

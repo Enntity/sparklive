@@ -120,6 +120,34 @@ def align_continuation(last, frames, total_frames):
         return frames, None
 
 
+def align_delayed_onset(previous, frames, remaining):
+    """A pose reset can first appear after the three frames sent immediately.
+
+    Only inspect the next batch when the opening batch needed no correction.
+    Skip ordinary motion and never withhold audio or reprocess delivered frames.
+    """
+    if cv is None or previous is None or remaining < 9:
+        return frames, None
+    for i in range(min(len(frames), 4, remaining - 8)):
+        last = frames[i - 1] if i else previous
+        if last.shape != frames[i].shape:
+            return frames, None
+        if cv.mean(cv.absdiff(last[::8, ::8], frames[i, ::8, ::8]))[0] < 6:
+            continue
+        try:
+            field = correction(last, frames[i], minimum=9)
+        except cv.error:
+            continue
+        if field is None:
+            continue
+        section = frames[i:]
+        aligned, carry = settle_slice(None, field, section)
+        if aligned is section:
+            return frames, None
+        return (np.concatenate((frames[:i], aligned)) if i else aligned), carry
+    return frames, None
+
+
 def align_onset(last_idle, frames):
     """Smooth one abrupt pose change in the opening 120 ms of speech.
 

@@ -204,3 +204,22 @@ def test_onset_softens_pose_but_keeps_the_new_articulation():
     assert 140 > result[0, 160, 240, 0] > result[1, 160, 240, 0] > result[2, 160, 240, 0] > 128
     assert np.all(result[:, 315, 250, :] == 40)
     np.testing.assert_array_equal(result[3], frames[3])
+
+
+@pytest.mark.parametrize("side", [512, 1024])
+def test_delayed_onset_only_corrects_the_unplayed_jump(side):
+    from gateway.settle import align_delayed_onset, settle_slice
+
+    last = cv.cvtColor(cv.resize(_scene(0), (side, side)), cv.COLOR_GRAY2RGB)
+    frames = np.stack([last] * 2 + [np.roll(last, 18 * side // 512, axis=1)] * 12)
+    frames.setflags(write=False)
+    front, carry = align_delayed_onset(last, frames[:4], len(frames))
+    assert carry is not None
+    assert np.array_equal(front[:2], frames[:2])
+    assert cv.absdiff(front[2], last).mean() < cv.absdiff(frames[2], last).mean()
+    rest, carry = settle_slice(None, carry, frames[4:])
+    assert carry is None
+    assert np.array_equal(rest[-3:], frames[-3:])
+    assert align_delayed_onset(last, frames, 8)[0] is frames
+    still = frames[:2]
+    assert align_delayed_onset(last, still, 21)[0] is still
