@@ -22,8 +22,8 @@ NAMES = tuple(
 )
 
 
-def verify(slug):
-    source = ROOT / (slug + "-avatar")
+def verify(slug, root=None):
+    source = (root or ROOT) / (slug + "-avatar")
     if source.is_symlink() or (source / "sparkle.json").is_symlink():
         raise ValueError("Expected a regular avatar directory")
     index = json.loads((source / "sparkle.json").read_text())

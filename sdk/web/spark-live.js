@@ -1092,3 +1092,44 @@ export class SparkLiveElement extends HTMLElement {
 if (typeof customElements !== "undefined" && !customElements.get("spark-live")) {
   customElements.define("spark-live", SparkLiveElement);
 }
+
+// Caller-owned diagnostic export. No network or storage access. Only committed
+// transcripts and speech sent to the renderer, never draft text or tool payloads.
+export function callReview(now = Date.now) {
+  const start = now(), rows = [];
+  const label = v => typeof v === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(v) ? v : undefined;
+  const limit = 5000;
+  let closed = false;
+  return {
+    observe({ type, text, source, tool, timing, job, reason }) {
+      if (closed || rows.length >= limit) return;
+      let data;
+      switch (type) {
+        case "user.transcript":
+        case "assistant.speak_segment":
+          if (typeof text !== "string" || !text) return;
+          data = { text: text.slice(0,4096), source: label(source) };
+          break;
+        case "assistant.turn_end":
+          data = { staged: label(timing?.stage_outcome) };
+          for (const k of ["stt_ms","first_speak_ack_ms","ttft_ms"])
+            if (Number.isFinite(timing?.[k])) data[k] = timing[k];
+          break;
+        case "call.job": data = { name: label(job?.name), stage: label(job?.stage) }; break;
+        case "call.tool": data = { name: label(tool?.name), ok: tool?.ok === true }; break;
+        case "call.barge_in": data = { reason: label(reason) }; break;
+        case "user.speech_start":
+        case "call.error": data = {}; break;
+        default: return;
+      }
+      rows.push({ ms: now()-start, type, ...data });
+    },
+    finish(discard = false) {
+      closed = true;
+      if (discard || !rows.length) { rows.length = 0; return; }
+      const started = new Date(start).toISOString();
+      const file = { started, truncated: rows.length >= limit, events: rows.splice(0) };
+      return { name: "SparkLive-" + started.replace(/:/g,"-") + ".json", content: JSON.stringify(file, null, 2) };
+    }
+  };
+}

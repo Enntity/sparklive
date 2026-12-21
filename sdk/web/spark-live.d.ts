@@ -50,3 +50,8 @@ export class SparkLiveElement extends HTMLElement {
   direct(opts?: DirectOptions): Promise<Record<string, unknown>> | undefined;
   bargeIn(): Promise<Record<string, unknown>> | undefined;
 }
+
+export function callReview(now?: () => number): {
+  observe(event: {type: string; [key: string]: unknown}): void;
+  finish(discard?: boolean): {name: string; content: string} | undefined;
+};

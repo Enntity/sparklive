@@ -405,6 +405,18 @@ def test_export_and_install_selected_studio_pack(tmp_path, monkeypatch, capsys):
     with ZipFile(out) as archive:
         assert not any(b"discard" in archive.read(file) for file in archive.namelist())
         archive.extractall(tmp_path / "box")
+    from studio.guided.extend import extend
+    from studio.guided.install import verify as verify_export
+    original = tmp_path / "box/test-avatar"
+    candidate = tmp_path / "review"
+    with pytest.raises(ValueError, match="additional"):
+        extend(original, candidate, ["nod"], "http://unused")
+    with pytest.raises(ValueError, match="additional"):
+        extend(original, candidate, ["lookup-phone", "lookup-phone"], "http://unused")
+    with pytest.raises(ValueError, match="outside"):
+        extend(original, original / "nested", ["lookup-phone"], "http://unused")
+    assert not candidate.exists()
+    verify_export("test", original.parent)
     state = tmp_path / "state"
     cli = [sys.executable, str(tmp_path / "box/install.py"), "--state-dir", str(state)]
     subprocess.run([*cli, "--check", "all"], check=True)
@@ -610,3 +622,51 @@ def test_six_frame_ease_keeps_the_performance_and_duration():
     assert len(extended) == len(standard) == len(clip)
     np.testing.assert_array_equal(standard[:-6], extended[:-6])
     assert not np.array_equal(standard[-6:], extended[-6:])
+
+
+def test_extend_verified_bundle_without_replacing_old_motion(tmp_path):
+    import hashlib
+    from studio.builder import _read_safetensors, _write_safetensors
+    from studio.guided.extend import extend
+    from studio.guided.install import verify as verify_export
+    from studio.motions import MotionForgeManager
+
+    original = tmp_path / "test-avatar"
+    bank = original / "bank"
+    bank.mkdir(parents=True)
+    (original / "identity").mkdir()
+    (original / "identity/home.png").write_bytes(b"portrait")
+    (original / "manifest.json").write_text(json.dumps(dict(
+        entityId="test", slug="test", name="Test", persona="Loves poetry",
+        pack_tier="full", clips=[dict(id="nod", video="nod.mp4")])))
+    (original / "nod.mp4").write_bytes(b"nod")
+    (bank / "test_wander_manifest.json").write_text(json.dumps(
+        dict(entity="test", clips=[dict(id="nod")], pack_tier="full")))
+    tensor = ("BF16", [128, 5, 16, 16], bytes(128 * 5 * 16 * 16 * 2))
+    _write_safetensors(bank / "test_wander_bank.safetensors", {"clip.nod": tensor})
+    index = {f.relative_to(original).as_posix(): dict(bytes=f.stat().st_size,
+             sha256=hashlib.sha256(f.read_bytes()).hexdigest()) for f in original.rglob("*") if f.is_file()}
+    (original / "sparkle.json").write_text(json.dumps(dict(
+        name="test-avatar", arch="sparklive-avatar", files=index)))
+
+    def take(self, slug, spec, *, trial, source_home, **kwargs):
+        assert source_home.read_bytes() == b"portrait"
+        assert not source_home.is_relative_to(original)
+        trial.write_bytes(b"filmed")
+        return dict(ok=True, compiled=False, frames=24)
+
+    output = tmp_path / "review"
+    with (
+        patch.object(MotionForgeManager, "_film_take", take),
+        patch("tools.build_wander_bank.decode_mp4_exact_25fps", return_value=(range(24), 1)),
+        patch("tools.build_wander_bank.native_clip", return_value=tensor),
+    ):
+        result = extend(original, output, ["lookup-phone", "lookup-scroll"], "http://unused")
+    verify_export("test", tmp_path)
+    verify_export("test", output)
+    tensors = _read_safetensors(result / "bank/test_wander_bank.safetensors")
+    assert set(tensors) == {"clip.nod", "clip.lookup-phone", "clip.lookup-scroll"}
+    assert tensors["clip.nod"] == tensor
+    info = json.loads((result / "bank/test_wander_manifest.json").read_bytes())
+    assert info["pack_tier"] == "full"
+    assert not (original / "clips").exists()

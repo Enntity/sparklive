@@ -300,6 +300,23 @@ STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
         "aliases": ["thumbs_up", "thumbsup", "approve"],
         "prompt": "Give a casual enthusiastic thumbs-up with a warm smile.",
     },
+    # The bridge can play these during longer background jobs. Keep both
+    # optional, since some avatars have no hands or use a different prop.
+    *[
+        {
+            "id": cid, "title": title, "category": "gesture", "mood": "warm",
+            "tier": "extended", "one_shot": True, "is_base_idle": False,
+            "decoupled": True, "max_takes": 3,
+            "timing": {"frames": 72, "gesture_frames": 33, "pass_latents": 8, "bookend_frame": 39},
+            "prompt": prompt,
+        }
+        for cid, title, prompt in (
+            ("lookup-phone", "Check phone",
+             "The person brings a smartphone into view and quietly reads the screen."),
+            ("lookup-scroll", "Scroll on phone",
+             "The person brings a smartphone into view, looks down and scrolls quietly through messages."),
+        )
+    ],
     {
         "id": "peace",
         "title": "Peace Sign",
@@ -1109,7 +1126,7 @@ class MotionForgeManager:
                                 and res.get(key) in range(72, value, 24)):
                             continue
                         if key in res and res[key] != value:
-                            raise RuntimeError(f"The engine changed the requested {key}.")
+                            raise RuntimeError(f"The engine changed the requested {key} from {value} to {res[key]}.")
                 for key in ("prompt", "return_prompt"):
                     if request.get(key) and key in res and res[key] != request[key]:
                         raise RuntimeError(f"The engine substituted the requested {key}.")

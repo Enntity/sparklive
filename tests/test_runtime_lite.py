@@ -133,6 +133,23 @@ class LiteDelivery(unittest.TestCase):
 
 
 class LiteTrust(unittest.TestCase):
+    def test_review_is_scoped_to_local_registered_lite(self):
+        from types import SimpleNamespace as NS
+        from bridge.call_session import local_call_review
+        req = NS(remote="127.0.0.1", headers={"Origin":"http://localhost"}, host="localhost")
+        with patch.dict(os.environ, {"SPARKLIVE_REVIEW_AVATAR": "sample"}):
+            adapter = NS(registration=NS(kind="full", pack="sample"))
+            self.assertFalse(local_call_review(req, adapter))
+            adapter.registration.kind = "lite"
+            self.assertTrue(local_call_review(req, adapter))
+            req.remote = "192.168.1.5"
+            self.assertFalse(local_call_review(req, adapter))
+            req.remote = "::1"
+            adapter.registration.pack = "other"
+            self.assertFalse(local_call_review(req, adapter))
+            self.assertFalse(local_call_review(req, NS()))
+
+
     def test_tool_grant_checks_peer_and_same_origin(self):
         from types import SimpleNamespace
         from bridge.call_session import local_session_owner

@@ -557,6 +557,11 @@ class GlitterMediaHub:
     def _speak_target_frames(self) -> int:
         # FlashHead renders 24f in ~0.27s (SPEAK_TARGET_FRAMES=44). Live LTX-2.5 renders 48-64f in
         # ~1.3-1.9s, so hold a full chunk+24 cushion so Chunk N+1 always lands before Chunk N drains!
+        # World voiceover arrives in 32-frame slices from a 64-frame
+        # render. Size the cushion for the full render, even when the
+        # most recent header describes a smaller slice.
+        if self._live_world_mode and self._active_chunk_frames <= 32:
+            return max(SPEAK_TARGET_FRAMES, 64 + 24)
         if self._active_chunk_frames > 32:
             return max(SPEAK_TARGET_FRAMES, self._active_chunk_frames + 24)
         return SPEAK_TARGET_FRAMES
@@ -757,6 +762,17 @@ class GlitterMediaHub:
         self._draft_until = time.monotonic() + 0.65 if active else 0.0
         if not active:
             self._pull_wake.set()
+
+    def _pause_idle_for_voice(self, queued: int) -> bool:
+        # A non-face world can reuse silent video for the next voiceover.
+        # Draining it to six frames leaves too little time for the next LTX
+        # render. Defer only optional work while a full slice remains.
+        if self.speaking_hint:
+            return False
+        if self._live_world_mode:
+            return queued >= 40 and (self._speech_prefilling or time.monotonic() < self._draft_until)
+        floor = self._idle_low_water() if self._handoff_frames and self._active_chunk_frames == 24 else 6
+        return queued >= floor and (self._speech_prefilling or time.monotonic() < self._draft_until)
 
     def begin_speech_prefill(self) -> bool:
         """Pause idle slice refills while cold Segment 1 Drama 3 prefill (~150 ms) runs so
@@ -1467,12 +1483,7 @@ class GlitterMediaHub:
                     self._force_scene_pull = False
                 elif self.force_speech_pulls > 0:
                     self.force_speech_pulls -= 1
-                elif (
-                    not self.speaking_hint
-                    and eff_q >= (self._idle_low_water() if self._handoff_frames
-                                  and self._active_chunk_frames == 24 else 6)
-                    and (self._speech_prefilling or time.monotonic() < self._draft_until)
-                ):
+                elif self._pause_idle_for_voice(eff_q):
                     # Segment 1 Drama 3 prefill (~150 ms) is in flight: let existing idle frames
                     # drain cleanly instead of pulling another 3-frame idle slice on top!
                     self._pull_wake.clear()

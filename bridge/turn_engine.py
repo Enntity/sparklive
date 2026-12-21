@@ -76,6 +76,7 @@ class HybridFastVAD:
         backchannel_min_frames: int = 3,
         eager_hangover_frames: int = 12,
         commit_hangover_frames: int = 26,
+        clause_pause_ms: int = 0,
         resume_onset_frames: int = 2,
         pre_roll_frames: int = 14,
         max_utterance_s: float = 20.0,
@@ -92,6 +93,7 @@ class HybridFastVAD:
         self.backchannel_min_frames = max(1, int(backchannel_min_frames))
         self.eager_hangover_frames = max(2, int(eager_hangover_frames))
         self.commit_hangover_frames = max(self.eager_hangover_frames + 2, int(commit_hangover_frames))
+        self.clause_pause_frames = max(0, min(1000, clause_pause_ms)) // frame_ms
         self.resume_onset_frames = max(1, int(resume_onset_frames))
         self.max_frames = int(max_utterance_s * 1000 / frame_ms)
         self.adaptive_floor = adaptive_floor
@@ -163,6 +165,10 @@ class HybridFastVAD:
             del self._residual[: self.frame_bytes]
             rms = self._frame_rms(frame)
             thresh = self._effective_threshold(playing=playing and not self._active)
+            # Keep quiet word endings in a confirmed utterance. Preserve
+            # the entry and barge-in thresholds and the adaptive room floor.
+            if self._active and self.clause_pause_frames:
+                thresh = max(self.rms_threshold * 0.5, self._noise_floor * self.noise_floor_ratio)
             voiced = rms >= thresh
 
             if not self._active:
@@ -245,7 +251,13 @@ class HybridFastVAD:
                             )
                         )
 
-                if self._silence_run >= self.commit_hangover_frames or len(self._utt_frames) >= self.max_frames:
+                # A pause after a long clause can sound like the end of a
+                # request. Let STT and the speculative reply start as usual,
+                # but give the caller time to add the question or constraints.
+                commit_after = self.commit_hangover_frames
+                if (len(self._utt_frames) - self._silence_run) * self.frame_ms >= 2200:
+                    commit_after = max(commit_after, self.clause_pause_frames)
+                if self._silence_run >= commit_after or len(self._utt_frames) >= self.max_frames:
                     raw = b"".join(self._utt_frames)
                     same_as_eager = self._eager_pending and not self._speech_since_eager
                     self._active = False

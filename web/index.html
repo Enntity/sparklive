@@ -43,6 +43,10 @@ body.speaking .aura { animation: breathe 1.6s ease-in-out infinite; }
   -webkit-mask-image: radial-gradient(ellipse 47% 76% at 50% 63%, #000 54%, transparent 100%);
   mask-image: radial-gradient(ellipse 47% 76% at 50% 63%, #000 54%, transparent 100%); }
 #figure.has { opacity: var(--fo, 1); }
+body.live-dream #figure {
+  -webkit-mask-image: linear-gradient(90deg,transparent,#000 7%,#000 93%,transparent);
+  mask-image: linear-gradient(90deg,transparent,#000 7%,#000 93%,transparent);
+}
 #figure img, #figure video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 #figure video { opacity: 0; transition: opacity .7s ease; }
 #figure video.on { opacity: 1; }
@@ -255,6 +259,9 @@ body[data-scene=call].drawer #caption { left: 37vw; max-width: 52vw; }
   padding: 0 22px; border-radius: 26px; background: rgba(28,32,44,.7); border: 1px solid var(--line-2); backdrop-filter: blur(24px);
   outline: 0; font-size: 16.5px; opacity: 0; visibility: hidden; }
 body.typing #say { opacity: 1; visibility: visible; }
+#review { position: absolute; left: 20px; top: 88px; font-size: 13px; padding: 8px 12px;
+  border-radius: 12px; color: white; background: #161b25da; z-index: 4; }
+#review button { margin-left: 8px; text-decoration: underline; }
 #tag { position: absolute; left: 34px; bottom: 30px; font-size: 17px; color: var(--mute); }
 #pip { position: absolute; right: 32px; bottom: 30px; width: 124px; aspect-ratio: 1; border-radius: 16px; overflow: hidden;
   border: 1px solid var(--line-2); box-shadow: 0 16px 40px rgba(0,0,0,.5); transition: right .6s var(--ease); }
@@ -337,6 +344,11 @@ body.dragging #veil { display: grid; }
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
 body[data-scene=call].with-result:not(.drawer) { --fx:-23vw; }
+@media(min-width:741px){
+ body[data-scene=call].with-result:not(.drawer) #caption {
+   left:25vw; max-width:43vw; font-size:clamp(16px,1.6vw,22px);
+ }
+}
 #job, #result { position:fixed; right:4vw; z-index:6; color:#edf9f9; background:#102129;
   border:1px solid #ffffff23; box-shadow:0 18px 60px #0004; }
 #job { top:9vh; display:flex; align-items:center; gap:12px; padding:10px 18px; font-size:14px; border-radius:30px; }
@@ -357,6 +369,7 @@ body[data-scene=call].with-result:not(.drawer) { --fx:-23vw; }
 body.drawer #result, body.drawer #job { display:none; }
 @media(max-width:740px){
  body[data-scene=call].with-result:not(.drawer){--fx:0vw;--fs:.78;--fy:-37vh}
+ body[data-scene=call].with-result:not(.drawer) #caption { bottom:57vh; font-size:16px; }
  #result { width:92vw; max-height:43vh; top:auto; bottom:13vh; transform:none; }
  #result img { max-height:32vh; }
  #result nav { gap:9px; padding:8px 14px; }
@@ -434,6 +447,8 @@ body.drawer #result, body.drawer #job { display:none; }
 
 <section class="scene" id="call">
   <div id="tag"></div>
+  <button class="chip" id="wake" hidden style="position:absolute;top:88px;right:24px;background:#102129;z-index:6">Wake up</button>
+  <div id="review" role="status" hidden>Saving transcript locally at hangup<button id="discardReview">Discard</button></div>
   <div id="pip" hidden><video id="selfCam" playsinline autoplay muted></video></div>
   <input id="say" autocomplete="off" maxlength="2000" placeholder="Write to them" aria-label="Write a message" />
   <div id="job" role="status" hidden><i></i><span id="jobLabel"></span><button id="jobStop" aria-label="Cancel work">×</button></div>
@@ -474,11 +489,18 @@ body.drawer #result, body.drawer #job { display:none; }
   <p id="directNote"></p>
   <div><button class="ghost" id="directNo">Cancel</button><button class="ghost" id="directStd">Standard words</button><button class="ghost go" id="directYes">Make it</button></div>
 </dialog>
+<dialog id="dreamDialog" aria-labelledby="dreamTitle">
+  <h2 id="dreamTitle">Dream a scene</h2>
+  <p>Keep talking while live video takes the stage. Choose Wake up to come back.</p>
+  <label class="field">What do you imagine?<textarea id="dreamPrompt" rows="4" maxlength="600"
+    placeholder="A glass whale swims between lanterns in a moonlit garden"></textarea></label>
+  <div><button class="ghost" id="dreamNo">Cancel</button><button class="ghost go" id="dreamGo">Start dream</button></div>
+</dialog>
 <div id="toast" role="alert"></div>
 <div id="veil">Drop a photo to use this face</div>
 
 <script type="module">
-import { SparkLiveClient } from "/sdk/web/spark-live.js";
+import { SparkLiveClient, callReview } from "/sdk/web/spark-live.js";
 
 const ORIGIN = window.location.origin;
 const $ = (id) => document.getElementById(id);
@@ -1446,7 +1468,85 @@ async function showJob(client, job) {
       client.sendCallAction("displayed", { id:job.id});
   });
 }
+// A local caller controls the stage. A prompt never enters the conversation
+// or a model tool schema. A 202 receipt only means staging has begun.
+let dream, canDream = false;
+async function stopDream() {
+  const current = dream;
+  if (!current) return;
+  if (current.stopping) return current.stopping;
+  $("wake").disabled = true;
+  current.stopping = (async () => {
+    await current.launch;
+    const result = await j("/v1/live/wake", { method:"POST", headers:{"Content-Type":"application/json"},
+      body:"{}", signal:AbortSignal.timeout(12000) });
+    if (dream !== current) return;
+    $("wake").disabled = false;
+    if (!result.ok) {
+      current.stopping = null;
+      $("wake").textContent = "Retry wake";
+      toast("Couldn’t return to the avatar");
+      return;
+    }
+    dream = null;
+    document.body.classList.remove("live-dream");
+    $("wake").hidden = true;
+  })();
+  return current.stopping;
+}
+$("wake").onclick = stopDream;
+window.addEventListener("pagehide", () => {
+  if (dream) fetch("/v1/live/wake", {method:"POST", body:"{}", keepalive:true,
+    headers:{"Content-Type":"application/json"}}).catch(() => {});
+});
+$("dreamNo").onclick = () => $("dreamDialog").close();
+$("dreamGo").onclick = async () => {
+  const prompt = $("dreamPrompt").value.trim();
+  if (!prompt) return $("dreamPrompt").focus();
+  if (dream || !canDream || !S.client || S.scene !== "call") return;
+  if (!$("job").hidden || S.forge) return toast("Finish the current job first");
+  const scene = "dream-" + Date.now();
+  const current = dream = { scene };
+  $("dreamDialog").close();
+  closeDrawer();
+  $("wake").textContent = "Preparing dream · Cancel";
+  $("wake").hidden = false;
+  const result = await (current.launch = j("/v1/live/world", {
+    method:"POST", headers:{"Content-Type":"application/json"}, signal:AbortSignal.timeout(12000),
+    body:JSON.stringify({entity:S.slug, scene, prompt, async:true, activate:true}),
+  }));
+  if (dream !== current || current.stopping) return;
+  if (result.ok) {
+    for (let i=0; i<90; i++) {
+      const h = await j("/health", {signal:AbortSignal.timeout(2500)});
+      if (dream !== current || current.stopping) return;
+      if (h.active_scene === scene) {
+        document.body.classList.add("live-dream");
+        $("wake").textContent = "Wake up";
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 600));
+      if (dream !== current || current.stopping) return;
+    }
+  }
+  toast("The dream didn’t start");
+  await stopDream();
+};
+
+const reviews = new WeakMap();
+function finishReview(client, discard) {
+  $("review").hidden = true;
+  const file = reviews.get(client)?.finish(discard);
+  reviews.delete(client);
+  if (!file) return;
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([file.content], {type:"application/json"}));
+  link.download = file.name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+}
 function wire(client) {
+  $("discardReview").onclick = () => finishReview(client, true);
   $("jobStop").onclick = () => client.sendCallAction("cancel", {});
   $("bUpload").onclick = () => $("upload").click();
   $("upload").onchange = async () => {
@@ -1465,10 +1565,23 @@ function wire(client) {
   });
   client.addEventListener("state", (e) => {
     const st = e.detail?.state;
-    if (st === "failed" || st === "disconnected") setLive("bad", "Connection lost");
+    if (st === "failed" || st === "disconnected") {
+      setLive("bad", "Connection lost");
+      if (S.client === client) stopDream();
+    }
   });
   client.addEventListener("event", (e) => {
     const ev = e.detail || {};
+    if (ev.type === "bridge.hello") {
+      const caps = S.health?.capabilities;
+      canDream = !!(ev.sessionTools && ev.config?.kind === "enntity-runtime-lite" &&
+        caps?.ltx_video && caps?.ltx_prompt_encoder);
+    }
+    if (ev.type === "bridge.hello" && ev.localReview === true && !reviews.has(client)) {
+      reviews.set(client, callReview());
+      $("review").hidden = false;
+    }
+    reviews.get(client)?.observe(ev);
     if (ev.type === "user.speech_start") setCaption("…", { you: true });
     else if (ev.type === "user.transcript" && ev.text) { said = ""; setCaption(ev.text, { you: true }); }
     else if (ev.type === "assistant.text_delta" && ev.text) { said += ev.text; setCaption(spoken(said)); }
@@ -1561,6 +1674,12 @@ async function startCall(slug) {
 async function endCall() {
   $("swatches").hidden = true;
   const client = S.client;
+  if (client) finishReview(client, false);
+  document.body.classList.remove("live-dream");
+  canDream = false;
+  $("dreamDialog").close();
+  $("dreamPrompt").value = "";
+  const waking = stopDream();
   S.client = null;
   S.cam = false;
   $("selfCam").srcObject = null;
@@ -1571,6 +1690,7 @@ async function endCall() {
   $("live").classList.remove("on");
   resetJobs();
   await client?.disconnect().catch(() => {});
+  await waking;
   $("live").srcObject = null;
   S.slug = "";
   drawDock();
@@ -1680,9 +1800,14 @@ function renderDrawer() {
     pane.innerHTML = `
       <p class="cap">Mood</p>
       <div class="row">${S.moods.map((m) => `<button class="chip${m === S.mood ? " on" : ""}" data-mood="${m}">${m}</button>`).join("")}</div>
+      ${canDream ? '<div class="row"><button class="chip" id="openDream">Dream a scene</button></div>' : ""}
       <p class="cap">Gestures</p>
       ${ready.length ? `<div class="row">${ready.map((c) => `<button class="chip${playCls(c.id)}" data-play="${esc(c.id)}">${esc(c.title)}</button>`).join("")}</div>`
         : `<p class="note">${S.motion ? "No gestures yet. Make some under Motion." : "Loading"}</p>`}`;
+    if ($("openDream")) $("openDream").onclick = () => {
+      if (dream) { closeDrawer(); return toast("Choose Wake up first"); }
+      $("dreamDialog").showModal();
+    };
     if (!S.motion) loadMotion().then(() => S.tab === "express" && S.motion && renderDrawer());
   } else if (S.tab === "motion") {
     const caps = S.health?.capabilities || {}, can = Boolean(caps.motion_forge || caps.ltx_video || caps.video_gen || S.motion?.motion_forge || S.motion?.video_gen);

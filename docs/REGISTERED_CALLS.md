@@ -146,3 +146,58 @@ The tool also flags 18 consecutive speaking frames (720 ms) with less than
 perfect packet delivery. Verify the waveform and spoken words. A deliberate
 still pose can also trigger this heuristic. Use `--frozen-frames 0` to
 disable just this check.
+
+### Reviewing a local Lite call
+
+For a test station, set `SPARKLIVE_REVIEW_AVATAR` to one registered Lite
+pack ID in the gateway environment and restart the gateway. Leave it unset
+on shared systems. Only a same-origin localhost Studio call for that pack
+offers this capture, including over a local SSH tunnel. Tell everyone on
+the call before using it.
+
+The caller sees a transcript notice with a **Discard** button. **End call**
+downloads one dated JSON file to the browser. Closing the tab loses the
+in-memory capture. The browser may ask where to save the file. Treat it as
+private and delete it after review. It contains recognized or typed caller
+words, speech segments submitted for playback, interruptions, tool names and
+status, and timing relative to the call. A segment may be cut off in playback.
+The file stops at 5,000 events and indicates truncation. Drafts, tool arguments,
+attachments, raw audio and provider errors are excluded. The capture is never
+sent back to the runtime or used as memory.
+
+For hybrid VAD, a pause following 2.2 seconds of accumulated audio now
+allows up to 680 ms for a second clause. Drafting still starts immediately
+at the eager threshold. Short replies use the usual commit threshold.
+Set `SPARKLIVE_VAD_CLAUSE_MS=0` for a fixed cutoff and the original in-turn energy threshold.
+
+### Add lookup gestures to a Studio export
+
+Use the same environment as Avatar Studio, with the engine running locally
+and no active viewer. For a verified Studio export with a home portrait and
+compiled bank, run the following on the engine host.
+
+```sh
+python -m studio.guided.extend ./sable-avatar ./reviewed lookup-phone lookup-scroll \
+  --engine http://127.0.0.1:8080
+```
+
+The output directory must be new. The command films, reviews and encodes
+the gestures, checks the output pack and leaves the original unchanged.
+Preview the MP4s in `reviewed/sable-avatar/clips` before installing. Motion
+checks cannot guarantee a believable hand or prop. A registered pack still
+requires an offline operator update with a verified digest. The bridge
+alternates available lookup gestures during background work.
+
+### Live video while talking
+
+In a local Lite call with session tools, open **Express → Dream a scene**
+on a host with LTX video and the local prompt encoder. Describe a world
+and select **Start dream**. The call continues while the first video is
+generated. Use **Cancel** during staging or **Wake up** once it appears.
+Hanging up also requests a return to the avatar. If a browser crashes,
+use the existing `POST /v1/live/wake` endpoint to return to the studio.
+
+The dream is local stage direction. The avatar does not receive these
+words or see the scene. Describe it to your conversation partner if you
+want to tell a story together. Speech becomes a voiceover while the scene
+is on screen. Concurrent video generation uses GPU time and may slow replies.

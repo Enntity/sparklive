@@ -244,6 +244,13 @@ def local_session_owner(req: web.Request) -> bool:
         return False
 
 
+def local_call_review(req, adapter) -> bool:
+    """Offer caller-side diagnostics only for the opted-in registered Lite pack."""
+    reg = getattr(adapter, "registration", None)
+    pack = os.environ.get("SPARKLIVE_REVIEW_AVATAR", "")
+    return bool(pack and reg and reg.kind == "lite" and reg.pack == pack and local_session_owner(req))
+
+
 class VoiceCallBridge:
     """Manages interactive full-duplex voice/video calls between clients, Glitter, and a BotAdapter."""
 
@@ -310,6 +317,7 @@ class VoiceCallBridge:
             barge_in_rms_ratio=float(os.environ.get("SPARKLIVE_BARGE_IN_RMS_RATIO", "1.35")),
             eager_hangover_frames=int(os.environ.get("SPARKLIVE_VAD_EAGER_MS", "240")) // 20,
             commit_hangover_frames=int(os.environ.get("SPARKLIVE_VAD_COMMIT_MS", "520")) // 20,
+            clause_pause_ms=int(os.environ.get("SPARKLIVE_VAD_CLAUSE_MS", "680")),
         )
         self._initial_eager_frames = self.fast_vad.eager_hangover_frames
         self.atd = AtdTurnDetector(self.engine_url)
@@ -2548,7 +2556,8 @@ def mount_bridge_routes(
             if not bridge._session_warmed:
                 bridge._track_aux(bridge.warm_call_session())
             await ws.send_json(wire_event(ws, {"type": "bridge.hello", "config": bridge.public_config(),
-                                             "callerNotes": allow_profile, "sessionTools": tools_enabled}))
+                                             "callerNotes": allow_profile, "sessionTools": tools_enabled,
+                                             "localReview": local_call_review(req, adapter)}))
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.BINARY:
                     await bridge.ingest_mic_pcm16k(bytes(msg.data), owner=ws)

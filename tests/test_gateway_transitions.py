@@ -434,3 +434,23 @@ def test_render_handoff_preserves_published_motion_window(monkeypatch):
     assert list(hub.frame_q) == frames + [spoken, frames[0]]
     hub._active_chunk_frames = 48
     assert hub._idle_low_water() >= 52
+
+
+def test_draft_and_speech_prefill_keep_streaming_world_buffered():
+    hub = GlitterMediaHub("http://127.0.0.1:8791")
+    hub.reserve_draft_window(True)
+    assert hub._pause_idle_for_voice(30)
+    hub.note_engine_chunk_frames(64, live_world=True)
+    target = hub._speak_target_frames()
+    hub.note_engine_chunk_frames(32, live_world=True)
+    assert hub._speak_target_frames() == target == 88
+    assert not hub._pause_idle_for_voice(30)
+    assert hub._pause_idle_for_voice(50)
+    hub.reserve_draft_window(False)
+    assert hub.begin_speech_prefill()
+    assert not hub._pause_idle_for_voice(30)
+    hub.note_engine_chunk_frames(64, live_world=False)
+    assert hub._pause_idle_for_voice(30)
+    assert not hub._pause_idle_for_voice(5)
+    hub.end_speech_prefill()
+    assert not hub._pause_idle_for_voice(30)

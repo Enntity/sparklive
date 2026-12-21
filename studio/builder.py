@@ -628,7 +628,8 @@ def add_bank_clip(
         "num_chunks": chunks,
     }
     tensors[f"clip.{cid}"] = (dtype, shape, latents)
-    manifest["pack_tier"] = "core"
+    if manifest.get("pack_tier") != "full":
+        manifest["pack_tier"] = "core"
     _save_bank(banks_dir, slug, tensors, manifest, clips)
 
 

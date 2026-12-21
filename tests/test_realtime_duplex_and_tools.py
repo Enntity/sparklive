@@ -48,6 +48,32 @@ def make_sine(freq_hz: float, secs: float, amp: float = 0.25, sr: int = 16000) -
 
 
 class TurnEngineUnitTests(unittest.TestCase):
+    def test_quiet_endings_extend_speech_only_after_onset(self):
+        vad = HybridFastVAD(clause_pause_ms=680)
+        quiet = make_sine(220, 0.36, amp=0.014)
+        loud = make_sine(220, 0.32, amp=0.3)
+        self.assertFalse(vad.push_pcm(quiet, playing=False))
+        vad = HybridFastVAD(clause_pause_ms=680)
+        events = vad.push_pcm(loud + quiet + make_silence(0.32), playing=False)
+        self.assertNotIn("turn_end", [e.kind for e in events])
+        self.assertIn("turn_end", [e.kind for e in vad.push_pcm(make_silence(0.24), playing=False)])
+        # A steady fan below the onset threshold must not extend a response.
+        vad = HybridFastVAD(clause_pause_ms=680)
+        events = vad.push_pcm(quiet + loud + quiet * 2, playing=False)
+        self.assertIn("turn_end", [e.kind for e in events])
+
+    def test_clause_pause_preserves_follow_up_and_short_turn_latency(self):
+        vad = HybridFastVAD(clause_pause_ms=700, adaptive_floor=False)
+        silence = make_silence(0.60)
+        tone = make_sine(220, 0.40, amp=0.35)
+        short = vad.push_pcm(tone + silence, playing=False)
+        self.assertEqual([e.kind for e in short], ["speech_start", "eager_end", "turn_end"])
+        events = vad.push_pcm(tone * 8 + silence, playing=False)
+        self.assertEqual([e.kind for e in events], ["speech_start", "eager_end"])
+        more = vad.push_pcm(tone + make_silence(0.72), playing=False)
+        self.assertEqual([e.kind for e in more], ["turn_resumed", "eager_end", "turn_end"])
+        self.assertGreater(len(more[-1].pcm_bytes), len(tone) * 9)
+
     def test_hybrid_vad_tolerates_backchannel_during_playback_but_allows_sustained_barge_in(self):
         vad = HybridFastVAD(
             rms_threshold=300.0,
