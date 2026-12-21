@@ -21,7 +21,7 @@ Current source builds require [registered runtime calls](docs/REGISTERED_CALLS.m
   - **Voice**: Drama 3, 44.1 kHz, six voice registers per avatar (`warm`, `curious`, `playful`, `excited`, `soft`, `thoughtful`) and inline cues such as `[laughs]` and `[whispering]`.
   - **Video**: FlashHead 1.3B at 25 fps, lip-synced to the voice. At rest the avatar plays short filmed clips of itself, never a held photograph.
   - **Ears**: Parakeet 0.6B speech recognition, with pitch, loudness and pace measured on the CPU alongside it.
-  - **Delivery** uses Q4 Bank 2 for mood and energy on the local Qwen4 profiles. An avatar can also use its wording and vocal cues when a decision arrives late.
+  - **Delivery** uses Q4 Bank 2 for mood and energy on the local Qwen4 profiles. Runtime Lite streams the model's words directly. If the autonomic decision arrives late, the staged voice stays unchanged. The bridge still accepts explicit cues from connected bots.
   - **Avatar building**: LTX-2.5 films each new avatar's idle and gesture clips, and Qwen-Image draws portraits. Both load when needed and unload afterwards.
 - **Gateway (`gateway/webrtc_gateway.py`, `:8790`)**: WebRTC to the browser (H.264 and Opus down, microphone up on one connection, so the browser's echo cancellation works) and paired audio+video WebSocket frames for native apps.
 - **Voice-Call Bridge (`bridge/`)**: turn-taking, barge-in, sentence-by-sentence speech, and the choice of voice register and expression for each line, so any streaming text model can hold a spoken conversation.
