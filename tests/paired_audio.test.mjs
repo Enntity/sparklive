@@ -157,3 +157,17 @@ test("a delayed bitmap cannot rewind an already painted transition", () => {
   client._queuePairedFrame({ seq: 1, playAt: 2, bmp });
   assert.equal(client._wsFrameQueue.length, 1);
 });
+
+test("idle jitter fits inside the existing speech lead without reordering poses", () => {
+  const client = new SparkLiveClient();
+  let last = 0;
+  for (const ms of [0, 40, 145, 147, 160, 200, 487, 488, 489, 490, 491, 492, 493]) {
+    const now = 1 + ms / 1000;
+    const at = client._schedulePairedIdle(now);
+    if (ms && ms < 487) assert.ok(Math.abs(at - last - .04) < 1e-8);
+    assert.ok(at >= last && at >= now && at < now + .088);
+    client._wsLastVideoPlayAt = last = at;
+  }
+  const onset = client._schedulePairedAudio(1.494, .04);
+  assert.ok(onset > last && Math.abs(onset - 1.582) < 1e-8);
+});

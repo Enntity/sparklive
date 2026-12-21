@@ -50,7 +50,22 @@ def read_pairs(stem):
             raise ValueError("Trailing frames")
 
 
-def audit(pairs, limit, sheet=None):
+def listening_motion(images, flags):
+    """Measure movement over 480 ms, omitting the 24-frame return from speech.
+
+    Short adjacent-frame differences overemphasize codec noise. A median over
+    intervals also prevents one emphatic nod from passing a frozen recording.
+    """
+    start = 0
+    for i, speaking in enumerate(flags):
+        if speaking:
+            start = i + 25
+        elif i - start == 12:
+            yield flow(images[start], images[i])
+            start = i
+
+
+def audit(pairs, limit, sheet=None, idle_floor=1.5):
     images, flags, times, moves = [], [], [], []
     for ms, spk, gray in pairs:
         moves.append(flow(images[-1], gray) if images else 0.)
@@ -78,6 +93,15 @@ def audit(pairs, limit, sheet=None):
                 cells.append(cell)
             rows.append(np.hstack(cells))
         cv.imwrite(str(sheet), np.vstack(rows))
+    if idle_floor > 0:
+        windows = list(listening_motion(images, flags))
+        if len(windows) >= 6:
+            movement = float(np.median(windows))
+            print("listening median", round(movement, 2), "px per 480 ms over", len(windows), "windows")
+            if movement < idle_floor:
+                raise ValueError(f"Listening motion below {idle_floor:g} px: check for a static portrait")
+        else:
+            print("Listening check skipped: fewer than six complete windows")
     return bad
 
 
@@ -86,5 +110,11 @@ if __name__ == "__main__":
     parser.add_argument("stem", type=Path)
     parser.add_argument("--limit", type=float, default=8.)
     parser.add_argument("--sheet", type=Path)
+    parser.add_argument("--idle-floor", type=float, default=1.5,
+                        help="Minimum median displacement over 12 idle intervals. Zero disables this check.")
     args = parser.parse_args()
-    raise SystemExit(int(bool(audit(read_pairs(args.stem), args.limit, args.sheet))))
+    try:
+        failures = audit(read_pairs(args.stem), args.limit, args.sheet, args.idle_floor)
+    except ValueError as error:
+        parser.exit(1, f"{error}\n")
+    raise SystemExit(int(bool(failures)))

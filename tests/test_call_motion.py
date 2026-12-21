@@ -73,3 +73,51 @@ def test_settle_skips_untrackable_and_unrelated_scenes():
     assert settle_slice(frames[0], None, frames)[0] is frames
     prev = np.random.default_rng(42).integers(0, 255, (512, 512, 3), dtype=np.uint8)
     assert settle_slice(prev, None, frames)[0] is frames
+
+
+def test_one_nod_and_speech_cannot_hide_a_frozen_listener():
+    still = _scene(0)
+    pairs = [(40*i, i < 12, _scene(2*i) if i < 12 else still) for i in range(145)]
+    for i in range(12, 36):  # return from speech
+        pairs[i] = (40*i, False, _scene(34-i))
+    for i in range(60, 84):  # one movement during an otherwise frozen idle
+        pairs[i] = (40*i, False, _scene(min(i-60, 84-i)*2))
+    with pytest.raises(ValueError, match="static portrait"):
+        audit(pairs, 8)
+    assert audit(pairs, 8, idle_floor=0) == []
+
+
+def test_gentle_listening_passes_with_a_still_return():
+    scenes = [_scene(i*2) for i in range(13)]
+    pairs = [(40*i, i < 12, scenes[0 if i < 36 else abs(i % 24 - 12)]) for i in range(145)]
+    assert audit(pairs, 8) == []
+
+
+@pytest.mark.parametrize("jump", [0, 1, 2])
+def test_onset_handles_delayed_snap_without_losing_frames(jump):
+    from gateway.settle import align_onset
+
+    last = cv.cvtColor(cv.resize(_scene(0), (512, 512)), cv.COLOR_GRAY2RGB)
+    target = np.roll(last, 18, axis=1)
+    frames = np.stack([last]*jump + [target]*(16-jump))
+    frames.setflags(write=False)
+    result = align_onset(last, frames)
+    assert result.shape == frames.shape
+    assert np.array_equal(result[:jump], frames[:jump])
+    assert np.array_equal(result[jump+9:], frames[jump+9:])
+    prev = last
+    for f in result:
+        assert flow(prev[::2, ::2, 0], f[::2, ::2, 0]) < 6
+        prev = f
+
+
+def test_onset_leaves_normal_speech_and_truncated_openings_alone():
+    from gateway.settle import align_onset
+
+    last = cv.cvtColor(cv.resize(_scene(0), (512, 512)), cv.COLOR_GRAY2RGB)
+    frames = np.stack([np.roll(last, 2*i, axis=1) for i in range(16)])
+    frames[:, 300:340, 200:300] = 0
+    assert align_onset(last, frames) is frames
+    short = frames[8:]
+    assert align_onset(last, short) is short
+    assert align_onset(None, frames) is frames

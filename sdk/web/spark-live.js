@@ -306,11 +306,19 @@ export class SparkLiveClient extends EventTarget {
     // A burst can include multiple settle frames while the last syllable
     // is still playing. Give each frame a distinct slot after that syllable.
     const prev = this._wsLastVideoPlayAt;
-    const afterAudio = this._nextAudioTime > now + .004;
-    const next = prev && prev > now - .025 && prev < now + .16
-      ? prev + .040 : (prev && !afterAudio ? now + .040 : now);
-    if (this._nextAudioTime <= now) this._nextAudioTime = 0;
-    return Math.max(next, this._nextAudioTime);
+    if (this._nextAudioTime > now) {
+      return Math.max(this._nextAudioTime, prev ? prev + .040 : now);
+    }
+    this._nextAudioTime = 0;
+    // Use part of the existing audio lead for listening frames. Previously
+    // the first delayed packet reset the clock, then the catch-up burst
+    // could schedule a later pose *before* an earlier one. Keep a steady
+    // cadence under jitter, leaving room for the first speaking pair.
+    const target = now + PAIRED_AUDIO_LEAD_S - .016;
+    if (!prev || prev > now + .5) return target;
+    if (prev < now - .040) return now;
+    if (prev > target) return prev;
+    return Math.min(prev + .040, target);
   }
 
   _queuePairedFrame(frame) {

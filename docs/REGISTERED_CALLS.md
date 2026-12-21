@@ -83,13 +83,19 @@ refill budget trades some latency for fewer holds. Check `idle_trim_frames_total
 For mobile GPUs, try `GLITTER_LIVE_SHORT_ONSET=paced` if multiple
 16-frame blocks starve playback.
 
-The gateway image includes OpenCV. With a custom gateway installation,
-install `opencv-python-headless` to enable the additional check on the
-silent return. When enough features agree on a sudden pose shift, the
-gateway adjusts sampling coordinates for the first nine silent frames
-and counts one `settle_corrections_total` event in `/health`. This does
-not add frames or change PCM. Missing OpenCV, unreliable feature matches,
-scene switches and explicit cuts bypass the adjustment.
+The gateway image includes OpenCV. For a custom gateway install
+`opencv-python-headless` to enable pose checks. At speech entry the gateway
+checks the first three frames of a complete FlashHead opening for one
+abrupt displacement. At exit it checks the first silent frame. If enough
+features agree, it tapers the correction over nine frames without adding
+frames, mixing images or rescheduling PCM. Check `onset_corrections_total`
+and `settle_corrections_total` in `/health`. Missing OpenCV, unreliable matches,
+scene switches and explicit cuts bypass correction. Entry also requires
+a preserved idle tail and at least eleven frames in the speaking block.
+
+The paired browser player schedules listening frames within the existing
+88 ms audio lead. It keeps their presentation times in order during packet
+bursts. Long network stalls can still cause held or skipped frames.
 
 ### Replaying a transition check
 
@@ -110,3 +116,11 @@ default 8 px review threshold. Inspect the contact sheet for double images,
 intentional gestures and changes of expression. Also review the browser
 recording at normal speed. Arrival times include packet bursts and cannot
 establish what the browser painted. Keep test media out of version control.
+
+For at least six complete listening windows, the audit also checks that
+the avatar moves. It tracks displacement over 12 frame intervals (480 ms),
+skipping the 24 frames immediately after each speech segment. The median
+must reach 1.5 pixels at 512 px width, so a single nod cannot disguise
+a still portrait. This is a review threshold, not a target for animation
+speed. Use `--idle-floor 0` for a deliberately still reference. Include
+a stretch of uninterrupted listening and judge it at playback speed.

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bound a residual pose discontinuity at the start of a silent FlashHead settle."""
+"""Bound a residual pose discontinuity at a FlashHead speech boundary."""
 
 import numpy as np
 
@@ -9,7 +9,7 @@ except (ImportError, OSError):
     cv = None
 
 
-def correction(last, first):
+def correction(last, first, minimum=4):
     """Estimate a coherent change of pose, ignoring local mouth/eye motion."""
     if cv is None or last.shape != first.shape or last.shape != (512, 512, 3):
         return None
@@ -30,7 +30,7 @@ def correction(last, first):
     src, dst = points[keep] * 2, moved[keep] * 2
     delta = dst - src
     speed = np.median(np.linalg.norm(delta, axis=1))
-    if not 4 < speed < 40:
+    if not minimum < speed < 40:
         return None
     # Check forward/backward consistency to discard occluded features.
     back, status, _ = cv.calcOpticalFlowPyrLK(b, a, dst / 2, None, winSize=(25, 25), maxLevel=3)
@@ -74,3 +74,26 @@ def settle_slice(previous, carry, frames):
         return result, (grid, field, index) if index < 9 else None
     except cv.error:
         return frames, None
+
+
+def align_onset(last_idle, frames):
+    """Smooth one abrupt pose change in the opening 120 ms of speech.
+
+    A generated opening may follow the idle for a frame or two before
+    snapping to a new pose. Never borrow a frame from the next block or
+    apply a second correction on top of the first.
+    """
+    if cv is None or last_idle is None or len(frames) < 11:
+        return frames
+    try:
+        for i in range(3):
+            prev = frames[i-1] if i else last_idle
+            carry = correction(prev, frames[i], minimum=6)
+            if carry is not None:
+                adjusted, _ = settle_slice(None, carry, frames[i:i+9])
+                result = frames.copy()
+                result[i:i+9] = adjusted
+                return result
+    except cv.error:
+        pass
+    return frames
