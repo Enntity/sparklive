@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Runtime Lite opt-in, privacy, and optional interop checks with a local Lite checkout."""
 import asyncio
+import json
 import os
 import shlex
 import shutil
@@ -38,6 +39,19 @@ class LiteConfig(unittest.TestCase):
             mind["brain"]["runtime_url"] = "wss://example.org/acp"
             with self.assertRaises(ValueError):
                 adapter_config_for(mind, store)
+
+    def test_one_gateway_serves_every_avatar_named(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {
+            "SPARKLIVE_LITE_AVATAR": "ada, bea", "SPARKLIVE_LITE_CMD": "node sample.js",
+        }):
+            for slug in ("ada", "bea", "cleo"):
+                Registry(root).enroll(slug, "lite", "session-" + slug, ["node", "sample.js"])
+            store = MindStore(root)
+            for slug in ("ada", "bea"):
+                mind = store.put(slug, {"brain": {"mode": "runtime"}})
+                self.assertIsInstance(create_adapter_from_config(adapter_config_for(mind, store)), LiteAdapter)
+            with self.assertRaises(ValueError):
+                store.put("cleo", {"brain": {"mode": "runtime"}})
 
 
 @unittest.skipUnless(CLI.is_file() and shutil.which("node"), "requires a local Runtime Lite checkout and Node 22")
@@ -255,11 +269,12 @@ class AutonomicSpeech(unittest.TestCase):
         for choice, confidence, expected in (
             ("warm", 1, ""), ("amused", .21, "playful"), ("playful", .49, "playful"), ("playful", .75, "playful"),
             ("amused", .72, "playful"), ("excited", .9, "excited"), ("invented", .97, ""),
+            ("whisper", .98, "whisper"), ("whisper", .4, ""),
         ):
             self.assertEqual(DraftTone(status="ready", choice=choice, confidence=confidence).freeze(), expected)
 
     def test_anchor_keeps_cue_but_does_not_duplicate_inline_sounds(self):
-        from bridge.call_session import VoiceCallBridge
+        from bridge.call_session import DraftTone, VoiceCallBridge
         from types import SimpleNamespace
 
         b = VoiceCallBridge("http://127.0.0.1:1")
@@ -277,6 +292,31 @@ class AutonomicSpeech(unittest.TestCase):
             self.assertEqual((prepared.voice_register, prepared.text), ("warm", expected))
         plan = b.embodiment.plan_segment("[whispering] Over here.", knee_tone="excited", directed=True)
         self.assertEqual(b._finalize_speech_plan(plan, entity="sam").voice_register, "whisper")
+        # Asked for by the caller, it needs no cue from the mind, and holds for the next reply.
+        asked = b._finalize_speech_plan(b.embodiment.plan_segment("Come closer.", knee_tone="whisper", directed=True), entity="sam")
+        self.assertEqual((asked.voice_register, asked.text), ("whisper", "[whispering] Come closer."))
+        b.embodiment.remember_delivery("sam", "whisper")
+        prior = b.embodiment.recent_delivery("sam", "What else?")
+        self.assertEqual(DraftTone(status="ready", choice="whisper", confidence=.55, prior=prior).freeze(), "whisper")
+
+    def test_the_mind_is_told_the_scene_until_the_avatar_wakes(self):
+        from bridge.call_session import VoiceCallBridge
+        from types import SimpleNamespace
+
+        b = VoiceCallBridge("http://127.0.0.1:1", hub=SimpleNamespace(telemetry={"active_scene": "studio"}))
+        b.note_scene(json.dumps({"scene": "dream-1", "prompt": "a quiet  beach"}).encode())
+        for bad in (b"", b"[]", b"{}", b'{"scene":"dream-2"}', b'{"scene":["x"],"prompt":"y"}'):
+            b.note_scene(bad)
+        said = lambda: b._adapter_stream_kwargs(**b._split_prompt_context(identity="", social_note="", bg_ctx="")[1])
+        b.adapter = SimpleNamespace(supports_turn_context=True)
+        self.assertNotIn("beach", str(said()))
+        b.hub.telemetry["active_scene"] = "dream-1"
+        self.assertIn("a quiet beach", said()["turn_context"])
+        b.adapter = SimpleNamespace(is_lite=True)
+        self.assertEqual(said(), {"scene": "a quiet beach"})
+        for i in range(20):
+            b.note_scene(json.dumps({"scene": f"s{i}", "prompt": "x"}).encode())
+        self.assertEqual(len(b.scenes), 8)
 
     def test_trailing_chuckle_stays_on_the_same_breath(self):
         from bridge.embodiment import StreamingSentenceSplitter

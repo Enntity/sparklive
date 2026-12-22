@@ -90,7 +90,12 @@ export class SparkLiveClient extends EventTarget {
     this.cameraEnabled = Boolean(camera);
     this.transport = "webrtc";
 
-    // 1. Open interactive `/ws/call` control & event channel
+    // 1. Put the avatar on stage, then open the interactive `/ws/call` control & event channel.
+    //    An open call belongs to the avatar on stage and refuses another one.
+    if (this.entity) {
+      await this.switchEntity(this.entity).catch(() => {});
+      if (this._disconnected) return;
+    }
     this._openCallWs();
 
     // 2. Acquire microphone once (shared by WebRTC uplink OR WebSocket PCM fallback)
@@ -216,9 +221,6 @@ export class SparkLiveClient extends EventTarget {
       await this._startWsMediaFallback(videoEl);
     }
 
-    if (this.entity) {
-      await this.switchEntity(this.entity).catch(() => {});
-    }
     if (this.cameraEnabled) {
       await this.startCamera().catch((err) => this._emit("error", { error: String(err) }));
     }

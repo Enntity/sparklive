@@ -85,6 +85,21 @@ def test_owner_check_precedes_audio_filter():
     asyncio.run(bridge.ingest_mic_pcm16k(bytes(640)))
 
 
+def test_a_caller_who_starts_before_a_line_is_heard_is_not_talking_over_it(monkeypatch):
+    now = [50.0]
+    monkeypatch.setattr("bridge.call_session.time.monotonic", lambda: now[0])
+    hub = SimpleNamespace(speaking_hint=True, _last_broadcast_was_speaking=False)
+    bridge = VoiceCallBridge('http://127.0.0.1:1', hub=hub)
+    assert bridge._is_assistant_playing() and not bridge._is_assistant_audible()
+    hub._last_broadcast_was_speaking = True
+    assert bridge._is_assistant_audible()
+    hub._last_broadcast_was_speaking = False
+    now[0] += 0.3  # still in the caller's speakers
+    assert bridge._is_assistant_audible()
+    now[0] += 0.5
+    assert not bridge._is_assistant_audible()
+
+
 @pytest.mark.parametrize("playing", [False, True])
 def test_first_word_before_sustained_interruption(playing):
     from bridge.turn_engine import HybridFastVAD
@@ -95,7 +110,7 @@ def test_first_word_before_sustained_interruption(playing):
     rest = pcm(np.full(320, 2300))
     # A short "June", then a pause, then "just texted".
     intro = [first] * 6 + [quiet] * 12 if playing else [quiet] * 18
-    onset = 10 if playing else 4
+    onset = 7 if playing else 4  # six frames of June count towards the thirteen
     frames = intro + [rest] * onset + [quiet] * 26
     events = [(i, e) for i, frame in enumerate(frames) for e in vad.push_pcm(frame, playing=playing)]
     assert [i for i, e in events if e.kind == 'speech_start'] == [len(intro) + onset - 1]

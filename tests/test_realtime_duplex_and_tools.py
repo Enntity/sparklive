@@ -98,6 +98,19 @@ class TurnEngineUnitTests(unittest.TestCase):
         self.assertTrue(any(e.kind == "speech_start" for e in ev3))
         self.assertTrue(vad.in_turn)
 
+    def test_a_soft_start_does_not_shut_out_an_interruption(self):
+        # Half a second just under the raised threshold, then syllables with gaps between them.
+        vad = HybridFastVAD(rms_threshold=420.0, barge_in_rms_ratio=2.0)
+        vad.push_pcm(make_silence(0.4), playing=False)
+        tone = lambda seconds, rms: make_sine(200.0, seconds, amp=rms * 2 ** .5 / 32768)
+        self.assertEqual(vad.push_pcm(tone(0.5, 700), playing=True), [])
+        heard = vad.push_pcm(tone(0.16, 1300) + tone(0.1, 200) + tone(0.12, 1300), playing=True)
+        self.assertEqual([e.kind for e in heard], ["backchannel", "speech_start"])
+        # Two short sounds of agreement are not one.
+        vad.reset()
+        for _ in range(2):
+            self.assertNotIn("speech_start", [e.kind for e in vad.push_pcm(tone(0.1, 1300) + make_silence(0.6), playing=True)])
+
     def test_hybrid_vad_eager_end_resume_and_commit_semantics(self):
         vad = HybridFastVAD(
             rms_threshold=300.0,
@@ -270,6 +283,8 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
                     ]
                 }
                 await resp.write(f"data: {json.dumps(c1)}\n\n".encode("utf-8"))
+                if spec.get("gap"):
+                    await asyncio.wait_for(spec["gap"].wait(), 3)
                 await resp.write(f"data: {json.dumps(c2)}\n\n".encode("utf-8"))
             await resp.write(b"data: [DONE]\n\n")
             await resp.write_eof()
@@ -579,6 +594,54 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertTrue(any("42 degrees and clear in Denver" in c["text"] for c in self.spoken_calls))
         self.assertEqual(self.bridge.tool_manager.pending_deliveries(), [])
         self.assertEqual(self.bridge.tool_manager.get(task_id).delivery_state, "delivered")
+
+    async def test_the_built_in_mind_can_ask_for_a_gesture_the_avatar_has_to_learn(self):
+        asked = []
+        self.bridge.learn_gesture = lambda *what: asked.append(what) or ""
+        self.bridge._moves = ["nod"]
+        self.chat_script = [{"text_chunks": [], "tool_calls": [{"id": "g", "name": "gesture", "arguments": {
+            "comment": "Give me a moment to learn that.", "name": "blow a kiss", "description": "Blow a kiss."}}],
+            "gap": asyncio.Event()}]
+        gap = self.chat_script[0]["gap"]
+        turn = asyncio.create_task(self.bridge.run_turn(text="Blow me a kiss!"))
+        for _ in range(100):
+            if self.spoken_calls:
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual(len(self.spoken_calls), 1)  # said while the rest of the request is still being written
+        gap.set()
+        res = await turn
+        self.assertEqual(len(self.spoken_calls), 1)
+        self.assertEqual((res["reply_text"], res["spawned_tasks"]), ("Give me a moment to learn that.", []))
+        self.assertTrue(any("moment to learn" in c["text"] for c in self.spoken_calls))
+        tools = self.chat_requests[0]["body"]["tools"]
+        self.assertEqual([t["function"]["name"] for t in tools], ["gesture"])
+        # A few tokens to choose in, which are not spoken. Without them it chooses aloud.
+        self.assertEqual(self.chat_requests[0]["body"]["thinking_token_budget"], 6)
+        self.assertIn("You already know: nod.", tools[0]["function"]["description"])
+        for _ in range(50):
+            if asked:
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual([a[1:] for a in asked], [("blow a kiss", "Blow a kiss.")])
+        # Once learned, it is one of the gestures the avatar knows, and the promise to learn it is kept.
+        while self.bridge._learning:
+            await asyncio.sleep(0.01)
+        self.bridge.learn_gesture = lambda *what: "blow-a-kiss"
+        await self.bridge.perform("nova", "blow a kiss")
+        self.chat_script = [{"text_chunks": ["Sure. "]}]
+        await self.bridge.run_turn(text="Now nod.")
+        body = self.chat_requests[-1]["body"]
+        self.assertIn("You already know: nod, blow-a-kiss.", body["tools"][0]["function"]["description"])
+        self.assertIn("learned the gesture 'blow a kiss' and shown it", body["messages"][-1]["content"])
+
+        def missed(*_):
+            raise RuntimeError("no take came out right")
+        self.bridge.learn_gesture = missed
+        await self.bridge.perform("nova", "curtsy")
+        self.chat_script = [{"text_chunks": ["Sure. "]}]
+        await self.bridge.run_turn(text="Did you do it?")
+        self.assertIn("'curtsy' and could not get it right", self.chat_requests[-1]["body"]["messages"][-1]["content"])
 
     async def test_completed_background_tool_defers_while_user_speaking_and_folds_into_next_turn(self):
         cal_gate = asyncio.Event()
@@ -980,6 +1043,11 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertFalse(await self.bridge._choose_motion(ws, "Another"))
         self.assertTrue(await self.bridge._choose_motion(ws, "Later"))
         self.assertEqual(self.motion_calls, ["nod", "nod"])
+        # A gesture learned for a caller is shown when somebody asks for it.
+        self.bridge.config["presentation"]["avatar"].update(gestures=["nod", "blow-kiss"], learned=["blow-kiss"])
+        self.bridge._recent_reactions.clear()
+        await self.bridge._choose_motion(ws, "And then")
+        self.assertEqual(set(self.score_request["questions"]["gesture"]["criteria"]), {"none", "nod"})
 
     async def test_uncommitted_workspace_draft_never_moves_avatar(self):
         self._enable_phone_clips()

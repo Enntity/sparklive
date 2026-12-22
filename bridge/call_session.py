@@ -54,9 +54,10 @@ from .embodiment import (
     StreamingSentenceSplitter,
     VISION_ATTENTION_CRITERIA,
     VISION_EMOTION_CRITERIA,
+    TONE_TO_DIRECTIVE,
     VOICE_TONE_CRITERIA,
 )
-from .tool_runner import BackgroundTask, BackgroundToolManager
+from .tool_runner import BackgroundTask, BackgroundToolManager, gesture_tool, parse_tool_arguments
 from .turn_engine import AtdTurnDetector, HybridFastVAD, TurnEvent
 
 _AUTO_SYNTH_CUE_PREFIX_RE = re.compile(
@@ -183,6 +184,9 @@ class DraftTone:
                     self.selected = "playful"
                 elif self.choice in ("excited", "soft", "surprised", "thoughtful", "curious"):
                     self.selected = self.choice
+                # Only for a caller who asks, not one who mentions it. Then it lasts until the mood changes.
+                elif self.choice == "whisper" and (self.confidence >= .9 or self.prior == "whisper"):
+                    self.selected = "whisper"
         return self.selected
 
     def trace(self) -> dict[str, Any]:
@@ -332,6 +336,8 @@ class VoiceCallBridge:
         self._partial_started = 0.
         self._partial_task = None
         self._heard_tone: tuple[str, DraftTone | None] = ("", None)
+        self._audible_at = 0.0  # when the assistant's voice last went out
+        self.scenes: dict[str, str] = {}  # the last few scenes asked for, and what each shows
         self._initial_eager_frames = self.fast_vad.eager_hangover_frames
         self.atd = AtdTurnDetector(self.engine_url)
         self._atd_available: bool | None = None
@@ -364,6 +370,10 @@ class VoiceCallBridge:
         self.minds: Any = None  # bridge.minds.MindStore, set by mount_mind_routes
         self.voice_profiles: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
         self.motions_for: Any = None  # slug -> motion inventory (studio), set by the gateway
+        self.learn_gesture: Any = None  # slug, name, description -> clip to play (studio), set by the gateway
+        self._learning: set[tuple[str, str]] = set()
+        self._moves: list[str] | None = None  # the gestures of an avatar that can learn others
+        self._learned: dict[str, Any] = {}  # the last one it set out to learn in this call, and whether it did
         self._mind_sig: tuple[Any, ...] | None = None
         self._config_without_mind: dict[str, Any] | None = None
 
@@ -450,6 +460,16 @@ class VoiceCallBridge:
         hub_speaking = bool(getattr(self.hub, "speaking_hint", False)) if self.hub else False
         return hub_speaking or self._speaking_live
 
+    def _is_assistant_audible(self) -> bool:
+        """Whether any of the assistant's voice may be in the room. A line on its way is not heard for
+        most of a second: whoever starts talking then is not talking over it."""
+        if not self._is_assistant_playing():
+            return False
+        now = time.monotonic()
+        if getattr(self.hub, "_last_broadcast_was_speaking", True):
+            self._audible_at = now
+        return now - self._audible_at < 0.6
+
     def _is_user_speaking(self) -> bool:
         return self.fast_vad.in_turn or self.atd.in_turn
 
@@ -484,7 +504,7 @@ class VoiceCallBridge:
             self._mind_sig = self._mind_sig and self._mind_sig[:1]
         await self._use_config(clean)
         if patch.get("clear_history"):
-            self.history.clear()
+            self.forget_call()
             self.embodiment.reset()
             self._reset_drama_voice_history()
         await self.broadcast({"type": "bridge.config", "config": self.public_config()})
@@ -519,6 +539,11 @@ class VoiceCallBridge:
         if old_adapter is not self.agent_ws and old_adapter is not self.adapter:
             await old_adapter.close()
 
+    def forget_call(self) -> None:
+        """What was said and learned in one call is not carried into the next."""
+        self.history.clear()
+        self._learned = {}
+
     async def _sync_mind(self, entity: str) -> None:
         """Think as the avatar on the call. An avatar with no saved mind leaves the bridge as configured."""
         if self.minds is None:
@@ -533,22 +558,24 @@ class VoiceCallBridge:
         if sig == self._mind_sig:
             return
         if self._mind_sig is not None and self._mind_sig[0] != entity:
-            self.history.clear()
+            self.forget_call()
             self.embodiment.reset()
             self._reset_drama_voice_history()
         if self.minds.registry.bound.get(entity) and mind is None:
             raise ValueError("Registered runtime has no active mind")
+        motions = None
+        if self.motions_for:
+            try:
+                motions = await asyncio.get_running_loop().run_in_executor(None, self.motions_for, entity)
+            except Exception:
+                motions = None
+        from .minds import adapter_config_for, presentation_for
+        avatar = presentation_for({"slug": entity}, motions)["avatar"]
+        self._moves = list(avatar["gestures"]) if avatar["learnsGestures"] else None
         if mind is not None:
-            from .minds import adapter_config_for
 
             if self._config_without_mind is None:
                 self._config_without_mind = dict(self.config)
-            motions = None
-            if self.motions_for and (mind.get("brain") or {}).get("mode") == "runtime":
-                try:
-                    motions = await asyncio.get_running_loop().run_in_executor(None, self.motions_for, entity)
-                except Exception:
-                    motions = None
             await self._use_config(adapter_config_for(mind, self.minds, motions))
         elif self._config_without_mind is not None:
             self.config = {}
@@ -701,13 +728,38 @@ class VoiceCallBridge:
         mode = str(self.config.get("sparkscore_tone_mode") or "auto").strip().lower()
         return mode == "auto" and bool(getattr(self.adapter, "is_local_glitter", False))
 
+    def note_scene(self, request: bytes) -> None:
+        """Remember what a scene was asked to show, so the mind can be told where it is."""
+        try:
+            asked = json.loads(request)
+            name, words = asked.get("scene"), asked.get("prompt")
+        except (ValueError, AttributeError):
+            return
+        if isinstance(name, str) and name and isinstance(words, str) and words.strip():
+            self.scenes.pop(name, None)
+            self.scenes[name] = " ".join(words.split())[:400]
+            while len(self.scenes) > 8:
+                del self.scenes[next(iter(self.scenes))]
+
+    def _scene_words(self) -> str:
+        """The words of the dream or scene the call is in now. "" in the avatar's own room."""
+        return self.scenes.get(str((getattr(self.hub, "telemetry", None) or {}).get("active_scene") or ""), "")
+
     def _split_prompt_context(
         self, *, identity: str, social_note: str, bg_ctx: str
     ) -> tuple[str, dict[str, Any]]:
         """Keep `system_hint` static (preserving Bank-0 KV cache) and route volatile context to `turn_context`."""
+        scene = self._scene_words()
         if policy(self.adapter):
             # The Runtime owns the stable spoken style and tool context.
-            return social_note, {}
+            return social_note, {k: v for k, v in (("scene", scene), ("gesture", self._learned)) if v}
+        if scene:
+            scene = f'You and the caller are now in this scene, which you both see: "{scene}"'
+        learned = self._learned and (
+            f"You have since learned the gesture '{self._learned['name']}' and shown it to the caller."
+            if self._learned["learned"] else
+            f"You tried to learn the gesture '{self._learned['name']}' and could not get it right, so the caller "
+            "has not seen it. Say so if it comes up.")
         pace = ""
         if self.config.get("conversational") and getattr(self.adapter, "is_local_glitter", False):
             pace = (
@@ -716,11 +768,15 @@ class VoiceCallBridge:
                 "A natural [laughs], [sighs] or [whispering] is fine when it fits. "
                 "Go longer only if the person asks for detail."
             )
-        volatile = "\n\n".join(part for part in (social_note, bg_ctx, pace) if part)
+        volatile = "\n\n".join(part for part in (scene, learned, social_note, bg_ctx, pace) if part)
         if getattr(self.adapter, "supports_turn_context", False):
             return identity, ({"turn_context": volatile} if volatile else {})
         combined = "\n\n".join(part for part in (identity, volatile) if part)
         return combined, {}
+
+    def _tools(self) -> list[dict[str, Any]]:
+        moves = [] if self._moves is None else [gesture_tool(self._moves)]
+        return [*moves, *self.tool_manager.openai_tools()]
 
     def _adapter_stream_kwargs(
         self,
@@ -728,8 +784,10 @@ class VoiceCallBridge:
         tools: list[dict[str, Any]] | None = None,
         extra_headers: dict[str, str] | None = None,
         turn_context: str = "",
+        scene: str = "",
+        gesture: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        kw: dict[str, Any] = {}
+        kw: dict[str, Any] = {k: v for k, v in (("scene", scene), ("gesture", gesture)) if v}
         if getattr(self.adapter, "supports_tools", False):
             if tools:
                 kw["tools"] = tools
@@ -811,7 +869,8 @@ class VoiceCallBridge:
                                  "excited": "joy, celebration",
                                  "soft": "sympathy, nostalgia",
                                  "thoughtful": "reflection, dilemmas",
-                                 "curious": "interest, surprise"},
+                                 "curious": "interest, surprise",
+                                 "whisper": "caller asks you to whisper"},
                 }},
             }
             async with http.post(f"{self.engine_url}/v1/systemone", json=payload,
@@ -826,7 +885,7 @@ class VoiceCallBridge:
                 vt = data["answers"]["voiceTone"]
                 choice = str(vt["choice"])
                 delivery.confidence = round(float(vt["confidence"]), 4)
-                delivery.choice = choice if choice in VOICE_TONE_CRITERIA else ""
+                delivery.choice = choice if choice in TONE_TO_DIRECTIVE else ""
                 delivery.status = "ready" if delivery.backend == "qwen4-bank2" else "unavailable"
                 if delivery.status == "ready" and not reply:
                     self._heard_tone = (user_text, delivery)
@@ -996,7 +1055,7 @@ class VoiceCallBridge:
             pass
         if self.config.get("enable_kv_warm", True) and getattr(self.adapter, "supports_warm", False):
             identity = str(self.config.get("identity") or "") if self.adapter is self.agent_ws else ""
-            tools_snap = self.tool_manager.openai_tools()
+            tools_snap = self._tools()
             warmed_kv = await self.adapter.warm_prefix(
                 system_hint=identity,
                 history=list(self.history),
@@ -1086,7 +1145,7 @@ class VoiceCallBridge:
                 identity = str(self.config.get("identity") or "") if self.adapter is self.agent_ws else ""
                 bg_ctx, pending_ids = self.tool_manager.format_context_block(include_pending_results=True)
                 draft.included_pending_ids = pending_ids
-                tools = self.tool_manager.openai_tools()
+                tools = self._tools()
                 sys_hint, ctx_kw = self._split_prompt_context(
                     identity=identity, social_note=draft.social_note, bg_ctx=bg_ctx
                 )
@@ -1354,7 +1413,7 @@ class VoiceCallBridge:
             await self._handle_turn_events(converted)
             return
 
-        playing = self._is_assistant_playing()
+        playing = self._is_assistant_audible()
         if await self._use_atd():
             http = await self._session()
             events, ok = await self.atd.push_pcm(pcm_bytes, playing=playing, http=http)
@@ -1411,11 +1470,47 @@ class VoiceCallBridge:
         else:
             self._track_aux(self.broadcast(msg))
 
+    async def perform(self, entity: str, gesture: str, description: str = "") -> None:
+        """Play a gesture, filmed first when the avatar does not know it. The conversation carries on."""
+        call, asked = self._call_owner, (entity, gesture)
+        if asked in self._learning:
+            return  # it plays when it is ready
+        try:
+            if len(self._learning) >= 3:  # one is filmed at a time
+                raise RuntimeError("too many gestures are waiting to be learned")
+            self._learning.add(asked)
+            if self.learn_gesture:
+                filming = asyncio.get_running_loop().run_in_executor(None, self.learn_gesture, entity, gesture, description)
+                done, _ = await asyncio.wait({filming}, timeout=0.5)
+                if not done:
+                    await self.broadcast({"type": "call.gesture", "name": gesture, "stage": "learning"})
+                gesture = await filming
+                if not done:
+                    await self.broadcast({"type": "call.gesture", "name": gesture, "stage": "ready"})
+            showing = str(self.config.get("entity") or "")
+            if not gesture or call is not self._call_owner or (showing and showing != entity):
+                return
+            http = await self._session()
+            await http.post(f"{self.engine_url}/v1/live/direct", json={"source": "bot", "gesture": gesture})
+            if hasattr(self.hub, "trim_idle_for_gesture"):
+                self.hub.trim_idle_for_gesture()
+            if self._moves is not None and gesture not in self._moves:
+                self._moves.append(gesture)
+                self._learned = {"name": asked[1], "learned": True}
+                self._fire_kv_warm()  # the tool now names it
+        except Exception as exc:
+            print(f"[call] gesture '{gesture}': {exc}", flush=True)
+            await self.broadcast({"type": "call.gesture", "name": gesture, "stage": "failed"})
+            if call is self._call_owner:
+                self._learned = {"name": asked[1], "learned": False}
+        finally:
+            self._learning.discard(asked)
+
     async def _choose_motion(self, ws: web.WebSocketResponse, state: str, *, job: str = "") -> bool:
         """One optional autonomic decision on committed events. Never block playback."""
         avatar = (self.config.get("presentation") or {}).get("avatar") or {}
         choices = {g: g.replace("-", " ") for g in avatar.get("gestures") or ()
-                   if isinstance(g, str) and g and g != "none"}
+                   if isinstance(g, str) and g and g != "none" and g not in (avatar.get("learned") or ())}
         epoch = self._barge_epoch
 
         def current() -> bool:
@@ -1814,7 +1909,7 @@ class VoiceCallBridge:
         if self._is_user_speaking() or self._is_assistant_playing():
             return
         history_snap = list(self.history)
-        tools_snap = self.tool_manager.openai_tools()
+        tools_snap = self._tools()
         # Keep warmed Bank-0 prefix strictly aligned with the static system prompt + history + tools!
         identity = str(self.config.get("identity") or "") if self.adapter is self.agent_ws else ""
         self._track_aux(
@@ -2325,7 +2420,7 @@ class VoiceCallBridge:
                     bg_ctx, included_pending_ids = self.tool_manager.format_context_block(
                         include_pending_results=True
                     )
-                    tools = self.tool_manager.openai_tools()
+                    tools = self._tools()
                     sys_hint, ctx_kw = self._split_prompt_context(
                         identity=identity, social_note=social_note, bg_ctx=bg_ctx
                     )
@@ -2368,6 +2463,17 @@ class VoiceCallBridge:
                         for seg in splitter.flush():
                             await _speak_segment(seg, tone_override=explicit_tone)
                         for tc in ev.tool_calls:
+                            if tc.get("name") == "gesture" and self._moves is not None:
+                                asked = parse_tool_arguments(tc.get("arguments"))
+                                line = str(asked.get("comment") or "").strip()[:140]
+                                if line and not full_reply_parts:
+                                    full_reply_parts.append(line)
+                                    await self.broadcast({"type": "assistant.text_delta", "text": line})
+                                    for seg in [*splitter.push(line), *splitter.flush()]:
+                                        await _speak_segment(seg, tone_override=explicit_tone)
+                                self._track_aux(self.perform(
+                                    entity, str(asked.get("name") or "")[:40], str(asked.get("description") or "")[:600]))
+                                continue
                             task = await self.tool_manager.spawn(
                                 str(tc.get("id") or ""),
                                 str(tc.get("name") or ""),
@@ -2383,12 +2489,10 @@ class VoiceCallBridge:
                     elif ev.kind == "call_tool":
                         await self.broadcast({"type": "call.tool", "tool": ev.meta})
                     elif ev.kind == "direct":
-                        dpayload: dict[str, Any] = {"source": "bot"}
                         if ev.mood:
-                            dpayload["mood"] = ev.mood
+                            await http.post(f"{self.engine_url}/v1/live/direct", json={"source": "bot", "mood": ev.mood})
                         if ev.gesture:
-                            dpayload["gesture"] = ev.gesture
-                        await http.post(f"{self.engine_url}/v1/live/direct", json=dpayload)
+                            self._track_aux(self.perform(entity, ev.gesture, ev.text))
                     elif ev.kind == "overlay" and ev.image_b64:
                         if self.hub is not None and hasattr(self.hub, "set_overlay"):
                             try:
@@ -2600,7 +2704,7 @@ def mount_bridge_routes(
                 try:
                     if bridge.config.get("_registration"):
                         await bridge.adapter.close()
-                        bridge.history.clear()
+                        bridge.forget_call()
                         bridge.embodiment.reset()
                         bridge._reset_drama_voice_history()
                         bridge._session_warmed = False
@@ -2756,7 +2860,7 @@ def mount_bridge_routes(
                             bridge._call_job_id = bridge._motion_job = ""
                             await bridge.adapter.close()
                             tools_enabled = await authorize()
-                        bridge.history.clear()
+                        bridge.forget_call()
                         bridge.embodiment.reset()
                         bridge._reset_drama_voice_history()
                         await ws.send_json({"type": "bridge.history_cleared"})
@@ -2778,7 +2882,7 @@ def mount_bridge_routes(
                     await bridge.barge_in(reason="call_closed")
                     adapter.on_job = None
                     await adapter.close()
-                    bridge.history.clear()
+                    bridge.forget_call()
                     bridge.embodiment.reset()
                     bridge._reset_drama_voice_history()
                     bridge._session_warmed = False

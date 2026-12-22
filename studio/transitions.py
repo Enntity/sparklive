@@ -97,6 +97,36 @@ def _edge_cost(edge, *, stop=True):
                      for a, b in zip(velocity, velocity[1:])) * 512 / 160)
 
 
+def _glide(frames, home, span):
+    """The last `span` frames played at an even, easing pace that is still slightly moving at the
+    portrait, where the next clip carries on. A full stop there shows as a pause."""
+    from gateway.trajectory import _flow, _luma
+
+    path = [*frames[-span - 1:], home]
+    images = [_luma(frame) for frame in path]
+    def change(i):
+        """How far a step goes, in 512px pixels, or how much the picture changes where nothing moves."""
+        moved = np.percentile(np.linalg.norm(_flow(images[i], images[i + 1])[22:130:3, 29:131:3], axis=2), 85) * 3.2
+        return max(.12, float(moved), float(np.sqrt(np.mean((path[i][::2, ::2].astype("f") - path[i + 1][::2, ::2]) ** 2))) / 4)
+
+    steps = [change(i) for i in range(len(path) - 1)]  # a held frame still takes a little of the time
+    covered = np.concatenate([[0], np.cumsum(steps)])
+    total, count = covered[-1], len(steps)
+    pace = min(steps[0] * count, 2.5 * total)  # carry on at the speed of the frame before
+    arrive = .6 * total
+    x = np.arange(1, count) / count
+    at = np.interp(pace * (x**3 - 2 * x**2 + x) + total * (3 * x**2 - 2 * x**3) + arrive * (x**3 - x**2),
+                   covered, np.arange(count + 1))
+    return [*frames[:-span], *(_retime(path[int(t)], path[min(int(t) + 1, count)], float(t - int(t))) for t in at)]
+
+
+def paced(frames, home):
+    """A take that hurries to or from the portrait, or waits just short of it, given its time back.
+    The return keeps its own frames and its length: the pause is spent on the journey."""
+    out = _glide(_glide(list(frames)[::-1], home, 24)[::-1], home, min(48, len(frames) // 2))
+    return [home, *out[1:]]
+
+
 def finish_edges(frames, home, **options):
     """Choose the least abrupt landing from the same take, before encoding."""
     # Keep the original gate and fallback. This pass never requests new video.

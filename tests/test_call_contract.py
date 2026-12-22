@@ -85,6 +85,32 @@ class RegisteredCalls(unittest.TestCase):
         with self.assertRaises(ValueError):
             MindStore(self.root, avatars_root=self.packs)
 
+    def test_a_gesture_learned_here_joins_the_approved_pack(self):
+        pack = self.packs / "third-avatar"
+        (pack / "clips").mkdir(parents=True)
+        (pack / "manifest.json").write_text("{}")
+        self.records.enroll("third", "full", "person-3", ["full"], digest=compute_pack_digest(pack)[0])
+        with self.records.changing("third", pack):
+            (pack / "clips" / "wave.mp4").write_bytes(b"wave")
+        self.assertEqual(MindStore(self.root, avatars_root=self.packs).registry.bound["third"].digest,
+                         compute_pack_digest(pack)[0])
+        # Stopped halfway, the call service still starts, on the pack as it was left.
+        change = self.records.changing("third", pack)
+        change.__enter__()
+        (pack / "clips" / "bow.mp4").write_bytes(b"bow")
+        self.assertEqual(MindStore(self.root, avatars_root=self.packs).registry.bound["third"].digest,
+                         compute_pack_digest(pack)[0])
+        change.__exit__(None, None, None)
+        # What something else changed is never approved along with a clip.
+        (pack / "manifest.json").write_text('{"name": "someone else"}')
+        with self.assertRaises(ValueError):
+            with self.records.changing("third", pack):
+                self.fail("a changed pack was opened for editing")
+        with self.assertRaises(ValueError):
+            MindStore(self.root, avatars_root=self.packs)
+        with self.records.changing("somebody", pack):  # not registered: nothing to follow
+            pass
+
     def test_authenticate_before_adopting_session_capabilities(self):
         for slug, policy in [("alpha", "session"), ("bravo", "persistent")]:
             record = self.records.bound[slug]

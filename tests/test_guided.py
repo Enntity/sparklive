@@ -741,3 +741,38 @@ def test_longer_landing_failure_uses_original_source_without_rerender():
     assert check.call_args_list[0].kwargs["landing_span"] == 8
     assert write.call_count == 2
     np.testing.assert_array_equal(list(write.call_args.args[1]), list(aligned(frames, home)))
+
+
+def test_a_return_that_waits_then_hurries_is_given_an_even_pace():
+    import cv2 as cv
+    from studio.transitions import _edge_cost, paced
+
+    base = cv.GaussianBlur(np.random.default_rng(4).integers(0, 255, (512, 512, 3), dtype=np.uint8), (25, 25), 6)
+    at = lambda x: cv.warpAffine(base, np.float32([[1, 0, x], [0, 1, 0]]), (512, 512), borderMode=cv.BORDER_REFLECT)
+    # Out to 24 px, a long wait there, then home in six frames: what a filmed return can do.
+    way = [*np.linspace(0, 24, 24), *[24] * 42, *np.linspace(20, 4, 6)]
+    frames = [at(x) for x in way]
+    out = paced(frames, base)
+    assert len(out) == len(frames)
+    np.testing.assert_array_equal(out[0], base)
+    assert _edge_cost([*frames[-9:], base]) > 2 * _edge_cost([*out[-9:], base])
+    away = [float(np.abs(f[::4, 32:-32:4].astype("f") - base[::4, 32:-32:4]).mean()) for f in out[-30:]]
+    assert away[-1] < away[0] / 6 and all(b <= a + .5 for a, b in zip(away, away[1:]))
+    # It is still moving where the next clip takes over: a full stop there reads as a pause.
+    step = lambda a, b: float(np.abs(a[::4, 32:-32:4].astype("f") - b[::4, 32:-32:4]).mean())
+    ends = [step(a, b) for a, b in zip(out[-24:], [*out[-23:], base])]
+    assert ends[-1] > np.mean(ends) / 10
+
+
+def test_an_abrupt_take_is_paced_before_another_is_filmed():
+    from studio.guided import assembly
+
+    home = np.full((512, 512, 3), 100, np.uint8)
+    frames = np.stack([home] * 96)
+    with patch.object(assembly, "finish_edges", return_value=([], 3)), \
+         patch.object(assembly, "write_movie") as write, \
+         patch.object(assembly, "aligned", return_value=[]), patch.object(assembly, "paced", return_value=["paced"]), \
+         patch.object(assembly, "decoded", return_value=[]), \
+         patch.object(assembly, "check_edges", side_effect=[assembly.AbruptReturn("a"), ValueError("b"), None]):
+        assembly._write_finished("test", frames, home, retry=True)
+    assert write.call_args.args[1] == ["paced"] and write.call_count == 3

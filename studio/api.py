@@ -83,7 +83,7 @@ def mount_studio_routes(
     packs_root: Path | None = None,
     banks_dir: Path | None = None,
     is_live_active: Callable[[], bool] | None = None,
-    protected_packs=frozenset(),
+    registry=None,
 ) -> None:
     repo_root = Path(__file__).resolve().parent.parent
     eff_packs = Path(packs_root or os.environ.get("SPARKLIVE_PACKS_DIR") or (repo_root / "avatars")).resolve()
@@ -101,8 +101,11 @@ def mount_studio_routes(
 
     profiles = app[DELIVERY_KEY] = {}
 
+    motion_mgr.registry = registry
+
     def require_editable(slug):
-        if slug in protected_packs:
+        """A registered avatar stays as approved. It only learns gestures, which the motion manager sees to."""
+        if motion_mgr.locked(slug):
             raise web.HTTPConflict(text="Registered avatar. Install an approved pack release")
 
     def refresh_voice(slug):
@@ -191,7 +194,6 @@ def mount_studio_routes(
     async def api_delete_motion(req: web.Request) -> web.Response:
         """Delete one clip of an avatar. A standard clip can be made again."""
         slug = slugify_avatar(req.match_info["slug"])
-        require_editable(slug)
         answer = await asyncio.get_running_loop().run_in_executor(
             None, motion_mgr.remove_clip, slug, req.match_info["clip_id"]
         )
@@ -722,6 +724,7 @@ def mount_studio_routes(
                     break
                 if showing(now_on):
                     out["playing"] = True
+                    motion_mgr.played(str(now_on.get("entity") or ""), cid)
                     break
                 if now_on.get("state") == "speaking":  # the engine holds the clip until the speech is over
                     out["waiting"] = "speaking"
@@ -745,11 +748,12 @@ def mount_studio_routes(
         except Exception:
             return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
         slug = slugify_avatar(str(body.get("entity") or body.get("slug") or ""))
-        require_editable(slug)
         if not slug:
             return web.json_response({"ok": False, "error": "entity slug is required"}, status=400)
         clip_ids = body.get("clips") if isinstance(body.get("clips"), list) else None
         custom_clips = body.get("custom_clips") if isinstance(body.get("custom_clips"), list) else None
+        if clip_ids or not custom_clips:
+            require_editable(slug)
         tier = str(body.get("tier") or "core").strip().lower()
         only_missing = bool(body.get("only_missing", False))
         force = bool(body.get("force", False))

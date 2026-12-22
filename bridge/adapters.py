@@ -18,6 +18,7 @@ import asyncio
 from dataclasses import dataclass, field
 import json
 import os
+import re
 import shlex
 import uuid
 from typing import Any, AsyncIterator
@@ -114,6 +115,9 @@ class EchoAdapter(BotAdapter):
         yield BotEvent(kind="turn_end")
 
 
+_COMMENT = re.compile(r'\s*\{\s*"comment"\s*:\s*("(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*")')
+
+
 class OpenAISSEAdapter(BotAdapter):
     """Streaming OpenAI-compatible `/v1/chat/completions` SSE backend with tool calls & Glitter KV warm."""
 
@@ -208,6 +212,17 @@ class OpenAISSEAdapter(BotAdapter):
                 messages.append({"role": "user", "content": effective_user})
         return messages
 
+    def _thinking(self, tools: Any) -> dict[str, Any]:
+        """How the local model may think. With tools it gets a few tokens to choose in: without
+        them it now and then does its choosing aloud, or describes a gesture instead of making it."""
+        if not self.is_local_glitter or not self.reasoning_effort:
+            return {}
+        if self.reasoning_effort != "off":
+            return {"reasoning_effort": self.reasoning_effort}
+        if tools:
+            return {"reasoning_effort": "low", "skip_thinking": False, "thinking_token_budget": 6}
+        return {"reasoning_effort": "off", "skip_thinking": True}
+
     async def warm_prefix(
         self,
         *,
@@ -224,8 +239,7 @@ class OpenAISSEAdapter(BotAdapter):
             "messages": messages,
             "kv_bank": kv_bank,
         }
-        if self.reasoning_effort:
-            payload["reasoning_effort"] = self.reasoning_effort
+        payload.update(self._thinking(tools))
         if tools:
             payload["tools"] = tools
         headers = {
@@ -302,10 +316,7 @@ class OpenAISSEAdapter(BotAdapter):
             "max_tokens": self.max_tokens,
             "stream": True,
         }
-        if self.reasoning_effort and self.is_local_glitter:
-            payload["reasoning_effort"] = self.reasoning_effort
-            if self.reasoning_effort == "off":
-                payload["skip_thinking"] = True
+        payload.update(self._thinking(tools))
         if tools:
             payload["tools"] = tools
             if tool_choice is not None:
@@ -344,6 +355,7 @@ class OpenAISSEAdapter(BotAdapter):
                     return
 
                 tc_acc: dict[int, dict[str, Any]] = {}
+                spoken = False
                 async for raw_line in resp.content:
                     if cancel_event and cancel_event.is_set():
                         return
@@ -363,6 +375,7 @@ class OpenAISSEAdapter(BotAdapter):
                     delta = choices[0].get("delta") or {}
                     content = delta.get("content")
                     if isinstance(content, str) and content:
+                        spoken = True
                         yield BotEvent(kind="text_delta", text=content)
                     delta_tcs = delta.get("tool_calls")
                     if isinstance(delta_tcs, list):
@@ -379,6 +392,11 @@ class OpenAISSEAdapter(BotAdapter):
                                     slot["name"] += str(fn["name"])
                                 if fn.get("arguments"):
                                     slot["arguments"] += str(fn["arguments"])
+                            # What is said along with a gesture comes first: say it while the rest is written.
+                            if not spoken and slot["name"] == "gesture" and (said := _COMMENT.match(slot["arguments"])):
+                                spoken = True
+                                if line := json.loads(said[1]).strip()[:140]:
+                                    yield BotEvent(kind="text_delta", text=line + " ")
                 if tc_acc:
                     norm = self._normalize_tool_calls(tc_acc)
                     if norm:
@@ -879,7 +897,8 @@ class AgentWSAdapter(BotAdapter):
         if mtype == "assistant.text_delta":
             target_q.put_nowait(BotEvent(kind="text_delta", text=str(msg.get("text") or ""), tone=str(msg.get("tone") or "")))
         elif mtype == "assistant.direct":
-            target_q.put_nowait(BotEvent(kind="direct", mood=str(msg.get("mood") or ""), gesture=str(msg.get("gesture") or "")))
+            target_q.put_nowait(BotEvent(kind="direct", mood=str(msg.get("mood") or ""), gesture=str(msg.get("gesture") or ""),
+                                         text=str(msg.get("description") or "")[:600]))
         elif mtype == "assistant.overlay":
             target_q.put_nowait(BotEvent(kind="overlay", image_b64=str(msg.get("image_b64") or ""), caption=str(msg.get("caption") or "")))
         elif mtype == "assistant.clear_overlay":

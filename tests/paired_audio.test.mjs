@@ -198,3 +198,14 @@ test("an aborted WebRTC play cannot mute its WebSocket replacement", async () =>
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(video.muted, false);
 });
+
+test("the avatar takes the stage before the call opens, which would refuse another one", async () => {
+  const client = new SparkLiveClient({ entity: "ren" });
+  const order = [];
+  client.disconnect = async () => {};
+  client.switchEntity = async () => { await null; order.push("switch"); };
+  client._openCallWs = () => order.push("call");
+  client._startWsMediaFallback = async () => {};
+  await client.connect(null, { mic: false });
+  assert.deepEqual(order, ["switch", "call"]);
+});

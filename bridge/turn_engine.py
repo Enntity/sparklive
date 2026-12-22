@@ -105,6 +105,7 @@ class HybridFastVAD:
         # sustained speech required to interrupt. Retain that already-filtered
         # audio for STT without waiting any longer to trigger speech_start.
         self._pre_roll: deque[bytes] = deque(maxlen=max(self._normal_pre_roll, 700 // frame_ms))
+        self._recent: deque[bool] = deque(maxlen=600 // frame_ms)
         self._noise_floor: float = 0.0
         self._active = False
         self._eager_pending = False
@@ -135,6 +136,7 @@ class HybridFastVAD:
     def reset(self) -> None:
         self._residual.clear()
         self._pre_roll.clear()
+        self._recent.clear()
         self._active = False
         self._eager_pending = False
         self._speech_since_eager = False
@@ -178,8 +180,10 @@ class HybridFastVAD:
 
             if not self._active:
                 self._pre_roll.append(frame)
-                if not voiced and self.adaptive_floor:
-                    # Track ambient room noise slowly when clearly quiet
+                self._recent.append(playing and voiced)
+                if not voiced and not playing and self.adaptive_floor:
+                    # Track ambient room noise slowly when clearly quiet. Not during playback, where a
+                    # voice too low to interrupt yet would count as noise and raise its own threshold.
                     if self._noise_floor <= 0.0:
                         self._noise_floor = rms
                     else:
@@ -190,8 +194,11 @@ class HybridFastVAD:
                     if playing:
                         self._barge_in_burst_frames += 1
                     needed = self.barge_in_onset_frames if playing else self.onset_frames
-                    if self._speech_run >= needed:
+                    # Most speech has gaps between its syllables. Somebody talking over a reply is
+                    # heard from one solid stretch, or from a little more in pieces.
+                    if self._speech_run >= needed or sum(self._recent) >= needed * 1.3:
                         self._active = True
+                        self._recent.clear()
                         self._eager_pending = False
                         self._speech_since_eager = False
                         self._silence_run = 0

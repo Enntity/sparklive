@@ -552,26 +552,61 @@ def _bank_files(banks_dir: Path, slug: str) -> tuple[Path, Path]:
 STUDIO_TIERS = ("minimal", "core")  # what the studio builds: a pack of any other tier was made by hand
 
 
-def _studio_bank_manifest(banks_dir: Path, slug: str) -> dict[str, Any] | None:
-    """The manifest of a bank the studio built, and so may change. A hand-made pack's bank is never
-    written here: its clips were compiled with the pack."""
+def _bank_manifest(banks_dir: Path, slug: str) -> dict[str, Any]:
     bank_path, manifest_path = _bank_files(banks_dir, slug)
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return json.loads(manifest_path.read_text(encoding="utf-8")) if bank_path.is_file() else {}
     except (OSError, ValueError):
-        return None
-    return manifest if manifest.get("pack_tier") in STUDIO_TIERS and bank_path.is_file() else None
+        return {}
 
 
-def bank_takes_clips(banks_dir: Path, slug: str) -> bool:
-    """Whether the studio built this avatar's bank, and so may add filmed clips to it."""
-    return _studio_bank_manifest(banks_dir, slug) is not None
+def _studio_bank_manifest(banks_dir: Path, slug: str) -> dict[str, Any] | None:
+    """The manifest of a bank the studio built, and so may change throughout."""
+    manifest = _bank_manifest(banks_dir, slug)
+    return manifest if manifest.get("pack_tier") in STUDIO_TIERS else None
 
 
-def bank_clip_ids(banks_dir: Path, slug: str, *, gestures_only: bool = False) -> set[str]:
-    """The clips in a bank the studio built: the ones it may take out again."""
-    return {str(c.get("id")) for c in (_studio_bank_manifest(banks_dir, slug) or {}).get("clips") or []
-            if not gestures_only or c.get("one_shot")}
+def bank_takes_clips(banks_dir: Path, slug: str, cid: str = "", *, rest: bool = False, locked: bool = False) -> bool:
+    """Whether a filmed clip may go into this avatar's bank. One the studio built takes any. A finished
+    pack, or a `locked` one, takes new moves if its clips share one home, where those start and end
+    too. It keeps the clips it came with, those it rests on above all."""
+    manifest = _bank_manifest(banks_dir, slug)
+    if manifest.get("pack_tier") in STUDIO_TIERS and not locked:
+        return True
+    came_with = {c["id"] for c in manifest.get("clips") or [] if not c.get("added")}
+    return bool(manifest.get("chunked_bookends")) and not rest and cid not in came_with
+
+
+def bank_gestures(banks_dir: Path, slug: str) -> dict[str, bool]:
+    """Every gesture in an avatar's bank, and whether it was added since the avatar was made."""
+    clips = _bank_manifest(banks_dir, slug).get("clips") or []
+    return {str(c.get("id")): bool(c.get("added")) for c in clips if c.get("one_shot")}
+
+
+def bank_clip_ids(banks_dir: Path, slug: str, *, gestures_only: bool = False, locked: bool = False) -> set[str]:
+    """The clips of a bank the studio may take out again: all of one it built, and what it added to another."""
+    manifest = _bank_manifest(banks_dir, slug)
+    built = manifest.get("pack_tier") in STUDIO_TIERS and not locked
+    return {str(c.get("id")) for c in manifest.get("clips") or []
+            if (built or c.get("added")) and (not gestures_only or c.get("one_shot"))}
+
+
+def bank_matches_pack(pack_dir: Path, banks_dir: Path, slug: str) -> bool:
+    """Whether the engine's bank is still the one in the avatar's own folder, if that holds one."""
+    files = (*_bank_files(banks_dir, slug), banks_dir / f"{slug}_voice_ref.json")
+    kept = [(f, pack_dir / "bank" / f.name) for f in files if (pack_dir / "bank" / f.name).is_file()]
+    return all(f.is_file() and f.read_bytes() == copy.read_bytes() for f, copy in kept)
+
+
+def copy_bank_to_pack(pack_dir: Path, banks_dir: Path, slug: str) -> None:
+    """Keep the compiled bank the engine plays in the avatar's own folder too, where another box
+    looks for it (`adopt_shipped_avatars`): a copy of the folder is then the whole avatar."""
+    (pack_dir / "bank").mkdir(parents=True, exist_ok=True)
+    for src in (*_bank_files(banks_dir, slug), banks_dir / f"{slug}_voice_ref.json"):
+        if src.is_file():
+            tmp = pack_dir / "bank" / f".{src.name}.part"
+            shutil.copyfile(src, tmp)
+            os.replace(tmp, pack_dir / "bank" / src.name)
 
 
 def _save_bank(banks_dir: Path, slug: str, tensors: dict[str, Any], manifest: dict[str, Any], clips: dict[str, Any]) -> None:
@@ -587,12 +622,11 @@ def _save_bank(banks_dir: Path, slug: str, tensors: dict[str, Any], manifest: di
 
 
 def remove_bank_clip(banks_dir: Path, slug: str, cid: str) -> bool:
-    """Take a clip out of a studio-built avatar's bank. False when the bank holds no such clip, or
-    is not the studio's to change."""
-    manifest = _studio_bank_manifest(banks_dir, slug)
-    clips = {c["id"]: c for c in (manifest or {}).get("clips") or []}
-    if manifest is None or clips.pop(cid, None) is None:
+    """Take a clip out of an avatar's bank. False when it holds no such clip the studio may remove."""
+    if cid not in bank_clip_ids(banks_dir, slug):
         return False
+    manifest = _bank_manifest(banks_dir, slug)
+    clips = {c["id"]: c for c in manifest["clips"] if c["id"] != cid}
     _save_bank(banks_dir, slug, _read_safetensors(_bank_files(banks_dir, slug)[0]), manifest, clips)
     return True
 
@@ -600,7 +634,7 @@ def remove_bank_clip(banks_dir: Path, slug: str, cid: str) -> bool:
 def add_bank_clip(
     banks_dir: Path, slug: str, spec: dict[str, Any], dtype: str, shape: list[int], latents: bytes
 ) -> None:
-    """Put a filmed clip into a studio-built avatar's bank as latents, the form a hand-made pack
+    """Put a filmed clip into an avatar's bank as latents, the form a hand-made pack
     keeps its clips in. Idle, gesture and speech then come out of one decoder, so one hands off to
     the next without a seam.
 
@@ -630,8 +664,10 @@ def add_bank_clip(
         "num_chunks": chunks,
     }
     tensors[f"clip.{cid}"] = (dtype, shape, latents)
-    if manifest.get("pack_tier") != "full":
+    if manifest.get("pack_tier") in STUDIO_TIERS:
         manifest["pack_tier"] = "core"
+    if spec.get("added") or manifest["pack_tier"] not in STUDIO_TIERS:
+        clips[cid]["added"] = True
     _save_bank(banks_dir, slug, tensors, manifest, clips)
 
 
@@ -1537,6 +1573,9 @@ def build_avatar_pack(
             except Exception as exc:
                 warnings.append(f"live register of the re-read voice skipped: {exc}")
 
+    if compiled:
+        copy_bank_to_pack(pack_dir, banks_dir, slug)  # the calibration compares its voice with the pack's
+
     # 7. Calibrate off the call path, after the main voice is final.
     voice_registers = ["warm"]
     if mint_registers and registered_live and voice_ref_file.is_file():
@@ -1596,6 +1635,8 @@ def build_avatar_pack(
         except Exception as exc:
             warnings.append(f"local motion skipped: {exc}")
 
+    if compiled:
+        copy_bank_to_pack(pack_dir, banks_dir, slug)
     _emit("done", f"{name.strip()} is live!", 100)
 
     return AvatarBuildResult(

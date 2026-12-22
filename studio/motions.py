@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
@@ -36,7 +37,10 @@ from .builder import (
     LISTENING_NOD,
     add_bank_clip,
     bank_clip_ids,
+    bank_gestures,
+    bank_matches_pack,
     bank_takes_clips,
+    copy_bank_to_pack,
     filmed_clips_dir,
     register_avatar_live,
     remove_avatar,
@@ -62,6 +66,8 @@ _CAMERA = " Static camera, same framing and lighting throughout."
 # own contrast; the clips of a hand-made pack come home to about 0.08 and move at 0.012-0.022, and
 # an idle filmed here comes home to about 0.06 once it is on the portrait's tones.
 MAX_TAKES = 3
+# How many gestures of its own an avatar keeps, besides the standard moves and those it came with.
+GESTURES_KEPT = max(1, int(os.environ.get("SPARKLIVE_GESTURES_KEPT") or 24))
 # Keep the same 87-frame return and full model context. On repeated
 # excursions, hand off earlier while the subject is still listening.
 REST_FREE_FRAMES = (33, 57, 33, 57)
@@ -218,6 +224,7 @@ STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
         "prompt_key": "std_smile",
         "aliases": ["happy"],
         "prompt": "A genuine warm smile slowly blooming with relaxed eyes.",
+        "max_takes": 5,  # its way home misses more often than other moves
     },
     {
         "id": "laugh",
@@ -543,6 +550,15 @@ def _validate_adaptive_cut(
         raise RuntimeError("Studio could not verify the chosen cut, carry and return lengths.")
 
 
+def _another_turn(specs: list[dict[str, Any]], idx: int, planned: int) -> bool:
+    """In a batch, a clip whose every take missed is filmed once more after the others, with new
+    takes, so that an avatar is finished without anyone asking."""
+    again = 1 < planned > idx
+    if again:
+        specs.append(specs[idx])
+    return again
+
+
 @dataclass
 class MotionForgeManager:
     """Coordinates automatic missing-motion backfill and on-demand Avatar Studio clip forging."""
@@ -563,6 +579,7 @@ class MotionForgeManager:
     # Only a browser calibration lives on the shared avatar mount. Offline
     # CLI jobs use absolute scratch paths on the engine host.
     source_mount: Path | None = None
+    registry: Any = None  # the registered avatars, which stay as approved but for the gestures they learn
     _tasks: dict[str, asyncio.Task[Any]] = field(default_factory=dict, init=False, repr=False)
     _clip_state: dict[str, dict[str, str]] = field(default_factory=dict, init=False, repr=False)
     # One clip is filmed at a time on this box, whichever manager asks: they write the same banks.
@@ -575,6 +592,12 @@ class MotionForgeManager:
 
     def _base(self) -> str:
         return self.engine_url.rstrip("/")
+
+    def locked(self, slug: str) -> bool:
+        return self.registry is not None and slug in self.registry.bound
+
+    def _changing(self, slug: str) -> Any:
+        return self.registry.changing(slug, self._pack_dir(slug)) if self.registry else nullcontext()
 
     def _pack_dir(self, slug: str) -> Path:
         return (self.packs_root / f"{slug}-avatar").resolve()
@@ -653,7 +676,7 @@ class MotionForgeManager:
         """Where a clip of an avatar the studio made is kept besides the bank: its film, the engine's
         copy when it stayed as filmed, and the copy a starter avatar arrived with, which would be
         adopted again. A hand-made pack's files are not the studio's: for one, nothing."""
-        if not studio_made(self._pack_dir(slug), self.banks_dir, slug):
+        if not (studio_made(self._pack_dir(slug), self.banks_dir, slug) or cid in bank_clip_ids(self.banks_dir, slug)):
             return []
         engine_kept = filmed_clips_dir(slug)
         kept = [
@@ -693,23 +716,83 @@ class MotionForgeManager:
         title = str(spec.get("title") or cid.replace("-", " ").title())
         if spec.get("is_base_idle"):
             return {"ok": False, "status": 409, "error": f"{title} is a clip the avatar rests on, so it stays."}
+        if self.locked(slug) and cid not in bank_clip_ids(self.banks_dir, slug, locked=True):
+            return {"ok": False, "status": 409, "error": f"{title} came with this avatar, so it stays."}
         if not self._filming.acquire(blocking=False):  # a filming writes the same bank
             return {"ok": False, "status": 409, "error": "A clip is being made. Delete this one when it is done."}
         try:
             files = self._clip_files(slug, cid)
             if not (files or cid in bank_clip_ids(self.banks_dir, slug)):
                 return {"ok": False, "status": 404, "error": f"{title} is not a clip the studio can delete."}
-            for path in files:
-                path.unlink(missing_ok=True)
-            in_bank = remove_bank_clip(self.banks_dir, slug, cid)
-            self._update_pack_manifest_clip(slug, cid, None)
-            self._deleted.setdefault(slug, set()).add(cid)
-            for remembered in (self._clip_state, self._clip_meta):
-                remembered.get(slug, {}).pop(cid, None)
+            with self._changing(slug):
+                in_bank = self._take_out(slug, cid)
         finally:
             self._filming.release()
         self._show_new_bank(slug, [{"compiled": in_bank}])
         return {"ok": True, "status": 200, "deleted": cid}
+
+    def _take_out(self, slug: str, cid: str) -> bool:
+        """Remove a clip and everything remembered of it. True when it was in the bank."""
+        for path in self._clip_files(slug, cid):
+            path.unlink(missing_ok=True)
+        if in_bank := remove_bank_clip(self.banks_dir, slug, cid):
+            copy_bank_to_pack(self._pack_dir(slug), self.banks_dir, slug)
+        self._update_pack_manifest_clip(slug, cid, None)
+        self._deleted.setdefault(slug, set()).add(cid)
+        for remembered in (self._clip_state, self._clip_meta):
+            remembered.get(slug, {}).pop(cid, None)
+        return in_bank
+
+    def _forget_oldest(self, slug: str) -> None:
+        """Keep the gestures an avatar learned to a number, dropping those played longest ago. The
+        standard moves and the clips an avatar came with are not counted."""
+        def played(cid: str) -> float:
+            film = self._clips_dir(slug) / f"{cid}.mp4"
+            return film.stat().st_mtime if film.is_file() else 0.0
+
+        learned = [cid for cid, added in bank_gestures(self.banks_dir, slug).items() if added and cid not in _CATALOG_BY_ID]
+        for cid in sorted(learned, key=played, reverse=True)[GESTURES_KEPT:]:
+            self._take_out(slug, cid)
+
+    def played(self, slug: str, cid: str) -> None:
+        """Keep when a gesture was last played, on its film, for `_forget_oldest`."""
+        film = self._clips_dir(slug) / f"{cid}.mp4"
+        if film.is_file():
+            os.utime(film)
+
+    def _learns(self, slug: str) -> bool:
+        return (self._pack_dir(slug) / "identity" / "home.png").is_file() and bank_takes_clips(self.banks_dir, slug)
+
+    def learn(self, slug: str, name: str, prompt: str = "") -> str:
+        """The clip that shows a gesture this avatar was asked for. One it does not have is filmed now,
+        which this waits for, and kept in its pack for the next time. "" for what is no gesture."""
+        cid = canon_motion_id(name[:60])
+        if cid.startswith("idle-"):
+            return ""
+        if cid in bank_gestures(self.banks_dir, slug):
+            self.played(slug, cid)
+            return cid
+        if cid in ("", "none", *IDLE_MOODS):
+            return cid
+        has = self.inspect_entity_motions(slug)
+        if not has["learns"] or cid in {c["id"] for c in [*has["standard"], *has["custom"]] if c["status"] == "ready"}:
+            return cid  # one the engine keeps as it was filmed, or its to make what it can of
+        own = prompt and cid not in _CATALOG_BY_ID
+        # A description of the hands alone, without the gesture's name, is filmed as just that.
+        prompt = f"{cid.replace('-', ' ').capitalize()}: {prompt}"
+        spec = self._select_specs(
+            slug, clip_ids=None if own else [cid], custom_clips=[{"id": cid, "prompt": prompt}] if own else None
+        )[0]
+        states = self._clip_state.setdefault(slug, {})
+        states[cid] = "generating"
+        try:
+            res = self.forge_single_motion_sync(slug, {**spec, "added": True})
+        except Exception:
+            states[cid] = "missing"
+            raise
+        states[cid] = "ready"
+        self._show_new_bank(slug, [res])
+        return cid
 
     def inspect_entity_motions(self, slug: str) -> dict[str, Any]:
         """Return unified Ready / Generating / Missing inventory across Glitter + local Studio clips."""
@@ -849,6 +932,8 @@ class MotionForgeManager:
             "entity": slug,
             "engine": "ltx25" if has_ltx_forge else ("wan_motion" if has_wan else "none"),
             "motion_forge": has_ltx_forge,
+            "learns": has_ltx_forge and self._learns(slug),
+            "learned": [c for c, added in bank_gestures(self.banks_dir, slug).items() if added],
             "video_gen": bool(caps.get("video_gen")),
             "auto_forge_enabled": self.auto_forge_enabled,
             "auto_forging": bool(task is not None and not task.done()),
@@ -881,13 +966,31 @@ class MotionForgeManager:
         cid = canon_motion_id(str(spec.get("id") or ""))
         if not cid:
             raise ValueError("motion clip id is required")
+        if self.locked(slug):
+            if not bank_takes_clips(self.banks_dir, slug, cid, rest=spec.get("one_shot") is False, locked=True) or (
+                    (clips / f"{cid}.mp4").is_file() and cid not in bank_clip_ids(self.banks_dir, slug, locked=True)):
+                raise ValueError(f"{cid.replace('-', ' ').title()} came with this avatar, so it stays.")
+            # What follows approves the pack as it then is, so only the new gesture may be new in it.
+            self.registry.approved(slug, self._pack_dir(slug))
+            if not bank_matches_pack(self._pack_dir(slug), self.banks_dir, slug):
+                raise ValueError("The engine's copy of this avatar is not the approved one.")
         with tempfile.TemporaryDirectory(prefix=".take-", dir=clips) as tmp:
             trial = Path(tmp) / f"{cid}.mp4"
             res = self._film_take(slug, spec, trial=trial, **how)
+            if self.locked(slug) and not res.get("compiled"):
+                raise ValueError("A registered avatar only learns gestures its bank can hold.")
             if res.get("ok") and trial.is_file():
-                saved = trial.replace(clips / trial.name)
-                res["mp4_path"] = str(saved)
-                self._update_pack_manifest_clip(slug, cid, {**spec, "review": res.get("review")})
+                with self._changing(slug):
+                    try:
+                        saved = trial.replace(clips / trial.name)
+                        res["mp4_path"] = str(saved)
+                        self._update_pack_manifest_clip(slug, cid, {**spec, "review": res.get("review")})
+                        if res.get("compiled"):
+                            self._forget_oldest(slug)
+                            copy_bank_to_pack(self._pack_dir(slug), self.banks_dir, slug)
+                    except OSError:
+                        self._take_out(slug, cid)  # not one half in the bank and half in the pack
+                        raise
             return res
 
     def film_source_motion(
@@ -996,7 +1099,7 @@ class MotionForgeManager:
                 # mood's name: in a bank its name would take the mood's.
                 **(
                     {"bank_latents": True}
-                    if source_home or (bank_takes_clips(self.banks_dir, slug) and not (one_shot and cid in IDLE_MOODS))
+                    if source_home or (bank_takes_clips(self.banks_dir, slug, cid, rest=rest) and not (one_shot and cid in IDLE_MOODS))
                     else {}
                 ),
             }
@@ -1068,9 +1171,13 @@ class MotionForgeManager:
                 # followed by a dissolve can hide an unfinished expression.
                 accent = (not one_shot and not rest and not enqueue and not timing
                           and caps.get("studio_landing"))
-                if (standard and decoupled and (rest or accent or cid == "laugh")
+                # A gesture in somebody's own words has no timing: the cut is found in the take.
+                own = one_shot and not standard and caps.get("studio_landing")
+                if (decoupled and (own or standard and (rest or accent or cid == "laugh"))
                         and caps.get("adaptive_cut") and request.get("image_path")
                         and request.get("bank_latents")):
+                    if own:
+                        compact = True
                     if accent:
                         # A shorter free pass keeps an expressive beat brief.
                         # Return to listening instead of performing it again.
@@ -1213,7 +1320,7 @@ class MotionForgeManager:
                 add_bank_clip(
                     self.banks_dir,
                     slug,
-                    {**spec, "id": cid, "one_shot": one_shot, "mood": mood},
+                    {**spec, "id": cid, "one_shot": one_shot, "mood": mood, "added": spec.get("added") or self.locked(slug)},
                     dtype, shape, data,
                 )
             meta = {
@@ -1359,6 +1466,7 @@ class MotionForgeManager:
                     "one_shot": bool(cc.get("one_shot", cat != "idle")),
                     "decoupled": bool(cc.get("decoupled", True)),
                     "prompt": str(cc.get("prompt") or f"Give a natural {cid.replace('-', ' ')}."),
+                    "added": True,
                 }
             )
         if only_missing and not force:
@@ -1443,7 +1551,8 @@ class MotionForgeManager:
         async def _worker() -> dict[str, Any]:
             forged: list[dict[str, Any]] = []
             errors: list[dict[str, str]] = []
-            for spec in specs:
+            planned = len(specs)
+            for idx, spec in enumerate(specs):
                 cid = spec["id"]
                 await self._wait_for_standby_gpu(require_zero_viewers=background)
                 self._clip_state.setdefault(slug, {})[cid] = "generating"
@@ -1454,8 +1563,11 @@ class MotionForgeManager:
                     self._clip_state.setdefault(slug, {})[cid] = "ready"
                     forged.append(res)
                 except Exception as exc:
-                    self._clip_state.setdefault(slug, {})[cid] = "missing"
-                    errors.append({"id": cid, "error": str(exc)})
+                    print(f"[studio] {slug}/{cid}: {exc}", flush=True)
+                    again = _another_turn(specs, idx, planned)
+                    self._clip_state.setdefault(slug, {})[cid] = "queued" if again else "missing"
+                    if not again:
+                        errors.append({"id": cid, "error": str(exc)})
             await loop.run_in_executor(None, self._show_new_bank, slug, forged)
             return {"ok": len(errors) == 0, "entity": slug, "forged": forged, "errors": errors}
 
@@ -1505,6 +1617,7 @@ class MotionForgeManager:
         states = self._clip_state.setdefault(slug, {})
         filming: asyncio.Future[dict[str, Any]] | None = None
         shown = False
+        planned = len(specs)
         try:
             for idx, spec in enumerate(specs):
                 cid = spec["id"]
@@ -1567,6 +1680,9 @@ class MotionForgeManager:
                         "elapsed_s": round(time.monotonic() - t0, 2),
                     }
                 except Exception as exc:
+                    if _another_turn(specs, idx, planned):
+                        yield {"type": "clip_again", "id": cid, "error": str(exc)}
+                        continue
                     errors.append({"id": cid, "error": str(exc)})
                     yield {
                         "type": "clip_done",

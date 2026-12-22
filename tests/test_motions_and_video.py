@@ -10,8 +10,10 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
+from unittest.mock import patch
 
 from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase, TestServer
@@ -431,6 +433,107 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertFalse(filmed["idle-warm"].get("bank_latents"))
         self.assertEqual((bank.read_bytes(), manifest.read_bytes()), before)
         self.assertEqual(self.registered, [])
+
+    async def test_a_finished_pack_takes_new_moves_and_keeps_the_clips_it_came_with(self):
+        from studio.builder import _read_safetensors
+
+        bank, manifest = await self._build_nova_bank()
+        await self._film("nod")
+        pack = self.packs_dir / "nova-avatar"
+        for file in (manifest, pack / "manifest.json"):
+            file.write_text(json.dumps({**json.loads(file.read_text()), "pack_tier": "full", "chunked_bookends": True}))
+        nod = _read_safetensors(bank)["clip.nod"]
+        self.glitter_requests.clear()
+        async with self.client.post("/v1/studio/motions/ensure", json={
+            "entity": "nova", "clips": ["thumbs-up", "nod", "idle-warm"], "background": False, "force": True,
+        }) as r:
+            self.assertTrue((await r.json())["ok"])
+        filmed = {b["id"]: b for path, b in self.glitter_requests if path == "/v1/live/forge_gesture"}
+        self.assertEqual([cid for cid, b in filmed.items() if b.get("bank_latents")], ["thumbs-up"])
+        meta = json.loads(manifest.read_text())
+        self.assertEqual((meta["pack_tier"], [c["id"] for c in meta["clips"]]), ("full", ["nod", "thumbs-up"]))
+        self.assertEqual(_read_safetensors(bank)["clip.nod"], nod)
+        # the avatar's own folder carries what the engine plays, so a copy of it brings the new move
+        for file in (bank, manifest):
+            self.assertEqual((pack / "bank" / file.name).read_bytes(), file.read_bytes())
+        # a move added here can be taken out again; one the pack came with cannot
+        for cid, status in (("nod", 404), ("thumbs-up", 200)):
+            async with self.client.delete(f"/v1/studio/motions/nova/{cid}") as r:
+                self.assertEqual(r.status, status)
+        self.assertEqual([c["id"] for c in json.loads(manifest.read_text())["clips"]], ["nod"])
+        self.assertFalse((pack / "clips" / "thumbs-up.mp4").exists())
+        self.assertEqual((pack / "bank" / bank.name).read_bytes(), bank.read_bytes())
+
+    async def test_an_avatar_learns_the_gestures_it_is_asked_for_and_forgets_the_oldest(self):
+        from studio import motions
+        from studio.api import MOTION_MANAGER_KEY
+
+        bank, manifest = await self._build_nova_bank()
+        await self._film("nod")
+        manager = self.app[MOTION_MANAGER_KEY]
+        learn = lambda *a: asyncio.to_thread(manager.learn, "nova", *a)
+        filmed = lambda: [b["id"] for path, b in self.glitter_requests if path == "/v1/live/forge_gesture"]
+        self.glitter_requests.clear()
+        with patch.object(motions, "GESTURES_KEPT", 2):
+            self.assertEqual(await learn("Blow a Kiss", "Blow a kiss toward the camera."), "blow-a-kiss")
+            self.assertEqual(await learn("blow a kiss"), "blow-a-kiss")
+            self.assertEqual(await learn("nod"), "nod")
+            self.assertEqual(filmed(), ["blow-a-kiss"])  # once: afterwards it is the avatar's own
+            pack = json.loads((self.packs_dir / "nova-avatar" / "manifest.json").read_text())
+            self.assertIn("Blow a kiss: Blow a kiss toward the camera.", json.dumps(pack))
+            await learn("salute", "Give a crisp salute.")
+            for age, cid in ((90, "nod"), (60, "blow-a-kiss"), (30, "salute")):
+                then = time.time() - age
+                os.utime(self.packs_dir / "nova-avatar" / "clips" / f"{cid}.mp4", (then, then))
+            await learn("blow a kiss")  # used again, so the salute is now the oldest
+            await learn("thumbs-up")  # a standard move, and the avatar's for good
+            await learn("bow", "Bow politely.")
+        self.assertEqual([c["id"] for c in json.loads(manifest.read_text())["clips"]],
+                         ["nod", "blow-a-kiss", "thumbs-up", "bow"])
+        self.assertFalse((self.packs_dir / "nova-avatar" / "clips" / "salute.mp4").exists())
+        self.glitter_requests.clear()
+        # How an avatar rests, and its moods, are not gestures to be learned in passing.
+        self.assertEqual(await learn("idle-warm", "Stare."), "")
+        self.assertEqual(await learn("smile"), "smile")
+        self.assertEqual(filmed(), [])
+
+    async def test_a_registered_avatar_learns_gestures_and_keeps_what_was_approved(self):
+        from bridge.call_contract import Registry
+        from gateway.pack_sync import compute_pack_digest
+        from studio.api import MOTION_MANAGER_KEY
+
+        _, manifest = await self._build_nova_bank()
+        await self._film("nod")
+        pack = self.packs_dir / "nova-avatar"
+        with tempfile.TemporaryDirectory() as state:
+            registry = Registry(state)
+            registry.enroll("nova", "lite", "session-nova", ["node"], digest=compute_pack_digest(pack)[0])
+            manager = self.app[MOTION_MANAGER_KEY]
+            manager.registry = registry
+            try:
+                self.assertEqual(await asyncio.to_thread(manager.learn, "nova", "bow", "Bow politely."), "bow")
+                with self.assertRaises(ValueError):
+                    await asyncio.to_thread(manager.forge_single_motion_sync, "nova", {"id": "nod", "prompt": "Nod."})
+                self.assertEqual(manager.remove_clip("nova", "nod")["status"], 409)
+                self.assertEqual((await asyncio.to_thread(manager.remove_clip, "nova", "bow"))["status"], 200)
+                # Nothing but the gesture is approved with it: not another voice, nor what no bank can hold.
+                voice = self.banks_dir / "nova_voice_ref.json"
+                approved = voice.read_bytes() if voice.is_file() else b"{}"
+                (pack / "bank").mkdir(exist_ok=True)
+                (pack / "bank" / voice.name).write_bytes(approved)
+                registry._repin("nova", pack)
+                voice.write_text('{"voice": "someone else"}')
+                with self.assertRaisesRegex(ValueError, "not the approved one"):
+                    await asyncio.to_thread(manager.learn, "nova", "bow", "Bow politely.")
+                voice.write_bytes(approved)
+                self.engine_compiles = False
+                with self.assertRaisesRegex(ValueError, "only learns"):
+                    await asyncio.to_thread(manager.learn, "nova", "bow", "Bow politely.")
+                self.assertFalse((pack / "clips" / "bow.mp4").exists())
+            finally:
+                manager.registry = None
+            self.assertEqual(Registry(state).bound["nova"].digest, compute_pack_digest(pack)[0])
+        self.assertEqual([c["id"] for c in json.loads(manifest.read_text())["clips"]], ["nod"])
 
     async def test_an_engine_that_cannot_compile_keeps_the_clip_as_filmed(self):
         bank, manifest = await self._build_nova_bank()
@@ -1248,6 +1351,32 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             after = await r.json()
         self.assertEqual([(c["id"], c["status"]) for c in after["custom"]], [("salute", "ready")])
 
+    async def test_a_batch_comes_back_to_a_clip_whose_takes_all_missed(self):
+        from studio.api import MOTION_MANAGER_KEY
+
+        manager = self.app[MOTION_MANAGER_KEY]
+        filmed = []
+
+        def film(slug, spec, **_):
+            filmed.append(spec["id"])
+            if filmed == ["nod"] or spec["id"] == "wave":
+                raise RuntimeError("no take came home")
+            return {"ok": True}
+
+        with patch.object(manager, "forge_single_motion_sync", film):
+            events = await self._stream(clips=["nod", "wave", "thumbs-up"])
+            self.assertEqual(filmed, ["nod", "wave", "thumbs-up", "nod", "wave"])
+            self.assertEqual([(e["id"], e["ok"]) for e in events if e["type"] == "clip_done"],
+                             [("thumbs-up", True), ("nod", True), ("wave", False)])
+            self.assertEqual([e["id"] for e in events[-1]["errors"]], ["wave"])
+            filmed.clear()
+            out = await manager.ensure_standard_motions("nova", clip_ids=["nod", "wave"], background=False)
+            self.assertEqual(filmed, ["nod", "wave", "nod", "wave"])
+            self.assertEqual([e["id"] for e in out["errors"]], ["wave"])
+            filmed.clear()
+            await self._stream(clips=["wave"])  # somebody waits for this one: they decide
+            self.assertEqual(filmed, ["wave"])
+
     async def test_studio_sse_streams_custom_and_regen_clips(self):
         async with self.client.post(
             "/v1/studio/motions/generate-stream",
@@ -1471,8 +1600,9 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
 
         hub.note_engine_chunk_frames(48, live_world=True)
         self.assertEqual(hub._speak_target_frames(), 72)
-        self.assertEqual(hub._idle_target_frames(), 68)
-        self.assertEqual(hub._idle_low_water(), 52)
+        # In a place, a reply plays over the queued pictures, so more of them are held.
+        self.assertEqual(hub._idle_target_frames(), 122)
+        self.assertEqual(hub._idle_low_water(), 120)
 
         hub.note_engine_chunk_frames(56, live_world=False)
         self.assertEqual(hub._speak_target_frames(), 80)
@@ -1481,8 +1611,8 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
 
         hub.note_engine_chunk_frames(64, live_world=True)
         self.assertEqual(hub._speak_target_frames(), 88)
-        self.assertEqual(hub._idle_target_frames(), 84)
-        self.assertEqual(hub._idle_low_water(), 68)
+        self.assertEqual(hub._idle_target_frames(), 122)
+        self.assertEqual(hub._idle_low_water(), 120)
 
         # Scene transition arms deferred zero-freeze crossfade WITHOUT prematurely emptying frame_q!
         z48 = np.zeros(960, dtype=np.int16)

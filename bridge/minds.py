@@ -152,13 +152,13 @@ class MindStore:
             if brain.get("mode") == "runtime" and not self.legacy_runtime:
                 raise ValueError("This runtime needs a trusted registration")
             return None
+        from .runtime_lite import avatars, enabled
         if record.kind == "lite":
-            from .runtime_lite import enabled
             if not enabled(slug):
                 raise ValueError("Bound local runtime unavailable")
             command = shlex.split(os.environ["SPARKLIVE_LITE_CMD"])
         else:
-            if slug == os.environ.get("SPARKLIVE_LITE_AVATAR"):
+            if slug in avatars():
                 raise ValueError("Conflicting runtime registration")
             command = runtime_command_from_env()
         record.route_check(brain.get("mode"), brain.get("runtime_url", ""), command)
@@ -311,6 +311,8 @@ def presentation_for(mind: dict[str, Any], motions: dict[str, Any] | None = None
             "audioEmotions": list(MOODS),
             "emotions": [c["id"] for c in clips if c.get("category") == "emotion"],
             "gestures": [c["id"] for c in clips if c.get("category") == "gesture"],
+            "learnsGestures": bool((motions or {}).get("learns")),  # any other is filmed when it is asked for
+            "learned": list((motions or {}).get("learned") or ()),  # shown when asked for, never of its own accord
         },
     }
 

@@ -667,7 +667,7 @@ class EmbodimentDirector:
 
     def remember_delivery(self, entity: str, tone: str) -> None:
         """Keep only a committed mood, never speaker audio or conversation text."""
-        self.last_delivery = (tone if tone in VOICE_TONE_CRITERIA else "", time.monotonic())
+        self.last_delivery = (tone if tone in TONE_TO_DIRECTIVE else "", time.monotonic())
         self._delivery_entity = entity
 
     def recent_delivery(self, entity: str, caller: str) -> str:

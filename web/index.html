@@ -1574,7 +1574,8 @@ function wire(client) {
     const ev = e.detail || {};
     if (ev.type === "bridge.hello") {
       const caps = S.health?.capabilities;
-      canDream = !!(ev.sessionTools && ev.config?.kind === "enntity-runtime-lite" &&
+      // Every mind of this studio's is told where the call is. A runtime that calls in from elsewhere is not moved.
+      canDream = !!((ev.sessionTools || ev.config?.kind !== "enntity-runtime") &&
         caps?.ltx_video && caps?.ltx_prompt_encoder);
     }
     if (ev.type === "bridge.hello" && ev.localReview === true && !reviews.has(client)) {
@@ -1912,7 +1913,8 @@ async function forge(payload, title) {
       } else if (ev.type === "clip_start") {
         Object.assign(S.forge, { id: ev.id, title: ev.title, index: ev.index, total: ev.total, take: 1, of: 1, missed: "" });
         if (c) c.status = "generating";
-      } else if (ev.type === "clip_take") Object.assign(S.forge, { take: ev.take, of: ev.of, missed: ev.missed });
+      } else if (ev.type === "clip_again") { if (c) c.status = "queued"; }
+      else if (ev.type === "clip_take") Object.assign(S.forge, { take: ev.take, of: ev.of, missed: ev.missed });
       else if (ev.type === "clip_done") {
         if (c) c.status = ev.ok ? "ready" : c.was || "missing";
         (ev.ok ? made : failed).push({ id: ev.id, title: ev.title, why: String(ev.error || "").replace(/ of '.*?'/, ""), take: /^no take/.test(ev.error || "") });

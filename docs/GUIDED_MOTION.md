@@ -81,7 +81,9 @@ motion still allowed. The join must reach 35 dB on the 160-pixel luma
 review grid and at least 31 dB for each full-resolution RGB step through
 the cut. A return below 35 dB RGB must also pass a local acceleration
 check. Studio checks the cut again after encoding. A failed landing can
-retry the timing of the same take without another model run.
+retry the timing of the same take without another model run. If that is
+not enough, the opening and the return are paced again, frame by frame,
+into an even movement that ends on the portrait.
 
 The preview uses the same shared opening for each cycle. In `review.json`,
 `home_db` measures opening fidelity and `edge_db` measures the weakest

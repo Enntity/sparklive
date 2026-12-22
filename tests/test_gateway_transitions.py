@@ -112,7 +112,7 @@ def test_barge_in_flushes_av_queues_in_lockstep_and_arms_listening_crossfade():
     hub.has_live_rgb = True
     hub.has_live_frame = True
     hub.speaking_hint = True
-    hub._live_world_mode = True  # the studio continues from the frame on screen instead
+    hub._active_chunk_frames = 56  # a face in a dream. The studio continues from the frame on screen
 
     z48 = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
     for _ in range(12):
@@ -280,7 +280,7 @@ def test_explicit_legacy_immediate_onset_trims_only_idle_pairs(monkeypatch):
         assert len(hub.frame_q) == 5  # keep moving until speech arrives
         assert hub._trim_speech_queue() == 5 - len(expected)
         assert [f.seq for f in hub.frame_q] == expected
-        assert hub.frame_q.maxlen == 180
+        assert hub.frame_q.maxlen == 240
 
 
 def test_unconnected_peer_cancels_blocked_microphone_and_ignores_late_tracks():
@@ -866,3 +866,36 @@ def test_pacing_spaces_video_fragments_with_a_per_picture_deadline(monkeypatch):
     asyncio.run(run())
     assert data == packets
     assert waits == [(n, .001) for n in (1, 2, 3, 4, 32, 33, 34, 35)]
+
+
+def test_a_voice_over_starts_on_the_pictures_already_queued():
+    zero, voice = np.zeros(960, np.int16), np.ones(960, np.int16)
+
+    def pairs(names, sound=False):
+        return [PreparedFrame(None, n.encode(), b"\x01\x00" if sound else b"", ((voice, voice) if sound else (zero, zero)), sound)
+                for n in names]
+
+    def queued(hub):
+        return "".join(f.jpeg.decode() + ("!" if f.is_speaking else "") for f in hub.frame_q)
+
+    hub = GlitterMediaHub("http://127.0.0.1:1")
+    hub.note_engine_chunk_frames(32, live_world=True)
+    hub._enqueue(pairs("abcde"))
+    assert hub._spare_idle() == 5 and hub._trim_speech_queue() == 0
+    hub._enqueue(pairs(["", ""], True))  # sound alone
+    hub._enqueue(pairs("fg", True))  # sound with its own pictures
+    assert queued(hub) == "a!b!c!d!efg"
+    assert hub._voice_ahead() == 4 and hub._spare_idle() == 3
+    assert all(bool(f.pcm44) == f.is_speaking == bool(f.pcm48_pkts[0].any()) for f in hub.frame_q)
+    # The voice can outrun the pictures. New ones go under it, not after it.
+    hub._enqueue(pairs([""] * 5, True))
+    assert queued(hub) == "a!b!c!d!e!f!g!!!"
+    hub._enqueue(pairs("hi")[:1])
+    assert queued(hub) == "a!b!c!d!e!f!g!h!!"
+    # An interruption takes back the voice and leaves the pictures.
+    hub.silence_audio_queues()
+    assert queued(hub) == "abcdefgh" and not hub._trans_pending_barge
+    # A face speaks its own frames.
+    hub.note_engine_chunk_frames(24, live_world=False)
+    hub._enqueue(pairs("i", True))
+    assert queued(hub) == "abcdefghi!"

@@ -235,17 +235,18 @@ alternates available lookup gestures during background work.
 
 ### Live video while talking
 
-In a local Lite call with session tools, open **Express → Dream a scene**
+In a call with an avatar whose mind runs here, open **Express → Dream a scene**
 on a host with LTX video and the local prompt encoder. Describe a world
 and select **Start dream**. The call continues while the first video is
 generated. Use **Cancel** during staging or **Wake up** once it appears.
 Hanging up also requests a return to the avatar. If a browser crashes,
 use the existing `POST /v1/live/wake` endpoint to return to the studio.
 
-The dream is local stage direction. The avatar does not receive these
-words or see the scene. Describe it to your conversation partner if you
-want to tell a story together. Speech becomes a voiceover while the scene
-is on screen. Concurrent video generation uses GPU time and may slow replies.
+The avatar's mind is told the words of the scene while it is on screen, so
+you can talk about where you are together. Speech becomes a voiceover: a
+reply starts over the pictures already queued, and an interruption stops
+the voice without changing the picture. Concurrent video generation uses
+GPU time and may slow replies.
 
 ### Giving the caller space
 

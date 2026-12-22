@@ -67,12 +67,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "avatar_direct",
-        "description": "Set the avatar's facial mood or trigger a subtle physical gesture.",
+        "description": "Set the avatar's facial mood or trigger a physical gesture. A gesture it does not know is learned first (about a minute) and kept.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "mood": {"type": "string", "description": "Mood name (e.g. warm, smile, curious, think, surprised, frown)."},
                 "gesture": {"type": "string", "description": "Gesture name (e.g. nod, wave, laugh, shrug, thumbs-up, head-shake)."},
+                "description": {"type": "string", "description": "What a new gesture looks like, e.g. 'Blow a kiss toward the camera with one hand.'"},
             },
         },
     },
@@ -144,6 +145,7 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             payload["mood"] = str(args["mood"])
         if args.get("gesture"):
             payload["gesture"] = str(args["gesture"])
+            payload["description"] = str(args.get("description") or "")
         return _http_json("POST", "/v1/live/direct", payload, timeout=5.0)
 
     if name == "avatar_overlay":

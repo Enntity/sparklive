@@ -100,7 +100,7 @@ class EnntityRuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         )
         try:
             events = await self._turn(
-                adapter, "Do you remember me?", system_hint="They sound tired.",
+                adapter, "Do you remember me?", system_hint="They sound tired.", scene="a quiet beach", gesture={"name": "bow", "learned": False},
                 history=[{"role": "user", "content": "a client-side history must not be sent"}],
             )
         finally:
@@ -122,6 +122,8 @@ class EnntityRuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         prompt = next(m for m in got if m.get("method") == "session/prompt")["params"]
         self.assertEqual(prompt["prompt"], [{"type": "text", "text": "Do you remember me?"}])
         self.assertEqual(prompt["_meta"]["sparklive/delivery"], "They sound tired.")
+        self.assertEqual(prompt["_meta"]["sparklive/scene"], "a quiet beach")
+        self.assertEqual(prompt["_meta"]["sparklive/gesture"], {"name": "bow", "learned": False})
         self.assertNotIn("client-side history", json.dumps(got))
         permission = next(m for m in got if m.get("id") == 900)
         self.assertEqual(permission["result"]["outcome"]["outcome"], "cancelled")

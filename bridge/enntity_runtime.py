@@ -45,7 +45,9 @@ def avatar_action_to_event(action: Any) -> BotEvent | None:
     if not name or kind in ("", "none"):
         return None
     if kind == "gesture":
-        return BotEvent(kind="direct", gesture=name, meta={"avatarAction": action})
+        # In its own words, for a gesture the avatar is still to learn.
+        return BotEvent(kind="direct", gesture=name, text=str(action.get("description") or "")[:600],
+                        meta={"avatarAction": action})
     if kind in ("emotion", "idle"):
         return BotEvent(kind="direct", mood=name, meta={"avatarAction": action})
     return None
@@ -350,6 +352,10 @@ class EnntityRuntimeAdapter(BotAdapter):
                 meta["enntity/profile"] = profile
             if system_hint:
                 meta["sparklive/delivery"] = system_hint
+            if kwargs.get("scene"):
+                meta["sparklive/scene"] = kwargs["scene"][:400]
+            if kwargs.get("gesture"):
+                meta["sparklive/gesture"] = kwargs["gesture"]
             done = await self._rpc("session/prompt", {"sessionId": self._session_id, "prompt": prompt, "_meta": meta})
             done.add_done_callback(lambda _: updates.put_nowait(None))
             if draft:

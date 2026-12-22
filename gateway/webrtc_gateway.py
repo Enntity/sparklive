@@ -106,6 +106,9 @@ WS_SEND_TIMEOUT_SECS = 12.0
 UNREACHABLE_PREFIXES = ("10.100.", "172.17.", "172.18.", "172.19.")
 
 
+_SILENCE = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
+
+
 @dataclass(slots=True)
 class PreparedFrame:
     rgb: np.ndarray | None
@@ -537,7 +540,7 @@ class GlitterMediaHub:
     def __init__(self, engine_url: str):
         self.engine_url = engine_url.rstrip("/")
         self.atlas_url = self.engine_url  # backward-compatible attribute alias
-        self.frame_q: deque[PreparedFrame] = deque(maxlen=180)
+        self.frame_q: deque[PreparedFrame] = deque(maxlen=240)
         self._active_chunk_frames: int = CHUNK_FRAMES
         self._live_world_mode: bool = False
         self._scene_gen: int = 0
@@ -693,11 +696,15 @@ class GlitterMediaHub:
         # Continuous live LTX-2.5 Dreams (both Dream(self) and pure-T2V worlds) generate fresh
         # 56f (~2.24s) chunks in ~1.94s instead of replaying a static cached loop: hold a full
         # chunk+20 cushion (~3.0s) so idle AND speech onset never drain frame_q dry!
-        if self._active_chunk_frames >= 32:
+        if self._active_chunk_frames >= 32 and not self._live_world_mode:
             return max(IDLE_TARGET_FRAMES, self._active_chunk_frames + 20)
         return max(IDLE_TARGET_FRAMES, self._idle_low_water() + 2)
 
     def _idle_low_water(self) -> int:
+        if self._live_world_mode:
+            # A reply plays over the queued pictures, so holding more of them delays nothing. Its
+            # voice can run on them while the next ones are rendered, which takes two seconds.
+            return 120
         if self._active_chunk_frames >= 32:
             return max(IDLE_REFILL_LOW_WATER, self._active_chunk_frames + 4)
         if self._handoff_frames and self._active_chunk_frames == 24 and not self._live_world_mode:
@@ -968,8 +975,9 @@ class GlitterMediaHub:
         return self._keep_motion_window and self._active_chunk_frames == 24 and not self._live_world_mode
 
     def _spare_idle(self) -> int:
-        """Silent studio pairs at the end of the queue that a reply may replace."""
-        if not self._keeps_motion():
+        """Silent pairs at the end of the queue. A studio reply may replace them. In a place without
+        a face, they are pictures its voice can play over."""
+        if not self._keeps_motion() and not self._live_world_mode:
             return 0
         n = 0
         for pair in reversed(self.frame_q):
@@ -978,9 +986,48 @@ class GlitterMediaHub:
             n += 1
         return n
 
+    def _voice_ahead(self) -> int:
+        """Pairs until the queued voice ends."""
+        return next((i for i in range(len(self.frame_q), 0, -1) if self.frame_q[i - 1].is_speaking), 0)
+
+    def _enqueue(self, batch: list[PreparedFrame]) -> None:
+        """A place has no mouth to match, so there the pictures and the voice each follow on from
+        their own kind. The voice starts on the first silent picture that is already queued. It can
+        also run ahead of the pictures, which then fill in under it."""
+        if not self._live_world_mode:
+            self.frame_q.extend(batch)
+            return
+
+        def slot(i: int) -> PreparedFrame:
+            if i == len(self.frame_q):
+                self.frame_q.append(PreparedFrame(None, b"", b"", (_SILENCE, _SILENCE), False))
+            return self.frame_q[i]
+
+        voice = self._voice_ahead()
+        picture = next((i for i, f in enumerate(self.frame_q) if not self._pictured(f)), len(self.frame_q))
+        for new in batch:
+            if self._pictured(new):
+                pair = slot(picture)
+                pair.rgb, pair.jpeg = new.rgb, new.jpeg
+                pair.transition_ms, pair.clear_overlay_on_show = new.transition_ms, new.clear_overlay_on_show
+                picture += 1
+            if new.is_speaking:
+                pair = slot(voice)
+                pair.is_speaking, pair.pcm44, pair.pcm48_pkts = True, new.pcm44, new.pcm48_pkts
+                voice += 1
+
+    @staticmethod
+    def _pictured(pair: PreparedFrame) -> bool:
+        return pair.rgb is not None or bool(pair.jpeg)
+
+    @staticmethod
+    def _mute(pairs) -> None:
+        for pair in pairs:
+            pair.is_speaking, pair.pcm44, pair.pcm48_pkts = False, b"", (_SILENCE, _SILENCE)
+
     def _drop_idle(self, count: int) -> int:
         """The renderer joined this many frames earlier. Those must never be shown."""
-        count = min(count, self._spare_idle())
+        count = min(count, self._spare_idle()) if self._keeps_motion() else 0
         for _ in range(count):
             self.frame_q.pop()
         return count
@@ -988,6 +1035,8 @@ class GlitterMediaHub:
     def _trim_speech_queue(self) -> int:
         """Trim only unplayed idle pairs when the first speaking pair is ready."""
         before = len(self.frame_q)
+        if self._live_world_mode:
+            return 0  # the voice goes over them
         if self._keeps_motion():
             # The renderer has already encoded this FIFO's final nine frames.
             # Dropping even a middle slice changes the velocity seen at onset.
@@ -1033,9 +1082,7 @@ class GlitterMediaHub:
         self._unshown += queued - keep + self._pending_tail_frames
         while len(self.frame_q) > keep:
             self.frame_q.pop()
-        mute = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
-        for pair in self.frame_q:
-            pair.is_speaking, pair.pcm44, pair.pcm48_pkts = False, b"", (mute, mute)
+        self._mute(self.frame_q)
         if self._tail_task is not None:
             self._tail_task.cancel()
         self._tail_task = None
@@ -1058,6 +1105,17 @@ class GlitterMediaHub:
             if self._last_broadcast_was_speaking:
                 self._reset_ws_playout()
             self._cut_voice()
+            for aq in list(self.audio_subscribers.values()):
+                aq.clear()
+            self._end_speech_playout()
+            return
+        if self._live_world_mode and not self._has_overlay_media():
+            # Only the voice stops. The place goes on.
+            if self._last_broadcast_was_speaking:
+                self._reset_ws_playout()
+            self._mute(self.frame_q)
+            while self.frame_q and not self._pictured(self.frame_q[-1]):
+                self.frame_q.pop()
             for aq in list(self.audio_subscribers.values()):
                 aq.clear()
             self._end_speech_playout()
@@ -1660,9 +1718,10 @@ class GlitterMediaHub:
                     return
                 if self._barge_gen != barge_gen:
                     # Drop stale pre-barge-in talking tail completely (never push silent mouth flaps!)
-                    if is_speaking:
+                    if is_speaking and (frames_rgb is None or not self._live_world_mode):
                         return
-                self.frame_q.extend(tail)
+                    self._mute(tail)
+                self._enqueue(tail)
                 if tail:
                     self._broadcast_wake.set()
             finally:
@@ -1696,7 +1755,8 @@ class GlitterMediaHub:
                     except asyncio.TimeoutError:
                         pass
                     continue
-                eff_q = len(self.frame_q) + self._pending_tail_frames
+                queued = self._voice_ahead() if self._live_world_mode and self.speaking_hint else len(self.frame_q)
+                eff_q = queued + self._pending_tail_frames
                 target_q = self._speak_target_frames() if self.speaking_hint else self._idle_target_frames()
                 if self._force_scene_pull:
                     self._force_scene_pull = False
@@ -1803,6 +1863,8 @@ class GlitterMediaHub:
                         lw_opt = (hdr_live_world == "1") if hdr_live_world in ("0", "1") else None
                         self.note_engine_chunk_frames(hdr_chunk_f, live_world=lw_opt)
                 is_speaking = bool(flags & 1)
+                if is_speaking and self._live_world_mode and self._barge_gen != barge_gen:
+                    is_speaking, pcm_len = False, 0  # interrupted: its pictures still follow
                 if rgb_len == 0 and pcm_len == 0:
                     continue
                 if self._flush_gen != flush_gen:
@@ -1860,6 +1922,8 @@ class GlitterMediaHub:
                 n_frames = CHUNK_FRAMES
                 if rgb_len % frame_bytes or pcm_len % 2:
                     raise ValueError("Incomplete RGB frame or audio sample")
+                if rgb_len == 0:
+                    n_frames = -(-pcm_len // (2 * PCM44_SAMPLES_PER_FRAME))
                 if rgb_len > 0:
                     n_frames = rgb_len // frame_bytes
                     self.detail_ms += detail_ms
@@ -1967,7 +2031,7 @@ class GlitterMediaHub:
                 if self._flush_gen == flush_gen:
                     if entering_speech and studio and not cut_trans_ms and head and self.has_live_rgb:
                         self._idle_trimmed += self._retire_still_tail()
-                    self.frame_q.extend(head)
+                    self._enqueue(head)
                     if head:
                         self._broadcast_wake.set()
                     if progressive:
@@ -2737,6 +2801,8 @@ def create_app(
                     return sresp
                 raw = await r.read()
                 status = r.status
+                if target_path in ("/v1/live/scene", "/v1/live/world", "/v1/live/dream") and status in (200, 202) and voice_bridge_key in req.app:
+                    req.app[voice_bridge_key].note_scene(body)
                 if target_path in ("/v1/live/switch", "/v1/live/entity") and status != 200:
                     try:
                         wanted = str(json.loads(body.decode("utf-8")).get("entity") or "")
@@ -2756,6 +2822,16 @@ def create_app(
                     asyncio.create_task(_maybe_auto_forge(req.app, sw_ent))
                 elif target_path == "/v1/live/direct" and r.status == 200 and (b'"gesture"' in body or b'"mood"' in body):
                     hub.trim_idle_for_gesture()
+                    try:
+                        asked = json.loads(body)
+                        gesture = asked.get("gesture")
+                    except (ValueError, AttributeError):
+                        gesture = ""
+                    # The engine plays a gesture it has. One it does not have is learned here first.
+                    if gesture and isinstance(gesture, str) and voice_bridge_key in req.app:
+                        call_bridge = req.app[voice_bridge_key]
+                        call_bridge._track_aux(call_bridge.perform(
+                            str(hub.telemetry.get("entity") or ""), gesture, str(asked.get("description") or "")[:600]))
                 elif target_path in ("/v1/scenes/compile", "/v1/live/scene", "/v1/live/world", "/v1/live/dream", "/v1/live/wake", "/v1/live/perform", "/v1/live/video_engine") and status == 202:
                     hub.note_async_scene_staging()
                 elif target_path in ("/v1/scenes/compile", "/v1/live/scene", "/v1/live/world", "/v1/live/dream", "/v1/live/wake", "/v1/live/perform", "/v1/live/video_engine") and status == 200:
@@ -3344,7 +3420,7 @@ def create_app(
             engine_url=engine_url,
             web_root=Path(web_root),
             is_live_active=hub.has_active_viewers,
-            protected_packs=frozenset(managed),
+            registry=mind_store.registry,
         )
         voice_profiles = app[DELIVERY_KEY]
         for bank in resolved_avatars_root.glob("*/voice_ref.json"):
@@ -3363,6 +3439,7 @@ def create_app(
         mount_mind_routes(app, bridge=bridge, store=mind_store)
         if motion_manager_key is not None and motion_manager_key in app:
             bridge.motions_for = app[motion_manager_key].inspect_entity_motions
+            bridge.learn_gesture = app[motion_manager_key].learn
             bridge.voice_profiles = app[DELIVERY_KEY]
     except Exception as exc:
         if managed:

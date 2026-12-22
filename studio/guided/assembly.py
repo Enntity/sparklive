@@ -18,7 +18,7 @@ from PIL import Image
 
 from ..motion_review import LANDING_FRAMES, clip_quality, motion_miss, review_landing
 from ..motions import find_standard_motion
-from ..transitions import _edge_cost, aligned, finish_edges, matched_reel, still_steps
+from ..transitions import _edge_cost, aligned, finish_edges, matched_reel, paced, still_steps
 from ..source_pack import (
     CLIP_SECTIONS,
     clip_metadata,
@@ -101,12 +101,20 @@ def _write_finished(path, frames, home, *, retry=False, **options):
             return
         except ValueError:
             write_movie(path, aligned(frames, home, **options))
-    if retry:
+    if not retry:
+        return
+    try:
+        return check_edges(decoded(path), home)
+    except AbruptReturn:
+        write_movie(path, aligned(frames, home, landing_span=6, **options))
         try:
-            check_edges(decoded(path), home)
-        except AbruptReturn:
-            write_movie(path, aligned(frames, home, landing_span=6, **options))
-            check_edges(decoded(path), home, landing_span=6)
+            return check_edges(decoded(path), home, landing_span=6)
+        except ValueError:
+            pass
+    except ValueError:
+        pass
+    write_movie(path, paced(frames, home))
+    check_edges(decoded(path), home)
 
 
 def check_edges(movie, home, *, landing_span=3):

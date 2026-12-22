@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import hmac
 import json
@@ -105,7 +106,7 @@ class Registry:
         _check(hashlib.sha256(_bytes(value)).hexdigest() == pin["digest"])
         _check(value["version"] == CONTRACT["version"] and value["pack"] == pack)
         _check(value["kind"] in ("full", "lite") and re.fullmatch(r"[A-Za-z0-9_.@-]{1,128}", value["subject"]))
-        _check(not any(b.subject == value["subject"] for b in self.bound.values()))
+        _check(not any(b.subject == value["subject"] and b.pack != pack for b in self.bound.values()))
         _check(re.fullmatch("[a-f0-9]{64}", value["key"]))
         self.bound[pack] = Binding(value["kind"], value["subject"], pack, path.resolve(),
                                    bytes.fromhex(value["key"]), pin["route"], pin.get("packSha256", ""))
@@ -120,7 +121,41 @@ class Registry:
                 folder = found[0]
                 _check(folder.is_dir() and not folder.is_symlink())
                 _check(not any(p.is_symlink() for p in folder.rglob("*")))
-                _check(binding.digest and compute_pack_digest(folder)[0] == binding.digest)
+                if self._mark(slug).exists():  # stopped while a gesture was joining or leaving
+                    self._repin(slug, folder)
+                else:
+                    self.approved(slug, folder)
+
+    def _mark(self, pack):
+        return self.root / f"{pack}.changing"
+
+    def approved(self, pack, folder):
+        from gateway.pack_sync import compute_pack_digest
+        _check(self.bound[pack].digest and compute_pack_digest(folder)[0] == self.bound[pack].digest)
+
+    def _repin(self, pack, folder):
+        from gateway.pack_sync import compute_pack_digest
+        path = self.root / f"{pack}.pin"
+        tmp = path.with_name(f".{pack}.{secrets.token_hex(4)}")
+        _write_once(tmp, {**_read(path), "packSha256": compute_pack_digest(folder)[0]})
+        os.replace(tmp, path)
+        self._load(pack)
+        self._mark(pack).unlink(missing_ok=True)
+
+    @contextlib.contextmanager
+    def changing(self, pack, folder):
+        """Around a gesture joining or leaving an avatar's pack: the pack must be the approved one
+        before it, and what is left is the approved one after it."""
+        binding = self.bound.get(pack)
+        if binding is None or not binding.digest:
+            yield
+            return
+        self.approved(pack, folder)
+        self._mark(pack).touch(mode=0o600)
+        try:
+            yield
+        finally:
+            self._repin(pack, folder)
 
     def enroll(self, pack, kind, subject, command=(), url="", digest=""):
         _check(not digest or re.fullmatch(r"[0-9a-f]{64}", digest))

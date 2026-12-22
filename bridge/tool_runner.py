@@ -59,6 +59,28 @@ class ToolSpec:
         }
 
 
+def gesture_tool(moves: list[str]) -> dict[str, Any]:
+    """The tool a mind asks for a gesture with, one the avatar has or one it is to learn."""
+    def words(limit: int, about: str) -> dict[str, Any]:
+        return {"type": "string", "maxLength": limit, "description": about}
+
+    return ToolSpec(
+        name="gesture",
+        description="Make a gesture on camera when the caller asks for one. You can make any gesture at all. "
+        f"You already know: {', '.join(moves) or 'none'}. Any other takes you a moment to learn.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "comment": words(140, "What you say as you do it, under 8 words. For one you have to learn, say it will take you a moment."),
+                "name": words(40, "Exactly the gesture asked for, in one to three words"),
+                "description": words(300, "Up to 20 words directing an actor: what the hands, head and face do"),
+            },
+            "required": ["comment", "name", "description"],
+        },
+        handler=lambda _: None,
+    ).to_openai_schema()
+
+
 @dataclass
 class BackgroundTask:
     """Live state record for one spawned tool invocation."""

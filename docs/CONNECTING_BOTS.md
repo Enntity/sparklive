@@ -174,7 +174,7 @@ Set the avatar's brain to **Enntity Runtime** in the Mind panel, then connect on
 2. **Run the runtime on this box**: start the gateway with `SPARKLIVE_ENNTITY_RUNTIME_CMD="enn acp"` (and `ENNTITY_RUNTIME_TOKEN` if it needs one). The command is read from the environment only; it cannot be set from the browser or the API.
 3. **Let it call in**: leave the address empty and the avatar waits for a runtime, or any agent, on `/ws/agent` (section 5).
 
-When SparkLive reaches out to the runtime (a `runtime_url`, or the local command) it tells it on connect which moods and ready gestures this avatar has. A runtime that calls in on `/ws/agent` is not told.
+When SparkLive reaches out to the runtime (a `runtime_url`, or the local command) it tells it on connect which moods and ready gestures this avatar has, and in `learnsGestures` whether it can film others. An `assistant.direct` for one of those carries a `description` of the movement. During a dream or in another scene, each prompt's `_meta` has the scene's description in `sparklive/scene`. Once a gesture has been filmed, or could not be, it has `{"name", "learned"}` in `sparklive/gesture`. A runtime that calls in on `/ws/agent` is not told.
 
 ## Full Enntity Runtime with SparkLive media
 

@@ -12,6 +12,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import threading
 import unittest
 import unittest.mock
 import wave
@@ -335,6 +336,47 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         await call_ws.close()
         self.assertIn(["attention", "emotion", "energy", "people_count"], self.scorer_questions)
         self.assertEqual(self.direct_calls, [{"energy": 0.25, "source": "sparkscore"}])
+
+    async def test_a_gesture_the_avatar_does_not_know_is_learned_while_the_call_goes_on(self):
+        from bridge.call_session import VOICE_BRIDGE_KEY
+
+        bridge = self.app[VOICE_BRIDGE_KEY]
+        asked, filmed = [], threading.Event()
+
+        def learn(entity, name, description):
+            asked.append((name, description))
+            filmed.wait(5)
+            return "blow-a-kiss"
+
+        bridge.learn_gesture = learn
+        async with self.client.post("/v1/bridge/config", json={"kind": "agent-ws"}) as r:
+            self.assertEqual(r.status, 200)
+        agent_ws = await self.client.ws_connect("/ws/agent?name=test-hermes")
+        call_ws = await self.client.ws_connect("/ws/call")
+        await call_ws.receive_json()
+        await call_ws.send_json({"type": "user.text", "text": "Blow me a kiss!"})
+        tid = (await agent_ws.receive_json())["turn_id"]
+        for _ in range(2):  # asked for twice, it is filmed once
+            await agent_ws.send_json({"type": "assistant.direct", "turn_id": tid, "gesture": "blow a kiss", "description": "Blow a kiss."})
+        await agent_ws.send_json({"type": "assistant.text_delta", "turn_id": tid, "text": "Give me a moment to learn that one. "})
+        await agent_ws.send_json({"type": "assistant.turn_end", "turn_id": tid})
+        stages = []
+        while "ready" not in stages:
+            ev = await asyncio.wait_for(call_ws.receive_json(), timeout=3.0)
+            if ev.get("type") == "assistant.turn_end":  # the reply never waited for the filming
+                self.assertFalse(any("gesture" in c for c in self.direct_calls))
+            if ev.get("type") == "call.gesture":
+                stages.append(ev["stage"])
+                filmed.set()
+        for _ in range(50):
+            if any("gesture" in c for c in self.direct_calls):
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual(asked, [("blow a kiss", "Blow a kiss.")])
+        self.assertEqual(stages, ["learning", "ready"])
+        self.assertEqual([c["gesture"] for c in self.direct_calls if "gesture" in c], ["blow-a-kiss"])
+        await agent_ws.close()
+        await call_ws.close()
 
     async def test_bidirectional_agent_ws_roundtrip_and_barge_in(self):
         # Switch bridge to agent-ws

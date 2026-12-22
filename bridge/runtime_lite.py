@@ -11,8 +11,13 @@ from .call_contract import CONTRACT
 from .enntity_runtime import EnntityRuntimeAdapter
 
 
+def avatars() -> set[str]:
+    """The avatars the operator gave Runtime Lite, separated by commas."""
+    return {name.strip() for name in os.environ.get("SPARKLIVE_LITE_AVATAR", "").split(",")} - {""}
+
+
 def enabled(avatar: str) -> bool:
-    return bool(avatar and avatar == os.environ.get("SPARKLIVE_LITE_AVATAR") and os.environ.get("SPARKLIVE_LITE_CMD"))
+    return avatar in avatars() and bool(os.environ.get("SPARKLIVE_LITE_CMD"))
 
 
 class LiteAdapter(EnntityRuntimeAdapter):
