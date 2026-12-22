@@ -141,3 +141,65 @@ def join(before, last, frames, state=None):
         return apply(frames, state)
     except cv.error:
         return frames, None
+
+
+def join_speech(before, last, frames, state=None):
+    """Register a large pose change inside the already available opening batch.
+
+    The first generated picture may still follow the idle. Fitting only the
+    first pair in that case treats the discontinuity as incoming velocity.
+    Use the largest step in the first three frames, with no audio lookahead.
+    """
+    if (cv is None or not hasattr(cv, "DISOpticalFlow_create") or state is not None
+            or before is None or last is None or len(frames) < 3
+            or last.shape not in ((512, 512, 3), (1024, 1024, 3))
+            or before.shape != last.shape or frames.shape[1:] != last.shape):
+        return join(before, last, frames, state)
+
+    def preview(image):
+        # First reduce by a power of two on both supported canvas sizes.
+        small = cv.resize(image, (256, 256), interpolation=cv.INTER_AREA)
+        return cv.cvtColor(cv.resize(small, (160, 160)), cv.COLOR_RGB2GRAY)
+
+    try:
+        images = [preview(last), *map(preview, frames[:3])]
+        region = np.s_[22:140, 30:130]
+        steps = [cv.mean(cv.absdiff(a[region], b[region]))[0] for a, b in zip(images, images[1:])]
+        i = int(np.argmax(steps))
+        if 10 < steps[i] < 45:
+            a, b = images[i:i+2]
+            # Sample the incoming image on the *outgoing* grid. Inverting
+            # a backward field by sign alone distorts large head rotations.
+            solver = cv.DISOpticalFlow_create(cv.DISOPTICAL_FLOW_PRESET_MEDIUM)
+            pose = cv.GaussianBlur(solver.calc(a, b, None), (0, 0), 4)
+            y, x = np.indices(a.shape, dtype=np.float32)
+            grid = np.stack((x, y), axis=-1)
+            # A collar moves with the torso. Use one translation across
+            # its central seam, tapering into the shoulders and jaw.
+            neck = np.clip((y - 96) / 24, 0, 1)[..., None]
+            torso = np.median(pose[126:154, 68:92], axis=(0, 1))
+            body = cv.GaussianBlur(pose, (0, 0), 11)
+            body += np.exp(-((x - 80) / 36)**4)[..., None] * (torso - body)
+            pose += neck**2 * (3 - 2 * neck) * (body - pose)
+            aligned = cv.remap(b, grid + pose, None, cv.INTER_LINEAR, borderMode=cv.BORDER_REPLICATE)
+            error = cv.mean(cv.absdiff(a[region], aligned[region]))[0]
+            if error < min(14, .8 * steps[i]) and 2 < _speed(pose) < 36:
+                velocity = _limit(-_flow(images[0], preview(before)), 1.8)
+                following = (_flow(b, images[i+2]) if i < 2 else np.zeros_like(pose))
+                following = cv.remap(following, grid + pose, None, cv.INTER_LINEAR)
+                # Clothing can cross the bottom of the crop.
+                edge = np.clip(np.minimum.reduce((x, 159-x, y)) / 18, 0, 1)
+                scale = (edge**2 * (3 - 2 * edge) * (last.shape[0] / 160))[..., None]
+                field = (_limit(pose - velocity, 13.) * scale,
+                         _limit(following - velocity, 1.6) * scale, 0, last.shape)
+                result, carry = apply(frames[i:], field)
+                if cv.mean(cv.absdiff(a[region], preview(result[0])[region]))[0] > 6:
+                    from gateway.settle import release_expression
+                    prior = frames[i-1] if i else last
+                    result[:3-i] = release_expression(prior, result[:3-i], onset=True)
+                if i:
+                    result = np.concatenate((frames[:i], result))
+                return result, carry
+    except cv.error:
+        pass
+    return join(before, last, frames, state)

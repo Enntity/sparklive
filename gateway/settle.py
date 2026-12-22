@@ -200,11 +200,15 @@ def release_expression(previous, frames, *, onset=False):
         return frames
 
     def luma(rgb):
-        return cv.cvtColor(cv.resize(rgb, (192, 192), interpolation=cv.INTER_AREA), cv.COLOR_RGB2GRAY)
+        mode = cv.INTER_LINEAR if onset else cv.INTER_AREA
+        return cv.cvtColor(cv.resize(rgb, (192, 192), interpolation=mode), cv.COLOR_RGB2GRAY)
 
     before = luma(previous)
     result = None
     grid = None
+    # At speech onset only ease the upper face. A second warp of the
+    # registered jaw or torso can shift articulation and bend clothing.
+    height = int(.58 * side) if onset else side
     for i, mix in enumerate((.24, .55, .84)[:len(frames)]):
         after = luma(frames[i])
         if not 1.2 < cv.mean(cv.absdiff(before, after))[0] < 24:
@@ -214,20 +218,22 @@ def release_expression(previous, frames, *, onset=False):
             break
         if result is None:
             result = frames.copy()
-            y, x = np.indices((side, side), dtype=np.float32)
+            y, x = np.indices((height, side), dtype=np.float32)
             grid = np.stack((x, y), axis=-1)
-        delta = cv.resize(back * (side / 192), (side, side))
-        src = cv.remap(previous, cv.addWeighted(grid, 1, delta, mix, 0), None, cv.INTER_LINEAR, borderMode=cv.BORDER_REPLICATE)
-        dst = cv.remap(frames[i], cv.addWeighted(grid, 1, delta, mix - 1, 0), None, cv.INTER_LINEAR, borderMode=cv.BORDER_REPLICATE)
-        result[i] = cv.addWeighted(src, 1 - mix, dst, mix, 0)
+        delta = cv.resize(back * (side / 192), (side, side))[:height]
+
+        def sample(rgb, factor):
+            coords = cv.addWeighted(grid, 1, delta, factor, 0)
+            return cv.remap(rgb, coords, None, cv.INTER_LINEAR, borderMode=cv.BORDER_REPLICATE)
+
+        src = sample(previous, mix)
+        dst = sample(frames[i], mix - 1)
+        cv.addWeighted(src, 1 - mix, dst, mix, 0, dst=result[i, :height])
         if onset:
-            # Preserve the new mouth shape while easing the upper face.
-            # Restrict the feather to the lower face of the Studio crop.
-            lo, hi = int(.50 * side), int(.58 * side)
-            for row in range(lo, hi):
-                w = (row - lo) / (hi - lo)
-                cv.addWeighted(result[i, row], 1 - w, dst[row], w, 0, dst=result[i, row])
-            result[i, hi:] = dst[hi:]
+            lo = int(.48 * side)
+            for row in range(lo, height):
+                w = (row - lo) / (height - lo)
+                cv.addWeighted(result[i, row], 1 - w, frames[i, row], w, 0, dst=result[i, row])
     return frames if result is None else result
 
 

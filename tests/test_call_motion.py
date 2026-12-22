@@ -252,3 +252,49 @@ def test_trajectory_carries_motion_without_borrowing_another_frame(side):
     assert join(before, last, same)[0] is same
     unrelated = np.zeros_like(same)
     assert join(before, last, unrelated)[0] is unrelated
+
+
+@pytest.mark.parametrize("side", [512, 1024])
+@pytest.mark.parametrize("step", [0, 1, 2])
+def test_speech_entry_registers_the_actual_break_and_carries_into_tail(side, step):
+    from gateway.trajectory import join, join_speech
+
+    if not hasattr(cv, "DISOpticalFlow_create"):
+        pytest.skip("requires OpenCV DIS tracking")
+    # A delayed switch to a different pose, with a torso moving independently
+    # of the face. Keep a bright first phoneme visible against a dark jaw.
+    portrait = cv.resize(_scene(0), (512, 512))
+    portrait[274:348, 171:341] = 28
+    portrait[385:, 220:268] = 10
+    def rgb(frame):
+        return cv.cvtColor(cv.resize(frame, (side, side)), cv.COLOR_GRAY2RGB)
+    last = rgb(portrait)
+    incoming = np.roll(portrait, 14, axis=1)
+    incoming[380:] = np.roll(portrait[380:], -19, axis=1)
+    incoming[303:320, 234:289] = 251
+    frames = np.stack([last] * step + [rgb(incoming)] * (14 - step))
+    frames.setflags(write=False)
+    head, state = join_speech(last, last, frames[:3])
+    assert state is not None
+    assert np.array_equal(head[:step], frames[:step])
+    tail, state = join(None, None, frames[3:], state)
+    assert state is None
+    result = np.concatenate([head, tail])
+    full, _ = join_speech(last, last, frames)
+    assert np.array_equal(result, full)
+    assert np.array_equal(result[step+8:], frames[step+8:])
+    scaled = cv.resize(result[step], (512, 512))
+    assert scaled[310, 255, 0] >= 245
+    for region in (np.s_[40:245, 89:427], np.s_[394:480, 192:302]):
+        after = cv.absdiff(scaled[..., 0], portrait)[region].mean()
+        before = cv.absdiff(incoming, portrait)[region].mean()
+        assert after < .65 * before
+
+
+def test_speech_entry_leaves_still_and_unrelated_pictures_alone():
+    from gateway.trajectory import join_speech
+
+    last = cv.cvtColor(cv.resize(_scene(0), (512, 512)), cv.COLOR_GRAY2RGB)
+    for frames in (np.stack([last] * 3), np.zeros((3, 512, 512, 3), np.uint8)):
+        result, carry = join_speech(last, last, frames)
+        assert result is frames and carry is None

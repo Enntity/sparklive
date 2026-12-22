@@ -1560,7 +1560,7 @@ class GlitterMediaHub:
             v_idx += 1
 
     async def _pull_loop(self):
-        from gateway.trajectory import join
+        from gateway.trajectory import join, join_speech
         enabled = os.environ.get("SPARKLIVE_MOTION_MATCH", "1") == "1"
         previous = motion = last_clip = None
         from gateway.settle import align_continuation, align_delayed_onset, align_head, release_slice, settle_slice
@@ -1815,8 +1815,8 @@ class GlitterMediaHub:
                         # a partial idle or the end of a generated settle. A carry
                         # belongs to this performance only.
                         frames_rgb, motion = await loop.run_in_executor(
-                            self._encode_pool, join, previous, speech_end if speech_end is not None else idle_end,
-                            frames_rgb, motion
+                            self._encode_pool, join_speech if is_speaking else join,
+                            previous, speech_end if speech_end is not None else idle_end, frames_rgb, motion
                         )
                         if switching and frames_rgb is not original:
                             self._motion_matches += 1
