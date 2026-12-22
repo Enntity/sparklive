@@ -660,6 +660,26 @@ def test_gateway_native_resolution_opt_out(monkeypatch):
     hub._encode_pool.shutdown()
 
 
+def test_reply_replaces_only_trailing_silent_pairs():
+    hub = GlitterMediaHub("http://127.0.0.1:1")
+    hub._keep_motion_window = True
+    zero = np.zeros(OPUS_SAMPLES_PER_PKT, np.int16)
+    pairs = [PreparedFrame(_solid_rgb(i, 0, 0), b"", b"", (zero, zero), False) for i in range(8)]
+    pairs[2].is_speaking = True
+    hub.frame_q.extend(pairs)
+    assert hub._spare_idle() == 5
+    assert hub._drop_idle(3) == 3 and list(hub.frame_q) == pairs[:5]
+    # A late answer cannot take back frames that were already shown or voiced.
+    assert hub._drop_idle(9) == 2 and list(hub.frame_q) == pairs[:3]
+    hub.frame_q.append(pairs[4])
+    pairs[4].transition_ms = 120
+    assert hub._spare_idle() == 0
+    pairs[4].transition_ms = 0
+    hub._live_world_mode = True
+    assert hub._drop_idle(1) == 0
+    hub._encode_pool.shutdown()
+
+
 def test_still_tail_retains_reference_and_never_skips_motion_audio_or_a_cut():
     hub = GlitterMediaHub("http://127.0.0.1:1")
     hub.has_live_rgb = True

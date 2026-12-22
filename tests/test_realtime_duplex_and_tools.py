@@ -16,13 +16,14 @@ from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase, TestServer
 
 from bridge.adapters import BotEvent, OpenAISSEAdapter
-from bridge.call_session import VOICE_BRIDGE_KEY, mount_bridge_routes
+from bridge.call_session import VOICE_BRIDGE_KEY, DraftTone, covers_turn, mount_bridge_routes
 from bridge.embodiment import StreamingSentenceSplitter
 from bridge.tool_runner import BackgroundToolManager
 from bridge.turn_engine import (
     ATD_CHUNK_SAMPLES,
     ATD_FIRST_CHUNK_SAMPLES,
     AtdTurnDetector,
+    TurnEvent,
     BG_SILENT,
     BG_SPEAK,
     EV_BACKCHANNEL,
@@ -1023,6 +1024,44 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             self.assertEqual(len(seen), 1)
         finally:
             self.bridge._call_owner = None
+
+    async def test_tone_heard_while_the_caller_talks_is_reused_only_for_that_sentence(self):
+        said = "I might have to get him a little raincoat."
+        self.assertTrue(covers_turn("i might have to get him", said))
+        self.assertTrue(covers_turn("My dad graduated. He's seventy", "My dad graduated. He's 71."))
+        for heard in ("", "I might", "You did what to him", "I might have to run to the shop"):
+            self.assertFalse(covers_turn(heard, said), heard)
+        self.assertFalse(covers_turn(said, said + " And then I need to call my sister about the whole weekend plan."))
+
+        self._enable_autonomic_lite()
+        self.score_choice = "amused"
+        votes = []
+        classify = self.bridge._classify_draft
+
+        async def counted(text, *args, **kwargs):
+            votes.append(text)
+            return await classify(text, *args, **kwargs)
+
+        self.bridge._classify_draft = counted
+        early = DraftTone(status="ready", choice="soft", confidence=.8, backend="qwen4-bank2")
+        for heard, expected, asked in ((said[:30], "soft", 0), ("Something else we talked about", "playful", 1)):
+            votes.clear()
+            self.stt_text_queue = [said]
+            self.bridge._heard_tone = (heard, early)
+            self.bridge._start_speculative_draft(b"wav")
+            draft = self.bridge._spec_draft
+            await asyncio.wait_for(draft.ready_evt.wait(), 1)
+            await asyncio.gather(*filter(None, [draft.tone_task]))
+            self.assertEqual((draft.delivery.freeze(), len(votes)), (expected, asked))
+            self.assertIsNone(early.selected)
+            self.bridge._cancel_speculative_draft(reason="test")
+        await classify(said, "", early)
+        self.assertEqual(self.bridge._heard_tone, (said, early))
+        self.bridge._partial_started = 7.
+        await self.bridge._handle_turn_events([TurnEvent(kind="eager_end", source="hybrid_vad")])
+        self.assertEqual((self.bridge._partial_started, self.bridge._heard_tone[0]), (7., said))
+        await self.bridge._handle_turn_events([TurnEvent(kind="speech_start", source="hybrid_vad")])
+        self.assertEqual(self.bridge._heard_tone, ("", None))
 
     async def test_preview_punctuation_can_stage_but_cannot_commit_an_incomplete_number(self):
         self._enable_autonomic_lite()

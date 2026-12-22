@@ -95,6 +95,7 @@ OPUS_SAMPLES_PER_PKT = 960  # 20 ms @ 48 kHz
 SRC_SR = 44100
 PCM44_SAMPLES_PER_FRAME = 1764  # 40 ms @ 44.1 kHz (exact 1:1 with 25 fps)
 IDLE_TARGET_FRAMES = 10  # 400 ms smooth idle cover (FlashHead VAE is ~107 ms; keeps speech onset crisp!)
+SPEECH_RUNWAY_FRAMES = 18  # an uncached first block can take 700 ms to arrive
 IDLE_REFILL_LOW_WATER = 8  # 320 ms cushion covers Speech Chunk 0 (~260 ms staged) with 0 freezes and cuts ~400 ms onset lag!
 SPEAK_TARGET_FRAMES = 44  # 1.76 s speech cushion lets Glitter grant 240 ms FG Inkling bursts while keeping >= 32f (1.28 s) floor ahead of long Segment 2 prefills!
 FIRST_BATCH_FRAMES = 3  # Encode & push first 3 frames (~6 ms) before the remaining frames!
@@ -890,7 +891,7 @@ class GlitterMediaHub:
             return False
         if self._live_world_mode:
             return queued >= 40 and (self._speech_prefilling or time.monotonic() < self._draft_until)
-        floor = self._idle_low_water() if self._handoff_frames and self._active_chunk_frames == 24 else 6
+        floor = SPEECH_RUNWAY_FRAMES if self._handoff_frames and self._active_chunk_frames == 24 else 6
         return queued >= floor and (self._speech_prefilling or time.monotonic() < self._draft_until)
 
     def begin_speech_prefill(self) -> bool:
@@ -956,6 +957,24 @@ class GlitterMediaHub:
         count = len(self.frame_q) - 1
         for _ in range(count):
             self.frame_q.popleft()
+        return count
+
+    def _spare_idle(self) -> int:
+        """Silent studio pairs at the end of the queue that a reply may replace."""
+        if not self._keep_motion_window or self._active_chunk_frames != 24 or self._live_world_mode:
+            return 0
+        n = 0
+        for pair in reversed(self.frame_q):
+            if pair.is_speaking or pair.pcm44 or pair.transition_ms or pair.clear_overlay_on_show:
+                break
+            n += 1
+        return n
+
+    def _drop_idle(self, count: int) -> int:
+        """The renderer joined this many frames earlier. Those must never be shown."""
+        count = min(count, self._spare_idle())
+        for _ in range(count):
+            self.frame_q.pop()
         return count
 
     def _trim_speech_queue(self) -> int:
@@ -1673,6 +1692,8 @@ class GlitterMediaHub:
                 buf_qs = f"?buffered_frames={reported_buf_q}"
                 if self._detail:
                     buf_qs += "&upscale=2&progressive=1"
+                # Always. A reply can be committed while this request is on its way.
+                buf_qs += f"&idle={self._spare_idle()}"
                 resp = await self._http.get(f"{self.engine_url}/v1/live/next_chunk{buf_qs}")
                 if resp.status != 200:
                     await asyncio.sleep(0.10)
@@ -1690,6 +1711,8 @@ class GlitterMediaHub:
                 hdr_live_world = resp.headers.get("x-sparklive-live-world", "")
                 hdr_trans_ms = int(resp.headers.get("x-sparklive-transition-ms", "0") or 0)
                 hdr_barge_aborted = resp.headers.get("x-sparklive-barge-aborted", "0") == "1"
+                # Before any await. The sender must not run past the new seam.
+                self._idle_trimmed += self._drop_idle(int(resp.headers.get("x-sparklive-drop-idle", 0)))
                 if hdr_barge_aborted:
                     self.pull_chunks_total += 1
                     continue

@@ -20,6 +20,7 @@ import asyncio
 import base64
 from collections import deque
 from dataclasses import dataclass, field, replace
+from difflib import SequenceMatcher
 import io
 import ipaddress
 from urllib.parse import urlsplit
@@ -189,6 +190,14 @@ class DraftTone:
                 "backend": self.backend, "score_ms": self.elapsed_ms, "selected": self.selected}
 
 
+def covers_turn(heard: str, final: str) -> bool:
+    """An earlier reading of the same sentence that already holds most of it."""
+    # The recognizer can revise a word ("seventy one", "71") as more arrives.
+    a, b = (re.findall(r"[\w']+", text.lower()) for text in (heard, final))
+    same = sum(m.size for m in SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
+    return same >= 4 and same >= 0.6 * max(len(a), len(b))
+
+
 @dataclass
 class SpeculativeDraft:
     """In-flight eager turn draft: runs STT + tone + LLM streaming while holding TTS & tools."""
@@ -322,6 +331,7 @@ class VoiceCallBridge:
         self._partial_enabled = os.getenv("SPARKLIVE_INTERIM_STT") == "1"
         self._partial_started = 0.
         self._partial_task = None
+        self._heard_tone: tuple[str, DraftTone | None] = ("", None)
         self._initial_eager_frames = self.fast_vad.eager_hangover_frames
         self.atd = AtdTurnDetector(self.engine_url)
         self._atd_available: bool | None = None
@@ -818,6 +828,8 @@ class VoiceCallBridge:
                 delivery.confidence = round(float(vt["confidence"]), 4)
                 delivery.choice = choice if choice in VOICE_TONE_CRITERIA else ""
                 delivery.status = "ready" if delivery.backend == "qwen4-bank2" else "unavailable"
+                if delivery.status == "ready" and not reply:
+                    self._heard_tone = (user_text, delivery)
         except Exception:
             if delivery.selected is None:
                 delivery.status = "unavailable"
@@ -1053,7 +1065,12 @@ class VoiceCallBridge:
                 if stage_role:
                     draft.recent_tone = self.embodiment.recent_delivery(entity, draft.user_text)
                 classifier = self._runtime_classifier()
-                if classifier == "qwen4-bank2" or (classifier is None and self._can_score_draft(draft, entity)):
+                heard, vote = self._heard_tone
+                if vote is not None and covers_turn(heard, draft.user_text):
+                    # Voted while the caller was still talking. The words are
+                    # next, so do not queue them behind the same question.
+                    draft.delivery = replace(vote, selected=None, prior=draft.recent_tone)
+                elif classifier == "qwen4-bank2" or (classifier is None and self._can_score_draft(draft, entity)):
                     draft.delivery = DraftTone(prior=draft.recent_tone)
                     draft.tone_task = self._track_aux(self._classify_draft(
                         draft.user_text, draft.delivery_hint, draft.delivery
@@ -1262,11 +1279,13 @@ class VoiceCallBridge:
     async def _handle_turn_events(self, events: list[TurnEvent]) -> None:
         for ev in events:
             if ev.kind in ("speech_start", "turn_end", "eager_end"):
-                self._partial_started = time.monotonic()
+                if ev.kind != "eager_end":  # a breath must not postpone the next caption
+                    self._partial_started = time.monotonic()
                 if self._partial_task is not None:
                     self._partial_task.cancel()
                     self._partial_task = None
             if ev.kind == "speech_start":
+                self._heard_tone = ("", None)
                 self._drop_pause()
                 self._cancel_speculative_draft(reason="speech_start")
                 if self._is_assistant_playing() or (self._turn_task and not self._turn_task.done()):
@@ -1372,6 +1391,10 @@ class VoiceCallBridge:
             if (text and ws is self._call_owner and not ws.closed and self.fast_vad.in_turn
                     and not self.fast_vad.eager_pending and self._partial_task is asyncio.current_task()):
                 await ws.send_json(wire_event(ws, {"type": "user.partial", "text": text}))
+                entity = await self._resolve_entity()
+                if len(text.split()) >= 4 and self._can_direct_draft(entity):
+                    vote = DraftTone(prior=self.embodiment.recent_delivery(entity, text))
+                    self._track_aux(self._classify_draft(text, "", vote))
         except (asyncio.TimeoutError, aiohttp.ClientError, ConnectionError, ValueError):
             pass
 
