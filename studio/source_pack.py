@@ -38,9 +38,14 @@ def clip_metadata(entry: dict) -> dict:
             raise ValueError(f"Clip {entry['id']}: {key} must be a boolean")
         return value
 
+    mood = str(entry.get("mood") or "neutral").lower()
+    anchor = entry.get("anchor_mood", entry.get("anchorMood", "neutral"))
+    if anchor not in ("neutral", mood) or (anchor != "neutral" and not flag("bookended")):
+        raise ValueError(f"Clip {entry['id']}: a separate anchor needs a bookended clip of that mood")
     return {
         "id": entry["id"],
-        "mood": str(entry.get("mood") or "neutral").lower(),
+        "mood": mood,
+        "anchor_mood": anchor,
         "one_shot": flag("one_shot", "oneShot"),
         "is_base_idle": flag("is_base_idle", "isBaseIdle"),
         "bookended": flag("bookended"),

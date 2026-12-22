@@ -8,7 +8,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from tools.build_wander_bank import native_clip
+from studio.source_pack import clip_metadata
+from tools.build_wander_bank import build_visual_bank, native_clip
 
 
 class NativeClipImport(unittest.TestCase):
@@ -42,3 +43,49 @@ class NativeClipImport(unittest.TestCase):
             reply = io.BytesIO(json.dumps(dict(ok=True,latent_shape=shape,latent_dtype="BF16",latent_b64="")).encode())
             with patch("urllib.request.urlopen", return_value=reply), self.assertRaisesRegex(ValueError, "Invalid clip"):
                 native_clip("http://localhost:8791", np.arange(24, dtype=np.uint8))
+
+
+class SpeechHome(unittest.TestCase):
+    def compile(self, clips):
+        videos = [(clip_metadata(c), c["id"]) for c in clips]
+        # The first frame is the shared home. The middle is deliberately
+        # unrelated, as with a tilted idle or a phone in front of the face.
+        def decode(cid, *_):
+            return np.array([[[[ord(cid)]]], [[[250]]], [[[ord(cid)]]]], dtype="u1"), .12
+
+        with (patch("tools.build_wander_bank.decode_mp4_exact_25fps", side_effect=decode),
+              patch("tools.build_wander_bank._encode_anchor",
+                    side_effect=lambda _, rgb: ("BF16", [128, 5, 16, 16], rgb)) as encode,
+              patch("tools.build_wander_bank.native_clip", return_value=("BF16", [128, 5, 16, 16], b"clip"))):
+            tensors, meta = build_visual_bank("portrait", "", (0, 0, 1, 1), None, videos, glitter_url="local")
+        return tensors, meta, encode.call_count
+
+    def test_shared_home_is_not_an_idle_midpoint(self):
+        tensors, meta, calls = self.compile([
+            dict(id="a", mood="warm", bookended=True, isBaseIdle=True),
+            dict(id="b", mood="curious", bookended=True),
+            dict(id="c", mood="wave", bookended=True, oneShot=True),
+        ])
+        self.assertEqual(calls, 1)
+        for mood in ("warm", "curious", "neutral"):
+            self.assertEqual(tensors[f"anchor.{mood}"][2], b"a")
+            self.assertEqual(tensors[f"color.{mood}"][2], b"a")
+        self.assertNotIn("anchor.wave", tensors)
+        self.assertEqual([c["anchor_mood"] for c in meta], ["neutral"] * 3)
+        self.assertEqual(tensors["clip.c"][2], b"clip")
+
+    def test_named_bookend_does_not_define_the_shared_home(self):
+        tensors, meta, calls = self.compile([
+            dict(id="a", mood="bright", bookended=True, anchorMood="bright"),
+            dict(id="b", mood="calm", bookended=True),
+        ])
+        self.assertEqual(calls, 2)
+        self.assertEqual(tensors["anchor.bright"][2], b"a")
+        self.assertEqual(meta[0]["anchor_mood"], "bright")
+        self.assertEqual(tensors["color.calm"][2], b"b")
+        self.assertEqual(tensors["anchor.neutral"][2], b"b")
+        with self.assertRaisesRegex(ValueError, "Conflicting home"):
+            self.compile([dict(id="a", mood="bright", bookended=True, anchor_mood="bright"),
+                          dict(id="b", mood="bright", bookended=True)])
+        with self.assertRaisesRegex(ValueError, "separate anchor"):
+            clip_metadata(dict(id="c", mood="calm", anchor_mood="other", bookended=True))

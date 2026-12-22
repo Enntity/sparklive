@@ -180,17 +180,23 @@ def build_visual_bank(
         home_frame_512 = crop_frame(home_arr, box, 512)
         anchor("neutral", home_frame_512)
 
-    # A neutral clip must preserve the portrait or the first bookend as the home anchor.
-    mood_anchor_done = {"neutral"}
+    # Mood selects a performance. A frame inside that performance can be a
+    # blink, a head turn or even a hand in front of the face. Never make
+    # it the identity, pose and color target for every spoken word.
+    homes = {}
     for clip, mp4 in videos:
         cid, mood = clip["id"], clip["mood"]
         frames, dur_s = decode_mp4_exact_25fps(mp4, box, 512)
         if not len(frames):
             raise ValueError(f"Clip {cid} has no video frames")
 
-        # Ensure anchor.neutral matches the exact shared bookend frame[0] of the pack!
-        if "anchor.neutral" not in tensors and clip["bookended"]:
-            anchor("neutral", frames[0])
+        # Only an explicit named bookend creates a separate portrait.
+        # Resolve aliases after decoding: the first shared home may come later.
+        target = clip.get("anchor_mood", "neutral")
+        if clip["bookended"] and f"anchor.{target}" not in tensors:
+            anchor(target, frames[0])
+        if not clip["one_shot"] and homes.setdefault(mood, target) != target:
+            raise ValueError(f"Conflicting home anchors for {mood} idles")
 
         if glitter_url:
             latent = native_clip(glitter_url, frames)
@@ -198,9 +204,6 @@ def build_visual_bank(
             latent = as_bytes(encode_bookended_chunks(vae, frames)[0])
         n_chunks = latent[1][1] // 5
         tensors[f"clip.{cid}"] = latent
-        if mood not in mood_anchor_done:
-            anchor(mood, frames[len(frames) // 2])
-            mood_anchor_done.add(mood)
 
         clips_meta.append({
             **clip,
@@ -217,6 +220,12 @@ def build_visual_bank(
 
     if "anchor.neutral" not in tensors:
         raise ValueError(f"Pack {entity} needs a home image or a bookended video")
+    for mood, target in homes.items():
+        if mood != target:
+            if f"anchor.{mood}" in tensors:
+                raise ValueError(f"Conflicting home anchors for {mood}")
+            for kind in ("anchor", "color"):
+                tensors[f"{kind}.{mood}"] = tensors[f"{kind}.{target}"]
     return tensors, clips_meta
 
 

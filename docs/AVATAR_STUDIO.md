@@ -192,7 +192,15 @@ For example, this entry plays a nod once.
 
 - Use `mood: "warm"` and `is_base_idle: true` for quiet rest. Use `one_shot: true` for a gesture. For an idle accent that should finish before the next move, set `playback_style: "performance"`.
 - Set `bookended: true` when the video starts and ends on the same portrait. Supply that return in the footage. The compiler crops to 512 × 512 and resamples to 25 fps. It doesn't generate the return.
-- Both layouts accept `one_shot` / `oneShot`, `is_base_idle` / `isBaseIdle` and `playback_style` / `playbackStyle`. The snake_case field wins when both spellings occur. In a mixed pack the compiler reads `clips`, then `idle`, then `emotions`, keeping the first occurrence of each ID. There is no required clip count. Omitting all clips yields a minimal portrait bank.
+- Leave `anchor_mood` at its default of `neutral` for a shared portrait. The compiler uses the home image for both the speech reference and its color target, even when an idle has a different mood. If the home image is absent, the first shared bookend supplies it. A gesture can still interrupt an idle.
+- For a separately authored home, set `anchor_mood` to the clip's mood and mark the clip bookended. Use the same home for every idle of that mood. The first bookend of that group supplies its portrait. The pack still needs a neutral home.
+- Both layouts accept `anchor_mood` / `anchorMood`, `one_shot` / `oneShot`, `is_base_idle` / `isBaseIdle` and `playback_style` / `playbackStyle`. The snake_case field wins when both spellings occur. In a mixed pack the compiler reads `clips`, then `idle`, then `emotions`, keeping the first occurrence of each ID. There is no required clip count. Omitting all clips yields a minimal portrait bank.
+
+### How a call uses the home frame
+
+Studio checks the decoded start and return of guided clips against the home portrait. Lossy encoding can change the pixels. At 25 fps, FlashHead uses the last nine frames that Glitter sent as motion context. Speech can begin partway through an idle. After speech, FlashHead generates a short silent return toward the next clip's home. These generated frames can keep moving throughout the handoff.
+
+Earlier offline compilers used the middle of an idle for speech, which could switch head position, clothing and lighting as speech ended. Glitter resolves shared-home idles to the neutral reference when loading those chunked banks. Recompile from source when targeting an older engine.
 
 ### Compile a Studio Pack
 
