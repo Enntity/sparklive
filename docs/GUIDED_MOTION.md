@@ -72,21 +72,23 @@ python bin/sparklive guided finish --work work-01 --output take-01 --glitter-url
 
 1. **Prepare** snapshots the source, films the requested listening clips with Studio and creates depth guides only for the nod and head shake. For gestures, a cached `--prompt gesture.glit` from the same model can replace `--prompt-cache`. For a fully offline prepare step, also pass `--clips nod head-shake`. The default seed is 12917. Keep the portrait, crop, model build, seed and review file together to reproduce a build.
 2. **Render** uses a separate CUDA process for gestures. Skip it for an idle-only build. On a memory-constrained machine, drain calls and pause the engine between prepare and render, then restart it before finish. No service is stopped by the CLI. Studio reviews each take and retries only failed IDs with a new seed. The default limit is three takes per clip. Set `--attempts 1` for a single pass, or run render again with `--resume` to keep successful clips and retry misses. The adapter applies to the offline process only. Scratch space includes raw RGB, guides and a packed adapter. Allow several GB.
-3. **Finish** reviews motion before and after easing the quiet edges onto a shared portrait. It checks for held poses, blink-only idles, head and shoulder movement, direction, framing, return and abrupt cuts. Every decoded last frame must match every first frame and the shared portrait at 35 dB PSNR or better. These checks cannot certify realism. Inspect `preview.mp4` at normal speed and review `review.json` before distribution.
+3. **Finish** reviews movement, framing, direction and the return before and after encoding. Inspect `preview.mp4` at normal speed and review `review.json` before distribution.
 
-For new portrait takes Studio compares the original three-frame return
-with longer six- and eight-frame returns when motion stops abruptly.
-Only a meaningful reduction in the peak change of velocity qualifies.
-Studio checks every additional interval after encoding and can revert to
-the original return from the same take. Imported footage keeps its existing
-repair rules. No additional model run is needed for this comparison.
+The sample at the beginning of each clip belongs to that clip. Every
+opening must decode at 35 dB PSNR or better against the shared portrait
+in full-resolution RGB. The previous clip ends one frame earlier, with
+motion still allowed. The join must reach 35 dB on the 160-pixel luma
+review grid and at least 31 dB for each full-resolution RGB step through
+the cut. A return below 35 dB RGB must also pass a local acceleration
+check. Studio checks the cut again after encoding. A failed landing can
+retry the timing of the same take without another model run.
 
-The preview uses the call gateway's motion matcher. In `review.json`,
-`transitions` lists the successive clips, whether the matcher ran a
-correction and the peak change in velocity on entry before and after
-correction. Values use the 85th percentile of optical flow changes in
-the portrait region in pixels per frame squared at 512 resolution.
-The original decoded endpoint checks still run on every pairing.
+The preview uses the same shared opening for each cycle. In `review.json`,
+`home_db` measures opening fidelity and `edge_db` measures the weakest
+step. `joins_db` contains pairwise luma scores. The `transitions` list
+reports peak changes of velocity on entry, measured at the 85th percentile
+in the portrait region in pixels per frame squared at 512 resolution.
+Optical flow measures the cut. It never warps one clip into another.
 A live interruption can start much farther from the home pose than
 the cuts in this preview. Review a call as well as the pack.
 
@@ -134,7 +136,7 @@ python tools/compile_entity_pack.py --pack repaired/source.tar.gz --check-motion
 
 Watch `repaired/preview.mp4` at 1×. Review the before and after measurements, edge scores and all directed joins in `repaired/review.json`. This leaves the input and active bank untouched. To also compile, replace `--source-only` with `--glitter-url "$ENGINE"`. An existing compiled bank and its checksums from a distributed Studio bundle are excluded from the new source.
 
-Studio keeps compatible clips with clean edges byte for byte. Near-duplicate frames at a clip boundary trigger a check for old fades. Studio removes the affected edge frames, aligns small differences with optical flow and distributes missing samples over the moving edges. The central action stays at 1×. A mismatch, abrupt jump or remaining hold fails review. Repair cannot recover detail lost to a long dissolve or correct an unrelated pose. Regenerate the affected ID if review fails. As with finish, `--skip-rejected-imports` explicitly omits rejected clips.
+Studio keeps compatible clips with clean edges byte for byte. Studio trims holds at a boundary and distributes missing samples over the moving edges using only adjacent frames from that take. The central action stays at 1×. A mismatch, abrupt jump or remaining hold fails review. Repair cannot recover detail lost to a long dissolve or correct an unrelated pose. Regenerate the affected ID if review fails. As with finish, `--skip-rejected-imports` explicitly omits rejected clips.
 
 The current depth-guided nod and shake use the first 72 of 89 generated frames. That keeps the action at the original speed and leaves a short return instead of padding the quiet tail to 96 frames. For newly filmed adaptive idles and laughs, the engine targets the final frame and Studio checks the uncorrected take before applying one correction. No motion estimation runs during calls.
 

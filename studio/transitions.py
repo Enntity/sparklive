@@ -23,44 +23,22 @@ def still_steps(frames):
     return n
 
 
-def _registered(a, b, t, *, check=False):
-    """Sample both at the same intermediate pose before correcting texture.
-
-    Estimate subpixel displacement on the portrait, smooth over small features
-    and use cubic sampling so eyes, hair and clothing retain their detail.
-    """
+def _retime(a, b, t):
+    """Interpolate only neighboring samples of one take during offline retiming."""
     import cv2 as cv
 
-    h, w = a.shape[:2]
     if t <= 0 or np.array_equal(a, b):
         return a
-    if t >= 1:
-        return b
-
+    h, w = a.shape[:2]
     def gray(frame):
-        return cv.resize(cv.cvtColor(frame, cv.COLOR_RGB2GRAY), (256, 256), interpolation=cv.INTER_AREA)
-
-    x, y = gray(a), gray(b)
-    flow = cv.calcOpticalFlowFarneback(x, y, None, 0.5, 3, 21, 4, 7, 1.5, 0)
-    flow = cv.GaussianBlur(flow, (0, 0), 3)
-    if check:
-        # Never use a dissolve to hide an unrelated pose, blink or occlusion.
-        face = np.s_[44:170, 64:192]
-        if np.percentile(np.linalg.norm(flow[face], axis=2), 95) > 6:
-            raise ValueError("Face too far from the portrait for a clean return")
-    flow = cv.resize(flow, (w, h)) * np.array([w / 256, h / 256], np.float32)
+        small = cv.resize(frame, (256, 256), interpolation=cv.INTER_AREA)
+        return cv.cvtColor(small, cv.COLOR_RGB2GRAY)
+    flow = cv.calcOpticalFlowFarneback(gray(a), gray(b), None, .5, 3, 21, 4, 7, 1.5, 0)
+    flow = cv.resize(cv.GaussianBlur(flow, (0, 0), 3), (w, h)) * np.array([w / 256, h / 256], np.float32)
     grid = np.indices((h, w), dtype="f")[::-1].transpose(1, 2, 0)
-
     def sample(frame, offset):
         return cv.remap(frame, grid + offset * flow, None, cv.INTER_CUBIC, borderMode=cv.BORDER_REPLICATE)
-
-    left = sample(a, -t)
-    right = sample(b, 1 - t)
-    if check:
-        diff = cv.absdiff(gray(left), gray(right))[face]
-        if np.percentile(diff, 95) > 26:
-            raise ValueError("Face detail did not align at the portrait")
-    return cv.addWeighted(left, 1 - t, right, t, 0)
+    return cv.addWeighted(sample(a, -t), 1 - t, sample(b, 1 - t), t, 0)
 
 
 def aligned(frames, home, *, directed=False, imported=False, landing_span=3):
@@ -77,31 +55,25 @@ def aligned(frames, home, *, directed=False, imported=False, landing_span=3):
     start, stop = still_steps(frames), still_steps(frames[::-1])
     if start + stop >= len(frames) - 12:
         raise ValueError("No moving performance between portrait holds")
-    # Old Studio exports used a six-frame entry and a six- or ten-frame
-    # return. Remove the likely fade only on an edge showing a hold.
-    intro = outro = 0
-    if imported and len(frames) >= 48:
-        if start:
-            start = max(5, start + 1)
-            intro = 3
-        if stop:
-            stop = max(10 if stop >= 2 else 6, stop + 1)
-            outro = 6
+    # Each cycle owns its opening sample. The last source sample belongs
+    # to the next cycle if it is already home. Never interpolate to or
+    # from an independent photograph. Check the actual cut after encoding.
+    for edge in (frames[0], frames[-1]):
+        if np.mean((edge.astype("f") - home) ** 2) > 255**2 * 10**(-2.5):
+            raise ValueError("Face detail too far from the home portrait")
+    if still_steps([frames[len(frames) - stop - 1], home]):
+        stop += 1
     frames = frames[start:len(frames) - stop]
     if len(frames) < 12:
         raise ValueError("Too little motion after removing holds")
-    for j in range(intro):
-        yield _registered(home, frames[0], j / intro, check=True)
-    # Keep the center at 1x. Spread missing samples over the moving
-    # edges using motion interpolation. Never pad with the portrait.
     padding = target - len(frames) - start - stop
-    target -= intro + outro
-    lead = start - intro + padding // 2
-    tail = stop - outro + padding - padding // 2
-    span = min(24, len(frames) // 3)
-    # Leave a fraction of a frame of movement at the end. Using 100%
-    # portrait here and again on entry would repeat the same sample.
-    for i in range(target):
+    lead = start + padding // 2
+    tail = stop + padding - padding // 2
+    # Keep the middle at 1x. Only distribute trimmed holds or fractional
+    # playback chunks across adjacent samples of the original performance.
+    span = min(max(24, landing_span * 6), len(frames) // 3)
+    yield home
+    for i in range(1, target):
         remaining = target - i - 1
         if i < span + lead:
             t = i * span / (span + lead)
@@ -110,17 +82,7 @@ def aligned(frames, home, *, directed=False, imported=False, landing_span=3):
         else:
             t = i - lead
         lo = int(t)
-        pixels = frames[lo]
-        if t > lo:
-            pixels = _registered(pixels, frames[lo + 1], t - lo)
-        if not intro and i < 4:
-            pixels = _registered(home, pixels, i / 4, check=True)
-        elif not outro and remaining < landing_span:
-            t = 1 - (remaining + 0.4) / (landing_span + 0.4)
-            pixels = _registered(pixels, home, t ** 1.5 if landing_span > 3 else t, check=True)
-        yield pixels
-    for j in range(outro):
-        yield _registered(frames[-1], home, (j + 1) / (outro + 0.5), check=True)
+        yield frames[lo] if t == lo else _retime(frames[lo], frames[lo + 1], t - lo)
 
 
 def _edge_cost(edge, *, stop=True):
@@ -143,7 +105,7 @@ def finish_edges(frames, home, **options):
         return standard, 3
 
     def loss(seq):
-        return _edge_cost(seq[-10:])
+        return _edge_cost([*seq[-9:], home])
 
     baseline = loss(standard)
     best, chosen = standard, 3
@@ -162,23 +124,23 @@ def finish_edges(frames, home, **options):
     return best, chosen
 
 
-def matched_reel(paths, decode, report):
-    """Apply the same boundary solver as call playback to the Studio reel."""
+def matched_reel(paths, decode, report, *, home=None):
+    """Play half-open cycles [home, next home). Measure cuts without modifying motion."""
     from itertools import islice
-    from gateway.trajectory import join
 
     previous = last = prior_name = None
     for name, path in paths:
         stream = iter(decode(path))
-        head = np.stack(list(islice(stream, 8)))
+        head = list(islice(stream, 2))
+        if len(head) < 2:
+            raise ValueError(f"Missing entry frames for {name}")
+        if home is not None:
+            head[0] = home
         if last is not None:
-            adjusted, _ = join(previous, last, head)
-            def change(seq):
-                return round(_edge_cost([previous, last, *seq[:2]], stop=False), 3)
-
-            report.append({"from": prior_name, "to": name, "matched": adjusted is not head,
-                           "raw_acceleration": change(head), "entry_acceleration": change(adjusted)})
-            head = adjusted
+            change = round(_edge_cost([previous, last, *head], stop=False), 3)
+            report.append({"from": prior_name, "to": name, "matched": False,
+                           "shared_home": home is not None,
+                           "raw_acceleration": change, "entry_acceleration": change})
         yield from head
         previous, last = head[-2:]
         for frame in stream:

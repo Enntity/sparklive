@@ -51,7 +51,7 @@ def extend(source, dest, clips, engine, seed=0):
             frames, _ = decode_mp4_exact_25fps(video, (0, 0, 1, 1))
             if not result["ok"] or result["compiled"] or len(frames) != result["frames"] or len(frames) % 24:
                 raise ValueError("Expected a reviewed offline take in whole playback chunks")
-            add_bank_clip(banks, slug, spec, *native_clip(engine, frames))
+            add_bank_clip(banks, slug, spec, *native_clip(engine, frames, portrait=pack / "identity/home.png"))
         index = pack / "sparkle.json"
         manifest = json.loads(index.read_bytes())
         for f in pack.rglob("*"):

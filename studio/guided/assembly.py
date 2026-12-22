@@ -18,7 +18,7 @@ from PIL import Image
 
 from ..motion_review import LANDING_FRAMES, clip_quality, motion_miss, review_landing
 from ..motions import find_standard_motion
-from ..transitions import aligned, finish_edges, matched_reel, still_steps
+from ..transitions import _edge_cost, aligned, finish_edges, matched_reel, still_steps
 from ..source_pack import (
     CLIP_SECTIONS,
     clip_metadata,
@@ -53,22 +53,28 @@ def psnr(a, b):
     return float(10 * np.log10(255**2 / max(1e-6, float(np.mean((a.astype("f") - b) ** 2)))))
 
 
+def _review_luma(frame):
+    """Measure the posed seam at the same resolution as motion_review.clip_quality."""
+    return av.VideoFrame.from_ndarray(frame, format="rgb24").reformat(
+        width=160, height=160, format="gray"
+    ).to_ndarray()
+
+
+def _return_ok(last, home):
+    # The sample at t=N-1 is still moving. It has one normal RGB step
+    # left to travel. The incoming clip supplies the exact sample at t=N.
+    return psnr(last, home) >= 31 and psnr(_review_luma(last), _review_luma(home)) >= 35
+
+
 class AbruptReturn(ValueError):
     """Only a sudden step on the way home can retry with a longer ease."""
 
 
 def finish_take(path, portrait):
     """Finish the raw engine export once. Both preview and encoder read this file."""
-    import cv2 as cv
-    from tools.build_wander_bank import decode_mp4_exact_25fps
+    from tools.build_wander_bank import decode_mp4_exact_25fps, studio_home
 
-    source = cv.imread(str(portrait))
-    if source is None:
-        raise ValueError("Missing portrait")
-    size = min(source.shape[:2])
-    y, x = ((v - size) // 2 for v in source.shape[:2])
-    crop = source[y:y + size, x:x + size]
-    home = cv.cvtColor(cv.resize(crop, (512, 512), interpolation=cv.INTER_AREA), cv.COLOR_BGR2RGB)
+    home = studio_home(portrait)
     frames, _ = decode_mp4_exact_25fps(path, (0, 0, 1, 1))
     if not len(frames) or len(frames) % 24:
         raise ValueError("Incomplete take")
@@ -115,15 +121,22 @@ def check_edges(movie, home, *, landing_span=3):
     edges = (first, list(reversed(last)))
     if any(still_steps(edge) for edge in edges):
         raise ValueError("Paused at the portrait")
-    score = min(psnr(edge[0], home) for edge in edges)
+    score = psnr(first[0], home)
     if score < 35:
-        raise ValueError(f"Decoded endpoint only {score:.1f} dB against portrait")
+        raise ValueError(f"Decoded opening only {score:.1f} dB against portrait")
+    # Measure both sides of the exact sample as served, after compression.
+    # Reject a localized lurch even when the background dominates PSNR.
+    if not _return_ok(last[-1], home):
+        raise AbruptReturn("Return misses the portrait at the cut")
+    if psnr(last[-1], home) < 35 and _edge_cost([last[-2], last[-1], home]) > 1.6:
+        raise AbruptReturn("Abrupt change of velocity on return")
+    edges = ([home, *first[1:]], [home, *reversed(last)])
     step_db = [min(psnr(a, b) for a, b in zip(edge, edge[1:])) for edge in edges]
     edge_db = min(step_db)
     if edge_db < 31:
         error = AbruptReturn if step_db[0] >= 31 else ValueError
         raise error(f"Abrupt motion at a cut ({edge_db:.1f} dB)")
-    return score, edge_db, (first[0], last[-1])
+    return score, edge_db, (home, last[-1])
 
 
 def review(path, meta, raw=False, *, landing=LANDING_FRAMES):
@@ -144,7 +157,7 @@ def review(path, meta, raw=False, *, landing=LANDING_FRAMES):
 
 def can_reuse(path, frames, home):
     # Preserve approved footage byte for byte across iterative partial builds.
-    if len(frames) % 24 or min(psnr(f, home) for f in (frames[0], frames[-1])) < 35:
+    if len(frames) % 24 or psnr(frames[0], home) < 35 or not _return_ok(frames[-1], home):
         return False
     if still_steps(frames) or still_steps(frames[::-1]):
         return False
@@ -203,10 +216,12 @@ def process(entry, frames, home, target, guided, original=None):
 
 
 def check_joins(edges):
-    scores = {a: {b: psnr(last, first) for b, (first, _) in edges.items()} for a, (_, last) in edges.items()}
+    # Pairwise join scores use the same luma scale as the motion report.
+    review = {k: (_review_luma(first), _review_luma(last)) for k, (first, last) in edges.items()}
+    scores = {a: {b: psnr(last, first) for b, (first, _) in review.items()} for a, (_, last) in review.items()}
     for a, row in scores.items():
         for b, value in row.items():
-            if value < 35:
+            if not np.array_equal(edges[a][0], edges[b][0]) or value < 35 or psnr(edges[a][1], edges[b][0]) < 31:
                 raise ValueError(f"Unsafe join {a} to {b}: {value:.1f} dB")
     return scores
 
@@ -309,7 +324,7 @@ def assemble(args, job, out):
                 order.append(group.pop(0))
     report["reel"] = order
     report["transitions"] = []
-    reel = matched_reel(((name, paths[name]) for name in order), decoded, report["transitions"])
+    reel = matched_reel(((name, paths[name]) for name in order), decoded, report["transitions"], home=home)
     write_movie(out / "preview.mp4", reel)
     (out / "review.json").write_text(json.dumps(report, indent=2))
 

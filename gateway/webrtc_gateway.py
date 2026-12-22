@@ -558,6 +558,9 @@ class GlitterMediaHub:
         # Uncached renderers keep the smaller draft refill budget. Only an
         # explicit zero opts back into the old latency-first cut.
         self._keep_motion_window = handoff is None or self._handoff_frames > 0
+        # FlashHead continues the actual sent history. Warping those frames
+        # here makes the renderer and caller see different performances.
+        self._legacy_handoff = os.environ.get("SPARKLIVE_LEGACY_HANDOFF") == "1"
         self._settle_corrections = 0
         self._motion_matches = 0
         self._onset_corrections = 0
@@ -1738,6 +1741,14 @@ class GlitterMediaHub:
                     continue
                 # Determine frame-accurate transition for THIS chunk's Frame 0 (`head[0]`):
                 cut_trans_ms = 0
+                if (self._trans_pending_barge and self._barge_gen == barge_gen and
+                        self._active_chunk_frames == 24 and not self._legacy_handoff and
+                        not self._live_world_mode and not self._has_overlay_media() and
+                        not scene_changed_on_engine and not self._trans_pending_cut):
+                    # A new speech/return block is another continuation. Do
+                    # not crossfade stale lips over it after interruption.
+                    self._trans_pending_barge = False
+                    hdr_trans_ms = 0
                 if not is_speaking and self._trans_pending_barge and self._barge_gen == barge_gen:
                     self._trans_pending_barge = False
                     cut_trans_ms = max(80, min(600, hdr_trans_ms if hdr_trans_ms > 0 else self._barge_trans_ms))
@@ -1772,7 +1783,8 @@ class GlitterMediaHub:
                     self._drop_silent_on_next_speech = False
                     dropped_silent = self._trim_speech_queue()
                     self._idle_trimmed += dropped_silent
-                    if cut_trans_ms == 0 and (self._used_idle_pingpong or dropped_silent > 2):
+                    if (cut_trans_ms == 0 and (self._used_idle_pingpong or dropped_silent > 2)
+                            and (self._legacy_handoff or self._active_chunk_frames != 24 or self._live_world_mode)):
                         cut_trans_ms = 100 if self._active_chunk_frames < 32 else 120
                 if is_speaking or self._speak_gen == speak_gen:
                     self.speaking_hint = is_speaking
@@ -1803,7 +1815,7 @@ class GlitterMediaHub:
                 if generation != stamp or cut_trans_ms or scene_changed_on_engine or not studio:
                     idle_end = speech_end = correction = previous = motion = last_clip = None
                 generation = stamp
-                if studio:
+                if studio and self._legacy_handoff:
                     original = frames_rgb
                     clip = resp.headers.get("x-sparklive-clip", "")
                     switching = (is_speaking != (speech_end is not None) or clip != last_clip)
@@ -1894,7 +1906,7 @@ class GlitterMediaHub:
                     if progressive:
                         # Keep this response open until the tail is drained. Never
                         # admit pre-interruption frames back into the new call.
-                        prior_tail = frames_rgb[-1] if studio else None
+                        prior_tail = frames_rgb[-1] if studio and self._legacy_handoff else None
                         for i in range(first_n, n_frames, 4):
                             count = min(4, n_frames - i)
                             started = time.monotonic()
@@ -1928,7 +1940,7 @@ class GlitterMediaHub:
                                 break
                             self.frame_q.extend(batch)
                             self._broadcast_wake.set()
-                            if studio and i + count == n_frames:
+                            if studio and self._legacy_handoff and i + count == n_frames:
                                 # A 3 + 5*4 + 1 delivery still has a penultimate frame.
                                 previous = (part[-2] if count >= 2 else prior_tail).copy() if enabled else None
                                 speech_end = part[-1].copy()

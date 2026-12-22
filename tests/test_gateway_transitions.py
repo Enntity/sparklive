@@ -521,6 +521,76 @@ def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(mon
     asyncio.run(run(True))
 
 
+def test_mid_idle_speech_return_and_resume_deliver_exact_engine_frames(monkeypatch):
+    import asyncio
+    import struct
+    from gateway import trajectory, settle
+    from gateway.webrtc_gateway import PCM44_SAMPLES_PER_FRAME
+
+    monkeypatch.delenv("SPARKLIVE_LEGACY_HANDOFF", raising=False)
+    calls = []
+    def forbidden(*args):
+        calls.append(True)
+        raise AssertionError("Unrequested post-render correction")
+    for module, names in ((trajectory, ["join", "join_speech"]),
+                          (settle, ["release_slice", "align_continuation", "align_head"])):
+        for name in names:
+            monkeypatch.setattr(module, name, forbidden)
+
+    async def run():
+        hub = GlitterMediaHub("http://127.0.0.1:1")
+        hub.video_subscribers[1] = []
+        hub.last_jpeg = b"ready"
+        hub.note_engine_chunk_frames(24)
+        finished = asyncio.Event()
+        clips = iter(["listen", "speech_live", "live_settle_neutral",
+                      "speech_live", "live_settle_neutral", "nod"])
+        sent, sound = [], []
+
+        class Response:
+            status = 200
+            def __init__(self, clip):
+                self.content = self
+                self.headers = {"x-sparklive-clip": clip, "x-sparklive-chunk-frames": "24"}
+                self.voice = clip == "speech_live"
+                frames = [_solid_rgb(9 * (len(sent) + i), 41, 93) for i in range(3)]
+                sent.extend(frames)
+                self.rgb = np.stack(frames).tobytes()
+                self.pcm = bytes([len(sent)]) * (6 * PCM44_SAMPLES_PER_FRAME) if self.voice else b""
+                sound.append(self.pcm)
+
+            async def readexactly(self, n):
+                return struct.pack("<4sIII", b"SAL1", int(self.voice), len(self.rgb), len(self.pcm))
+
+            async def read(self):
+                return self.rgb + self.pcm
+
+            def release(self):
+                if len(sent) == 18:
+                    finished.set()
+
+        class Session:
+            async def get(self, url):
+                if finished.is_set():
+                    await asyncio.Future()
+                return Response(next(clips))
+
+        hub._http = Session()
+        hub._idle_low_water = lambda: 24
+        task = asyncio.create_task(hub._pull_loop())
+        try:
+            await asyncio.wait_for(finished.wait(), 4)
+            assert not calls
+            np.testing.assert_array_equal([f.rgb for f in hub.frame_q], sent)
+            assert b"".join(f.pcm44 for f in hub.frame_q if f.pcm44) == b"".join(sound)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            hub._encode_pool.shutdown()
+
+    asyncio.run(run())
+
+
 def test_paired_sender_limits_encoder_backlog_without_delaying_the_other_track():
     from collections import deque
     from gateway.webrtc_gateway import _bound_av_skew

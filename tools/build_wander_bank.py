@@ -4,16 +4,10 @@
 bookend-exact SparkLive LTX-VAE Wander-Gesture Latent Bank
 (`.safetensors` + `manifest.json`).
 
-Every bookended clip is resampled to exact 1.0x native speed at 25 fps,
-front-padded with 9 copies of its shared home keyframe (`frame[0]`) and
-tail-padded with copies of its home keyframe (`frame[-1]`) to an exact
-multiple of 24 frames, then encoded chunk-by-chunk as genuine 33-frame
-causal LTX-VAE volumes `[128, 5, 16, 16]`.
-
-At runtime, Glitter's FlashHead Sparkle decodes chunks `0..num_chunks` sequentially through
-`ltx_vae_dec_fp16.plan` (`[-24:]`), playing every single frame from home
-`frame[0]` all the way through return-to-home `frame[-1]` at exact 1.0x
-speed with zero causal-latent hitches and zero mid-gesture cuts.
+At 25 fps a Studio cycle owns its opening home and returns over the
+remaining samples. The next cycle supplies home once. The nine copies
+of frame zero are encoder history, never extra playback frames. A legacy
+partial chunk still pads with its last sample to fill the VAE window.
 """
 from __future__ import annotations
 
@@ -86,7 +80,7 @@ def encode_bookended_chunks(vae: LtxVAE, frames_u8: np.ndarray, device: str = "c
     """Encode a full-length 1.0x clip into exact 24-frame causal LTX chunks `[128, 5*N, 16, 16]`.
 
     Prepends 9 copies of `frames_u8[0]` (shared home keyframe) and pads the end with
-    `frames_u8[-1]` (shared home keyframe) to a multiple of 24 frames, then encodes
+    `frames_u8[-1]` when needed to reach a multiple of 24 frames, then encodes
     each 33-frame window `[24*k : 24*k + 33]` so `ltx_vae_dec_fp16.plan` (`[-24:]`)
     reproduces every frame from `frame[0]` through `frame[-1]` with exact causal context.
     """
@@ -110,13 +104,29 @@ def encode_bookended_chunks(vae: LtxVAE, frames_u8: np.ndarray, device: str = "c
     return full, n_chunks
 
 
-def native_clip(url: str, frames: np.ndarray) -> tuple[str, list[int], bytes]:
+def studio_home(portrait: Path) -> np.ndarray:
+    """Recover the same center crop for a Studio take and incremental bank updates."""
+    import cv2 as cv
+
+    source = cv.imread(str(portrait))
+    if source is None:
+        raise ValueError("Missing portrait")
+    size = min(source.shape[:2])
+    y, x = ((v - size) // 2 for v in source.shape[:2])
+    crop = source[y:y + size, x:x + size]
+    return cv.cvtColor(cv.resize(crop, (512, 512), interpolation=cv.INTER_AREA), cv.COLOR_BGR2RGB)
+
+
+def native_clip(url: str, frames: np.ndarray, *, portrait: Path | None = None) -> tuple[str, list[int], bytes]:
     """Send at most 72 RGB frames. Keep the preceding chunk for the nine-frame causal context."""
     parts = []
     start = 0
     while start < len(frames):
         first = max(0, start - 24)
         batch = frames[first:first + 72]
+        if not start and portrait is not None:
+            batch = batch.copy()
+            batch[0] = studio_home(portrait)
         req = urllib.request.Request(
             url.rstrip("/") + "/v1/live/encode_clip", data=batch.tobytes(),
             headers={"Content-Type": "application/octet-stream"},
@@ -195,6 +205,12 @@ def build_visual_bank(
         target = clip.get("anchor_mood", "neutral")
         if clip["bookended"] and f"anchor.{target}" not in tensors:
             anchor(target, frames[0])
+        if clip["bookended"]:
+            # One shared sample per boundary, owned by the incoming clip.
+            # Use identical pixels for the VAE history and the opening,
+            # even after different MP4 encodes of the same portrait.
+            raw = tensors[f"color.{target}"][2]
+            frames[0] = np.frombuffer(raw, np.uint8).reshape(frames[0].shape)
         if not clip["one_shot"] and homes.setdefault(mood, target) != target:
             raise ValueError(f"Conflicting home anchors for {mood} idles")
 

@@ -1205,7 +1205,7 @@ class MotionForgeManager:
                     # The original latent packet describes the uncorrected take.
                     from tools.build_wander_bank import decode_mp4_exact_25fps, native_clip
                     frames, _ = decode_mp4_exact_25fps(out_mp4, (0, 0, 1, 1))
-                    dtype, shape, data = native_clip(self._base(), frames)
+                    dtype, shape, data = native_clip(self._base(), frames, portrait=home_png)
                 else:
                     dtype = str(res.get("latent_dtype") or "BF16")
                     shape = list(res["latent_shape"])

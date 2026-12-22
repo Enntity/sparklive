@@ -133,23 +133,18 @@ refill budget trades some latency for fewer holds. Check `idle_trim_frames_total
 For mobile GPUs, try `GLITTER_LIVE_SHORT_ONSET=paced` if multiple
 16-frame blocks starve playback.
 
-The gateway image includes OpenCV. For a custom gateway install
-`opencv-python-headless` to enable pose checks. At speech entry the gateway
-matches the direction and speed of motion across decoded clip changes
-and FlashHead handoffs. It uses the last two outgoing and first two
-incoming pictures. The correction tapers across eight existing frames,
-including when delivered in smaller batches. The incoming performance
-supplies every mouth shape. Check `motion_matches_total` for matches.
-Set `SPARKLIVE_MOTION_MATCH=0` to isolate the earlier pose correction.
+For 24-frame Studio playback the normal gateway passes the generated
+frames through, including progressive chunks. Glitter uses a single decoded
+home at a clip boundary and conditions the last temporal sample of a silent
+FlashHead return on that home. Monitor the deltas of `motion_matches_total`,
+`onset_corrections_total` and `settle_corrections_total` in `/health`.
+They should stay at zero during ordinary Studio calls.
 
-If motion matching skips an opening, the gateway still checks the first
-three frames for an abrupt displacement and checks the next progressive
-batch for a delayed reset. At exit it checks the first silent frame. If enough
-features agree, it tapers the correction over nine frames without adding
-frames, mixing images or rescheduling PCM. Check `onset_corrections_total`
-and `settle_corrections_total` in `/health`. Missing OpenCV, unreliable matches,
-scene switches and explicit cuts bypass correction. Entry also requires
-a preserved idle tail and at least eleven frames in the speaking block.
+For comparisons with older engines only, set `SPARKLIVE_LEGACY_HANDOFF=1`
+and restart the gateway to enable the previous OpenCV trajectory and pose
+corrections. In this mode `SPARKLIVE_MOTION_MATCH=0` disables trajectory
+matching while retaining pose corrections. Explicit scene transitions and
+overlays keep their own timing.
 
 The paired browser player schedules listening frames within the existing
 88 ms audio lead. It keeps their presentation times in order during packet

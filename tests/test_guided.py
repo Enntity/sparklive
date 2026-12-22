@@ -51,7 +51,8 @@ def test_keeps_beat_and_returns_to_portrait():
         frames = np.broadcast_to(values[:, None, None, None], (n, *home.shape))
         result = np.stack(list(aligned(frames, home)))
         assert len(result) == expected
-        assert not result[[0, -1]].any()
+        assert not result[0].any()
+        np.testing.assert_array_equal(result[-1], frames[-2 if n == 121 else -1])
         before = max(expected - n, 0) // 2
         np.testing.assert_array_equal(result[before + 30 : before + 60], frames[30:60])
     with pytest.raises(ValueError):
@@ -63,6 +64,8 @@ def test_cross_clip_join_checks_different_anchors():
     light = dark + 24
     with pytest.raises(ValueError, match="a to b"):
         check_joins({"a": (dark, dark), "b": (light, light)})
+    with pytest.raises(ValueError, match="a to b"):
+        check_joins({"a": (dark, dark), "b": (dark + 1, dark + 1)})
     assert len(check_joins({"a": (dark, dark), "b": (dark, dark)})["a"]) == 2
 
 
@@ -562,7 +565,7 @@ def test_browser_compiles_the_reviewed_frames(tmp_path):
     ):
         manager = MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks")
         manager._film_take("example", find_standard_motion("idle-warm"), trial=output, seed=123, engine="ltx25")
-    encode.assert_called_once_with("http://example.invalid", "pixels")
+    encode.assert_called_once_with("http://example.invalid", "pixels", portrait=home)
     assert add.call_args.args[-1] == b"new"
 
 
@@ -614,14 +617,30 @@ def test_longer_return_checks_all_extra_steps_and_does_not_accept_a_bad_entry():
     assert not isinstance(exc.value, AbruptReturn)
 
 
-def test_six_frame_ease_keeps_the_performance_and_duration():
+def test_shared_home_checks_the_actual_final_step_and_rejects_a_color_flash():
+    from studio.guided.assembly import AbruptReturn, check_edges
+
+    home = np.full((32, 32, 3), 100, dtype=np.uint8)
+    clip = [home + i for i in (0, 1, 2, 3, 4, 5, 6, 3, 2, 1)]
+    # The preceding sample is moving, and may differ in chroma at the seam.
+    clip[-1] = home + np.array([7, 0, -6], dtype=np.int16)
+    clip[-1] = clip[-1].astype("u1")
+    _, edge, (opening, last) = check_edges(clip, home)
+    assert opening is home and last is clip[-1] and 31 <= edge < 35
+    # A larger change can be almost invisible in luma. Check full RGB too.
+    clip[-1] = (home + np.array([12, -4, -8])).astype("u1")
+    with pytest.raises(AbruptReturn, match="misses the portrait"):
+        check_edges(clip, home)
+
+
+def test_clean_native_take_keeps_all_movement_including_the_approach_to_home():
     home = np.full((32, 32, 3), 100, np.uint8)
     clip = np.stack([home + min(i, 96 - i) for i in range(96)])
     standard = np.stack(list(aligned(clip, home)))
     extended = np.stack(list(aligned(clip, home, landing_span=6)))
     assert len(extended) == len(standard) == len(clip)
-    np.testing.assert_array_equal(standard[:-6], extended[:-6])
-    assert not np.array_equal(standard[-6:], extended[-6:])
+    np.testing.assert_array_equal(standard, clip)
+    np.testing.assert_array_equal(extended, clip)
 
 
 def test_extend_verified_bundle_without_replacing_old_motion(tmp_path):
@@ -690,26 +709,23 @@ def test_idle_families_preserve_anchors_and_explicit_choices():
     assert list(manifest["idleMoodFamilies"]) == ["think"]
 
 
-def test_preview_matches_motion_without_changing_timing_or_body():
+def test_preview_plays_the_shared_home_once_without_morphing():
     from studio.transitions import matched_reel
-    from gateway.trajectory import join
     import cv2 as cv
 
     base = cv.GaussianBlur(np.random.default_rng(4).integers(0, 255, (512, 512, 3), dtype=np.uint8), (9, 9), 2)
     def at(x):
         return np.roll(base, x, axis=1)
 
-    first = [at(-3), at(0)]
+    first = [at(-3), at(-1)]
     second = [at(15 + i) for i in range(14)]
     report = []
-    reel = list(matched_reel([("a", first), ("b", second)], iter, report))
-    expected, _ = join(*first, np.stack(second))
+    reel = list(matched_reel([("a", first), ("b", second)], iter, report, home=base))
     assert len(reel) == len(first) + len(second)
-    np.testing.assert_array_equal(reel[2:], expected)
-    np.testing.assert_array_equal(reel[10:], second[8:])
+    np.testing.assert_array_equal(reel, [base, first[-1], base, *second[1:]])
     assert report[0]["from"] == "a" and report[0]["to"] == "b"
-    assert report[0]["matched"]
-    assert report[0]["entry_acceleration"] < report[0]["raw_acceleration"]
+    assert report[0]["shared_home"] and not report[0]["matched"]
+    assert report[0]["entry_acceleration"] == report[0]["raw_acceleration"]
 
 
 def test_longer_landing_failure_uses_original_source_without_rerender():

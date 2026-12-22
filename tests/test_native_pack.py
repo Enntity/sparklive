@@ -13,6 +13,17 @@ from tools.build_wander_bank import build_visual_bank, native_clip
 
 
 class NativeClipImport(unittest.TestCase):
+    def test_incremental_clip_uses_portrait_only_at_opening(self):
+        frames = np.arange(24, dtype=np.uint8)
+        data = bytes(128 * 5 * 16 * 16 * 2)
+        result = dict(ok=True, latent_shape=[128, 5, 16, 16], latent_dtype="BF16",
+                      latent_b64=base64.b64encode(data).decode())
+        with (patch("tools.build_wander_bank.studio_home", return_value=97),
+              patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(result).encode())) as request):
+            native_clip("http://localhost:8791", frames, portrait="home.png")
+        self.assertEqual(request.call_args.args[0].data, bytes([97, *range(1, 24)]))
+        self.assertEqual(frames[0], 0)
+
     def test_overlap_and_channel_order_through_short_final_chunk(self):
         seen = []
 
@@ -56,8 +67,9 @@ class SpeechHome(unittest.TestCase):
         with (patch("tools.build_wander_bank.decode_mp4_exact_25fps", side_effect=decode),
               patch("tools.build_wander_bank._encode_anchor",
                     side_effect=lambda _, rgb: ("BF16", [128, 5, 16, 16], rgb)) as encode,
-              patch("tools.build_wander_bank.native_clip", return_value=("BF16", [128, 5, 16, 16], b"clip"))):
+              patch("tools.build_wander_bank.native_clip", return_value=("BF16", [128, 5, 16, 16], b"clip")) as native):
             tensors, meta = build_visual_bank("portrait", "", (0, 0, 1, 1), None, videos, glitter_url="local")
+        self.encoded = [call.args[1].ravel().tolist() for call in native.call_args_list]
         return tensors, meta, encode.call_count
 
     def test_shared_home_is_not_an_idle_midpoint(self):
@@ -73,6 +85,12 @@ class SpeechHome(unittest.TestCase):
         self.assertNotIn("anchor.wave", tensors)
         self.assertEqual([c["anchor_mood"] for c in meta], ["neutral"] * 3)
         self.assertEqual(tensors["clip.c"][2], b"clip")
+        self.assertEqual(self.encoded, [[97, 250, 97], [97, 250, 98], [97, 250, 99]])
+
+    def test_no_replacement_on_an_unbookended_take(self):
+        self.compile([dict(id="a", mood="warm", bookended=True),
+                      dict(id="z", mood="legacy", bookended=False)])
+        self.assertEqual(self.encoded[-1], [122, 250, 122])
 
     def test_named_bookend_does_not_define_the_shared_home(self):
         tensors, meta, calls = self.compile([
@@ -82,6 +100,7 @@ class SpeechHome(unittest.TestCase):
         self.assertEqual(calls, 2)
         self.assertEqual(tensors["anchor.bright"][2], b"a")
         self.assertEqual(meta[0]["anchor_mood"], "bright")
+        self.assertEqual(self.encoded, [[97, 250, 97], [98, 250, 98]])
         self.assertEqual(tensors["color.calm"][2], b"b")
         self.assertEqual(tensors["anchor.neutral"][2], b"b")
         with self.assertRaisesRegex(ValueError, "Conflicting home"):
