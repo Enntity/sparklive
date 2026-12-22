@@ -688,3 +688,40 @@ def test_idle_families_preserve_anchors_and_explicit_choices():
         "awake": ["awake"], "think": ["think"],
     }
     assert list(manifest["idleMoodFamilies"]) == ["think"]
+
+
+def test_preview_matches_motion_without_changing_timing_or_body():
+    from studio.transitions import matched_reel
+    from gateway.trajectory import join
+    import cv2 as cv
+
+    base = cv.GaussianBlur(np.random.default_rng(4).integers(0, 255, (512, 512, 3), dtype=np.uint8), (9, 9), 2)
+    def at(x):
+        return np.roll(base, x, axis=1)
+
+    first = [at(-3), at(0)]
+    second = [at(15 + i) for i in range(14)]
+    report = []
+    reel = list(matched_reel([("a", first), ("b", second)], iter, report))
+    expected, _ = join(*first, np.stack(second))
+    assert len(reel) == len(first) + len(second)
+    np.testing.assert_array_equal(reel[2:], expected)
+    np.testing.assert_array_equal(reel[10:], second[8:])
+    assert report[0]["from"] == "a" and report[0]["to"] == "b"
+    assert report[0]["matched"]
+    assert report[0]["entry_acceleration"] < report[0]["raw_acceleration"]
+
+
+def test_longer_landing_failure_uses_original_source_without_rerender():
+    from studio.guided import assembly
+
+    home = np.full((32, 32, 3), 100, np.uint8)
+    frames = np.stack([home + min(i, 96 - i) for i in range(96)])
+    with patch.object(assembly, "finish_edges", return_value=([], 8)), \
+         patch.object(assembly, "write_movie") as write, \
+         patch.object(assembly, "decoded", return_value=[]), \
+         patch.object(assembly, "check_edges", side_effect=[ValueError("paused"), None]) as check:
+        assembly._write_finished("test", frames, home, retry=True)
+    assert check.call_args_list[0].kwargs["landing_span"] == 8
+    assert write.call_count == 2
+    np.testing.assert_array_equal(list(write.call_args.args[1]), list(aligned(frames, home)))

@@ -627,7 +627,7 @@ def test_still_tail_retains_reference_and_never_skips_motion_audio_or_a_cut():
     assert hub._retire_still_tail() == 0
 
 
-def test_pacing_yields_only_inside_large_video_bursts(monkeypatch):
+def test_pacing_spaces_video_fragments_with_a_per_picture_deadline(monkeypatch):
     import asyncio
     import struct
     from types import SimpleNamespace
@@ -640,10 +640,12 @@ def test_pacing_yields_only_inside_large_video_bursts(monkeypatch):
 
     async def wait(duration):
         waits.append((len(data), duration))
+        clock[0] += .006  # busy loop, never build a pacing backlog
 
     transport = SimpleNamespace(_send_rtp=emit)
     monkeypatch.setattr(gateway.asyncio, 'sleep', wait)
-    monkeypatch.setattr(gateway, '_media_time', lambda: 0)
+    clock = [0.]
+    monkeypatch.setattr(gateway, '_media_time', lambda: clock[0])
     gateway._pace_video_bursts(SimpleNamespace(transport=transport, _ssrc=36))
     packets = [struct.pack('!BBHII', 128, pt, i, ts, src)
                for pt, ts, src, n in [(97, 1, 36, 10), (111, 48, 11, 15),
@@ -655,4 +657,4 @@ def test_pacing_yields_only_inside_large_video_bursts(monkeypatch):
             await transport._send_rtp(packet)
     asyncio.run(run())
     assert data == packets
-    assert waits == [(30, .001)]
+    assert waits == [(n, .001) for n in (1, 2, 3, 4, 32, 33, 34, 35)]

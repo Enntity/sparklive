@@ -997,6 +997,63 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertEqual(self.motion_calls, [])
         self.bridge._cancel_speculative_draft(reason="test")
 
+    async def test_local_partial_is_ephemeral_and_scoped_to_the_call_owner(self):
+        self._enable_autonomic_lite()
+        seen = []
+
+        async def receive(event):
+            seen.append(event)
+
+        ws = SimpleNamespace(closed=False, send_json=receive)
+        self.bridge._call_owner = ws
+        self.bridge._partial_enabled = True
+        try:
+            await self.bridge.ingest_mic_pcm16k(make_sine(220, .20), owner=ws)
+            self.bridge._partial_started = 0
+            await self.bridge.ingest_mic_pcm16k(make_sine(220, .10), owner=ws)
+            await self.bridge._partial_task
+            self.assertEqual(seen, [{"type": "user.partial", "text": "I might have to get him a little raincoat."}])
+            self.assertFalse(self.bridge.history)
+            self.assertFalse(self.caller_hints or self.stage_calls)
+            # Losing ownership while transcription is in flight discards the result.
+            self.bridge._partial_started = 0
+            await self.bridge.ingest_mic_pcm16k(make_sine(220, .12), owner=ws)
+            self.bridge._call_owner = None
+            await self.bridge._partial_task
+            self.assertEqual(len(seen), 1)
+        finally:
+            self.bridge._call_owner = None
+
+    async def test_preview_punctuation_can_stage_but_cannot_commit_an_incomplete_number(self):
+        self._enable_autonomic_lite()
+        self.score_choice = "warm"
+        more = asyncio.Event()
+        first = "The total for both tickets comes to 58."
+
+        async def reply(_text, *, commit_event, **kwargs):
+            await self.text_ready.wait()
+            yield BotEvent(kind="text_delta", text=first)
+            await more.wait()
+            yield BotEvent(kind="text_delta", text="50 dollars.")
+            yield BotEvent(kind="speech_complete")
+            await commit_event.wait()
+            yield BotEvent(kind="turn_end")
+
+        self.bridge.adapter.stream_turn = reply
+        await self.bridge.ingest_mic_pcm16k(make_sine(220, .2) + make_silence(.14))
+        draft = self.bridge._spec_draft
+        await asyncio.wait_for(draft.ready_evt.wait(), timeout=1)
+        await asyncio.wait_for(draft.tone_task, timeout=1)
+        self.text_ready.set()
+        await asyncio.wait_for(draft.stage_ack.wait(), timeout=1)
+        self.assertFalse(self.spoken_calls or self.commit_staged_calls)
+        self.assertEqual(self.stage_calls[0]["text"], first)
+        more.set()
+        await self.bridge.ingest_mic_pcm16k(make_silence(.58))
+        await asyncio.wait_for(self.bridge._turn_task, timeout=2)
+        self.assertFalse(self.commit_staged_calls)
+        self.assertEqual([row["text"] for row in self.spoken_calls], [first + "50 dollars."])
+
     async def test_autonomic_tone_races_lite_and_reaches_staged_speech_once(self):
         self._enable_autonomic_lite()
         self.score_choice = "amused"

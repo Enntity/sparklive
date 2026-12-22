@@ -1583,6 +1583,7 @@ function wire(client) {
     }
     reviews.get(client)?.observe(ev);
     if (ev.type === "user.speech_start") setCaption("…", { you: true });
+    else if (ev.type === "user.partial" && ev.text) setCaption(ev.text + "…", { you: true });
     else if (ev.type === "user.transcript" && ev.text) { said = ""; setCaption(ev.text, { you: true }); }
     else if (ev.type === "assistant.text_delta" && ev.text) { said += ev.text; setCaption(spoken(said)); }
     else if (ev.type === "assistant.turn_end") { if (ev.text) setCaption(spoken(ev.text), { fade: 7000 }); said = ""; }

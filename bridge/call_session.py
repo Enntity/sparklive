@@ -319,6 +319,9 @@ class VoiceCallBridge:
             commit_hangover_frames=int(os.environ.get("SPARKLIVE_VAD_COMMIT_MS", "520")) // 20,
             clause_pause_ms=int(os.environ.get("SPARKLIVE_VAD_CLAUSE_MS", "680")),
         )
+        self._partial_enabled = os.getenv("SPARKLIVE_INTERIM_STT") == "1"
+        self._partial_started = 0.
+        self._partial_task = None
         self._initial_eager_frames = self.fast_vad.eager_hangover_frames
         self.atd = AtdTurnDetector(self.engine_url)
         self._atd_available: bool | None = None
@@ -417,7 +420,7 @@ class VoiceCallBridge:
     def _set_draft_window(self) -> None:
         if "SPARKLIVE_VAD_EAGER_MS" not in os.environ:
             self.fast_vad.eager_hangover_frames = (
-                min(4, self._initial_eager_frames) if self._early_call() else self._initial_eager_frames
+                min(2 if self._direct_delivery() else 4, self._initial_eager_frames) if self._early_call() else self._initial_eager_frames
             )
 
     async def _use_atd(self) -> bool:
@@ -792,13 +795,13 @@ class VoiceCallBridge:
                 "state": state, "remember": False,
                 "questions": {"voiceTone": {
                     "type": "choice",
-                    "instructions": "How should a close friend sound responding to the caller now?",
-                    "criteria": {"warm": "ordinary conversation or facts",
-                                 "playful": "humor, teasing or a funny image",
-                                 "excited": "joy or celebration",
-                                 "soft": "gentle sympathy or nostalgia",
-                                 "thoughtful": "reflection or weighing a difficult choice",
-                                 "curious": "genuine interest or surprise"},
+                    "instructions": "How should a close friend sound in reply?",
+                    "criteria": {"warm": "conversation, facts",
+                                 "playful": "humor, teasing",
+                                 "excited": "joy, celebration",
+                                 "soft": "sympathy, nostalgia",
+                                 "thoughtful": "reflection, dilemmas",
+                                 "curious": "interest, surprise"},
                 }},
             }
             async with http.post(f"{self.engine_url}/v1/systemone", json=payload,
@@ -833,10 +836,15 @@ class VoiceCallBridge:
             # A streaming Say can reach punctuation before its text argument
             # closes. Give a short second sentence room to arrive. The
             # speech_complete event still flushes a one-sentence Say at once.
-            minimum = 64 if self._feature("shortSpokenTurns") else 38
-            clause = 88 if self._feature("shortSpokenTurns") else 68
+            minimum, clause, tail = 38, 68, 18
+            if self._feature("shortSpokenTurns"):
+                minimum, clause = 64, 88
+            elif self._direct_delivery():
+                # Use the same breath boundary for staging and live synthesis.
+                # Keep a trailing fragment with the clause that precedes it.
+                minimum, clause, tail = 32, 42, 12
             return StreamingSentenceSplitter(first_min_chars=minimum, first_clause_chars=max(clause, limit),
-                                             min_clause_tail=18, join_short=True)
+                                             min_clause_tail=tail, join_short=True)
         if policy(self.adapter).get("preview") == "draft" and limit:
             return StreamingSentenceSplitter(first_min_chars=16, first_clause_chars=max(48, limit), min_clause_tail=12)
         return StreamingSentenceSplitter(
@@ -1216,9 +1224,15 @@ class VoiceCallBridge:
                             stage_role = ev.meta["opening"]
                         if ev.tone:
                             stage_explicit_tone = ev.tone
-                        for seg0 in stage_splitter.push(ev.text):
-                            _maybe_stage_seg0(seg0)
-                            break
+                        parts = stage_splitter.push(ev.text)
+                        # Q4 can send the punctuation one decode before EOS.
+                        # Prepare only. Playback still requires the exact foreground
+                        # split, direction, avatar, payload and caller confirmation.
+                        if (not parts and self._direct_delivery() and not draft.promoted
+                                and draft.delivery is not None and draft.delivery.status == "ready"):
+                            parts = stage_splitter.preview_boundary()
+                        if parts:
+                            _maybe_stage_seg0(parts[0])
                     elif ev.kind == "tool_call":
                         if not draft.staged_started:
                             for seg0 in stage_splitter.flush():
@@ -1247,6 +1261,11 @@ class VoiceCallBridge:
 
     async def _handle_turn_events(self, events: list[TurnEvent]) -> None:
         for ev in events:
+            if ev.kind in ("speech_start", "turn_end", "eager_end"):
+                self._partial_started = time.monotonic()
+                if self._partial_task is not None:
+                    self._partial_task.cancel()
+                    self._partial_task = None
             if ev.kind == "speech_start":
                 self._drop_pause()
                 self._cancel_speculative_draft(reason="speech_start")
@@ -1330,6 +1349,31 @@ class VoiceCallBridge:
 
         events = self.fast_vad.push_pcm(pcm_bytes, playing=playing)
         await self._handle_turn_events(events)
+        if (self._partial_enabled and self._direct_delivery() and self._call_owner is not None
+                and not playing and self._spec_draft is None and self.fast_vad.in_turn
+                and time.monotonic() - self._partial_started >= .46
+                and (self._partial_task is None or self._partial_task.done())):
+            sample = self.fast_vad.partial_audio()
+            if sample:
+                self._partial_started = time.monotonic()
+                self._partial_task = self._track_aux(self._caption_partial(self._call_owner, sample))
+
+    async def _caption_partial(self, ws, sample):
+        """Temporary local captions only. Never send partial words to the mind or transcript."""
+        try:
+            http = await self._session()
+            async with http.post(
+                f"{self.engine_url}/v1/audio/transcriptions", data=pcm16k_to_wav(sample, 16000),
+                headers={"Content-Type": "audio/wav"}, timeout=aiohttp.ClientTimeout(total=.24),
+            ) as response:
+                if response.status != 200:
+                    return
+                text = str((await response.json()).get("text") or "").strip()
+            if (text and ws is self._call_owner and not ws.closed and self.fast_vad.in_turn
+                    and not self.fast_vad.eager_pending and self._partial_task is asyncio.current_task()):
+                await ws.send_json(wire_event(ws, {"type": "user.partial", "text": text}))
+        except (asyncio.TimeoutError, aiohttp.ClientError, ConnectionError, ValueError):
+            pass
 
     def _on_external_agent_event(self, msg: dict[str, Any]) -> None:
         """Handle proactive speech or background tool updates pushed over `/ws/agent`."""

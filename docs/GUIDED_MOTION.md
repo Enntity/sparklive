@@ -74,6 +74,22 @@ python bin/sparklive guided finish --work work-01 --output take-01 --glitter-url
 2. **Render** uses a separate CUDA process for gestures. Skip it for an idle-only build. On a memory-constrained machine, drain calls and pause the engine between prepare and render, then restart it before finish. No service is stopped by the CLI. Studio reviews each take and retries only failed IDs with a new seed. The default limit is three takes per clip. Set `--attempts 1` for a single pass, or run render again with `--resume` to keep successful clips and retry misses. The adapter applies to the offline process only. Scratch space includes raw RGB, guides and a packed adapter. Allow several GB.
 3. **Finish** reviews motion before and after easing the quiet edges onto a shared portrait. It checks for held poses, blink-only idles, head and shoulder movement, direction, framing, return and abrupt cuts. Every decoded last frame must match every first frame and the shared portrait at 35 dB PSNR or better. These checks cannot certify realism. Inspect `preview.mp4` at normal speed and review `review.json` before distribution.
 
+For new portrait takes Studio compares the original three-frame return
+with longer six- and eight-frame returns when motion stops abruptly.
+Only a meaningful reduction in the peak change of velocity qualifies.
+Studio checks every additional interval after encoding and can revert to
+the original return from the same take. Imported footage keeps its existing
+repair rules. No additional model run is needed for this comparison.
+
+The preview uses the call gateway's motion matcher. In `review.json`,
+`transitions` lists the successive clips, whether the matcher ran a
+correction and the peak change in velocity on entry before and after
+correction. Values use the 85th percentile of optical flow changes in
+the portrait region in pixels per frame squared at 512 resolution.
+The original decoded endpoint checks still run on every pairing.
+A live interruption can start much farther from the home pose than
+the cuts in this preview. Review a call as well as the pack.
+
 The output includes `source/`, `source.tar.gz` and compiled `banks/`. Each clip runs at 25 fps in multiples of 24 frames. The preview alternates idles with actions. There are no fades between clips. Use `--source-only` to finish without an engine. If compilation fails, the reviewed export remains available. Compile it later on a Studio engine that supports `/v1/live/encode_clip` and `/v1/audio/encode`.
 
 ```bash

@@ -38,6 +38,13 @@ import sys
 import time
 from urllib.parse import urlsplit
 
+# Each WebRTC encoder has its own worker pool. Do not let the two BLAS
+# libraries imported by NumPy and OpenCV spin up a machine-sized team
+# in the middle of a call for a small motion solve.
+if __name__ == "__main__":
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("OPENCV_FOR_THREADS_NUM", "2")
+
 import aiohttp
 from aiohttp import web
 import numpy as np
@@ -55,7 +62,7 @@ if ENABLE_WEBRTC:
         aiortc_vpx.MAX_BITRATE = 8_000_000
         aiortc_h264.DEFAULT_BITRATE = 4_000_000
         aiortc_h264.MIN_BITRATE = 2_000_000
-        aiortc_h264.MAX_BITRATE = 8_000_000
+        aiortc_h264.MAX_BITRATE = 4_000_000 if os.getenv("SPARKLIVE_GLITTER_SCALE", "2") == "2" else 8_000_000
     except Exception:
         ENABLE_WEBRTC = False
 
@@ -344,7 +351,8 @@ def _pace_video_bursts(sender):
     """Break up large back-to-back video packet trains on one peer.
 
     A large H.264 picture can fill a receiver socket in a single event-loop
-    iteration. Leave ordinary frames alone and yield to audio between bursts.
+    iteration. Space fragments within a bounded part of the 40 ms frame
+    interval. Audio, RTCP and the first packet pass immediately.
     No sender queue, encoder change or retiming of RTP. Older aiortc builds
     without these hooks keep their normal transport.
     """
@@ -364,7 +372,7 @@ def _pace_video_bursts(sender):
             stamp = data[4:8]
             if stamp != last_stamp:
                 last_stamp, count, started = stamp, 0, _media_time()
-            if count and count % 10 == 0 and _media_time() - started < .008:
+            if count and _media_time() - started < .023:
                 await asyncio.sleep(.001)
             count += 1
         return await send(data)
@@ -551,6 +559,7 @@ class GlitterMediaHub:
         # explicit zero opts back into the old latency-first cut.
         self._keep_motion_window = handoff is None or self._handoff_frames > 0
         self._settle_corrections = 0
+        self._motion_matches = 0
         self._onset_corrections = 0
         self._idle_trimmed = 0
         self._idle_holds = 0
@@ -1551,6 +1560,9 @@ class GlitterMediaHub:
             v_idx += 1
 
     async def _pull_loop(self):
+        from gateway.trajectory import join
+        enabled = os.environ.get("SPARKLIVE_MOTION_MATCH", "1") == "1"
+        previous = motion = last_clip = None
         from gateway.settle import align_continuation, align_delayed_onset, align_head, release_slice, settle_slice
         idle_end = speech_end = correction = generation = None
         loop = asyncio.get_running_loop()
@@ -1591,7 +1603,7 @@ class GlitterMediaHub:
             resp = None
             try:
                 if not self.has_active_viewers():
-                    idle_end = speech_end = correction = generation = None
+                    idle_end = speech_end = correction = generation = previous = motion = last_clip = None
                     # Zero avatar video generation when no call / viewer is connected!
                     if self._tail_task is not None:
                         self._tail_task.cancel()
@@ -1789,11 +1801,30 @@ class GlitterMediaHub:
                 studio = (self._active_chunk_frames == 24 and not self._live_world_mode
                           and not self._has_overlay_media() and frames_rgb is not None)
                 if generation != stamp or cut_trans_ms or scene_changed_on_engine or not studio:
-                    idle_end = speech_end = correction = None
+                    idle_end = speech_end = correction = previous = motion = last_clip = None
                 generation = stamp
                 if studio:
                     original = frames_rgb
-                    if is_speaking:
+                    clip = resp.headers.get("x-sparklive-clip", "")
+                    switching = (is_speaking != (speech_end is not None) or clip != last_clip)
+                    if switching:
+                        motion = correction = None
+                    if (enabled and self._keep_motion_window and previous is not None
+                            and (switching or motion is not None) and (not is_speaking or n_frames >= 11)):
+                        # Follow the velocity of the actual decoded clip, including
+                        # a partial idle or the end of a generated settle. A carry
+                        # belongs to this performance only.
+                        frames_rgb, motion = await loop.run_in_executor(
+                            self._encode_pool, join, previous, speech_end if speech_end is not None else idle_end,
+                            frames_rgb, motion
+                        )
+                        if switching and frames_rgb is not original:
+                            self._motion_matches += 1
+                    last_clip = clip
+                    if frames_rgb is not original:
+                        # Never apply the old pose reset on top of a velocity match.
+                        correction = None
+                    elif is_speaking:
                         correction = None
                         if idle_end is not None and self._keep_motion_window:
                             frames_rgb, onset_carry = await loop.run_in_executor(
@@ -1809,13 +1840,14 @@ class GlitterMediaHub:
                             self._encode_pool, release_slice, speech_end, correction, frames_rgb
                         )
                     if stamp != (self._barge_gen, self._flush_gen, self._scene_gen):
-                        idle_end = speech_end = correction = None
+                        idle_end = speech_end = correction = previous = motion = last_clip = None
                         continue
                     if frames_rgb is not original:
                         if is_speaking:
                             self._onset_corrections += 1
                         elif speech_end is not None:
                             self._settle_corrections += 1
+                    previous = frames_rgb[-2].copy() if enabled and len(frames_rgb) >= 2 else None
                     speech_end = frames_rgb[-1].copy() if is_speaking else None
                     idle_end = frames_rgb[-1].copy() if not is_speaking else None
                 off = 0 if progressive else rgb_len
@@ -1862,6 +1894,7 @@ class GlitterMediaHub:
                     if progressive:
                         # Keep this response open until the tail is drained. Never
                         # admit pre-interruption frames back into the new call.
+                        prior_tail = frames_rgb[-1] if studio else None
                         for i in range(first_n, n_frames, 4):
                             count = min(4, n_frames - i)
                             started = time.monotonic()
@@ -1870,7 +1903,11 @@ class GlitterMediaHub:
                             if stamp != (self._barge_gen, self._flush_gen, self._scene_gen):
                                 break
                             part = np.frombuffer(raw, np.uint8).reshape(count, side, side, 3)
-                            if onset_carry is not None:
+                            if motion is not None:
+                                part, motion = await loop.run_in_executor(
+                                    self._encode_pool, join, None, None, part, motion
+                                )
+                            elif onset_carry is not None:
                                 part, onset_carry = await loop.run_in_executor(
                                     self._encode_pool, settle_slice, None, onset_carry, part
                                 )
@@ -1892,7 +1929,10 @@ class GlitterMediaHub:
                             self.frame_q.extend(batch)
                             self._broadcast_wake.set()
                             if studio and i + count == n_frames:
+                                # A 3 + 5*4 + 1 delivery still has a penultimate frame.
+                                previous = (part[-2] if count >= 2 else prior_tail).copy() if enabled else None
                                 speech_end = part[-1].copy()
+                            prior_tail = part[-1]
                     elif first_n < n_frames:
                         self._pending_tail_frames = n_frames - first_n
                         self._tail_task = asyncio.create_task(
@@ -1917,7 +1957,7 @@ class GlitterMediaHub:
                     self._tail_task = None
                 raise
             except Exception as exc:
-                idle_end = speech_end = correction = generation = None
+                idle_end = speech_end = correction = generation = previous = motion = last_clip = None
                 print(f"[Gateway] pull error: {exc}", flush=True)
                 await asyncio.sleep(0.20)
             finally:
@@ -2927,6 +2967,7 @@ def create_app(
                     "engine_ms": round(hub.detail_ms, 3),
                     "read_ms": round(hub.detail_read_ms, 3),
                 }
+                data["motion_matches_total"] = hub._motion_matches
                 data["onset_corrections_total"] = hub._onset_corrections
                 data["settle_corrections_total"] = hub._settle_corrections
                 data["idle_trim_frames_total"] = hub._idle_trimmed

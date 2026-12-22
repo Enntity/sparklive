@@ -28,7 +28,7 @@ One registered WebSocket owns a call. A standalone HTTP turn owns a transient se
 
 ## Timing and delivery
 
-A registered adapter offering a draft or read-only preview defaults to two-phase hybrid VAD. After 80 ms of quiet the bridge can transcribe and prepare speech. The caller still has 520 ms of quiet before confirmation. Speech resumption invalidates the draft. Early hybrid transcription pads the recognizer input to 240 ms of trailing silence without changing the microphone stream or the endpoint. Explicit detector and VAD settings take precedence. A short idle render reservation protects prefill unless disabled with `SPARKLIVE_CONVERSATIONAL=0`.
+A registered adapter offering a draft or read-only preview defaults to two-phase hybrid VAD. The bridge can start transcription and speech preparation after 80 ms of quiet, or 40 ms with autonomic draft delivery. The caller still has 520 ms of quiet before confirmation. Speech resumption invalidates the draft. Early hybrid transcription pads the recognizer input to 240 ms of trailing silence without changing the microphone stream or the endpoint. Explicit detector and VAD settings take precedence. A short idle render reservation protects prefill unless disabled with `SPARKLIVE_CONVERSATIONAL=0`.
 
 Read-only previews use a provisional turn ID. Confirmation reuses it only for unchanged audio. A directed reply can use native cues with the anchor when there is no calibrated alternate voice. A short reply may be kept in one breath. For a matching prefill, the acknowledgement deadline is measured from the start of staging, with a maximum of 230 ms. A timeout falls back to fresh synthesis. Ambiguous commits must never be spoken twice.
 
@@ -77,6 +77,41 @@ To check readiness, request `/health?entity=<slug>` with that installation's
 bearer credential. Without the keys file, existing deployments keep their
 standard authentication and streaming behavior.
 
+## Speculative speech and captions
+
+Registered calls using the autonomic draft adapter start a tentative
+recognition pass after 40 ms of silence by default. The ordinary commit
+and longer clause timers still decide when the caller has finished.
+Set `SPARKLIVE_VAD_EAGER_MS` to tune the first pass separately. The
+same splitter handles tentative and live audio. A tentative phrase can
+start synthesis at terminal punctuation before the next token arrives.
+Only an exact confirmed speech plan can commit the prepared audio. An opening can start at
+a complete sentence or a substantial phrase boundary. Resumed speech
+cancels the draft. A `no_lead` result with `stage_waiting_for=complete_phrase`
+means that no speakable phrase had arrived at commit. The foreground
+continues the same response immediately. Measure `draft_token_ms`,
+`draft_phrase_ms` and the client audio onset alongside the stage count.
+
+Set `SPARKLIVE_INTERIM_STT=1` to enable provisional microphone captions
+on this local path. During continuous speech the gateway can transcribe
+up to the latest ten seconds of audio at a time. These extra recognition
+requests use GPU time. The current call owner sees `user.partial` while
+speaking. Only the final transcript goes to conversation history. A new
+speech boundary cancels pending caption work.
+
+One tested configuration for a dedicated mobile GPU with cached idle
+motion and local Q4 uses the following settings. The 20 ms setting
+increases cancellation and recognition work on short pauses. Check
+GPU contention and interruption behavior on the target machine.
+
+```sh
+# Glitter environment
+export GLITTER_LIVE_SHORT_ONSET=paced
+# Gateway environment
+export SPARKLIVE_VAD_EAGER_MS=20 SPARKLIVE_VAD_COMMIT_MS=500 SPARKLIVE_VAD_CLAUSE_MS=600
+export SPARKLIVE_FIRST_CLAUSE_CHARS=28 SPARKLIVE_HANDOFF_FRAMES=19 SPARKLIVE_INTERIM_STT=1
+```
+
 ## FlashHead transitions
 
 For ordinary 24-frame FlashHead calls the gateway keeps the idle queue in
@@ -100,8 +135,16 @@ For mobile GPUs, try `GLITTER_LIVE_SHORT_ONSET=paced` if multiple
 
 The gateway image includes OpenCV. For a custom gateway install
 `opencv-python-headless` to enable pose checks. At speech entry the gateway
-checks the first three frames of a complete FlashHead opening for one
-abrupt displacement. At exit it checks the first silent frame. If enough
+matches the direction and speed of motion across decoded clip changes
+and FlashHead handoffs. It uses the last two outgoing and first two
+incoming pictures. The correction tapers across eight existing frames,
+including when delivered in smaller batches. The incoming performance
+supplies every mouth shape. Check `motion_matches_total` for matches.
+Set `SPARKLIVE_MOTION_MATCH=0` to isolate the earlier pose correction.
+
+If motion matching skips an opening, the gateway still checks the first
+three frames for an abrupt displacement and checks the next progressive
+batch for a delayed reset. At exit it checks the first silent frame. If enough
 features agree, it tapers the correction over nine frames without adding
 frames, mixing images or rescheduling PCM. Check `onset_corrections_total`
 and `settle_corrections_total` in `/health`. Missing OpenCV, unreliable matches,
@@ -223,6 +266,8 @@ interval (default 1 second, minimum 0.8 seconds, 0 disables it). Generation,
 voice direction and playout take additional time. A local review marks the
 extra segment with source `call_pause`.
 
-On detailed video streams, the gateway spaces out large RTP bursts for
-each peer. Set `SPARKLIVE_RTP_PACING=0` to compare the transport's original
+On detailed video streams, the gateway spaces out video packet fragments
+for each peer within the first 23 ms of each 40 ms picture. The first
+packet, audio and control messages pass immediately. The detailed H.264
+sender limits adaptation to 4 Mbps to bound the packet train. Set `SPARKLIVE_RTP_PACING=0` to compare the transport's original
 behavior. This leaves the audio clock and frame rate unchanged.

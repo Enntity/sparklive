@@ -14,6 +14,7 @@ natural conversational delivery without requiring a separate private cognitive r
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass, field
 import math
 import re
@@ -263,6 +264,16 @@ class StreamingSentenceSplitter:
             return []
         self._buf += delta
         return self._drain(final=False)
+
+    def preview_boundary(self) -> list[str]:
+        """Try an end-of-token sentence break without consuming any text.
+
+        The next token may extend a number, URL or quoted sentence. Only
+        speculative synthesis is allowed to use this unconfirmed boundary.
+        """
+        if self._emitted or not self._buf.endswith((".", "!", "?")):
+            return []
+        return copy(self).push(" ")
 
     def flush(self) -> list[str]:
         return self._drain(final=True)

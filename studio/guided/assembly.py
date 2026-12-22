@@ -18,7 +18,7 @@ from PIL import Image
 
 from ..motion_review import LANDING_FRAMES, clip_quality, motion_miss, review_landing
 from ..motions import find_standard_motion
-from ..transitions import aligned, still_steps
+from ..transitions import aligned, finish_edges, matched_reel, still_steps
 from ..source_pack import (
     CLIP_SECTIONS,
     clip_metadata,
@@ -78,16 +78,29 @@ def finish_take(path, portrait):
         raise ValueError("Generated endpoint too far from portrait")
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         result = Path(tmp) / "clip.mp4"
-        write_movie(result, aligned(frames, home))
-        try:
-            check_edges(decoded(result), home)
-        except AbruptReturn:
-            # Revisit the original frames. Never compound a correction or
-            # change playback speed. Check every added interval at full quality.
-            write_movie(result, aligned(frames, home, landing_span=6))
-            check_edges(decoded(result), home, landing_span=6)
+        _write_finished(result, frames, home, retry=True)
         result.replace(path)
     return score
+
+
+def _write_finished(path, frames, home, *, retry=False, **options):
+    """Validate every extra interval after encoding. Fall back to the
+    original recipe on the same source if an extended ease fails review.
+    """
+    candidate, span = finish_edges(frames, home, **options)
+    write_movie(path, candidate)
+    if span > 3:
+        try:
+            check_edges(decoded(path), home, landing_span=span)
+            return
+        except ValueError:
+            write_movie(path, aligned(frames, home, **options))
+    if retry:
+        try:
+            check_edges(decoded(path), home)
+        except AbruptReturn:
+            write_movie(path, aligned(frames, home, landing_span=6, **options))
+            check_edges(decoded(path), home, landing_span=6)
 
 
 def check_edges(movie, home, *, landing_span=3):
@@ -173,7 +186,7 @@ def process(entry, frames, home, target, guided, original=None):
         directed = guided and original is None
         if not directed and still_steps(frames[::-1]) and len(frames) >= 48:
             landing = 6
-        write_movie(target, aligned(frames, home, directed=directed, imported=not directed))
+        _write_finished(target, frames, home, directed=directed, imported=not directed)
     final = initial if reuse else review(target, meta, landing=landing)
     if final["frames"] % 24:
         raise ValueError("Incomplete playback chunk")
@@ -295,7 +308,9 @@ def assemble(args, job, out):
             if group:
                 order.append(group.pop(0))
     report["reel"] = order
-    write_movie(out / "preview.mp4", (frame for name in order for frame in decoded(paths[name])))
+    report["transitions"] = []
+    reel = matched_reel(((name, paths[name]) for name in order), decoded, report["transitions"])
+    write_movie(out / "preview.mp4", reel)
     (out / "review.json").write_text(json.dumps(report, indent=2))
 
 

@@ -91,7 +91,7 @@ class HybridFastVAD:
         self.barge_in_onset_frames = max(self.onset_frames, int(barge_in_onset_frames))
         self.barge_in_rms_ratio = max(1.0, float(barge_in_rms_ratio))
         self.backchannel_min_frames = max(1, int(backchannel_min_frames))
-        self.eager_hangover_frames = max(2, int(eager_hangover_frames))
+        self.eager_hangover_frames = max(1, int(eager_hangover_frames))
         self.commit_hangover_frames = max(self.eager_hangover_frames + 2, int(commit_hangover_frames))
         self.clause_pause_frames = max(0, min(1000, clause_pause_ms)) // frame_ms
         self.resume_onset_frames = max(1, int(resume_onset_frames))
@@ -122,6 +122,11 @@ class HybridFastVAD:
     @property
     def eager_pending(self) -> bool:
         return self._eager_pending
+
+    def partial_audio(self) -> bytes:
+        if self._active and not self._silence_run and not self._eager_pending:
+            return b"".join(self._utt_frames[-500:])
+        return b""
 
     @property
     def noise_floor(self) -> float:

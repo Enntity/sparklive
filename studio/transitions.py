@@ -121,3 +121,67 @@ def aligned(frames, home, *, directed=False, imported=False, landing_span=3):
         yield pixels
     for j in range(outro):
         yield _registered(frames[-1], home, (j + 1) / (outro + 0.5), check=True)
+
+
+def _edge_cost(edge, *, stop=True):
+    """Peak velocity change on approach to rest, in 512px pixels/frame²."""
+    from gateway.trajectory import _flow, _luma
+
+    images = [_luma(frame) for frame in edge]
+    velocity = [_flow(a, b)[22:130:3, 29:131:3] for a, b in zip(images, images[1:])]
+    if stop:
+        velocity.append(np.zeros_like(velocity[0]))
+    return float(max(np.percentile(np.linalg.norm(b-a, axis=2), 85)
+                     for a, b in zip(velocity, velocity[1:])) * 512 / 160)
+
+
+def finish_edges(frames, home, **options):
+    """Choose the least abrupt landing from the same take, before encoding."""
+    # Keep the original gate and fallback. This pass never requests new video.
+    standard = list(aligned(frames, home, **options))
+    if home.shape != (512, 512, 3) or options.get("imported"):
+        return standard, 3
+
+    def loss(seq):
+        return _edge_cost(seq[-10:])
+
+    baseline = loss(standard)
+    best, chosen = standard, 3
+    if baseline > 1.1:
+        for span in (6, 8):
+            try:
+                candidate = list(aligned(frames, home, landing_span=span, **options))
+            except ValueError:
+                continue
+            if still_steps(candidate[::-1]):
+                continue
+            cost = loss(candidate)
+            # Ignore codec-scale improvements. Keep the shortest good fit.
+            if cost < baseline * .85:
+                best, baseline, chosen = candidate, cost, span
+    return best, chosen
+
+
+def matched_reel(paths, decode, report):
+    """Apply the same boundary solver as call playback to the Studio reel."""
+    from itertools import islice
+    from gateway.trajectory import join
+
+    previous = last = prior_name = None
+    for name, path in paths:
+        stream = iter(decode(path))
+        head = np.stack(list(islice(stream, 8)))
+        if last is not None:
+            adjusted, _ = join(previous, last, head)
+            def change(seq):
+                return round(_edge_cost([previous, last, *seq[:2]], stop=False), 3)
+
+            report.append({"from": prior_name, "to": name, "matched": adjusted is not head,
+                           "raw_acceleration": change(head), "entry_acceleration": change(adjusted)})
+            head = adjusted
+        yield from head
+        previous, last = head[-2:]
+        for frame in stream:
+            previous, last = last, frame
+            yield frame
+        prior_name = name

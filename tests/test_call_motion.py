@@ -223,3 +223,32 @@ def test_delayed_onset_only_corrects_the_unplayed_jump(side):
     assert align_delayed_onset(last, frames, 8)[0] is frames
     still = frames[:2]
     assert align_delayed_onset(last, still, 21)[0] is still
+
+
+@pytest.mark.parametrize("side", [512, 1024])
+def test_trajectory_carries_motion_without_borrowing_another_frame(side):
+    from gateway.trajectory import join
+
+    def image(dx):
+        return cv.cvtColor(cv.resize(_scene(dx), (side, side)), cv.COLOR_GRAY2RGB)
+    before, last = image(-4), image(0)
+    incoming = np.stack([image(16+i*2) for i in range(13)])
+    incoming.setflags(write=False)
+    full, state = join(before, last, incoming)
+    assert state is None and full is not incoming
+    # A four-pixel movement should continue through the cut, not reset to zero.
+    first_step = flow(last[::side//256, ::side//256, 0], full[0, ::side//256, ::side//256, 0])
+    assert 1 < first_step < 7
+    assert np.array_equal(full[8:], incoming[8:])
+    head, state = join(before, last, incoming[:3])
+    assert state is not None
+    other = np.zeros((2, 512 if side == 1024 else 1024, 512 if side == 1024 else 1024, 3), np.uint8)
+    unchanged, reset = join(None, None, other, state)
+    assert unchanged is other and reset is None
+    tail, state = join(None, None, incoming[3:], state)
+    assert state is None
+    assert np.array_equal(np.concatenate((head, tail)), full)
+    same = np.stack([image(4), image(8)])
+    assert join(before, last, same)[0] is same
+    unrelated = np.zeros_like(same)
+    assert join(before, last, unrelated)[0] is unrelated
