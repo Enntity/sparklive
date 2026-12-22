@@ -66,6 +66,8 @@ _CAMERA = " Static camera, same framing and lighting throughout."
 # own contrast; the clips of a hand-made pack come home to about 0.08 and move at 0.012-0.022, and
 # an idle filmed here comes home to about 0.06 once it is on the portrait's tones.
 MAX_TAKES = 3
+OWN_TAKES = 6  # a move in somebody's own words: nobody has tried it on this avatar, or found how it goes best
+SCENE_WAIT_S = 2.0  # between tries at a take while a scene is showing
 # How many gestures of its own an avatar keeps, besides the standard moves and those it came with.
 GESTURES_KEPT = max(1, int(os.environ.get("SPARKLIVE_GESTURES_KEPT") or 24))
 # Keep the same 87-frame return and full model context. On repeated
@@ -420,6 +422,22 @@ def directed(spec: dict[str, Any], direction: Any) -> dict[str, Any]:
     return {**rest, "prompt": text + (_CAMERA if spec.get("category") == "idle" else ""), "direction": text}
 
 
+class SceneShowing(RuntimeError):
+    """The video model is drawing the scene a call is in, so nothing can be filmed until it closes."""
+
+
+def _forge(url: str, request: dict[str, Any]) -> dict[str, Any]:
+    """Film one take, once no scene is showing."""
+    until = time.monotonic() + 1800
+    while True:
+        try:
+            return _http_json(url, request, timeout=300.0)
+        except SceneShowing:
+            if time.monotonic() > until:
+                raise
+            time.sleep(SCENE_WAIT_S)
+
+
 def _http_json(
     url: str,
     payload: dict[str, Any] | None = None,
@@ -445,12 +463,14 @@ def _http_json(
             body = exc.read().decode("utf-8", errors="replace")
         except Exception:
             pass
+        parsed = {}
         try:
             parsed = json.loads(body)
             msg = parsed.get("error") or parsed.get("message") or body
         except Exception:
             msg = body or str(exc)
-        raise RuntimeError(f"HTTP {exc.code} from {url}: {msg}") from exc
+        kind = SceneShowing if isinstance(parsed, dict) and parsed.get("scene_showing") else RuntimeError
+        raise kind(f"HTTP {exc.code} from {url}: {msg}") from exc
 
 
 def _engine_visible_avatar_path(host_path: Path, host_packs_root: Path | None = None) -> str:
@@ -1128,7 +1148,7 @@ class MotionForgeManager:
             if timing:
                 payload.update(timing, bookend_settle=False)
             retry_prompt = standard.get("retry_prompt")
-            most = REST_TAKES if rest else standard.get("max_takes", MAX_TAKES)
+            most = REST_TAKES if rest else standard.get("max_takes", MAX_TAKES if standard else OWN_TAKES)
             # The four base idles share a direction. In an offline batch, try
             # each clip's normal seeds first, then unused seeds from earlier
             # successes. A batch of N idles never costs more than N * REST_TAKES.
@@ -1216,9 +1236,7 @@ class MotionForgeManager:
                 if clean:
                     request["tail_blend_frames"] = 0
                 out_mp4.unlink(missing_ok=True)
-                res = _http_json(
-                    f"{self._base()}/v1/live/forge_gesture", request, timeout=300.0
-                )
+                res = _forge(f"{self._base()}/v1/live/forge_gesture", request)
                 if res.get("already_forging") or (res.get("queued") and not res.get("ready_now")):
                     raise RuntimeError(f"Still filming {slug}/{cid}. Wait for the current take to finish.")
                 if source_home and (not res.get("latent_b64") or res.get("enqueued") or not res.get("decoupled_return")):

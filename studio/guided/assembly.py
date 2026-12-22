@@ -70,6 +70,9 @@ class AbruptReturn(ValueError):
     """Only a sudden step on the way home can retry with a longer ease."""
 
 
+STEP_DB = (29, 31)
+
+
 def finish_take(path, portrait):
     """Finish the raw engine export once. Both preview and encoder read this file."""
     from tools.build_wander_bank import decode_mp4_exact_25fps, studio_home
@@ -89,35 +92,46 @@ def finish_take(path, portrait):
     return score
 
 
+def step_limit(frames, home):
+    """How far one step at the portrait may go, in dB. Fine texture never comes back exactly: the first
+    frame, filmed at rest, shows how closely this portrait can be matched."""
+    return float(np.clip(psnr(frames[0], home) - 1, *STEP_DB))
+
+
 def _write_finished(path, frames, home, *, retry=False, **options):
     """Validate every extra interval after encoding. Fall back to the
     original recipe on the same source if an extended ease fails review.
     """
+    limit = step_limit(frames, home)
     candidate, span = finish_edges(frames, home, **options)
     write_movie(path, candidate)
     if span > 3:
         try:
-            check_edges(decoded(path), home, landing_span=span)
+            check_edges(decoded(path), home, landing_span=span, limit=limit)
             return
         except ValueError:
             write_movie(path, aligned(frames, home, **options))
     if not retry:
         return
     try:
-        return check_edges(decoded(path), home)
+        return check_edges(decoded(path), home, limit=limit)
     except AbruptReturn:
         write_movie(path, aligned(frames, home, landing_span=6, **options))
         try:
-            return check_edges(decoded(path), home, landing_span=6)
+            return check_edges(decoded(path), home, landing_span=6, limit=limit)
         except ValueError:
             pass
     except ValueError:
         pass
-    write_movie(path, paced(frames, home))
-    check_edges(decoded(path), home)
+    write_movie(path, paced(frames, home, opening=False))
+    try:
+        return check_edges(decoded(path), home, limit=limit)
+    except ValueError:
+        write_movie(path, paced(frames, home))
+    return check_edges(decoded(path), home, limit=limit)
 
 
-def check_edges(movie, home, *, landing_span=3):
+def check_edges(movie, home, *, landing_span=3, limit=STEP_DB[1]):
     """Review the actual decoded edges, including sub-second stops."""
     first, last = [], deque(maxlen=landing_span + 1)
     for frame in movie:
@@ -141,8 +155,8 @@ def check_edges(movie, home, *, landing_span=3):
     edges = ([home, *first[1:]], [home, *reversed(last)])
     step_db = [min(psnr(a, b) for a, b in zip(edge, edge[1:])) for edge in edges]
     edge_db = min(step_db)
-    if edge_db < 31:
-        error = AbruptReturn if step_db[0] >= 31 else ValueError
+    if edge_db < limit:
+        error = AbruptReturn if step_db[0] >= limit else ValueError
         raise error(f"Abrupt motion at a cut ({edge_db:.1f} dB)")
     return score, edge_db, (home, last[-1])
 
@@ -211,7 +225,9 @@ def process(entry, frames, home, target, guided, original=None):
     final = initial if reuse else review(target, meta, landing=landing)
     if final["frames"] % 24:
         raise ValueError("Incomplete playback chunk")
-    score, edge_db, edges = check_edges(decoded(target), home)
+    # A clip kept from before met its own take's limit then.
+    limit = STEP_DB[0] if reuse else step_limit(frames, home)
+    score, edge_db, edges = check_edges(decoded(target), home, limit=limit)
     return {
         "method": "guided" if guided else "import",
         "reused": reuse,

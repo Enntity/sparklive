@@ -120,10 +120,12 @@ def _glide(frames, home, span):
     return [*frames[:-span], *(_retime(path[int(t)], path[min(int(t) + 1, count)], float(t - int(t))) for t in at)]
 
 
-def paced(frames, home):
+def paced(frames, home, *, opening=True):
     """A take that hurries to or from the portrait, or waits just short of it, given its time back.
-    The return keeps its own frames and its length: the pause is spent on the journey."""
-    out = _glide(_glide(list(frames)[::-1], home, 24)[::-1], home, min(48, len(frames) // 2))
+    The return keeps its own frames and its length: the pause is spent on the journey. An opening
+    that was right as it was filmed is better left alone."""
+    out = _glide(list(frames)[::-1], home, 24)[::-1] if opening else list(frames)
+    out = _glide(out, home, min(48, len(frames) // 2))
     return [home, *out[1:]]
 
 

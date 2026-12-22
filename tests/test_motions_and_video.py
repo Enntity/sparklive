@@ -87,6 +87,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.stage: dict = {}  # what the engine says of its stage in /health, beyond the fixed part
         self.on_direct = None  # what a direction does to the stage
         self.during_forge = None  # something to do while a clip is being filmed
+        self.scene_shows = 0  # how many times filming is turned away for a scene
 
         mock_glitter = web.Application()
 
@@ -157,6 +158,9 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
 
         async def mock_forge(req):
             body = await req.json()
+            if self.scene_shows:
+                self.scene_shows -= 1
+                return web.json_response({"ok": False, "scene_showing": True, "error": "a scene is showing"}, status=409)
             self.glitter_requests.append(("/v1/live/forge_gesture", body))
             cid = canon_motion_id(body.get("id") or body.get("gesture") or "")
             if self.during_forge:
@@ -1226,6 +1230,17 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         long = await self._stream(clips=["salute"], force=True, directions={"salute": "x" * 5000})
         self.assertEqual(len((await self._clip_rows())["salute"]["direction"]), 600, long)
 
+    async def test_filming_waits_while_a_scene_is_showing(self):
+        from unittest import mock
+
+        await self._build_nova_bank()
+        self.scene_shows = 2
+        with mock.patch("studio.motions.SCENE_WAIT_S", 0.01):
+            events = await self._stream(clips=["nod"], force=True)
+        self.assertTrue(next(e for e in events if e["type"] == "clip_done")["ok"])
+        self.assertEqual(self.scene_shows, 0)
+        self.assertEqual(len([1 for path, _ in self.glitter_requests if path == "/v1/live/forge_gesture"]), 1)
+
     async def test_pending_forge_is_not_success_and_preserves_the_previous_take(self):
         from unittest import mock
         from studio import motions
@@ -1269,7 +1284,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         with mock.patch.object(motions, "clip_quality", judge):
             events = await self._stream(custom_clips=[move], force=True)
         takes = [(e["take"], e["of"], e["missed"]) for e in events if e["type"] == "clip_take"]
-        self.assertEqual(takes, [(1, 3, ""), (2, 3, "came back to the portrait"), (3, 3, "came back to the portrait")])
+        self.assertEqual(takes, [(1, 6, ""), (2, 6, "came back to the portrait"), (3, 6, "came back to the portrait")])
         self.assertTrue(all(e["id"] == "salute" for e in events if e["type"] == "clip_take"))
         types = [e["type"] for e in events]
         self.assertLess(types.index("clip_start"), types.index("clip_take"))

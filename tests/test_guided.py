@@ -776,3 +776,32 @@ def test_an_abrupt_take_is_paced_before_another_is_filmed():
          patch.object(assembly, "check_edges", side_effect=[assembly.AbruptReturn("a"), ValueError("b"), None]):
         assembly._write_finished("test", frames, home, retry=True)
     assert write.call_args.args[1] == ["paced"] and write.call_count == 3
+
+
+def test_a_good_opening_is_kept_when_only_the_return_needs_its_time_back():
+    from studio.guided import assembly
+
+    home = np.full((512, 512, 3), 100, np.uint8)
+    frames = np.stack([home] * 96)
+    with patch.object(assembly, "finish_edges", return_value=([], 3)), \
+         patch.object(assembly, "write_movie"), patch.object(assembly, "aligned", return_value=[]), \
+         patch.object(assembly, "paced", return_value=[]) as paced, \
+         patch.object(assembly, "decoded", return_value=[]), \
+         patch.object(assembly, "check_edges", side_effect=[ValueError("a"), ValueError("b"), None]):
+        assembly._write_finished("test", frames, home, retry=True)
+    assert [call.kwargs.get("opening", True) for call in paced.call_args_list] == [False, True]
+
+
+def test_a_portrait_full_of_fine_texture_is_judged_by_what_can_be_matched():
+    from studio.guided import assembly
+
+    home = np.full((512, 512, 3), 100, np.uint8)
+    grain = np.random.default_rng(0).normal(0, 1, home.shape)
+    limits = []
+    for amount in (1, 7, 14):  # about 48, 31 and 25 dB from the portrait while at rest
+        frames = np.stack([np.clip(home + grain * amount, 0, 255).astype(np.uint8)] * 96)
+        with patch.object(assembly, "finish_edges", return_value=([], 3)), patch.object(assembly, "write_movie"), \
+             patch.object(assembly, "decoded", return_value=[]), patch.object(assembly, "check_edges") as check:
+            assembly._write_finished("test", frames, home, retry=True)
+        limits.append(check.call_args.kwargs["limit"])
+    assert limits[0] == 31 and 29.5 < limits[1] < 30.8 and limits[2] == 29
