@@ -112,6 +112,7 @@ def test_barge_in_flushes_av_queues_in_lockstep_and_arms_listening_crossfade():
     hub.has_live_rgb = True
     hub.has_live_frame = True
     hub.speaking_hint = True
+    hub._live_world_mode = True  # the studio continues from the frame on screen instead
 
     z48 = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
     for _ in range(12):
@@ -404,7 +405,7 @@ def test_broadcast_lead_is_bounded_and_barge_or_switch_invalidates_it(monkeypatc
                 c.enqueue(False, "info")
                 c.enqueue(True, b"stale media")
                 cut()
-                assert not hub.frame_q
+                assert not any(f.is_speaking or f.pcm44 for f in hub.frame_q)
                 assert c.send_q.get_nowait() == (False, "info")
                 assert c.send_q.get_nowait() == (False, '{"type":"stream.flush"}')
                 assert c.send_q.empty()
@@ -471,6 +472,7 @@ def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(mon
         size = 1024 * 1024 * 3
         audio = np.arange(PCM44_SAMPLES_PER_FRAME * count, dtype=np.int16)
         drained = asyncio.Event()
+        urls = []
 
         class Response:
             status = 200
@@ -499,6 +501,7 @@ def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(mon
         class Session:
             async def get(self, url):
                 assert "upscale=2&progressive=1" in url
+                urls.append(url)
                 if drained.is_set():
                     await asyncio.Future()
                 return Response()
@@ -508,6 +511,8 @@ def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(mon
         try:
             await asyncio.wait_for(drained.wait(), timeout=5)
             n = 3 if interrupt else count
+            await asyncio.sleep(0)
+            assert (f"&dropped={count - n}" in urls[-1]) == interrupt
             assert [f.rgb[0, 0, 0] for f in hub.frame_q] == list(range(n))
             assert b"".join(f.pcm44 for f in hub.frame_q) == audio[:n*PCM44_SAMPLES_PER_FRAME].tobytes()
             opus = np.concatenate([pkt for f in hub.frame_q for pkt in f.pcm48_pkts])
@@ -678,6 +683,119 @@ def test_reply_replaces_only_trailing_silent_pairs():
     hub._live_world_mode = True
     assert hub._drop_idle(1) == 0
     hub._encode_pool.shutdown()
+
+
+def _studio_hub(spoken, silent_first=0, silent_last=0):
+    hub = GlitterMediaHub("http://127.0.0.1:1")
+    hub._keep_motion_window = True
+    hub.has_live_frame = True
+    hub.speaking_hint = True
+    voice = np.ones(OPUS_SAMPLES_PER_PKT, np.int16)
+    kinds = [False] * silent_first + [True] * spoken + [False] * silent_last
+    hub.frame_q.extend(
+        PreparedFrame(_solid_rgb(i, 0, 0), b"", b"\x01\x00" if k else b"", (voice, voice), k)
+        for i, k in enumerate(kinds)
+    )
+    return hub
+
+
+def test_interrupting_an_unheard_line_leaves_the_picture_alone():
+    from collections import deque
+
+    for spoken in (0, 21):
+        hub = _studio_hub(spoken, silent_first=12)
+        shown = list(hub.frame_q)[:12]
+        hub.video_subscribers[1] = deque([1, 2])
+        hub.audio_subscribers[1] = deque([1, 2])
+        hub.silence_audio_queues()
+        assert list(hub.frame_q) == shown and list(hub.video_subscribers[1]) == [1, 2]
+        assert not hub.audio_subscribers[1]
+        assert hub._unshown == spoken
+        assert not hub.speaking_hint and not hub._trans_pending_barge
+        hub._encode_pool.shutdown()
+
+
+def test_interrupting_a_queued_line_mutes_it_and_counts_what_was_never_shown():
+    from gateway.webrtc_gateway import CUT_OFF_FRAMES
+
+    # a line nobody saw goes whole, and the engine resumes the idle motion it held without a render
+    for shown, before, spoken, after in ((1, 0, 40, 0), (1, 0, 30, 8), (1, 0, 4, 0), (1, 0, 4, 20), (1, 0, 0, 0),
+                                         (0, 3, 21, 0), (0, 0, 21, 0)):
+        hub = _studio_hub(spoken, silent_first=before, silent_last=after)
+        hub._last_broadcast_was_speaking = bool(shown)
+        hub._pending_tail_frames = 5
+        hub._tail_speaking = True
+        rgb = [f.rgb for f in hub.frame_q]
+        hub.silence_audio_queues()
+        total = before + spoken + after
+        n = min(CUT_OFF_FRAMES, total) if shown else before
+        assert [f.rgb is r for f, r in zip(hub.frame_q, rgb)] == [True] * n and len(hub.frame_q) == n
+        assert not any(f.is_speaking or f.pcm44 or np.any(f.pcm48_pkts) for f in hub.frame_q)
+        assert hub._unshown == total - n + 5
+        assert not hub._trans_pending_barge and hub._pending_tail_frames == 0
+        hub._encode_pool.shutdown()
+
+
+def test_frames_in_flight_across_an_interruption_are_reported_once(monkeypatch):
+    import asyncio
+    import struct
+    from gateway.webrtc_gateway import PCM44_SAMPLES_PER_FRAME
+
+    monkeypatch.delenv("SPARKLIVE_LEGACY_HANDOFF", raising=False)
+
+    # voiced in flight, and a silent return in flight behind a dropped line
+    async def run(voiced, queued, lost):
+        hub = _studio_hub(queued)
+        hub._idle_low_water = lambda: 24
+        hub.video_subscribers[1] = []
+        hub.last_jpeg = b"ready"
+        hub.force_speech_pulls = 1
+        urls, done = [], asyncio.Event()
+        rgb = np.zeros((24, VIDEO_H, VIDEO_W, 3), np.uint8).tobytes()
+        pcm = b"\0" * (48 * PCM44_SAMPLES_PER_FRAME) if voiced else b""
+
+        class Response:
+            status = 200
+            headers = {"x-sparklive-chunk-frames": "24"}
+
+            def __init__(self):
+                self.content = self
+
+            async def readexactly(self, n):
+                return struct.pack("<4sIII", b"SAL1", int(voiced), len(rgb), len(pcm))
+
+            async def read(self):
+                return rgb + pcm
+
+            def release(self):
+                pass
+
+        class Session:
+            async def get(self, url):
+                urls.append(url)
+                if len(urls) == 1:
+                    hub.silence_audio_queues()
+                    return Response()
+                if len(urls) == 3:
+                    done.set()
+                    await asyncio.Future()
+                return type("Busy", (), {"status": 503, "release": lambda s: None})()
+
+        hub._http = Session()
+        task = asyncio.create_task(hub._pull_loop())
+        try:
+            await asyncio.wait_for(done.wait(), 4)
+            assert "dropped=" not in urls[0]
+            assert f"&dropped={lost}" in urls[1]
+            assert "dropped=" not in urls[2]
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            hub._encode_pool.shutdown()
+
+    asyncio.run(run(True, 0, 24))
+    asyncio.run(run(True, 30, 54))
+    asyncio.run(run(False, 30, 54))
 
 
 def test_still_tail_retains_reference_and_never_skips_motion_audio_or_a_cut():

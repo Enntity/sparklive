@@ -40,7 +40,7 @@ Check `webrtc_enabled` before diagnosing network problems. Setting `SPARKLIVE_EN
 - `POST /v1/live/speak` — Queue expressive speech + synchronized 25 fps video:
   `{ "entity", "voice_register", "text", "mood", "queue", "reset_conversation", "continue_conversation", "temperature", "top_p", "top_k", "tower_temperature", "tower_top_p", "cfg_gamma" }`
 - `POST /v1/live/direct` — Set facial mood and/or trigger gesture (`{ "mood", "gesture", "source" }`), or say how lively the moment is (`{ "energy": 0..1 }`, 0.5 when never set): an avatar at rest plays accents up to 2.5 times sooner when it is lively and as much later when it is quiet. The reply reports it as `direction.energy`, and `/v1/live/speak` as `director.energy`.
-- `POST /v1/live/barge_in` — Immediately abort current speech and flush media queues (<30 ms).
+- `POST /v1/live/barge_in` — Immediately abort current speech (<30 ms). In the studio, the picture continues from the last frame shown. Other renderers flush their media queues.
 - `POST /v1/live/switch` — Hot-switch active avatar (`{ "entity", "mood" }`). If the engine has restarted and forgotten an avatar this studio built, the gateway registers it again and the switch succeeds.
 - `POST /v1/live/mode` — Switch between `"voice_and_video"` and `"voice_only"`.
 - `POST /v1/live/play_pcm` — Drive FlashHead lip-sync directly from external PCM audio.
