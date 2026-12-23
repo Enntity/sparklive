@@ -323,28 +323,6 @@ class AutonomicSpeech(unittest.TestCase):
         s = StreamingSentenceSplitter(first_min_chars=42, join_short=True)
         self.assertEqual(s.push("Really? [chuckles]") + s.flush(), ["Really? [chuckles]"])
 
-    def test_short_or_committed_windows_never_reserve_time(self):
-        from bridge.call_session import VoiceCallBridge, SpeculativeDraft
-        from types import SimpleNamespace
-
-        b = VoiceCallBridge("http://127.0.0.1:1")
-        b.adapter = SimpleNamespace(is_lite=True, is_local_glitter=True, casual=True, autonomic=True)
-        b.config.update(enable_sparkscore_tone=True, sparkscore_tone_mode="auto")
-        draft = SpeculativeDraft(cancel_event=asyncio.Event())
-        b.fast_vad.eager_hangover_frames = 5
-        b.fast_vad.commit_hangover_frames = 18
-        self.assertEqual(b._can_score_draft(draft), 0)
-        b.fast_vad.commit_hangover_frames = 27
-        draft.started_at -= 0.130
-        self.assertTrue(b._can_score_draft(draft))
-        draft.started_at -= 0.100
-        self.assertFalse(b._can_score_draft(draft))
-        b.fast_vad.commit_hangover_frames = 32
-        self.assertGreater(b._can_score_draft(draft), 0)
-        draft.confirmed.set()
-        draft.promoted = True
-        self.assertEqual(b._can_score_draft(draft), 0)
-
 
 class ExpressiveDelivery(unittest.TestCase):
     def setUp(self):

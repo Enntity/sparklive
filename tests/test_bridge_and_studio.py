@@ -346,7 +346,7 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         def learn(entity, name, description, show, scene):
             asked.append((name, description))
             filmed.wait(5)
-            show("blow-a-kiss", True)
+            show("blow-a-kiss")
             return True
 
         bridge.learn_gesture = learn

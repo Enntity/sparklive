@@ -278,7 +278,7 @@ continuation the bridge skips the next two eligible replies. A continuation
 cannot trigger another one. Tool jobs have their own completion path.
 
 Set `SPARKLIVE_CALL_PAUSE_SECONDS` on the gateway to change the quiet
-interval (default 1 second, minimum 0.8 seconds, 0 disables it). Generation,
+interval (default 2.5 seconds, minimum 0.8 seconds, 0 disables it). Generation,
 voice direction and playout take additional time. A local review marks the
 extra segment with source `call_pause`.
 

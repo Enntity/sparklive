@@ -35,7 +35,9 @@ from .source_pack import CLIP_SECTIONS, source_clips
 from .builder import (
     IDLE_MOODS,
     LISTENING_NOD,
+    _portrait_square,
     add_bank_clip,
+    add_bank_faces,
     bank_clip_ids,
     bank_gestures,
     bank_matches_pack,
@@ -75,6 +77,20 @@ CALL_POSES = 2
 CALL_POSE_FRAME = 24
 _POSE = ("Keep this exact close-up. The head stays the same size, in the same place. The person now does the {name} "
          "gesture: {words}. The hands are held up close to the face, fully inside the picture.")
+# What an avatar does with its hands while a job runs suits who it is, so the engine's mind looks at the
+# portrait and thinks of some. A few of them film well.
+_WORK_IDEAS = (
+    'This person is on a video call and says "let me look into that". Think of six different small things they would do '
+    "with their hands meanwhile, that suit who they are: how they dress, their age, their world and what they would have "
+    "on them or within reach. Each is about one simple object, held at chest height, which they bring into view, look down "
+    "at, handle quietly for three seconds and take away again. Nothing mimed in empty air, no screen facing the camera, no "
+    "writing that can be read, nothing that floats or glows, and nothing put on or taken off.\n"
+    "Answer with six lines and nothing else, each: a name of one to three words | what they are doing, starting with a "
+    'verb and naming the object, such as "taps a blue stylus" | one plain sentence of what the camera sees, which names the object and what the hands do with '
+    'it, starting with "The person looks down at"'
+)
+_WORK_IDEA = re.compile(r"^[\s\d.*-]*([^|\n]{2,40}?)\s*\|\s*(?:they\s+)?([^|\n]+?)\s*[|\n]\s*(The person[^|\n]+)", re.I | re.M)
+WORK_KEPT = 3
 SCENE_WAIT_S = 2.0  # between tries at a take while a scene is showing
 # How many gestures of its own an avatar keeps, besides the standard moves and those it came with.
 GESTURES_KEPT = max(1, int(os.environ.get("SPARKLIVE_GESTURES_KEPT") or 24))
@@ -138,6 +154,39 @@ def _listening_plan(takes):
     return _listening_direction(takes), fixed, False
 
 
+# How an avatar looks while it speaks in a mood: what the painter is told of its portrait, and what the
+# engine's eyes must then find in the painting. Named by its features: called "amused" or "pensive",
+# a face with the same mouth is judged one way or the other by its eyebrows.
+FACES = {
+    "soft": ("hears sad news from a friend: the inner ends of the eyebrows a little raised, tender eyes, "
+             "lips closed, not smiling",
+             "The inner ends of the eyebrows are raised: worried or sad"),
+    "smile": ("is amused: a warm closed-lip smile, cheeks lifted, a playful look in the eyes",
+              "The lips are closed in a smile"),
+    "amped": ("beams with delight: a wide open smile showing the upper teeth, cheeks lifted, eyes bright and "
+              "slightly narrowed by the smile", "A wide smile with the teeth showing"),
+    "curious": ("listens to a friend with pleased interest: eyebrows a little raised, bright eyes, lips just "
+                "parted with a hint of a smile", "The lips are parted a little, with a hint of a smile"),
+    "think": ("considers a hard question: relaxed eyebrows, lips closed and level, a serious and gentle look, no smile",
+              "A level mouth and level eyebrows: calm and serious"),
+}
+_FACE = ("Keep this exact close-up. The same person, hair, face markings, clothes, light and background. The head "
+         "stays the same size, in the same place, facing the same way, eyes on the camera. Only the facial "
+         "expression changes: the person now {}.")
+FACE_TRIES = 8  # a second and a half each
+# In units of the portrait's own contrast: a repainted face is within 0.32, one whose head moved past 0.55.
+FACE_DRIFT = 0.4
+
+
+def _face_drift(home: bytes, painted: bytes) -> float:
+    """How far a painting strays from the portrait where it strays most, which is where the head moved."""
+    import numpy as np
+    from PIL import Image
+
+    was, now = (np.asarray(_portrait_square(p).resize((64, 64), Image.BOX), dtype=float) for p in (home, painted))
+    return float(np.percentile(np.abs(now - was).mean(-1), 95) / max(was.std(), 32.0))
+
+
 def _idle(
     cid: str, title: str, mood: str, direction: str, aliases: list[str], *, rest: bool = False
 ) -> dict[str, Any]:
@@ -155,7 +204,13 @@ def _idle(
         "decoupled": True,
         "aliases": aliases,
         "prompt": direction if rest else direction + _CAMERA,
+        # Rests of a mood start and end on that mood's face, not on the portrait.
+        **({"home": mood} if rest and mood != "warm" else {}),
     }
+
+
+def _concerned(direction: str) -> str:
+    return re.sub("a (calm expression|slight smile)", "quiet concern", direction)
 
 
 STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
@@ -163,6 +218,9 @@ STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
     _idle("idle-warm-b", "Easy Presence", "warm", _REST, ["idle_warm_b", "warm_presence_b"], rest=True),
     _idle("idle-warm-c", "Calm Presence", "warm", _REST, ["idle_warm_c", "warm_presence_c"], rest=True),
     _idle("idle-warm-d", "Settled Presence", "warm", _REST, ["idle_warm_d", "warm_presence_d"], rest=True),
+    # Bad news is not listened to with a smile.
+    _idle("idle-soft", "Concerned Presence", "soft", _concerned(_REST), ["idle_soft"], rest=True),
+    _idle("idle-soft-b", "Caring Presence", "soft", _concerned(_REST), ["idle_soft_b"], rest=True),
     _idle(
         "idle-breath",
         "Deep Breath",
@@ -312,8 +370,8 @@ STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
         "aliases": ["thumbs_up", "thumbsup", "approve"],
         "prompt": "Give a casual enthusiastic thumbs-up with a warm smile.",
     },
-    # What an avatar does while a job runs (`work`). All are optional, since some have no hands or
-    # use a different prop.
+    # What any avatar can do while a job runs (`work`). Optional, since some have no hands or no phone.
+    # What suits an avatar better is thought up for it (`give_work`).
     *[
         {
             "id": cid, "title": title, "category": "gesture", "mood": "warm",
@@ -327,14 +385,6 @@ STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
              "The person brings a smartphone into view and quietly reads the screen."),
             ("lookup-scroll", "Scroll on phone", "scrolls and reads on a phone",
              "The person brings a smartphone into view, looks down and scrolls quietly through messages."),
-            ("tap-tablet", "Tap on a tablet", "taps and types on a tablet",
-             "One hand holds up a small tablet beside the chin and a finger of the other hand taps on it, eyes on the tablet."),
-            ("jot-notes", "Take notes", "writes in a small notebook",
-             "The person holds up a small open notebook and writes in it with a pen, looking down at it."),
-            ("sip-coffee", "Sip coffee", "sips from a mug and waits",
-             "The person lifts a coffee mug to the lips and takes a quiet sip."),
-            ("think-hand", "Think it over", "rests a hand on the chin and thinks",
-             "The person rests a hand on the chin and looks up to one side, thinking."),
         )
     ],
     {
@@ -438,6 +488,11 @@ def directed(spec: dict[str, Any], direction: Any) -> dict[str, Any]:
     return {**rest, "prompt": text + (_CAMERA if spec.get("category") == "idle" else ""), "direction": text}
 
 
+def _shares_home(spec: dict[str, Any]) -> bool:
+    """Whether a clip is one to rest on where the avatar's own rests are."""
+    return spec.get("one_shot") is False and not spec.get("home")
+
+
 class SceneShowing(RuntimeError):
     """The video model is drawing the scene a call is in, so nothing can be filmed until it closes."""
 
@@ -524,6 +579,17 @@ def _decode_data_uri_or_b64(value: str) -> bytes | None:
         return base64.b64decode(s)
     except Exception:
         return None
+
+
+def _faded(moments: Any, portrait: Path) -> bool:
+    """Whether a row of moments from a film looks like the portrait seen through fog. A large plain thing
+    held up to the camera can do that to the colours of all of it."""
+    from PIL import Image, ImageStat
+
+    contrast = lambda picture: ImageStat.Stat(picture.convert("L").crop((0, 0, picture.width, max(1, picture.height // 2)))).stddev[0]
+    side = moments.height
+    seen = [contrast(moments.crop((x, 0, x + side, side))) for x in range(0, moments.width, side)]
+    return sum(seen) / len(seen) < 0.9 * contrast(Image.open(portrait))
 
 
 def _png(picture: Any) -> bytes:
@@ -702,8 +768,10 @@ class MotionForgeManager:
                     **({"playback_style": style} if style else {}),
                     "video": f"clips/{cid}.mp4",
                     "bookended": True,
+                    **({"anchor_mood": spec["home"]} if spec.get("home") else {}),
                     "prompt": str(spec.get("prompt") or ""),
                     **({"direction": str(spec["direction"])} if spec.get("direction") else {}),
+                    **({"work": str(spec["work"])} if spec.get("work") else {}),
                     **({"review": spec["review"]} if spec.get("review") else {}),
                     "updated_at": datetime.now(timezone.utc).isoformat(),
                 }
@@ -801,12 +869,12 @@ class MotionForgeManager:
 
     def _forget_oldest(self, slug: str) -> None:
         """Keep the gestures an avatar learned to a number, dropping those played longest ago. The
-        standard moves and the clips an avatar came with are not counted."""
+        standard moves, what it works with and the clips an avatar came with are not counted."""
         def played(cid: str) -> float:
             film = self._clips_dir(slug) / f"{cid}.mp4"
             return film.stat().st_mtime if film.is_file() else 0.0
 
-        learned = [cid for cid, added in bank_gestures(self.banks_dir, slug).items() if added and cid not in _CATALOG_BY_ID]
+        learned = [cid for cid, added in bank_gestures(self.banks_dir, slug).items() if added and cid not in _CATALOG_BY_ID.keys() | self._work(slug).keys()]
         for cid in sorted(learned, key=played, reverse=True)[GESTURES_KEPT:]:
             self._take_out(slug, cid)
 
@@ -819,11 +887,11 @@ class MotionForgeManager:
     def _learns(self, slug: str) -> bool:
         return (self._pack_dir(slug) / "identity" / "home.png").is_file() and bank_takes_clips(self.banks_dir, slug)
 
-    def learn(self, slug: str, name: str, words: str, show: Callable[[str, bool], None], scene: str = "") -> bool:
-        """Make a gesture somebody on a call asked this avatar for: `show` plays a clip, told
-        whether it is the one asked for, which this returns too. One it does not have is filmed now, in
-        seconds, and once it has been seen it is kept in the avatar's pack for the next time. In a
-        dream (`scene`) the avatar looks different, so every gesture is filmed there and stays there."""
+    def learn(self, slug: str, name: str, words: str, show: Callable[[str], None], scene: str = "") -> bool:
+        """Make a gesture somebody on a call asked this avatar for, played by `show`. One it does not
+        have is filmed now, in seconds, and once it has been seen it is kept in the avatar's pack for the
+        next time. A film of something else is not shown. In a dream (`scene`) the avatar looks different,
+        so every gesture is filmed there and stays there."""
         cid = canon_motion_id(name[:60])
         if cid in ("", "none") or cid.startswith("idle-"):
             return False
@@ -831,7 +899,7 @@ class MotionForgeManager:
             known = (_http_json(f"{self._base()}/v1/live/motion_clips", timeout=8.0).get("dynamic") or {}).get("clips") or []
             if (there := f"{scene}-{cid}") not in {c.get("id") for c in known} - self._deleted.get(slug, set()):
                 return self._film_for_call(slug, cid, words, show, scene)
-            show(there, True)
+            show(there)
             return True
         if cid in bank_gestures(self.banks_dir, slug):
             self.played(slug, cid)
@@ -839,10 +907,50 @@ class MotionForgeManager:
             has = self.inspect_entity_motions(slug)
             if has["learns"] and cid not in {c["id"] for c in [*has["standard"], *has["custom"]] if c["status"] == "ready"}:
                 return self._film_for_call(slug, cid, words, show)
-        show(cid, True)
+        show(cid)
         return True
 
-    def _film_for_call(self, slug: str, cid: str, words: str, show: Callable[[str, bool], None], scene: str = "") -> bool:
+    def _work(self, slug: str) -> dict[str, str]:
+        """What this avatar has to do while a job runs, by clip."""
+        try:
+            clips = json.loads((self._pack_dir(slug) / "manifest.json").read_text(encoding="utf-8")).get("clips") or []
+        except (OSError, ValueError, AttributeError):
+            return {}
+        return {c["id"]: c["work"] for c in clips if isinstance(c, dict) and c.get("id") and c.get("work")}
+
+    def give_work(self, slug: str) -> list[str]:
+        """Film a few things this avatar would do with its hands while a job runs, once. It does without
+        them if that cannot be done."""
+        if not self._lacks_work(slug):
+            return []
+        try:
+            return self._film_work(slug)
+        except Exception as exc:
+            print(f"[studio] {slug}: nothing to do while a job runs: {exc}", flush=True)
+            return []
+
+    def _lacks_work(self, slug: str) -> bool:
+        return self._learns(slug) and not self._work(slug).keys() - _CATALOG_BY_ID.keys()
+
+    def _film_work(self, slug: str) -> list[str]:
+        portrait = (self._pack_dir(slug) / "identity" / "home.png").read_bytes()
+        ideas = _http_json(f"{self._base()}/v1/chat/completions", {
+            "model": "default", "temperature": 0.7, "max_tokens": 500,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": _encode_data_uri(portrait, "image/png")}},
+                {"type": "text", "text": _WORK_IDEAS}]}],
+        }, timeout=60.0)["choices"][0]["message"]["content"]
+        made: list[str] = []
+        for name, work, words in _WORK_IDEA.findall(ideas):
+            cid = canon_motion_id(name)
+            if len(made) < WORK_KEPT and cid not in {*_CATALOG_BY_ID, *bank_gestures(self.banks_dir, slug), *IDLE_MOODS}:
+                if self._film_for_call(slug, cid, f"{words.rstrip('.')}, absorbed, lips closed.", lambda *_: None, work=work.rstrip(".")):
+                    made.append(cid)
+        return made
+
+    def _film_for_call(self, slug: str, cid: str, words: str, show: Callable[[str], None], scene: str = "",
+                       work: str = "") -> bool:
         from PIL import Image
 
         began = time.monotonic()
@@ -851,6 +959,8 @@ class MotionForgeManager:
         # Without its name, a gesture described by the hands alone is filmed as just that.
         spec = self._select_specs(slug, custom_clips=[{
             "id": cid, "prompt": f"{name.capitalize()}: {words.rstrip('.')}. {_HANDS_DOWN}{_CAMERA}"}])[0]
+        if work:
+            spec["work"] = work
         states = {} if scene else self._clip_state.setdefault(slug, {})
         states[cid] = "generating"
         made = f"{scene}-{cid}" if scene else cid
@@ -885,13 +995,17 @@ class MotionForgeManager:
             now = time.monotonic()
             print(f"[studio] {slug} '{name}': ready in {now - began:.1f} s (read {read - began:.1f}, "
                   f"painted {painted - read:.1f}, filmed {now - painted:.1f}), {'right' if right else 'not it'}", flush=True)
-            show(made, right)
+            shown = right
+            if shown:
+                show(made)
             # The caller has it. It is kept when the film shows it as well as its picture did, at its height at least.
             if right and posed and not scene:
                 right = any(self._shows(_png(strip.crop((x, 0, x + side, side))), "One moment", name, words)
                             for x in (side, 0, *range(2 * side, strip.width, side)))
-                if not right:
-                    print(f"[studio] {slug} '{name}': shown, not kept", flush=True)
+            if right and not scene and _faded(strip, self._pack_dir(slug) / "identity" / "home.png"):
+                right = False
+            if shown and not right:
+                print(f"[studio] {slug} '{name}': shown, not kept", flush=True)
             if right and not scene:
                 self._show_new_bank(slug, [self.forge_single_motion_sync(slug, {**spec, "live_take": True})])
             states[cid] = "ready" if right else "missing"
@@ -979,12 +1093,13 @@ class MotionForgeManager:
             if item.get("status") == "ready" and cid not in deleted:
                 ready_glitter[cid] = item
         dyn_by_id: dict[str, dict[str, Any]] = {}
+        in_bank = bank_clip_ids(self.banks_dir, slug)
         for c in (glitter_inv.get("dynamic") or {}).get("clips") or []:
             cid = canon_motion_id(str(c.get("id") or ""))
-            if cid and cid not in deleted:
+            # The engine still holds what was filmed on a call, on no disk. It is the avatar's if it was kept.
+            if cid and cid not in deleted and (cid in in_bank or c.get("disk_path") != ""):
                 dyn_by_id[cid] = c
-        in_bank = bank_clip_ids(self.banks_dir, slug)
-        written = self._directions(slug)
+        written, work = self._directions(slug), self._work(slug)
         # a clip the studio can delete: one it holds, other than the clips the avatar rests on
         removable = lambda cid, rest=False: not rest and (cid in in_bank or bool(self._clip_files(slug, cid)))
 
@@ -1077,6 +1192,7 @@ class MotionForgeManager:
                     "prompt": str((d_item or {}).get("prompt") or ""),
                     "direction": written.get(cid, ""),
                     "default_direction": "",
+                    "work": work.get(cid, ""),
                     "status": live_states.get(cid) or "ready",
                     "source": "dynamic_pack" if d_item else ("studio_clip" if has_mp4 else "bank"),
                     "removable": (live_states.get(cid) or "ready") == "ready" and removable(cid),
@@ -1128,13 +1244,15 @@ class MotionForgeManager:
         if not cid:
             raise ValueError("motion clip id is required")
         if self.locked(slug):
-            if not bank_takes_clips(self.banks_dir, slug, cid, rest=spec.get("one_shot") is False, locked=True) or (
+            if not bank_takes_clips(self.banks_dir, slug, cid, rest=_shares_home(spec), locked=True) or (
                     (clips / f"{cid}.mp4").is_file() and cid not in bank_clip_ids(self.banks_dir, slug, locked=True)):
                 raise ValueError(f"{cid.replace('-', ' ').title()} came with this avatar, so it stays.")
             # What follows approves the pack as it then is, so only the new gesture may be new in it.
             self.registry.approved(slug, self._pack_dir(slug))
             if not bank_matches_pack(self._pack_dir(slug), self.banks_dir, slug):
                 raise ValueError("The engine's copy of this avatar is not the approved one.")
+        if home := spec.get("home"):
+            self._paint_faces(slug, home)
         with tempfile.TemporaryDirectory(prefix=".take-", dir=clips) as tmp:
             trial = Path(tmp) / f"{cid}.mp4"
             res = (self._save_take if spec.get("live_take") else self._film_take)(slug, spec, trial=trial, **how)
@@ -1153,6 +1271,43 @@ class MotionForgeManager:
                         self._take_out(slug, cid)  # not one half in the bank and half in the pack
                         raise
             return res
+
+    def _paint_faces(self, slug: str, needed: str) -> None:
+        """Paint the face this avatar has in each mood, once. The engine animates speech from it. A mood
+        that no painting shows is spoken with the usual face; without `needed` there is none to film."""
+        pack = self._pack_dir(slug)
+        portrait, faces = pack / "identity" / "home.png", pack / "identity" / "faces"
+        if (faces / f"{needed}.png").is_file():
+            return
+        found: dict[str, bytes] = {}
+        for mood, (words, _) in FACES.items():
+            for _ in range(FACE_TRIES):
+                res = _http_json(f"{self._base()}/v1/images/edits", {
+                    "prompt": _FACE.format(words), "width": 512, "height": 512, "steps": 8,
+                    "image_path": _engine_visible_avatar_path(portrait, self.packs_root),
+                    "seed": random.SystemRandom().randint(1, 2_147_483_646), "response_format": "b64_json"}, timeout=120.0)
+                painted = base64.b64decode(res["data"][0]["b64_json"])
+                if _face_drift(portrait.read_bytes(), painted) > FACE_DRIFT:
+                    continue
+                seen = _look(f"{self._base()}/v1/systemone", {
+                    "images": [_encode_data_uri(painted, "image/png")], "remember": False,
+                    "state": "A portrait of a person on a video call.",
+                    "questions": {"shows": {"type": "choice", "instructions": "Which expression is on the face?",
+                                            "criteria": {name: looks for name, (_, looks) in FACES.items()}}},
+                })["answers"]["shows"]
+                if seen["choice"] == mood and seen["confidence"] >= 0.8:
+                    found[mood] = painted
+                    break
+            else:
+                print(f"[studio] {slug}: no painting of the '{mood}' face", flush=True)
+                if mood == needed:
+                    raise RuntimeError(f"no painting showed the '{mood}' face")
+        with self._changing(slug):
+            add_bank_faces(self._base(), self.banks_dir, slug, found)
+            faces.mkdir(parents=True, exist_ok=True)
+            for mood, painted in found.items():
+                (faces / f"{mood}.png").write_bytes(painted)
+            copy_bank_to_pack(pack, self.banks_dir, slug)
 
     def film_source_motion(
         self, home: Path, trial: Path, seed: int, *, on_review: Callable[[dict[str, Any]], None] | None = None,
@@ -1210,7 +1365,8 @@ class MotionForgeManager:
             eff_seed = (eff_seed - 1 + _REST_IDS.index(cid) * REST_TAKES) % 2_147_483_646 + 1
 
         out_mp4 = trial
-        home_png = source_home or self._pack_dir(slug) / "identity" / "home.png"
+        home = spec.get("home", "")
+        home_png = source_home or self._pack_dir(slug) / "identity" / (f"faces/{home}.png" if home else "home.png")
         # A scratch job uses its own shared absolute path. The deployed
         # avatar directory mapping applies only to hosted packs.
         mapped_root = self.source_mount if source_home else self.packs_root
@@ -1260,7 +1416,7 @@ class MotionForgeManager:
                 # mood's name: in a bank its name would take the mood's.
                 **(
                     {"bank_latents": True}
-                    if source_home or (bank_takes_clips(self.banks_dir, slug, cid, rest=rest) and not (one_shot and cid in IDLE_MOODS))
+                    if source_home or (bank_takes_clips(self.banks_dir, slug, cid, rest=_shares_home(spec)) and not (one_shot and cid in IDLE_MOODS))
                     else {}
                 ),
             }
@@ -1289,7 +1445,7 @@ class MotionForgeManager:
             if timing:
                 payload.update(timing, bookend_settle=False)
             retry_prompt = standard.get("retry_prompt")
-            most = REST_TAKES if rest else standard.get("max_takes", MAX_TAKES if standard else OWN_TAKES)
+            most = REST_TAKES * (2 if home else 1) if rest else standard.get("max_takes", MAX_TAKES if standard else OWN_TAKES)
             # The four base idles share a direction. In an offline batch, try
             # each clip's normal seeds first, then unused seeds from earlier
             # successes. A batch of N idles never costs more than N * REST_TAKES.
@@ -1298,7 +1454,7 @@ class MotionForgeManager:
             if pool is not None:
                 seeds.extend(pool)
                 pool.clear()
-            listening_keys = {_REST: resolved_key} if rest else {}
+            listening_keys = {prompt_text if home else _REST: resolved_key} if rest else {}
             for take, take_seed in enumerate(seeds):
                 previous = history[-1]["missed"] if history else ""
                 if on_take:
@@ -1356,9 +1512,11 @@ class MotionForgeManager:
                         alternative, fixed, retry_adaptive = _listening_plan(recent)
                         short_bridge = not enqueue and fixed
                         compact = compact or retry_adaptive
-                        if alternative not in listening_keys:
-                            listening_keys[alternative] = ensure_ltx_prompt(self._base(), alternative)
-                        if key := listening_keys[alternative]:
+                        # Told to look calm or to smile, a concerned face is filmed changing.
+                        words = _concerned(alternative) if home else alternative
+                        if words not in listening_keys:
+                            listening_keys[words] = ensure_ltx_prompt(self._base(), words)
+                        if key := listening_keys[words]:
                             request.update(prompt=key, return_prompt=key)
                             direction = alternative
                     request.update(adaptive_cut=True, bookend_settle=False)
@@ -1479,7 +1637,8 @@ class MotionForgeManager:
                 add_bank_clip(
                     self.banks_dir,
                     slug,
-                    {**spec, "id": cid, "one_shot": one_shot, "mood": mood, "added": spec.get("added") or self.locked(slug)},
+                    {**spec, "id": cid, "one_shot": one_shot, "mood": mood, "added": spec.get("added") or self.locked(slug),
+                     "home_png": home_png},
                     dtype, shape, data,
                 )
             meta = {
@@ -1692,7 +1851,8 @@ class MotionForgeManager:
             None,
             lambda: self._select_specs(slug, tier=eff_tier, clip_ids=clip_ids, only_missing=only_missing, force=force),
         )
-        if not specs:
+        lacks_work = not clip_ids and await loop.run_in_executor(None, self._lacks_work, slug)
+        if not specs and not lacks_work:
             return {"ok": True, "entity": slug, "queued": [], "already_complete": True}
 
         existing = self._tasks.get(slug)
@@ -1728,6 +1888,9 @@ class MotionForgeManager:
                     if not again:
                         errors.append({"id": cid, "error": str(exc)})
             await loop.run_in_executor(None, self._show_new_bank, slug, forged)
+            if lacks_work:
+                await self._wait_for_standby_gpu(require_zero_viewers=background)
+                await loop.run_in_executor(None, self.give_work, slug)
             return {"ok": len(errors) == 0, "entity": slug, "forged": forged, "errors": errors}
 
         if background:

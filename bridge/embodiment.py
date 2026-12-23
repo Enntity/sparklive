@@ -77,7 +77,7 @@ REGISTER_PROFILES: dict[str, dict[str, Any]] = {
         "tower_temperature": 0.80,
         "tower_top_p": 0.85,
         "cfg_gamma": 1.5,
-        "mood": "smile",
+        "mood": "amped",
     },
     "soft": {
         "voice_register": "soft",
@@ -89,7 +89,7 @@ REGISTER_PROFILES: dict[str, dict[str, Any]] = {
         "tower_temperature": 0.78,
         "tower_top_p": 0.85,
         "cfg_gamma": 1.5,
-        "mood": "warm",
+        "mood": "soft",
     },
     "thoughtful": {
         "voice_register": "thoughtful",

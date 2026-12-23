@@ -87,9 +87,12 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.stage: dict = {}  # what the engine says of its stage in /health, beyond the fixed part
         self.on_direct = None  # what a direction does to the stage
         self.during_forge = None  # something to do while a clip is being filmed
+        self.paintings: list[bytes] = []
         self.takes_that_cut = 0
         self.scene_shows = 0  # how many times filming is turned away for a scene
         self.paints = True
+        self.ideas = ""  # what the engine's mind says an avatar would do with its hands
+        self.film = b"\x80" * 48  # four moments of two pixels by two
         self.looks: list[str] = []  # what the engine's own eyes make of the next takes; "yes" after that
 
         mock_glitter = web.Application()
@@ -185,7 +188,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             frames = int(body.get("frames") or 72)
             if body.get("live_take"):
                 self.forged_clips.pop(cid)
-                look = {"preview_size": [8, 2], "preview_rgb_b64": base64.b64encode(b"\x80" * 48).decode("ascii")}
+                look = {"preview_size": [8, 2], "preview_rgb_b64": base64.b64encode(self.film).decode("ascii")}
                 self.takes_that_cut -= 1
                 return web.json_response({"ok": True, "id": cid, "live_take": True, "total_frames": 96,
                                           "cuts": self.takes_that_cut >= 0, **look})
@@ -228,6 +231,11 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             choice = self.looks.pop(0) if self.looks else "yes"
             return web.json_response({"ok": True, "answers": {"shows": {"choice": choice, "confidence": 0.9}}})
 
+        async def mock_chat(req):
+            body = await req.json()
+            self.glitter_requests.append(("/v1/chat/completions", body))
+            return web.json_response({"choices": [{"message": {"content": self.ideas}}]})
+
         async def mock_render_avatar(req):
             body = await req.json()
             self.glitter_requests.append(("/v1/live/render_avatar_video", body))
@@ -246,8 +254,9 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             self.glitter_requests.append(("/v1/images/edits", body))
             if not self.paints:
                 return web.json_response({"ok": False, "error": "not loaded"}, status=503)
+            painted = self.paintings.pop(0) if self.paintings else EDITED_PNG
             return web.json_response(
-                {"ok": True, "data": [{"b64_json": base64.b64encode(EDITED_PNG).decode("ascii")}]}
+                {"ok": True, "data": [{"b64_json": base64.b64encode(painted).decode("ascii")}]}
             )
 
         async def mock_images_gen(req):
@@ -297,6 +306,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         mock_glitter.router.add_post("/v1/live/forge_gesture", mock_forge)
         mock_glitter.router.add_post("/v1/live/direct", mock_direct)
         mock_glitter.router.add_post("/v1/systemone", mock_look)
+        mock_glitter.router.add_post("/v1/chat/completions", mock_chat)
         mock_glitter.router.add_post("/v1/live/render_avatar_video", mock_render_avatar)
         mock_glitter.router.add_post("/v1/images/edits", mock_images_edits)
         mock_glitter.router.add_post("/v1/images/generations", mock_images_gen)
@@ -368,12 +378,57 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         from studio.motions import STANDARD_MOTION_CATALOG
 
         filmed = {c["mood"] for c in STANDARD_MOTION_CATALOG if c["category"] == "idle"}
-        self.assertEqual(filmed - {"warm"}, set(IDLE_MOODS))
+        self.assertEqual(filmed - {"warm", "soft"}, set(IDLE_MOODS))
         # and every one of those faces is the portrait itself
         bank, manifest = await self._build_nova_bank()
         self.assertEqual(set(json.loads(manifest.read_text())["anchors"]), {"neutral", "warm", *IDLE_MOODS})
         tensors = _read_safetensors(bank)
         self.assertEqual({tensors[f"anchor.{m}"][2] for m in IDLE_MOODS}, {tensors["anchor.neutral"][2]})
+
+    async def test_an_avatar_has_a_face_for_each_mood_and_rests_concerned_when_things_are_sad(self):
+        from studio.builder import _read_safetensors
+        from studio.motions import FACES, STANDARD_MOTION_CATALOG
+
+        bank, manifest = await self._build_nova_bank()
+        seen = list(FACES)
+        self.assertEqual(seen[0], "soft")
+        painted = [_png((30 + i, 9, 9)) for i in range(len(seen) + 1)]
+        # The first painting moved the head, the second still smiles. Neither is used.
+        self.paintings = [EDITED_PNG, *painted]
+        self.looks = ["smile", *seen]
+        filmed = await self._film("idle-soft", "idle-soft-b")
+        faces = self.packs_dir / "nova-avatar" / "identity" / "faces"
+        self.assertEqual({p.stem: p.read_bytes() for p in faces.iterdir()}, dict(zip(seen, painted[1:])))
+        paints = [b for p, b in self.glitter_requests if p == "/v1/images/edits"]
+        self.assertEqual(len(paints), len(seen) + 2)  # once for the avatar, not once a clip
+        self.assertTrue(all(b["image_path"].endswith("identity/home.png") and "now" not in b for b in paints))
+        # It rests on clips that start and end on the concerned face, and no smile is asked for in them.
+        for clip in filmed.values():
+            self.assertTrue(clip["image_path"].endswith("identity/faces/soft.png"))
+            self.assertNotIn("smile", clip["prompt"])
+        tensors, meta = _read_safetensors(bank), json.loads(manifest.read_text())
+        self.assertEqual({k[5:] for k in tensors if k.startswith("face.")}, set(FACES))
+        self.assertEqual(tensors["anchor.soft"], tensors["face.soft"])
+        self.assertEqual(len(tensors["color.soft"][2]), 512 * 512 * 3)
+        clips = {c["id"]: c for c in meta["clips"]}
+        self.assertEqual([(c["mood"], c["anchor_mood"], c["is_base_idle"]) for c in clips.values()], [("soft", "soft", True)] * 2)
+        self.assertEqual(meta["idle_mood_families"]["soft"], ["soft"])
+        # Every other mood only speaks with its face, and rests as before.
+        self.assertEqual(tensors["anchor.curious"], tensors["anchor.neutral"])
+        self.assertEqual(meta["idle_mood_families"]["curious"], ["curious", "warm"])
+        own = json.loads((self.packs_dir / "nova-avatar" / "manifest.json").read_text())["clips"]
+        self.assertEqual([c["anchor_mood"] for c in own], ["soft", "soft"])
+        self.assertEqual({s["id"] for s in STANDARD_MOTION_CATALOG if s.get("home")}, {"idle-soft", "idle-soft-b"})
+
+    async def test_an_avatar_whose_concern_cannot_be_painted_goes_without(self):
+        bank, manifest = await self._build_nova_bank()
+        before = bank.read_bytes()
+        self.paints = False
+        async with self.client.post("/v1/studio/motions/ensure",
+                                    json={"entity": "nova", "clips": ["idle-soft"], "background": False}) as r:
+            self.assertFalse((await r.json())["ok"])
+        self.assertEqual(bank.read_bytes(), before)
+        self.assertEqual(json.loads(manifest.read_text())["clips"], [])
 
     async def _build_nova_bank(self):
         from studio.builder import compile_minimal_bank_via_glitter
@@ -496,7 +551,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         await self._film("nod")
         manager = self.app[MOTION_MANAGER_KEY]
         shown = []
-        learn = lambda name, words="": asyncio.to_thread(manager.learn, "nova", name, words, lambda cid, right: shown.append(cid))
+        learn = lambda name, words="": asyncio.to_thread(manager.learn, "nova", name, words, lambda cid: shown.append(cid))
         filmed = lambda: [b["id"] for path, b in self.glitter_requests if path == "/v1/live/forge_gesture" and b.get("live_take")]
         self.glitter_requests.clear()
         with patch.object(motions, "GESTURES_KEPT", 2):
@@ -532,6 +587,54 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertTrue(await learn("smile"))
         self.assertEqual((shown, filmed()), (["smile"], []))
 
+    async def test_an_avatar_gets_things_to_do_while_a_job_runs_that_suit_it(self):
+        from studio import motions
+        from studio.api import MOTION_MANAGER_KEY
+
+        _, manifest = await self._build_nova_bank()
+        manager = self.app[MOTION_MANAGER_KEY]
+        self.ideas = (
+            "Some ideas:\n"
+            "Nod | nods along | The person nods.\n"  # it has that already
+            "1. Loupe | they turn a jeweller's loupe. | The person turns a small brass loupe between two fingers.\n"
+            "**Ring cloth** | polishes a ring\nThe person rubs a ring with a grey cloth.\n"
+            "Hum a tune\n"
+            "Tweezers | lifts a tiny stone | The person holds up steel tweezers.\n"
+            "Cuffs | straightens a cuff | The person straightens one cuff.\n"
+            "Pencil | twirls a pencil | The person twirls a short pencil.\n"
+        )
+        self.looks = ["nothing"] * 3  # no picture and no film showed the first
+        self.glitter_requests.clear()
+        made = await asyncio.to_thread(manager.give_work, "nova")
+        self.assertEqual(made, ["ring-cloth", "tweezers", "cuffs"])
+        asked = next(b for p, b in self.glitter_requests if p == "/v1/chat/completions")["messages"][0]["content"]
+        self.assertTrue(asked[0]["image_url"]["url"].startswith("data:image/png;base64,"))
+        # Whoever works is not smiling into the camera.
+        self.assertIn("rubs a ring with a grey cloth, absorbed, lips closed.", next(
+            b["prompt"] for p, b in self.glitter_requests if p == "/v1/images/edits" and "ring cloth" in b["prompt"]))
+        work = {"ring-cloth": "polishes a ring", "tweezers": "lifts a tiny stone", "cuffs": "straightens a cuff"}
+        listed = (await asyncio.to_thread(manager.inspect_entity_motions, "nova"))["custom"]
+        self.assertEqual({c["id"]: c["work"] for c in listed if c["work"]}, work)
+        # They stay, however many gestures it learns on calls, and it is asked once.
+        with patch.object(motions, "GESTURES_KEPT", 1):
+            for name in ("salute", "bow"):
+                await asyncio.to_thread(manager.learn, "nova", name, "Do it.", lambda *_: None)
+        self.assertEqual([c["id"] for c in json.loads(manifest.read_text())["clips"]], [*work, "bow"])
+        self.assertEqual(await asyncio.to_thread(manager.give_work, "nova"), [])
+
+    async def test_filming_everything_an_avatar_lacks_includes_its_work(self):
+        from studio.api import MOTION_MANAGER_KEY
+
+        await self._build_nova_bank()
+        self.ideas = "Loupe | turns a loupe | The person turns a loupe."
+        manager = self.app[MOTION_MANAGER_KEY]
+        select = manager._select_specs
+        with patch.object(manager, "_select_specs",  # it has every standard clip
+                          lambda *a, **k: select(*a, **k) if k.get("custom_clips") else []):
+            self.assertTrue((await manager.ensure_standard_motions("nova", background=False))["ok"])
+            self.assertIn("loupe", manager._work("nova"))
+            self.assertTrue((await manager.ensure_standard_motions("nova", background=False))["already_complete"])
+
     async def test_a_new_gesture_is_looked_at_then_shown_then_saved(self):
         from studio.api import MOTION_MANAGER_KEY
 
@@ -539,7 +642,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         manager = self.app[MOTION_MANAGER_KEY]
         order = []
         learn = lambda name, words: asyncio.to_thread(
-            manager.learn, "nova", name, words, lambda cid, right: self.glitter_requests.append(("shown", {"id": cid, "right": right})))
+            manager.learn, "nova", name, words, lambda cid: self.glitter_requests.append(("shown", {"id": cid})))
         names = {"/v1/images/edits": "paint", "/v1/systemone": "look", "/v1/live/encode_prompt": "read"}
         steps = lambda: ["film" if b.get("live_take") else "save" if b.get("keep_take") else names.get(path, path)
                          for path, b in self.glitter_requests]
@@ -572,8 +675,23 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             self.glitter_requests.clear()
             self.looks = ["yes", *seen]
             self.assertEqual(await learn("curtsy" if kept else "heart", "Both hands."), kept)
+            # Nobody waits for that look.
             self.assertEqual(steps(), ["read", "paint", "look", "film", "shown", *["look"] * 4, *["save"] * kept])
-            self.assertTrue(next(b["right"] for p, b in self.glitter_requests if p == "shown"))  # nobody waits for that look
+
+        # Nor is one that looks like the portrait in a fog.
+        home = self.packs_dir / "nova-avatar" / "identity" / "home.png"
+        from PIL import Image
+
+        portrait = home.read_bytes()
+        picture = Image.new("RGB", (2, 4))
+        picture.putdata([(0, 0, 0)] * 2 + [(255, 255, 255)] * 6)
+        picture.save(home)
+        for row, kept in ((b"\x60" * 3 + b"\xa0" * 3, False), (b"\x05" * 3 + b"\xf5" * 3, True)):
+            self.film = row * 8
+            self.assertEqual(await learn("juggle", "Three balls."), kept)
+        home.write_bytes(portrait)
+        self.film = b"\x80" * 48
+        await asyncio.to_thread(manager.remove_clip, "nova", "juggle")
 
         # Some gestures no picture shows: they are filmed from the words, and it is the film that is looked at.
         self.glitter_requests.clear()
@@ -582,11 +700,11 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertEqual(steps(), ["read", "paint", "look", "paint", "look", "film", "look", "shown", "save"])
         self.assertNotIn("pose_path", next(b for _, b in self.glitter_requests if b.get("live_take")))
 
-        # What never comes out right is still shown, once, and not kept.
+        # What never comes out right is not shown.
         self.glitter_requests.clear()
         self.looks = ["nothing"] * 3
         self.assertFalse(await learn("peace", "Two fingers up."))
-        self.assertEqual(steps()[-3:], ["film", "look", "shown"])
+        self.assertEqual(steps()[-2:], ["film", "look"])
         self.assertEqual(bank(), ["salute", "bow", "curtsy", "shimmy"])
         # The engine still holds that film. It is not the gesture: asked for again, it is filmed again.
         self.forged_clips["peace"] = {"id": "peace", "entity": "nova"}
@@ -596,8 +714,8 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
 
         # In a dream it is painted and filmed from the dreamt picture, and it stays there: the bank is her own look.
         self.glitter_requests.clear()
-        dreamt = lambda: asyncio.to_thread(manager.learn, "nova", "salute", "Hand to brow.", lambda cid, right: self.glitter_requests.append(
-            ("shown", {"id": cid, "right": right})), "dream-1a2b")
+        dreamt = lambda: asyncio.to_thread(manager.learn, "nova", "salute", "Hand to brow.", lambda cid: self.glitter_requests.append(
+            ("shown", {"id": cid})), "dream-1a2b")
         self.assertTrue(await dreamt())
         self.assertEqual(steps(), ["read", "paint", "look", "film", "shown"])
         paint, film, shown = (self.glitter_requests[i][1] for i in (1, 3, 4))
@@ -627,6 +745,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         from bridge.call_contract import Registry
         from gateway.pack_sync import compute_pack_digest
         from studio.api import MOTION_MANAGER_KEY
+        from studio.motions import FACES, find_standard_motion
 
         _, manifest = await self._build_nova_bank()
         await self._film("nod")
@@ -638,8 +757,12 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             manager.registry = registry
             try:
                 shown = []
-                learn = lambda: asyncio.to_thread(manager.learn, "nova", "bow", "Bow politely.", lambda cid, right: shown.append(cid))
+                learn = lambda: asyncio.to_thread(manager.learn, "nova", "bow", "Bow politely.", lambda cid: shown.append(cid))
                 self.assertTrue(await learn())
+                # It can be given faces for its moods, and somewhere to rest that none of its own clips use.
+                self.paintings, self.looks = [_png((30, 9, 9))] * len(FACES), list(FACES)
+                self.assertTrue((await asyncio.to_thread(
+                    manager.forge_single_motion_sync, "nova", dict(find_standard_motion("idle-soft"))))["compiled"])
                 with self.assertRaises(ValueError):
                     await asyncio.to_thread(manager.forge_single_motion_sync, "nova", {"id": "nod", "prompt": "Nod."})
                 self.assertEqual(manager.remove_clip("nova", "nod")["status"], 409)
@@ -662,7 +785,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             finally:
                 manager.registry = None
             self.assertEqual(Registry(state).bound["nova"].digest, compute_pack_digest(pack)[0])
-        self.assertEqual([c["id"] for c in json.loads(manifest.read_text())["clips"]], ["nod"])
+        self.assertEqual([c["id"] for c in json.loads(manifest.read_text())["clips"]], ["nod", "idle-soft"])
 
     async def test_an_engine_that_cannot_compile_keeps_the_clip_as_filmed(self):
         bank, manifest = await self._build_nova_bank()
@@ -806,8 +929,8 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         idles = [c for c in STANDARD_MOTION_CATALOG if c["category"] == "idle"]
         rest = [c for c in idles if c["is_base_idle"]]
         self.assertGreaterEqual(len(rest), 4)
-        self.assertEqual({c["mood"] for c in rest}, {"warm"})
-        self.assertEqual(len({c["prompt"] for c in rest}), 1)
+        self.assertEqual({c["mood"] for c in rest}, {"warm", "soft"})
+        self.assertEqual(len({c["prompt"] for c in rest if c["mood"] == "warm"}), 1)
         # the moves a viewer would know again are accents: three warm ones, and each mood's own
         accents = {c["id"]: c["mood"] for c in idles if not c["is_base_idle"]}
         self.assertEqual({cid for cid, mood in accents.items() if mood == "warm"}, {"idle-breath", "idle-shrug", "idle-fidget"})

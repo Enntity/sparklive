@@ -629,6 +629,16 @@ def remove_bank_clip(banks_dir: Path, slug: str, cid: str) -> bool:
     return True
 
 
+def add_bank_faces(glitter_url: str, banks_dir: Path, slug: str, faces: dict[str, bytes]) -> None:
+    """Put the faces an avatar speaks with into its bank, by mood. How it rests does not change."""
+    bank_path, _ = _bank_files(banks_dir, slug)
+    tensors, manifest = _read_safetensors(bank_path), _bank_manifest(banks_dir, slug)
+    for mood, painted in faces.items():
+        tensors[f"face.{mood}"] = _encode_anchor(glitter_url, _center_crop_rgb512(painted))
+        manifest.setdefault("idle_mood_families", {}).setdefault(mood, [mood, "warm"])
+    _save_bank(banks_dir, slug, tensors, manifest, {c["id"]: c for c in manifest.get("clips") or []})
+
+
 def add_bank_clip(
     banks_dir: Path, slug: str, spec: dict[str, Any], dtype: str, shape: list[int], latents: bytes
 ) -> None:
@@ -647,6 +657,11 @@ def add_bank_clip(
     cid, one_shot = str(spec["id"]), bool(spec["one_shot"])
     rest = not one_shot and bool(spec.get("is_base_idle"))
     chunks = shape[1] // 5  # the engine plays whole chunks: five latents, 24 frames
+    if home := spec.get("home"):  # a mood that rests on its own face is somewhere else, not at the portrait
+        tensors[f"anchor.{home}"] = tensors[f"face.{home}"]
+        tensors[f"color.{home}"] = ("U8", [512, 512, 3], _center_crop_rgb512(spec["home_png"].read_bytes()))
+        manifest["idle_mood_families"][home] = [home]
+        manifest["anchors"] = sorted({*(manifest.get("anchors") or []), home})
     clips = {c["id"]: c for c in manifest.get("clips") or []}
     clips[cid] = {
         "id": cid,
@@ -654,7 +669,7 @@ def add_bank_clip(
         "one_shot": one_shot,
         "is_base_idle": rest,
         "bookended": True,
-        "anchor_mood": "neutral",
+        "anchor_mood": home or "neutral",
         **({} if one_shot or rest else {"playback_style": "performance"}),
         "duration_secs": chunks * 24 / 25,
         "num_frames_25fps": chunks * 24,
@@ -1245,6 +1260,8 @@ def generate_local_motion_clips(
                     }
                 )
         mgr._show_new_bank(eff_slug, forged)
+        if want_ids is None:
+            mgr.give_work(eff_slug)
         return {"ok": not errors, "engine": "ltx25", "clips": generated_ltx, "errors": errors}
 
     loaded_by_us = False
