@@ -26,7 +26,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import fractions
 import hashlib
+import itertools
 import mimetypes
+import operator
 import re
 import io
 import json
@@ -63,6 +65,7 @@ def _even_pictures(encoder: type) -> None:
         if codec is not None and not codec.is_open:  # aiortc is still setting it up
             rate = codec.bit_rate or 0
             codec.gop_size = 1 << 30
+            codec.thread_count = 2  # a picture waits for the slowest, and an idle VM can take 700 ms to wake one
             codec.options = {**codec.options, "maxrate": str(rate), "bufsize": str(rate * 80 // 1000)}
         return codec
 
@@ -127,7 +130,7 @@ OPUS_SAMPLES_PER_PKT = 960  # 20 ms @ 48 kHz
 SRC_SR = 44100
 PCM44_SAMPLES_PER_FRAME = 1764  # 40 ms @ 44.1 kHz (exact 1:1 with 25 fps)
 IDLE_TARGET_FRAMES = 10  # 400 ms smooth idle cover (FlashHead VAE is ~107 ms; keeps speech onset crisp!)
-SPEECH_RUNWAY_FRAMES = 18  # an uncached first block can take 700 ms to arrive
+SPEECH_RUNWAY_FRAMES = 24  # a first block has taken 970 ms to arrive behind other work
 CUT_OFF_FRAMES = 10  # muted motion that covers the render of an interrupted speaker's return
 IDLE_REFILL_LOW_WATER = 8  # 320 ms cushion covers Speech Chunk 0 (~260 ms staged) with 0 freezes and cuts ~400 ms onset lag!
 SPEAK_TARGET_FRAMES = 44  # 1.76 s speech cushion lets Glitter grant 240 ms FG Inkling bursts while keeping >= 32f (1.28 s) floor ahead of long Segment 2 prefills!
@@ -139,6 +142,7 @@ UNREACHABLE_PREFIXES = ("10.100.", "172.17.", "172.18.", "172.19.")
 
 
 _SILENCE = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
+PLACE_FULL_SPEED_PICTURES = 64  # one took 2950 ms to paint 32 while she spoke
 DREAM_FADE_MS = 1100  # into a scene, from one to another, and home again
 SCENE_WAITS = 3  # a scene whose first picture carried no mark is taken as shown after so many looks
 
@@ -153,6 +157,13 @@ class PreparedFrame:
     transition_ms: int = 0
     clear_overlay_on_show: bool = False
     new_scene: bool = False  # the first of a dream, or of the way back from one
+
+
+_picture = operator.attrgetter("rgb", "jpeg", "transition_ms", "clear_overlay_on_show", "new_scene")
+
+
+def _set_picture(pair: PreparedFrame, picture: tuple) -> None:
+    pair.rgb, pair.jpeg, pair.transition_ms, pair.clear_overlay_on_show, pair.new_scene = picture
 
 
 @dataclass(slots=True)
@@ -608,6 +619,9 @@ class GlitterMediaHub:
         self.engine_url = engine_url.rstrip("/")
         self.atlas_url = self.engine_url  # backward-compatible attribute alias
         self.frame_q: deque[PreparedFrame] = deque(maxlen=240)
+        self._in_place = False
+        self._place_shown: np.ndarray | None = None
+        self._place_step, self._place_speed = 0.0, 1.0
         self._active_chunk_frames: int = CHUNK_FRAMES
         self._live_world_mode: bool = False
         self.voice_frames = 0
@@ -628,7 +642,7 @@ class GlitterMediaHub:
         # Keep a render's worth of idle, so the engine's nine-frame motion
         # prefix is also the end of the idle shown to the caller.
         handoff = os.environ.get("SPARKLIVE_HANDOFF_FRAMES")
-        self._handoff_frames = max(0, min(24, int(handoff or "0")))
+        self._handoff_frames = max(0, min(48, int(handoff or "0")))
         # Uncached renderers keep the smaller draft refill budget. Only an
         # explicit zero opts back into the old latency-first cut.
         self._keep_motion_window = handoff is None or self._handoff_frames > 0
@@ -1089,9 +1103,7 @@ class GlitterMediaHub:
         for new in batch:
             if self._pictured(new):
                 pair = slot(picture)
-                pair.rgb, pair.jpeg = new.rgb, new.jpeg
-                pair.transition_ms, pair.clear_overlay_on_show = new.transition_ms, new.clear_overlay_on_show
-                pair.new_scene = new.new_scene
+                _set_picture(pair, _picture(new))
                 picture += 1
             if new.is_speaking:
                 pair = slot(voice)
@@ -1101,6 +1113,34 @@ class GlitterMediaHub:
     @staticmethod
     def _pictured(pair: PreparedFrame) -> bool:
         return pair.rgb is not None or bool(pair.jpeg)
+
+    def _pace_place(self, pair: PreparedFrame) -> None:
+        """Painting a place and speaking over it can need more than the GPU has. While few pictures
+        are left they go by more slowly, down to half speed, with steps drawn in between, because a
+        place that stops dead looks broken. The voice keeps its own time."""
+        if pair.new_scene:
+            self._in_place, self._place_speed = self._live_world_mode, 1.0
+        if not (self._in_place and self._live_world_mode) or pair.rgb is None or pair.transition_ms:
+            self._place_shown = None
+            return
+        left = [_picture(p) for p in (pair, *itertools.takewhile(self._pictured, self.frame_q))]
+        speed = min(1.0, max(0.5, len(left) / PLACE_FULL_SPEED_PICTURES))
+        self._place_speed = min(self._place_speed + 0.02, max(self._place_speed - 0.02, speed))
+        whole = self._place_shown is None or self._place_speed == 1.0
+        self._place_step = 1.0 if whole else self._place_step + self._place_speed
+        if self._place_step >= 1.0:
+            self._place_step -= 1.0
+            self._place_shown = pair.rgb
+            left = left[1:]
+        else:  # not its turn yet: every picture waits one tick, and the voice does not
+            if len(left) > len(self.frame_q):
+                self.frame_q.append(PreparedFrame(None, b"", b"", (_SILENCE, _SILENCE), False))
+            for later, picture in zip(self.frame_q, left):
+                _set_picture(later, picture)
+            _set_picture(pair, (self._place_shown, b"", 0, False, False))
+        coming, _, fade, *_ = left[0] if left else (None, b"", 0)
+        if self._place_step and coming is not None and not fade and coming.shape == pair.rgb.shape:
+            pair.rgb = np.asarray(Image.blend(Image.fromarray(pair.rgb), Image.fromarray(coming), self._place_step))
 
     @staticmethod
     def _mute(pairs) -> None:
@@ -1661,6 +1701,7 @@ class GlitterMediaHub:
             # Drive crossfades by presentation time even in a packet burst.
             now_tick = time.monotonic() + max(0.0, delay)
             if frame is not None:
+                self._pace_place(frame)
                 if frame.transition_ms > 0:
                     self._arm_frame_transition(frame, now_tick)
                 if frame.rgb is not None:
@@ -1879,6 +1920,8 @@ class GlitterMediaHub:
                     buf_qs += "&upscale=2&progressive=1"
                 # Always. A reply can be committed while this request is on its way.
                 buf_qs += f"&idle={self._spare_idle()}"
+                if not self.speaking_hint and target_q > eff_q:
+                    buf_qs += f"&want={target_q - eff_q}"
                 if self._live_world_mode:
                     buf_qs += f"&pictures={sum(map(self._pictured, self.frame_q))}"
                 if self._unshown:

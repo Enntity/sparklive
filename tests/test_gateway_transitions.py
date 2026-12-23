@@ -514,6 +514,50 @@ def test_draft_and_speech_prefill_keep_streaming_world_buffered():
     assert not hub._pause_idle_for_voice(30)
 
 
+def test_a_draft_never_spends_the_pictures_a_first_block_needs(monkeypatch):
+    # Behind a film being made, the first spoken block has taken 970 ms to arrive.
+    monkeypatch.setenv("SPARKLIVE_HANDOFF_FRAMES", "36")
+    hub = GlitterMediaHub("http://127.0.0.1:1")
+    hub._active_chunk_frames = 24
+    assert hub._idle_low_water() == 36
+    hub.reserve_draft_window(True)
+    assert hub._pause_idle_for_voice(30)
+    assert not hub._pause_idle_for_voice(23)
+
+
+def test_an_idle_pull_asks_for_all_the_frames_it_is_short_of(monkeypatch):
+    # Pulled three at a time behind a film being made, frames arrive no faster than they play.
+    import asyncio
+    from types import SimpleNamespace
+
+    async def asked(hint):
+        monkeypatch.setenv("SPARKLIVE_HANDOFF_FRAMES", "36")
+        hub = GlitterMediaHub("http://127.0.0.1:1")
+        hub._active_chunk_frames = 24
+        hub.video_subscribers[1] = []
+        hub.last_jpeg = b"ready"
+        hub.speaking_hint = hint
+        hub.frame_q.extend(SimpleNamespace(is_speaking=False, pcm44=b"", transition_ms=0, clear_overlay_on_show=False)
+                           for _ in range(12))
+        url = asyncio.get_running_loop().create_future()
+
+        async def get(where):
+            url.set_result(where)
+            await asyncio.Future()
+
+        hub._http = SimpleNamespace(get=get)
+        task = asyncio.create_task(hub._pull_loop())
+        try:
+            return await asyncio.wait_for(url, 5)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            hub._encode_pool.shutdown()
+
+    assert "&want=26" in asyncio.run(asked(False))
+    assert "want=" not in asyncio.run(asked(True))  # the voice must not wait behind them
+
+
 def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(monkeypatch):
     import asyncio
     import struct
@@ -916,6 +960,8 @@ def test_no_picture_is_much_larger_than_the_others():
             nals = list(encoder._encode_frame(frame, force_keyframe=i == 280, target_bitrate=rate) if asks
                         else encoder._encode_frame(frame, i == 280))
             out.append((sum(map(len, nals)), any(nal[0] & 31 == 5 for nal in nals)))
+        # One thread out of twenty waited 700 ms for a processor in a virtual machine that was idle.
+        assert not even or encoder.codec.thread_count == 2
         encoder.reset()
         assert encoder.codec is None
         return [n for n, _ in out], [i for i, (_, whole) in enumerate(out) if whole]
@@ -1207,3 +1253,36 @@ def test_a_voice_over_starts_on_the_pictures_already_queued():
     hub.note_engine_chunk_frames(24, live_world=False)
     hub._enqueue(pairs("i", True))
     assert queued(hub) == "abcdefghi!"
+
+
+def test_a_painted_place_slows_down_rather_than_stopping_while_she_talks_over_it():
+    # Painting and speaking together need more than the GPU has, so the pictures come late.
+    from gateway.webrtc_gateway import PreparedFrame, _SILENCE
+
+    def play(pictures, voiced, cut_at=None):
+        hub = GlitterMediaHub("http://127.0.0.1:1")
+        hub._live_world_mode = True
+        hub._enqueue([PreparedFrame(np.full((4, 4, 3), 2 * i, np.uint8), b"", b"", (_SILENCE, _SILENCE), False,
+                                    transition_ms=320 * (i == cut_at), new_scene=not i) for i in range(pictures)])
+        hub._enqueue([PreparedFrame(None, b"", bytes([i]), (_SILENCE, _SILENCE), True) for i in range(voiced)])
+        shown, voice = [], []
+        while hub.frame_q:
+            pair = hub.frame_q.popleft()
+            hub._pace_place(pair)
+            voice.append(pair.pcm44)
+            if pair.rgb is not None:
+                shown.append((int(pair.rgb[0, 0, 0]), pair.transition_ms))
+        assert b"".join(voice) == bytes(range(voiced))  # the voice keeps its own time
+        hub._encode_pool.shutdown()
+        return shown
+
+    plenty = play(120, 0)
+    assert [p for p, _ in plenty[:50]] == [2 * i for i in range(50)]
+    few = [p for p, _ in play(30, 60)]
+    assert len(few) >= 45 and few[-1] == 58  # far longer, and every picture is reached
+    steps = np.diff(few)
+    assert steps.min() >= 0 and steps.max() <= 2
+    assert not any(a == b == c for a, b, c in zip(few, few[1:], few[2:]))
+    cut = play(20, 40, cut_at=8)
+    assert [m for _, m in cut].count(320) == 1
+    assert next(p for p, m in cut if m) == 16  # shown whole, never mixed with what was there before

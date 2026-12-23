@@ -1314,6 +1314,24 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertIsNone(b._pause_task)
         self.assertEqual(self.spoken_calls, [])
 
+    async def test_a_gesture_somebody_asked_for_has_the_stage_to_itself(self):
+        self._enable_pauses()
+        b, self.score_choice = self.bridge, "nod"
+        b._pause_after = .8
+
+        async def turn(gesture=""):
+            b._turn_task = asyncio.current_task()
+            if gesture:
+                await b.perform(b.config["entity"], gesture)
+            await b._on_playback_drained("Make a heart", "", False, "Here it is.")
+            await asyncio.sleep(.1)
+            return b._pause_task
+        self.assertIsNone(await asyncio.create_task(turn("heart-hands")))
+        self.assertEqual(self.motion_calls, ["heart-hands"])  # no nod on top of it, no afterthought to cut it off
+        self.assertIsNotNone(await asyncio.create_task(turn()))
+        self.assertEqual(self.motion_calls, ["heart-hands", "nod"])
+        b._drop_pause()
+
     async def test_motion_only_on_current_pack_vote(self):
         ws = self._enable_phone_clips()
         self.score_choice = "lookup-note"

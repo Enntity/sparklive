@@ -109,7 +109,7 @@ GPU contention and interruption behavior on the target machine.
 export GLITTER_LIVE_SHORT_ONSET=paced
 # Gateway environment
 export SPARKLIVE_VAD_EAGER_MS=20 SPARKLIVE_VAD_COMMIT_MS=500 SPARKLIVE_VAD_CLAUSE_MS=600
-export SPARKLIVE_FIRST_CLAUSE_CHARS=28 SPARKLIVE_HANDOFF_FRAMES=19 SPARKLIVE_INTERIM_STT=1
+export SPARKLIVE_FIRST_CLAUSE_CHARS=28 SPARKLIVE_HANDOFF_FRAMES=36 SPARKLIVE_INTERIM_STT=1
 ```
 
 ## FlashHead transitions
@@ -120,9 +120,11 @@ published frames for motion and the mood portrait for identity. An explicit
 interrupt or scene change can still cut queued media. The browser rejects
 bitmaps decoded after a more recent frame was painted.
 
-For cached idles, set `SPARKLIVE_HANDOFF_FRAMES` to the number of frames
-normally played while the first speech block renders. At 25 fps, 18 frames
-cover 720 ms. Leaving it unset keeps the smaller draft refill budget on
+For cached idles, set `SPARKLIVE_HANDOFF_FRAMES` to the idle frames to hold
+ready. The first speech block can take a second behind other GPU work, which
+is 25 frames, and a draft uses up some more. A reply does not wait for them:
+the renderer joins earlier and the gateway drops what is left over (up to 48
+frames). Leaving it unset keeps the smaller draft refill budget on
 uncached engines. Explicit zero restores legacy idle trimming at onset.
 The setting applies across avatar packs. It does not change LTX scenes.
 

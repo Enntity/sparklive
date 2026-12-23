@@ -421,6 +421,7 @@ class VoiceCallBridge:
 
         self._http: aiohttp.ClientSession | None = None
         self._turn_task: asyncio.Task[Any] | None = None
+        self._gestured: asyncio.Task[Any] | None = None  # the last turn that made a gesture
         self._cancel_event: asyncio.Event | None = None
         self._spec_draft: SpeculativeDraft | None = None
         self._stage_counter: int = 0
@@ -1658,6 +1659,7 @@ class VoiceCallBridge:
             self._learned = {"name": gesture, "learned": False}
             return
         waited = shown = False
+        self._gestured = self._turn_task
 
         async def play(clip: str, right: bool = True) -> None:
             nonlocal shown
@@ -1668,7 +1670,7 @@ class VoiceCallBridge:
             if waited:
                 self._learned = {"name": gesture, "learned": right}
                 await self.broadcast({"type": "call.gesture", "name": gesture, "stage": "ready"})
-            await (await self._session()).post(f"{self.engine_url}/v1/live/direct", json={"source": "bot", "gesture": clip})
+            await (await self._session()).post(f"{self.engine_url}/v1/live/direct", json={"source": "bot", "gesture": clip, "asked": True})
             if hasattr(self.hub, "trim_idle_for_gesture"):
                 self.hub.trim_idle_for_gesture()
 
@@ -2150,13 +2152,15 @@ class VoiceCallBridge:
             await asyncio.sleep(0.05)
         else:
             return
-        if reply and self._call_owner is not None and not self._call_job_id and self._direct_delivery():
+        # A gesture somebody asked for has the stage to itself: no nod with it, and no afterthought to cut it off.
+        free = owner is None or owner is not self._gestured
+        if reply and free and self._call_owner is not None and not self._call_job_id and self._direct_delivery():
             self._track_aux(self._choose_motion(self._call_owner, f"Caller: {user_text[:180]}\nJust said: {reply[:260]}"))
         if score:
             await self._ask_sparkscore_voice_tone(user_text, delivery_hint)
         if epoch == self._barge_epoch and owner is self._turn_task:
             self._fire_kv_warm()
-            if reply:
+            if reply and free:
                 self._consider_pause()
 
     def _fire_kv_warm(self) -> None:

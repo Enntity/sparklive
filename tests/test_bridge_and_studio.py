@@ -375,7 +375,8 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
             await asyncio.sleep(0.02)
         self.assertEqual(asked, [("blow a kiss", "Blow a kiss.")])
         self.assertEqual(stages, ["learning", "ready"])
-        self.assertEqual([c["gesture"] for c in self.direct_calls if "gesture" in c], ["blow-a-kiss"])
+        # Marked as asked for: "do it again" is played again.
+        self.assertEqual([(c["gesture"], c["asked"]) for c in self.direct_calls if "gesture" in c], [("blow-a-kiss", True)])
         await agent_ws.close()
         await call_ws.close()
 
