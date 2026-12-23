@@ -92,6 +92,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.scene_shows = 0  # how many times filming is turned away for a scene
         self.paints = True
         self.ideas = ""  # what the engine's mind says an avatar would do with its hands
+        self.chat_preempted = 0
         self.film = b"\x80" * 48  # four moments of two pixels by two
         self.looks: list[str] = []  # what the engine's own eyes make of the next takes; "yes" after that
 
@@ -233,6 +234,10 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
 
         async def mock_chat(req):
             body = await req.json()
+            self.chat_headers = req.headers
+            if self.chat_preempted:
+                self.chat_preempted -= 1
+                return web.json_response({"error": {"code": "INTERACTIVE_PRIORITY"}}, status=503)
             self.glitter_requests.append(("/v1/chat/completions", body))
             return web.json_response({"choices": [{"message": {"content": self.ideas}}]})
 
@@ -586,6 +591,55 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertFalse(await learn("idle-warm", "Stare."))
         self.assertTrue(await learn("smile"))
         self.assertEqual((shown, filmed()), (["smile"], []))
+
+    async def test_a_gesture_is_thought_up_from_what_was_just_said(self):
+        from studio.api import MOTION_MANAGER_KEY
+
+        await self._build_nova_bank()
+        manager = self.app[MOTION_MANAGER_KEY]
+        self.chat_preempted = 2  # somebody talks: it asks again
+        with patch.object(manager, "learn"):
+            for said, idea in (("The person wiggles all ten fingers.", None), ("", None), ("Nod | The person nods.", None),  # it has that
+                               ("Petting a toy cow | The person holds up one toy cow.", None),  # our example, not an idea
+                               ("Cutting a toy cake | The person holds up one toy cake and cuts it with Knives.", None),
+                               ("Dangling a toy bra | The person holds up one pink toy bra.", None),
+                               ("**Strumming a toy guitar** | The person holds up one red toy guitar with mock bravado.\n",
+                                ("strumming-a-toy-guitar", "The person holds up one red toy guitar with mock bravado."))):
+                self.ideas = said
+                self.glitter_requests.clear()
+                self.assertEqual(await asyncio.to_thread(manager.think_of, "nova", "Caller: I found my old guitar."), idea)
+            manager.learn.assert_not_called()
+        (path, body), = self.glitter_requests
+        self.assertEqual(path, "/v1/chat/completions")
+        self.assertIn("I found my old guitar.", body["messages"][0]["content"])
+        # It never takes the place of the conversation, nor makes a reply wait.
+        self.assertEqual((self.chat_headers["x-sparklive-bank"], self.chat_headers["x-lloom-request-class"]), ("2", "background"))
+
+    async def test_a_gesture_nobody_waits_for_gives_way_and_is_filmed_once(self):
+        from studio import motions
+        from studio.api import MOTION_MANAGER_KEY
+
+        await self._build_nova_bank()
+        manager, shown = self.app[MOTION_MANAGER_KEY], []
+        self.glitter_requests.clear()
+        # Somebody asks for it while it is made: they see that one.
+        quiet = asyncio.create_task(asyncio.to_thread(manager.learn, "nova", "Strumming a toy guitar", "The person strums it.", None))
+        await asyncio.sleep(.02)
+        asked = asyncio.create_task(asyncio.to_thread(manager.learn, "nova", "strumming a toy guitar", "Strum.", shown.append))
+        self.assertEqual(await asyncio.gather(quiet, asked), [True, True])
+        self.assertEqual(shown, ["strumming-a-toy-guitar"])
+        # What it holds must be there, once. Told what the person does with it, the engine would just agree.
+        looks = [b["questions"]["shows"] for p, b in self.glitter_requests if p == "/v1/systemone"]
+        self.assertEqual({q["instructions"] for q in looks}, {"How many of these can be seen in the picture: toy guitar?"})
+        self.assertEqual(len([1 for p, b in self.glitter_requests if p == "/v1/live/forge_gesture" and b.get("live_take") and not b.get("keep_take")]), 1)
+        made = [b["now"] for p, b in self.glitter_requests if p == "/v1/images/edits" or "live_take" in b and "keep_take" not in b]
+        self.assertEqual(made, [False, False])  # neither the picture nor the film holds up an answer
+        # Without a look at it, only somebody who waits for it gets to see it.
+        with patch.object(motions, "_ask", side_effect=RuntimeError("HTTP 503: fg_busy")) as look:
+            for name, show, made in (("Ringing a toy bell", None, False), ("Ring a toy bell", shown.append, True)):
+                self.assertEqual(await asyncio.to_thread(manager.learn, "nova", name, "The person rings it.", show), made)
+                self.assertEqual({c.args[2] for c in look.call_args_list}, {2.0 if show else 20.0})
+                look.reset_mock()
 
     async def test_an_avatar_gets_things_to_do_while_a_job_runs_that_suit_it(self):
         from studio import motions

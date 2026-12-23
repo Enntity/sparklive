@@ -198,6 +198,13 @@ class DraftTone:
                 "backend": self.backend, "score_ms": self.elapsed_ms, "selected": self.selected}
 
 
+# Whether a moment can take a gesture nobody expects, and which. Sad news scores next to nothing, a story high.
+_PLAYFUL = {"yes": "yes, a playful gesture about it would be funny or sweet",
+            "no": "no, there is nothing to make a gesture of, or it would be out of place"}
+_PLAYFUL_NOW = "Could a friend on this video call now act out with both hands what the caller told about, to make them smile?"
+_ACT_OUT = "Which would a playful friend act out now, because it is just what they talk about?"
+MOVES_ASKED = 6  # The engine turns down a longer question. With these, 240 characters of talk fit
+
 SCENE_ARRIVES = 12.0  # seconds a painted scene has before its story is told without it
 
 # Said to show that one is listening, and to take the word.
@@ -376,6 +383,11 @@ class VoiceCallBridge:
         self._pause_after = float(os.getenv("SPARKLIVE_CALL_PAUSE_SECONDS", "2.5"))
         self._pause_cooldown = 0
         self._recent_reactions: deque[str] = deque(maxlen=2)
+        # Gestures it had to learn come unasked too, now and then, and on a call it may think up a few more.
+        self.surprise_gap = 120.0  # seconds from one to the next
+        self._surprise_at = 0.0
+        self._ideas = 2
+        self._fresh: set[str] = set()  # filmed on this call, and not made yet
         self._call_profile: str | None = None
         self._call_owner: web.WebSocketResponse | None = None
         self._http_active = False
@@ -439,6 +451,7 @@ class VoiceCallBridge:
         self.voice_profiles: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
         self.motions_for: Any = None  # slug -> motion inventory (studio), set by the gateway
         self.learn_gesture: Any = None  # slug, name, description -> clip to play (studio), set by the gateway
+        self.think_of_gesture: Any = None  # slug, what was just said -> (name, description), or None: mostly None
         self._learning: set[tuple[str, str]] = set()
         self._moves: list[str] | None = None  # the gestures of an avatar that can learn others
         self._dreams: list[str] = []  # what this avatar can dream: itself elsewhere ("me"), a painted "scene"
@@ -846,6 +859,9 @@ class VoiceCallBridge:
         learned = self._learned and (
             f"You are still working out how to make the gesture '{self._learned['name']}'. The caller has not seen it yet: "
             "it comes by itself in a moment, so do not ask for it again." if self._learned["learned"] is None else
+            f"While you were quiet you made the gesture '{self._learned['name']}' just for fun, with a toy you had lying around if "
+            "there is one in it, and the caller saw it. Let it pass without a word, unless they bring it up."
+            if self._learned.get("unasked") else
             f"The caller has now seen you make the gesture '{self._learned['name']}'."
             if self._learned["learned"] else
             f"You tried to show the caller '{self._learned['name']}' just now and it would not work, so they saw nothing. "
@@ -1713,13 +1729,14 @@ class VoiceCallBridge:
                     self._learned = {"name": gesture, "learned": None}
                 await self.broadcast({"type": "call.gesture", "name": gesture, "stage": "learning"})
                 self._track_aux(ponder())
-            known = gesture.strip().lower().replace(" ", "-")
             kept = await making
             if not kept and not shown:
                 raise RuntimeError("no film showed it")
-            if kept and not scene and call is self._call_owner and self._moves is not None and known not in self._moves:
-                self._moves.append(known)
-                self._fire_kv_warm()  # the tool now names it
+            if kept and not scene and call is self._call_owner:
+                known = self._add_gesture(gesture)
+                if self._moves is not None and known not in self._moves:
+                    self._moves.append(known)
+                    self._fire_kv_warm()  # the tool now names it
         except Exception as exc:
             print(f"[call] gesture '{gesture}': {exc}", flush=True)
             if shown:
@@ -1731,36 +1748,79 @@ class VoiceCallBridge:
         finally:
             self._learning.discard(asked)
 
-    async def _watch(self, clip: str, job: str = "") -> None:
-        """Ends when a gesture has been on screen. Speech would cut it off with the hands still up.
-        One made for a job is dropped if the job is over before it begins."""
+    def _avatar(self) -> dict[str, Any]:
+        return (self.config.get("presentation") or {}).get("avatar") or {}
+
+    def _add_gesture(self, name: str) -> str:
+        """One it learned on this call is one of its own from here on."""
+        known = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+        for kind in ("gestures", "learned"):
+            if known not in (listed := self._avatar().get(kind, (known,))):
+                listed.append(known)
+        return known
+
+    async def _watch(self, clip: str, job: str = "", begun: Any = None) -> bool:
+        """Ends when a gesture has been on screen, or never was. Speech would cut it off with the hands still up.
+        One made for a job is dropped if the job is over before it begins. `begun` is called when it does."""
         seen, waited = False, time.monotonic()
         while time.monotonic() - waited < (6 if seen else self.gesture_arrives):
             try:
                 async with (await self._session()).get(f"{self.engine_url}/health", timeout=aiohttp.ClientTimeout(total=1.0)) as r:
                     on = str((await r.json()).get("active_clip") or "").removeprefix("forged_") == clip
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-                return
+                break
             if not on and (seen or (job and job != self._call_job_id)):
-                return
+                break
+            if on and not seen and begun:
+                begun()
             if on != seen or (not seen and self._is_assistant_playing()):  # it follows the line she is saying
                 seen, waited = on, time.monotonic()
             await asyncio.sleep(0.1)
+        return seen
+
+    async def _vote(self, state: str, criteria: dict[str, str], instructions: str) -> dict[str, float]:
+        """How much each choice suits the moment, asked beside the conversation. Nothing without a quick answer."""
+        try:
+            async with (await self._session()).post(
+                f"{self.engine_url}/v1/systemone", timeout=aiohttp.ClientTimeout(total=0.45), json={
+                    "priority": "interactive", "model": "qwen4-bank2", "remember": False, "state": state[:480],
+                    "questions": {"gesture": {"type": "choice", "criteria": criteria, "instructions": instructions}}},
+            ) as r:
+                data = await r.json() if r.status == 200 else {}
+            votes = data["answers"]["gesture"]["probabilities"] if data.get("backend") == "qwen4-bank2" else {}
+            return {choice: float(share) for choice, share in votes.items() if choice in criteria}
+        except (aiohttp.ClientError, asyncio.TimeoutError, AttributeError, KeyError, ValueError, TypeError):
+            return {}
+
+    async def _move(self, gesture: str, mood: str = "") -> bool:
+        """Have the avatar make a gesture by itself, once it is quiet."""
+        try:
+            async with (await self._session()).post(
+                f"{self.engine_url}/v1/live/direct", timeout=aiohttp.ClientTimeout(total=3),
+                json={"source": "bot", "gesture": gesture, **({"mood": mood} if mood else {})},
+            ) as r:
+                if r.status != 200:
+                    return False
+            if hasattr(self.hub, "trim_idle_for_gesture"):
+                self.hub.trim_idle_for_gesture()
+            return True
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return False
+
+    def _moment(self, ws: web.WebSocketResponse, job: str = "") -> Any:
+        """Whether the moment a movement is meant for is still there, whenever that is asked."""
+        epoch, turn = self._barge_epoch, self._turn_task
+        return lambda: (ws is self._call_owner and not ws.closed and self._barge_epoch == epoch
+                        and not self._is_user_speaking() and job == self._call_job_id and (job or turn is self._turn_task))
 
     async def _choose_motion(self, ws: web.WebSocketResponse, state: str, *, job: str = "") -> bool:
         """One autonomic decision on committed events, optional unless a job is running. Never block playback."""
-        avatar = (self.config.get("presentation") or {}).get("avatar") or {}
+        avatar, current = self._avatar(), self._moment(ws, job)
         working = avatar.get("working") or {}
         choices = dict(working) if job else {
             g: g.replace("-", " ") for g in avatar.get("gestures") or ()
             if isinstance(g, str) and g and g not in ("none", "head-shake")  # shaking the head is an answer: no
             and g not in working and g not in (avatar.get("learned") or ())}
-        epoch = self._barge_epoch
-
-        def current() -> bool:
-            return (ws is self._call_owner and not ws.closed and self._barge_epoch == epoch
-                    and not self._is_user_speaking() and (not job or job == self._call_job_id))
-
         if not choices or not current():
             return False
         # Space out optional reactions across listening turns. The director
@@ -1773,46 +1833,81 @@ class VoiceCallBridge:
             self._recent_reactions.append("")
             if not choices:
                 return False
-            # A question holds about seventeen choices.
-            choices = {"none": "natural resting movement", **dict(random.sample(list(choices.items()), min(14, len(choices))))}
-        gesture = random.choice(list(choices)) if job else "none"
-        try:
-            http = await self._session()
-            payload = {
-                "priority": "interactive", "model": "qwen4-bank2", "remember": False,
-                "state": state[:480],
-                "questions": {"gesture": {
-                    "type": "choice", "criteria": choices,
-                    "instructions": "Which movement fits this work best?" if job
-                                    else "What silent gesture fits now? Prefer none in ordinary conversation.",
-                }},
-            }
-            async with http.post(f"{self.engine_url}/v1/systemone", json=payload,
-                                 timeout=aiohttp.ClientTimeout(total=0.45)) as r:
-                data = await r.json() if r.status == 200 else {}
-            if data.get("backend") == "qwen4-bank2" and data["answers"]["gesture"]["choice"] in choices:
-                gesture = data["answers"]["gesture"]["choice"]
-        except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, ValueError, TypeError):
-            pass
-        if gesture == "none" or not current():
+            choices = {"none": "natural resting movement",
+                       **dict(random.sample(list(choices.items()), min(MOVES_ASKED, len(choices))))}
+        votes = await self._vote(state, choices, "Which movement fits this work best?" if job
+                                 else "What silent gesture fits now? Prefer none in ordinary conversation.")
+        gesture = max(votes, key=votes.get) if votes else random.choice(list(choices)) if job else "none"
+        if gesture == "none" or not current() or not await self._move(gesture, "warm" if job else ""):
             return False
+        if job:
+            self._worked_with = gesture
+            self._staging = self._track_aux(self._watch(gesture, job))
+        elif current() and self._recent_reactions:
+            self._recent_reactions[-1] = gesture
+        return True
+
+    async def _idle_hands(self, ws: web.WebSocketResponse, said: str) -> None:
+        """What the body does by itself once a line is over: mostly nothing, or a nod. Now and then a playful
+        moment gets a gesture nobody expects: one it has learned, or else a new one, which is filmed while the
+        conversation goes on and waits until it fits. The mind takes no part. It would announce it, and slower."""
+        current, sad = self._moment(ws), "soft" in (self._heard, self.embodiment.last_delivery[0])
+        if sad:  # nor soon after
+            self._surprise_at = max(self._surprise_at, time.monotonic() + self.surprise_gap / 2)
+        playful = 0.0
+        if time.monotonic() >= self._surprise_at and not self._scene_words() and self._avatar().get("learnsGestures"):
+            playful = (await self._vote(said, _PLAYFUL, _PLAYFUL_NOW)).get("yes", 0.0)
+        # As long as it has ideas, only a perfect match keeps it from having one. A shrug always fits a little.
+        invents = playful >= .85 and self._ideas and self.think_of_gesture and not self._learning
+        if playful >= .75 and await self._surprise(ws, said, current, .95 if invents else .66):
+            return
+        if not invents:
+            await self._choose_motion(ws, said)
+            return
+        entity, run = await self._resolve_entity(), asyncio.get_running_loop().run_in_executor
+        self._learning.add(own := (entity, ""))
         try:
-            http = await self._session()
-            async with http.post(f"{self.engine_url}/v1/live/direct",
-                                 json={"source": "bot", "gesture": gesture, **({"mood": "warm"} if job else {})},
-                                 timeout=aiohttp.ClientTimeout(total=3)) as r:
-                if r.status != 200:
-                    return False
-                if job:
-                    self._worked_with = gesture
-                    self._staging = self._track_aux(self._watch(gesture, job))
-                elif current() and self._recent_reactions:
-                    self._recent_reactions[-1] = gesture
-                if hasattr(self.hub, "trim_idle_for_gesture"):
-                    self.hub.trim_idle_for_gesture()
-            return True
-        except (aiohttp.ClientError, asyncio.TimeoutError):
+            idea = await run(None, self.think_of_gesture, entity, said)
+            if idea and self._ideas and ws is self._call_owner:
+                self._ideas -= 1
+                if await run(None, self.learn_gesture, entity, *idea, None):
+                    self._fresh.add(self._add_gesture(idea[0]))
+                    if current() and not self._is_assistant_playing():
+                        await self._surprise(ws, said, current, .95)
+        except Exception as exc:
+            print(f"[call] no gesture of its own: {exc}", flush=True)
+        finally:
+            self._learning.discard(own)
+
+    async def _surprise(self, ws: web.WebSocketResponse, said: str, current: Any, match: float) -> bool:
+        """Make a learned gesture that is just what they talk about, if there is one."""
+        avatar = self._avatar()
+        own = [g for g in avatar.get("learned") or () if g not in (avatar.get("working") or {})]
+        # What was filmed on this call was made for it: it comes first, and need not be as good a match.
+        own = sorted(random.sample(own, len(own)), key=lambda g: g not in self._fresh)
+        for some in (own[at:at + MOVES_ASKED] for at in range(0, len(own), MOVES_ASKED)):
+            votes = await self._vote(said, {"none": "none of these", **{g: g.replace("-", " ") for g in some}}, _ACT_OUT)
+            gesture = max(votes, key=votes.get, default="none")
+            if gesture != "none" and votes[gesture] >= (.4 if gesture in self._fresh else match):
+                break
+        else:
             return False
+        if not current() or not await self._move(gesture):
+            return False
+        self._surprise_at = time.monotonic() + self.surprise_gap
+        self._fresh.discard(gesture)
+        self._staging = self._track_aux(self._own_up(ws, gesture))
+        return True
+
+    async def _own_up(self, ws: web.WebSocketResponse, gesture: str) -> None:
+        """The hands make a gesture by themselves. The mind hears of it as they do: "what was that?" comes at once."""
+        def begun() -> None:
+            if ws is self._call_owner:
+                self._learned = self._learned or {"name": gesture.replace("-", " "), "learned": True, "unasked": True}
+
+        if await self._watch(gesture, begun=begun) and self.learn_gesture:  # it knows this one, and keeps when it was last made
+            await asyncio.get_running_loop().run_in_executor(
+                None, self.learn_gesture, await self._resolve_entity(), gesture, "", None)
 
     async def _look_busy(self, ws: web.WebSocketResponse, state: str, jid: str) -> None:
         """A job can take a minute. The avatar works on it for as long, between the things it says."""
@@ -2209,7 +2304,7 @@ class VoiceCallBridge:
         # A gesture somebody asked for has the stage to itself: no nod with it, and no afterthought to cut it off.
         free = owner is None or owner is not self._gestured
         if reply and free and self._call_owner is not None and not self._call_job_id and self._direct_delivery():
-            self._track_aux(self._choose_motion(self._call_owner, f"Caller: {user_text[:180]}\nJust said: {reply[:260]}"))
+            self._track_aux(self._idle_hands(self._call_owner, f"Caller: {user_text[-130:]}\nJust said: {reply[-110:]}"))
         if score:
             await self._ask_sparkscore_voice_tone(user_text, delivery_hint)
         if epoch == self._barge_epoch and owner is self._turn_task:
@@ -3114,6 +3209,9 @@ def mount_bridge_routes(
             bridge._call_owner = ws
             bridge._recent_reactions.clear()
             bridge._pause_cooldown = 0
+            bridge._surprise_at = time.monotonic() + 30  # not as soon as somebody says hello
+            bridge._ideas = 2
+            bridge._fresh.clear()
         try:
             if bridge.config.get("_registration"):
                 await bridge.adapter._ready()

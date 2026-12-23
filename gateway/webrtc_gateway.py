@@ -3640,6 +3640,7 @@ def create_app(
         if motion_manager_key is not None and motion_manager_key in app:
             bridge.motions_for = app[motion_manager_key].inspect_entity_motions
             bridge.learn_gesture = app[motion_manager_key].learn
+            bridge.think_of_gesture = app[motion_manager_key].think_of
             bridge.voice_profiles = app[DELIVERY_KEY]
     except Exception as exc:
         if managed:

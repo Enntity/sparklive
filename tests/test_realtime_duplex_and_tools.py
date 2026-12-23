@@ -381,7 +381,8 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             self.voice_warm_calls += 1
             return web.json_response({"ok": True, "warmed": 1})
 
-        self.score_choice = "warm"
+        self.score_choice, self.score_share = "warm", .9
+        self.playful = {"yes": .9, "no": .1}
 
         async def m_systemone(_req):
             self.systemone_calls += 1
@@ -391,7 +392,8 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
                 self.score_busy -= 1
                 return web.json_response({"ok": False, "error": "interactive_busy"}, status=503)
             if "gesture" in self.score_request.get("questions", {}):
-                return web.json_response({"backend": "qwen4-bank2", "answers": {"gesture": {"choice": self.score_choice}}})
+                choice = self.playful if "yes" in self.score_request["questions"]["gesture"]["criteria"] else {self.score_choice: self.score_share}
+                return web.json_response({"backend": "qwen4-bank2", "answers": {"gesture": {"probabilities": choice}}})
             return web.json_response({"ok": True, "backend": "qwen4-bank2", "answers": {"voiceTone": {"choice": self.score_choice, "confidence": 0.8}}})
 
         mock_app.router.add_get("/health", m_health)
@@ -1503,6 +1505,129 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertEqual(len(self.spoken_calls), 2)
         self.assertLess(time.monotonic() - began, 1.2)
 
+    def _enable_surprises(self):
+        ws, b = self._enable_phone_clips(), self.bridge
+        b.config["presentation"]["avatar"].update(
+            gestures=["nod", "stylus", "air-guitar"], learned=["stylus", "air-guitar"], working={"stylus": "taps a stylus"}, learnsGestures=True)
+        self.filmed, self.told, self.thought, self.home = [], [], [], {"active_scene": "studio"}
+        b.hub, b.scenes = SimpleNamespace(telemetry=self.home, speaking_hint=False), {"dream-1": "a beach"}
+        b.learn_gesture = lambda *what: self.filmed.append(what[1:]) or True
+        b.think_of_gesture = lambda *what: self.thought.append(what)
+
+        async def hear(event):
+            self.told.append(event)
+        b.broadcast = hear
+        return ws
+
+    async def _line_over(self, ws, said="Caller: We were a terrible band.\nJust said: I bet you were loud."):
+        """What the last vote was about once a line was over, and what the hands did."""
+        before = len(self.motion_calls)
+        self.bridge._recent_reactions.clear()
+        await self.bridge._idle_hands(ws, said)
+        return set(self.score_request["questions"]["gesture"]["criteria"]), self.motion_calls[before:]
+
+    async def test_a_gesture_it_learned_turns_up_unasked_once_in_a_while(self):
+        ws, b = self._enable_surprises(), self.bridge
+        self.score_choice, b._surprise_at = "air-guitar", time.monotonic() + 30
+        self.assertEqual(await self._line_over(ws), ({"none", "nod"}, []))  # not as soon as somebody says hello
+        b._surprise_at, self.active_clip = 0, "air-guitar"
+        self.assertEqual(await self._line_over(ws), ({"none", "air-guitar"}, []))  # its work is for work
+        self.assertEqual(len(self.thought), 1)  # a new idea is better than what fits a little
+        self.score_share = .96
+        self.assertEqual((await self._line_over(ws))[1], ["air-guitar"])  # but not than what fits perfectly
+        b._ideas, self.score_share = 0, .9  # from here on it makes do with what it has
+        self.assertEqual(b._learned, {})  # not seen yet
+        await asyncio.sleep(.25)
+        self.assertFalse(b._staging.done())  # the hands are still up when they ask what that was
+        self.assertEqual(b._learned, {"name": "air guitar", "learned": True, "unasked": True})
+        with patch("bridge.call_session.policy", return_value={}):  # any mind hears of it, in words
+            self.assertIn("unless they bring it up", str(b._split_prompt_context(identity="", social_note="", bg_ctx="")))
+        self.active_clip = "idle-warm"
+        await b._staging  # her next line does not cut it off
+        self.assertEqual(self.filmed, [("air-guitar", "", None)])  # played, so not the first to be forgotten
+        self.assertEqual(self.told, [])  # nobody is told but the mind
+        self.assertEqual(await self._line_over(ws), ({"none", "nod"}, []))  # the next one is minutes away
+        # Only what is just right, for a moment that can take it.
+        for playful, share in ((.7, .9), (.8, .6)):
+            b._surprise_at, self.playful["yes"], self.score_share = 0, playful, share
+            self.assertEqual((await self._line_over(ws))[1], [])
+        self.playful["yes"], self.score_share = .9, .9
+        # Never while somebody is sad, nor just after.
+        for heard, tone in (("soft", ""), ("", "soft")):
+            b._surprise_at, b._heard = 0, heard
+            b.embodiment.remember_delivery("nova", tone)
+            self.assertEqual((await self._line_over(ws))[1], [])
+            b._heard = ""
+            b.embodiment.remember_delivery("nova", "")
+            self.assertEqual((await self._line_over(ws))[1], [])
+        # In a dream it looks different, and has none of them.
+        b._surprise_at, b.hub = 0, SimpleNamespace(telemetry={"active_scene": "dream-1"}, speaking_hint=False)
+        self.assertEqual((await self._line_over(ws))[1], [])
+
+    async def test_the_mind_hears_only_of_what_was_seen(self):
+        ws, b = self._enable_surprises(), self.bridge
+        b.gesture_arrives, b._ideas, self.score_choice = .2, 0, "air-guitar"
+        await self._line_over(ws)
+        await b._staging
+        self.assertEqual((self.motion_calls, b._learned), (["air-guitar"], {}))
+
+    async def test_a_gesture_nobody_asked_for_is_filmed_quietly_and_kept_until_it_fits(self):
+        ws, b = self._enable_surprises(), self.bridge
+        avatar, said = b.config["presentation"]["avatar"], "Caller: I found my old guitar.\nJust said: No way, do you still play?"
+        old = [f"move-{i}" for i in range(20)]
+        avatar.update(gestures=["nod", *old], learned=list(old))
+        ideas = [("air-guitar", "The person strums."), ("tiny-violin", "The person bows."), ("drum-roll", "The person drums.")]
+        b.think_of_gesture = lambda *what: self.thought.append(what) or ideas.pop(0)
+        self.score_choice, self.playful["yes"] = "none", .8
+        await self._line_over(ws, said)
+        self.assertEqual(self.thought, [])  # good for one it has, not for a new one
+        self.playful["yes"] = .9
+        await self._line_over(ws, said)
+        self.assertEqual((self.thought, self.filmed), ([(b.config["entity"], said)], [("air-guitar", "The person strums.", None)]))
+        self.assertEqual((self.motion_calls, self.told, b._learned), ([], [], {}))  # nobody sees or hears of it
+        self.assertEqual((avatar["gestures"][-1], avatar["learned"][-1]), ("air-guitar", "air-guitar"))
+        b.learn_gesture = lambda *what: self.filmed.append(what[1:]) and False
+        await self._line_over(ws, said)  # one that did not come out is gone without a word
+        self.assertEqual((len(self.filmed), self.told, b._learned, avatar["learned"][-1]), (2, [], {}, "air-guitar"))
+        await self._line_over(ws, said)
+        self.assertEqual(len(self.thought), 2)  # two on a call
+        # However many it has, what is new is up for the vote, and need not be as good a match.
+        self.score_choice, self.score_share = "air-guitar", .5
+        self.assertEqual((await self._line_over(ws, said))[1], ["air-guitar"])
+
+    async def test_a_new_gesture_is_made_at_once_while_nobody_says_a_word(self):
+        ws, b = self._enable_surprises(), self.bridge
+        self.score_choice, b.think_of_gesture = "bowing-a-toy-violin", lambda *_: ("bowing-a-toy-violin", "The person bows it.")
+        for since, made in (({"_turn_task": object()}, []),  # the talk went on, maybe to something sad
+                            ({"_call_job_id": "job-1"}, []), ({}, ["bowing-a-toy-violin"])):
+            b._surprise_at, b._ideas = 0, 1
+            b.config["presentation"]["avatar"].update(gestures=["nod"], learned=["stylus"])
+            b.learn_gesture = lambda *_: [setattr(b, *change) for change in since.items()] or True
+            self.assertEqual((await self._line_over(ws))[1], made, since)
+            b._turn_task, b._call_job_id = None, ""
+
+    async def test_no_gesture_is_thought_up_at_a_bad_moment(self):
+        ws, b = self._enable_surprises(), self.bridge
+        self.score_choice, think = "none", b.think_of_gesture
+        b.think_of_gesture = lambda *what: time.sleep(.2) or think(*what)
+        first = asyncio.create_task(self._line_over(ws))
+        await asyncio.sleep(.1)
+        await asyncio.gather(first, self._line_over(ws))
+        self.assertEqual(len(self.thought), 1)  # one at a time
+        self.thought.clear()
+        for bad in ({"_heard": "soft"}, {"_learning": {("nova", "bow")}},  # somebody waits for one already
+                    {"hub": SimpleNamespace(telemetry={"active_scene": "dream-1"}, speaking_hint=False)}):
+            b._surprise_at = 0
+            with patch.multiple(b, **bad):
+                await self._line_over(ws)
+            self.assertEqual(self.thought, [], bad)
+        b._surprise_at = 0
+        b.config["presentation"]["avatar"]["learnsGestures"] = False
+        await self._line_over(ws)
+        b.config["presentation"]["avatar"]["learnsGestures"] = True
+        await self._line_over(ws)
+        self.assertEqual(len(self.thought), 1)
+
     async def test_autonomic_reactions_have_a_per_call_rotation(self):
         ws = self._enable_phone_clips()
         self.bridge.config["presentation"]["avatar"]["gestures"] = ["nod", "shrug"]
@@ -1514,11 +1639,6 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertFalse(await self.bridge._choose_motion(ws, "Another"))
         self.assertTrue(await self.bridge._choose_motion(ws, "Later"))
         self.assertEqual(self.motion_calls, ["nod", "nod"])
-        # A gesture learned for a caller is shown when somebody asks for it.
-        self.bridge.config["presentation"]["avatar"].update(gestures=["nod", "blow-kiss"], learned=["blow-kiss"])
-        self.bridge._recent_reactions.clear()
-        await self.bridge._choose_motion(ws, "And then")
-        self.assertEqual(set(self.score_request["questions"]["gesture"]["criteria"]), {"none", "nod"})
         # Shaking the head says no, whatever was just said.
         self.bridge.config["presentation"]["avatar"].update(gestures=["nod", "head-shake"])
         self.bridge._recent_reactions.clear()
@@ -1530,7 +1650,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.bridge._recent_reactions.clear()
         await self.bridge._choose_motion(ws, "And then")
         options = self.score_request["questions"]["gesture"]["criteria"]
-        self.assertEqual(len(options), 15)
+        self.assertEqual(len(options), 7)
         self.assertNotIn("lookup-note", options)
 
     async def test_a_job_that_ends_without_words_leaves_the_call_as_it_was(self):

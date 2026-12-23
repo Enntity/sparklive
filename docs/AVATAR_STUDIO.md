@@ -157,7 +157,14 @@ Repeat `--keep` for each approved reference, or omit it to audition all five. To
 
 Any avatar with a portrait and a bank can be asked for a gesture it does not have. Studio paints the pose, looks at it, films through it and plays the film, about 6 to 9 seconds after the request. Then it looks at the film too. One that shows the gesture is kept in this machine's copy of the pack, so the next request plays at once and a restart keeps it. One that does not is filmed anew the next time. The conversation carries on meanwhile. The same model draws dreams, so filming waits while one is showing. The mind is told whether the gesture worked. Nothing is added to the pack the avatar came from. A registered avatar keeps its approved clips as they are.
 
-An avatar keeps 24 learned gestures (`SPARKLIVE_GESTURES_KEPT`). Past that, the one played longest ago is dropped. Standard moves and the clips an avatar came with are never dropped. Learned gestures play when someone asks for them, never as one of the avatar's own silent reactions.
+An avatar keeps 24 learned gestures (`SPARKLIVE_GESTURES_KEPT`). Past that, the one played longest ago is dropped. Standard moves and the clips an avatar came with are never dropped.
+
+**Surprises.** Once in a while an avatar makes a gesture nobody asked for. When a line is over, the bridge asks the engine's autonomic question whether the moment can take a playful gesture. Mostly it cannot. When it can, a learned gesture that is just what they talk about is made at once. Otherwise the avatar thinks up something to hold up that belongs to what the caller told, a toy kayak after a story about one, and Studio films it while the conversation goes on. If it is still quiet when the film is ready, the avatar makes the gesture then. If not, it keeps it until it fits, on this call or a later one. A film that does not show exactly one of the thing is thrown away and nobody hears of it.
+
+- At most two are thought up on a call, and two minutes pass between surprises. The first half minute of a call has none.
+- There are none while somebody is sad or for a minute after, while a job runs, or in a dream.
+- The film stands still from the caller's last word until the avatar's voice is heard, so an answer comes as fast as without it.
+- The mind is not asked. It is told what the hands did once the caller has seen it, so it can answer when they bring it up.
 
 Every kind of mind can ask: the built-in one and cloud models with a `gesture` tool, a Runtime or agent with `assistant.direct`. This needs LTX-2.5 on the engine. Without it, the avatar only has the gestures in its pack.
 

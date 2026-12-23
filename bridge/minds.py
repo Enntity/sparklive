@@ -314,7 +314,7 @@ def presentation_for(mind: dict[str, Any], motions: dict[str, Any] | None = None
             "gestures": [c["id"] for c in clips if c.get("category") == "gesture"],
             "working": {c["id"]: c["work"] for c in clips if c.get("work")},  # what it does while a job runs
             "learnsGestures": bool((motions or {}).get("learns")),  # any other is filmed when it is asked for
-            "learned": list((motions or {}).get("learned") or ()),  # shown when asked for, never of its own accord
+            "learned": list((motions or {}).get("learned") or ()),  # of its own accord it shows these once in a while
         },
     }
 
