@@ -822,6 +822,14 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         await self.bridge.run_turn(text="Well?")
         self.assertIn("tried to show the caller 'a dream' just now and it would not work", self.chat_requests[-1]["body"]["messages"][-1]["content"])
 
+        # "What was that?" has a "where did you get it?" after it. What was made unasked is known for three answers.
+        self.bridge._learned, before = {"name": "rocking a toy kayak", "learned": True, "unasked": True}, len(self.chat_requests)
+        self.chat_script = [{"text_chunks": ["Oh, that. "]}] * 4
+        for asked in ("What was that?", "Where did you get it?", "Is it yours?", "Anyway."):
+            await self.bridge.run_turn(text=asked)
+        self.assertEqual(["rocking a toy kayak" in r["body"]["messages"][-1]["content"] for r in self.chat_requests[before:]],
+                         [True, True, True, False])
+
     async def test_the_story_of_a_scene_is_told_over_the_scene(self):
         self.bridge._dreams = ["me", "scene"]
         stage = {"active_scene": "studio"}

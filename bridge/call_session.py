@@ -462,6 +462,7 @@ class VoiceCallBridge:
         self._weighing: asyncio.Task[bool] | None = None  # was that sound an interruption?
         # The last one it set out to learn in this call, and whether it did (None: still at it), until the mind has been told.
         self._learned: dict[str, Any] = {}
+        self._times_told = 0
         self._mind_sig: tuple[Any, ...] | None = None
         self._config_without_mind: dict[str, Any] | None = None
 
@@ -630,7 +631,7 @@ class VoiceCallBridge:
     def forget_call(self) -> None:
         """What was said and learned in one call is not carried into the next."""
         self.history.clear()
-        self._learned = {}
+        self._learned, self._times_told = {}, 0
 
     async def _sync_mind(self, entity: str) -> None:
         """Think as the avatar on the call. An avatar with no saved mind leaves the bridge as configured."""
@@ -2998,7 +2999,9 @@ class VoiceCallBridge:
                 if included_pending_ids:
                     self.tool_manager.mark_delivered(included_pending_ids)
                 if self._learned is told and told.get("learned") is not None:
-                    self._learned = {}
+                    self._times_told += 1
+                    if not told.get("unasked") or self._times_told > 2:  # "where did you get that?" comes a turn later
+                        self._learned, self._times_told = {}, 0
                 if reply_text or moved:
                     # Lite owns a private, erasable working set for the duration of this call.
                     if policy(self.adapter).get("retainTranscript", True):
