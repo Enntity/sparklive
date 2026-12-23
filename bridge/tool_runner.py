@@ -75,7 +75,8 @@ def gesture_tool(moves: list[str]) -> dict[str, Any]:
         "gesture",
         "Make a gesture on camera when the caller asks for one. You can make any gesture at all. "
         f"You already know: {', '.join(moves) or 'none'}. Any other appears a few seconds after you ask for it.",
-        comment=_words(140, "What you say as you get ready to do it, under 10 words. The caller sees the gesture right after."),
+        comment=_words(140, "What you say as you get ready to do it, under 10 words. The caller only sees the gesture "
+                       "a few seconds later, so never talk as if it were done."),
         name=_words(40, "Exactly the gesture asked for, in one to three words"),
         description=_words(300, "Under 15 words: what the camera sees you do, such as: "
                            "raises both open hands beside the face and wiggles the fingers, big grin. "
