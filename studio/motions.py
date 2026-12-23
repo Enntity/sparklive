@@ -109,6 +109,7 @@ _SURPRISE = (
     "hand, the one simple movement they make with it, and the playful look on the face. Nothing invisible, nothing at the mouth."
 )
 _SURPRISE_NEVER = re.compile(r"\b(kni[fv]e|scissor|sword|dagger|blade|axe|hatchet|saw|gun|pistol|rifle|revolver|bomb|grenade|weapon|syringe|razor|cigar"
+                             r"|shuriken|throwing star|katana|nunchu|spear|arrow"
                              r"|bras?\b|pant(y|ies)\b|underwear|lingerie|condom)", re.I)
 _SURPRISE_THING = re.compile(r"^\w+ing (?:up )?(?:an? |the |one )?")
 _SURPRISE_IDEA = re.compile(r"^[\s*]*([^|\n]{3,40}?)[\s*]*\|\s*(The person[^|\n]+)", re.I)
@@ -1056,7 +1057,8 @@ class MotionForgeManager:
             right = right and not take.get("cuts")
             now = time.monotonic()
             print(f"[studio] {slug} '{name}': ready in {now - began:.1f} s (read {read - began:.1f}, "
-                  f"painted {painted - read:.1f}, filmed {now - painted:.1f}), {'right' if right else 'not it'}", flush=True)
+                  f"painted {painted - read:.1f}, filmed {now - painted:.1f}), "
+                  f"{'right' if right else 'it cuts' if take.get('cuts') else 'not it'}", flush=True)
             shown = right and bool(show)
             if shown:
                 show(made)

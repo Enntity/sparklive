@@ -603,6 +603,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
                                ("Petting a toy cow | The person holds up one toy cow.", None),  # our example, not an idea
                                ("Cutting a toy cake | The person holds up one toy cake and cuts it with Knives.", None),
                                ("Dangling a toy bra | The person holds up one pink toy bra.", None),
+                               ("Waving a toy shuriken | The person holds up one toy shuriken.", None),
                                ("**Strumming a toy guitar** | The person holds up one red toy guitar with mock bravado.\n",
                                 ("strumming-a-toy-guitar", "The person holds up one red toy guitar with mock bravado."))):
                 self.ideas = said
