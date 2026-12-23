@@ -970,7 +970,7 @@ def test_no_picture_is_much_larger_than_the_others():
 
     before, whole = sizes(False)
     assert 250 in whole and max(before[1:]) > rate / 8 * .08
-    # The graphics card's encoder, where there is one, gives pictures as even, and each one at once.
+    # The chip's own encoder, where there is one, gives pictures as even, and each one at once.
     for hardware in {"", gateway._hardware_encoder()}:
         after, whole = sizes(True, hardware)
         assert 0 in whole and 280 in whole and 250 not in whole
@@ -997,10 +997,14 @@ def test_no_picture_is_much_larger_than_the_others():
 
 
 def test_a_browser_shows_her_in_the_colours_of_her_portrait():
+    import inspect
     from gateway import webrtc_gateway as gateway
     import av
     from aiortc.codecs.h264 import H264Encoder
     from av.video.reformatter import Colorspace
+
+    asks = "target_bitrate" in inspect.signature(H264Encoder._encode_frame).parameters  # aiortc 1.18
+    bitrate = {"target_bitrate": 4_000_000} if asks else {}
 
     for hardware in {"", gateway._hardware_encoder()}:
         class Encoder(H264Encoder):
@@ -1010,7 +1014,7 @@ def test_a_browser_shows_her_in_the_colours_of_her_portrait():
         for colour in ((81, 192, 214), (207, 152, 117)):  # her hair, her skin
             frame = av.VideoFrame.from_ndarray(np.full((1024, 1024, 3), colour, np.uint8), format="rgb24")
             frame.pts, frame.time_base = 0, Fraction(1, 25)
-            nals = encoder._encode_frame(frame, True)
+            nals = encoder._encode_frame(frame, force_keyframe=True, **bitrate)
             shown = reader.decode(av.Packet(b"".join(b"\0\0\0\1" + nal for nal in nals)))
             for picture in shown:
                 assert picture.colorspace == Colorspace.ITU709  # it says so, and it is so

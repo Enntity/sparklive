@@ -186,7 +186,7 @@ From the receipts in [`results/`](results/) (GB10, 1 December 2026, the `single-
 ## Develop
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install aiohttp aiortc av pillow numpy opencv-python-headless pytest
+python3 -m venv .venv && .venv/bin/pip install aiohttp 'aiortc>=1.17,<1.19' 'av>=19.1' pillow numpy opencv-python-headless pytest
 .venv/bin/python -m pytest tests -q
 ```
 

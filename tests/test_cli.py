@@ -169,6 +169,14 @@ class SparkLiveCli(unittest.TestCase):
         self.assertIn('entrypoint: ["glitter", "install", "--dir", "/state/avatars"]', compose)
         self.assertEqual(compose.count('profiles: ["install"]'), 2)
 
+    def test_compose_lets_the_gateway_reach_the_video_encoder(self):
+        """Without it her pictures are encoded by the CPU, which is too slow beside her voice and face."""
+        compose = (REPO_ROOT / "deploy" / "docker-compose.yml").read_text()
+        gateway = compose[compose.index("\n  gateway:\n"):]
+        self.assertIn("\n    gpus: all\n", gateway)
+        self.assertRegex(gateway, r"\n      NVIDIA_DRIVER_CAPABILITIES: \S*\bvideo\b")
+        self.assertIn("'av>=19.1'", (REPO_ROOT / "deploy" / "Dockerfile.gateway").read_text())  # none on Arm before
+
 
 if __name__ == "__main__":
     unittest.main()

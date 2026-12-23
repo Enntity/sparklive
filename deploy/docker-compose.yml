@@ -56,10 +56,13 @@ services:
     image: ${SPARKLIVE_GATEWAY_IMAGE:-sparklive-gateway:latest}
     container_name: sparklive-gateway
     restart: unless-stopped
+    # For the chip's video encoder. Docker leaves it out of a container's GPU access unless it is named.
+    gpus: all
     network_mode: host
     depends_on:
       - glitter
     environment:
+      NVIDIA_DRIVER_CAPABILITIES: compute,video,utility
       SPARKLIVE_STATE_DIR: /state
       SPARKLIVE_PACKS_DIR: /state/avatars
       SPARKLIVE_ASSETS_DIR: /assets

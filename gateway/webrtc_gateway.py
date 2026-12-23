@@ -61,7 +61,7 @@ def _even_pictures(encoder: type, hardware: str = "") -> None:
     one only when the browser asks. After one large picture a browser holds all that follow back by up to
     a quarter of a second, to be ready for the next, and the voice with them.
 
-    `hardware` names the encoder of the graphics card. Beside her voice and her face the processors can
+    `hardware` names the chip's own video encoder. Beside her voice and her face the CPU can
     take longer over a picture than it is shown for, and then pictures are lost while she speaks.
 
     Each picture is written in the colours of HD video and says so. A browser takes one of this size to be
@@ -91,20 +91,20 @@ def _even_pictures(encoder: type, hardware: str = "") -> None:
 
     encode_frame = encoder._encode_frame
 
-    def encode(self, frame, force_keyframe, target_bitrate=None):
+    def encode(self, frame, force_keyframe, **bitrate):  # aiortc 1.18 hands the bitrate over, before that the encoder had it
         frame = frame.reformat(format="yuv420p", dst_colorspace=Colorspace.ITU709, dst_color_range=ColorRange.MPEG)
-        # Opening the card's encoder again for each new bitrate would take a quarter of a second.
+        # Opening NVENC again for each new bitrate would take a quarter of a second.
         codec = self.__dict__.get("codec")
         if codec is not None and codec.is_open and codec.name == hardware:
-            codec.bit_rate = target_bitrate or self.target_bitrate
-        return encode_frame(self, frame, force_keyframe, *([target_bitrate] if target_bitrate else []))
+            codec.bit_rate = bitrate.get("target_bitrate") or self.target_bitrate
+        return encode_frame(self, frame, force_keyframe=force_keyframe, **bitrate)
 
     encoder.codec = property(codec, set_codec)
     encoder._encode_frame = encode
 
 
 def _hardware_encoder() -> str:
-    """The graphics card's H.264 encoder if it works here. Its first picture takes half a second, before any call."""
+    """The chip's own H.264 encoder (NVENC) if it works here. Its first picture takes half a second, before any call."""
     import av
     try:
         codec = av.CodecContext.create("h264_nvenc", "w")
@@ -132,7 +132,7 @@ if ENABLE_WEBRTC:
         aiortc_h264.MAX_BITRATE = 4_000_000 if os.getenv("SPARKLIVE_GLITTER_SCALE", "2") == "2" else 8_000_000
         hardware = _hardware_encoder()
         _even_pictures(aiortc_h264.H264Encoder, hardware)
-        print(f"[WebRTC] pictures are encoded by {hardware or 'the processors'}", flush=True)
+        print(f"[WebRTC] pictures are encoded by {hardware or 'the CPU'}", flush=True)
     except Exception:
         ENABLE_WEBRTC = False
 
