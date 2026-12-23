@@ -1865,16 +1865,22 @@ class VoiceCallBridge:
         if not invents:
             await self._choose_motion(ws, said)
             return
-        entity, run = await self._resolve_entity(), asyncio.get_running_loop().run_in_executor
+        entity, loop, seen = await self._resolve_entity(), asyncio.get_running_loop(), False
+
+        async def ready(clip: str) -> None:
+            nonlocal seen
+            seen = current() and not self._is_assistant_playing() and await self._by_itself(ws, clip)
+
         self._learning.add(own := (entity, ""))
         try:
-            idea = await run(None, self.think_of_gesture, entity, said)
+            idea = await loop.run_in_executor(None, self.think_of_gesture, entity, said)
             if idea and self._ideas and ws is self._call_owner:
                 self._ideas -= 1
-                if await run(None, self.learn_gesture, entity, *idea, None):
-                    self._fresh.add(self._add_gesture(idea[0]))
-                    if current() and not self._is_assistant_playing():
-                        await self._surprise(ws, said, current, .95)
+                if await loop.run_in_executor(None, self.learn_gesture, entity, *idea, None, "",
+                                              lambda clip: asyncio.run_coroutine_threadsafe(ready(clip), loop).result(10)):
+                    known = self._add_gesture(idea[0])
+                    if not seen:
+                        self._fresh.add(known)
         except Exception as exc:
             print(f"[call] no gesture of its own: {exc}", flush=True)
         finally:
@@ -1893,7 +1899,10 @@ class VoiceCallBridge:
                 break
         else:
             return False
-        if not current() or not await self._move(gesture):
+        return bool(current()) and await self._by_itself(ws, gesture)
+
+    async def _by_itself(self, ws: web.WebSocketResponse, gesture: str) -> bool:
+        if not await self._move(gesture):
             return False
         self._surprise_at = time.monotonic() + self.surprise_gap
         self._fresh.discard(gesture)
@@ -1906,7 +1915,8 @@ class VoiceCallBridge:
             if ws is self._call_owner:
                 self._learned = self._learned or {"name": gesture.replace("-", " "), "learned": True, "unasked": True}
 
-        if await self._watch(gesture, begun=begun) and self.learn_gesture:  # it knows this one, and keeps when it was last made
+        # One it has keeps when it was last made. A new one may still be on its way into the pack.
+        if await self._watch(gesture, begun=begun) and self.learn_gesture and gesture in self._avatar().get("learned", ()):
             await asyncio.get_running_loop().run_in_executor(
                 None, self.learn_gesture, await self._resolve_entity(), gesture, "", None)
 

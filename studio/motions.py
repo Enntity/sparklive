@@ -939,11 +939,13 @@ class MotionForgeManager:
             return None
         return cid, idea[2].strip()
 
-    def learn(self, slug: str, name: str, words: str, show: Callable[[str], None] | None, scene: str = "") -> bool:
+    def learn(self, slug: str, name: str, words: str, show: Callable[[str], None] | None, scene: str = "",
+              ready: Callable[[str], None] | None = None) -> bool:
         """Make a gesture somebody on a call asked this avatar for, played by `show`. One it does not
         have is filmed now, in seconds, and once it has been seen it is kept in the avatar's pack for the
         next time. A film of something else is not shown. In a dream (`scene`) the avatar looks different,
-        so every gesture is filmed there and stays there. Without `show` nobody waits for it."""
+        so every gesture is filmed there and stays there. Without `show` nobody waits for it, and
+        `ready` is told when it could be played, which is before it is kept."""
         cid = canon_motion_id(name[:60])
         if cid in ("", "none") or cid.startswith("idle-"):
             return False
@@ -958,7 +960,7 @@ class MotionForgeManager:
         elif cid not in IDLE_MOODS:
             has = self.inspect_entity_motions(slug)
             if has["learns"] and cid not in {c["id"] for c in [*has["standard"], *has["custom"]] if c["status"] == "ready"}:
-                return self._film_for_call(slug, cid, words, show)
+                return self._film_for_call(slug, cid, words, show, ready=ready)
         if show:
             show(cid)
         return True
@@ -1003,7 +1005,7 @@ class MotionForgeManager:
         return made
 
     def _film_for_call(self, slug: str, cid: str, words: str, show: Callable[[str], None] | None, scene: str = "",
-                       work: str = "") -> bool:
+                       work: str = "", ready: Callable[[str], None] | None = None) -> bool:
         from PIL import Image
 
         began = time.monotonic()
@@ -1070,6 +1072,8 @@ class MotionForgeManager:
                 right = False
             if shown and not right:
                 print(f"[studio] {slug} '{name}': shown, not kept", flush=True)
+            if right and ready:
+                ready(made)
             if right and not scene:
                 self._show_new_bank(slug, [self.forge_single_motion_sync(slug, {**spec, "live_take": True})])
             states[cid] = "ready" if right else "missing"

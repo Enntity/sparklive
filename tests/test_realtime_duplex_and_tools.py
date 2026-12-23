@@ -1519,7 +1519,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             gestures=["nod", "stylus", "air-guitar"], learned=["stylus", "air-guitar"], working={"stylus": "taps a stylus"}, learnsGestures=True)
         self.filmed, self.told, self.thought, self.home = [], [], [], {"active_scene": "studio"}
         b.hub, b.scenes = SimpleNamespace(telemetry=self.home, speaking_hint=False), {"dream-1": "a beach"}
-        b.learn_gesture = lambda *what: self.filmed.append(what[1:]) or True
+        b.learn_gesture = lambda *what: self.filmed.append(what[1:4]) or True
         b.think_of_gesture = lambda *what: self.thought.append(what)
 
         async def hear(event):
@@ -1594,7 +1594,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertEqual((self.thought, self.filmed), ([(b.config["entity"], said)], [("air-guitar", "The person strums.", None)]))
         self.assertEqual((self.motion_calls, self.told, b._learned), ([], [], {}))  # nobody sees or hears of it
         self.assertEqual((avatar["gestures"][-1], avatar["learned"][-1]), ("air-guitar", "air-guitar"))
-        b.learn_gesture = lambda *what: self.filmed.append(what[1:]) and False
+        b.learn_gesture = lambda *what: self.filmed.append(what[1:4]) and False
         await self._line_over(ws, said)  # one that did not come out is gone without a word
         self.assertEqual((len(self.filmed), self.told, b._learned, avatar["learned"][-1]), (2, [], {}, "air-guitar"))
         await self._line_over(ws, said)
@@ -1605,13 +1605,22 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
 
     async def test_a_new_gesture_is_made_at_once_while_nobody_says_a_word(self):
         ws, b = self._enable_surprises(), self.bridge
-        self.score_choice, b.think_of_gesture = "bowing-a-toy-violin", lambda *_: ("bowing-a-toy-violin", "The person bows it.")
+        b.think_of_gesture, avatar, seen = lambda *_: ("bowing-a-toy-violin", "The person bows it."), b.config["presentation"]["avatar"], []
+
+        def film(entity, name, words, show, scene, ready):
+            for change in since.items():
+                setattr(b, *change)
+            ready(name)
+            seen.append((list(self.motion_calls), list(avatar["learned"])))  # before it is kept, which takes longer than a pause
+            return True
+
         for since, made in (({"_turn_task": object()}, []),  # the talk went on, maybe to something sad
                             ({"_call_job_id": "job-1"}, []), ({}, ["bowing-a-toy-violin"])):
-            b._surprise_at, b._ideas = 0, 1
-            b.config["presentation"]["avatar"].update(gestures=["nod"], learned=["stylus"])
-            b.learn_gesture = lambda *_: [setattr(b, *change) for change in since.items()] or True
+            b._surprise_at, b._ideas, b.learn_gesture = 0, 1, film
+            avatar.update(gestures=["nod"], learned=["stylus"])
             self.assertEqual((await self._line_over(ws))[1], made, since)
+            self.assertEqual((seen[-1], avatar["learned"]), ((made, ["stylus"]), ["stylus", "bowing-a-toy-violin"]))
+            self.assertEqual(b._fresh, set() if made else {"bowing-a-toy-violin"})  # what was not seen yet waits until it fits
             b._turn_task, b._call_job_id = None, ""
 
     async def test_no_gesture_is_thought_up_at_a_bad_moment(self):

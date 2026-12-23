@@ -621,14 +621,17 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         from studio.api import MOTION_MANAGER_KEY
 
         await self._build_nova_bank()
-        manager, shown = self.app[MOTION_MANAGER_KEY], []
+        manager, shown, offered = self.app[MOTION_MANAGER_KEY], [], []
         self.glitter_requests.clear()
+        kept = lambda: any(b.get("keep_take") for _, b in self.glitter_requests)
         # Somebody asks for it while it is made: they see that one.
-        quiet = asyncio.create_task(asyncio.to_thread(manager.learn, "nova", "Strumming a toy guitar", "The person strums it.", None))
+        quiet = asyncio.create_task(asyncio.to_thread(manager.learn, "nova", "Strumming a toy guitar", "The person strums it.", None, "",
+                                                       lambda clip: offered.append((clip, kept()))))
         await asyncio.sleep(.02)
         asked = asyncio.create_task(asyncio.to_thread(manager.learn, "nova", "strumming a toy guitar", "Strum.", shown.append))
         self.assertEqual(await asyncio.gather(quiet, asked), [True, True])
         self.assertEqual(shown, ["strumming-a-toy-guitar"])
+        self.assertEqual((offered, kept()), ([("strumming-a-toy-guitar", False)], True))  # a pause is over before it is kept
         # What it holds must be there, once. Told what the person does with it, the engine would just agree.
         looks = [b["questions"]["shows"] for p, b in self.glitter_requests if p == "/v1/systemone"]
         self.assertEqual({q["instructions"] for q in looks}, {"How many of these can be seen in the picture: toy guitar?"})
@@ -638,7 +641,8 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         # Without a look at it, only somebody who waits for it gets to see it.
         with patch.object(motions, "_ask", side_effect=RuntimeError("HTTP 503: fg_busy")) as look:
             for name, show, made in (("Ringing a toy bell", None, False), ("Ring a toy bell", shown.append, True)):
-                self.assertEqual(await asyncio.to_thread(manager.learn, "nova", name, "The person rings it.", show), made)
+                self.assertEqual(await asyncio.to_thread(manager.learn, "nova", name, "The person rings it.", show, "", offered.append), made)
+                self.assertEqual(len(offered), 2 if made else 1)
                 self.assertEqual({c.args[2] for c in look.call_args_list}, {2.0 if show else 20.0})
                 look.reset_mock()
 
