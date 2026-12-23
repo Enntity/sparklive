@@ -133,6 +133,29 @@ class HybridFastVAD:
     def noise_floor(self) -> float:
         return self._noise_floor
 
+    def sound(self) -> bytes:
+        """What was just heard, or the utterance so far."""
+        return b"".join(self._utt_frames if self._active else self._pre_roll)
+
+    def begin(self) -> None:
+        """An utterance starts with the last sounds heard."""
+        self._active = True
+        self._recent.clear()
+        self._eager_pending = False
+        self._speech_since_eager = False
+        self._silence_run = 0
+        self._resume_run = 0
+        self._barge_in_burst_frames = 0
+        self._utt_frames = list(self._pre_roll)
+
+    def dismiss(self) -> None:
+        """That was no utterance. Listen again, and keep the sound in case it starts one."""
+        self._active = self._eager_pending = False
+        self._speech_run = 0
+        self._pre_roll.clear()
+        self._pre_roll.extend(self._utt_frames)
+        self._utt_frames.clear()
+
     def reset(self) -> None:
         self._residual.clear()
         self._pre_roll.clear()
@@ -197,14 +220,7 @@ class HybridFastVAD:
                     # Most speech has gaps between its syllables. Somebody talking over a reply is
                     # heard from one solid stretch, or from a little more in pieces.
                     if self._speech_run >= needed or sum(self._recent) >= needed * 1.3:
-                        self._active = True
-                        self._recent.clear()
-                        self._eager_pending = False
-                        self._speech_since_eager = False
-                        self._silence_run = 0
-                        self._resume_run = 0
-                        self._barge_in_burst_frames = 0
-                        self._utt_frames = list(self._pre_roll)
+                        self.begin()
                         if not playing:
                             self._utt_frames = self._utt_frames[-self._normal_pre_roll:]
                         events.append(

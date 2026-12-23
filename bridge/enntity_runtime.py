@@ -11,6 +11,7 @@ and voice preference: this adapter sends what the person said and performs what 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shlex
@@ -48,6 +49,8 @@ def avatar_action_to_event(action: Any) -> BotEvent | None:
         # In its own words, for a gesture the avatar is still to learn.
         return BotEvent(kind="direct", gesture=name, text=str(action.get("description") or "")[:600],
                         meta={"avatarAction": action})
+    if kind == "dream":
+        return BotEvent(kind="direct", scene=name, text=str(action.get("description") or "")[:600], meta={"avatarAction": action})
     if kind in ("emotion", "idle"):
         return BotEvent(kind="direct", mood=name, meta={"avatarAction": action})
     return None
@@ -67,7 +70,7 @@ class EnntityRuntimeAdapter(BotAdapter):
         registration=None,
     ) -> None:
         self.registration = registration
-        self._turn_id = ""
+        self._turn_id = self._last_turn = ""
         self.on_job = None
         self.policy = dict(CONTRACT["policy"]["persistent"], retainTranscript=not registration)
         self.command = list(command or [])
@@ -85,6 +88,7 @@ class EnntityRuntimeAdapter(BotAdapter):
         self._session_id = ""
         self._updates: asyncio.Queue[dict[str, Any]] | None = None
         self._connect_lock = asyncio.Lock()
+        self._one_turn = asyncio.Lock()
 
     # ---- transport ---------------------------------------------------------------------------
 
@@ -296,11 +300,11 @@ class EnntityRuntimeAdapter(BotAdapter):
     async def _ready(self):
         await self._connect()
 
-    async def _control(self, op: str, turn_id: str) -> None:
+    async def _control(self, op: str, turn_id: str, **meta: str) -> None:
         if self.connected:
             params = {"sessionId": self._session_id}
             if turn_id:
-                params["_meta"] = {CONTRACT["turn"]: turn_id}
+                params["_meta"] = {CONTRACT["turn"]: turn_id, **meta}
             await self._send({"method": "session/" + op, "params": params})
 
     async def cancel_preview(self, turn_id: str) -> None:
@@ -313,12 +317,18 @@ class EnntityRuntimeAdapter(BotAdapter):
         except ConnectionError:
             pass
 
+    async def note_heard(self, text: str) -> None:
+        if self._last_turn and self.policy["exclusive"]:
+            with contextlib.suppress(ConnectionError):
+                await self._control("cancel", self._last_turn, **{"sparklive/heard": text})
+
     async def stream_turn(
         self, user_text: str, *, system_hint: str = "", history=None, snapshot_b64=None,
         cancel_event=None, commit_event=None, profile=None, **kwargs,
     ) -> AsyncIterator[BotEvent]:
         tasks = []
         done = None
+        mine = False
         turn_id = kwargs.get("preview_turn_id") or uuid.uuid4().hex
         updates = asyncio.Queue()
 
@@ -329,16 +339,21 @@ class EnntityRuntimeAdapter(BotAdapter):
             if op == "cancel":
                 updates.put_nowait(None)
             elif not (cancel_event and cancel_event.is_set()):
+                self._last_turn = turn_id
                 await self._control(op, turn_id)
 
         try:
             await self._ready()
-            if self._updates is not None:
-                raise RuntimeError("Call already active")
+            try:  # the one it replaces may still be closing
+                mine = await asyncio.wait_for(self._one_turn.acquire(), CANCEL_GRACE_S + 0.5)
+            except asyncio.TimeoutError:
+                raise RuntimeError("Call already active") from None
             if cancel_event and cancel_event.is_set():
                 return
             self._turn_id, self._updates = turn_id, updates
             draft = commit_event is not None and not commit_event.is_set()
+            if not draft:
+                self._last_turn = turn_id
             if draft and self.policy["preview"] != "draft":
                 raise ValueError("Tentative prompts are disabled")
             prompt = [{"type": "text", "text": user_text}]
@@ -367,15 +382,19 @@ class EnntityRuntimeAdapter(BotAdapter):
         except Exception as exc:
             yield BotEvent(kind="error", error=f"Enntity Runtime: {exc or exc.__class__.__name__}")
         finally:
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            if self._turn_id == turn_id:
-                self._updates, self._turn_id = None, ""
-                if done and not done.done():
-                    done.cancel()
-                    await self._control("cancel", turn_id)
+            try:
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                if self._turn_id == turn_id:
+                    self._updates, self._turn_id = None, ""
+                    if done and not done.done():
+                        done.cancel()
+                        await self._control("cancel", turn_id)
+            finally:
+                if mine:
+                    self._one_turn.release()
 
     async def _consume(self, updates, done, cancel_event):
         cancelled_at = 0.0
@@ -410,7 +429,7 @@ class EnntityRuntimeAdapter(BotAdapter):
                 tone = umeta.get("enntity/voiceTone")
                 opening = umeta.get("enntity/toolOpening")
                 hint = {"opening": opening} if getattr(self, "autonomic", False) and opening in (
-                    "generate_image", "research", "workspace_shell", "restyle_chart", "chart", "sample_palette") else {}
+                    "generate_image", "generate_video", "research", "workspace_shell", "restyle_chart", "chart", "sample_palette") else {}
                 yield BotEvent(kind="text_delta", text=text, tone=tone if isinstance(tone, str) else "", meta=hint)
             if umeta.get("enntity/speechComplete"):
                 yield BotEvent(kind="speech_complete")

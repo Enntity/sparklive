@@ -230,15 +230,22 @@ The output directory must be new. The command films, reviews and encodes
 the motions, checks the output pack and leaves the original unchanged.
 Preview the MP4s in `reviewed/sable-avatar/clips` before installing. Motion
 checks cannot guarantee a believable hand or prop. A registered pack still
-requires an offline operator update with a verified digest. The bridge
-alternates available lookup gestures during background work.
+requires an offline operator update with a verified digest. While a job
+runs the bridge picks the gesture that suits it, and another every few
+seconds until the result is there.
 
 ### Live video while talking
 
-In a call with an avatar whose mind runs here, open **Express → Dream a scene**
-on a host with LTX video and the local prompt encoder. Describe a world
-and select **Start dream**. The call continues while the first video is
-generated. Use **Cancel** during staging or **Wake up** once it appears.
+Ask an avatar whose mind runs here to dream. It can be somewhere else itself,
+in other clothes and another light, where the host paints images. On a host with
+LTX video and the local prompt encoder it can also show a scene without itself in
+it. The avatar may do either on its own, and comes home when asked. Each change
+drifts in while the conversation goes on. A dream of itself keeps moving between
+lines. Leaving the call ends it.
+
+To start a scene yourself, open **Express → Dream a scene**, describe a world
+and select **Start dream**. Use **Cancel** during staging or **Wake up** once it
+appears.
 Hanging up also requests a return to the avatar. If a browser crashes,
 use the existing `POST /v1/live/wake` endpoint to return to the studio.
 
@@ -246,7 +253,18 @@ The avatar's mind is told the words of the scene while it is on screen, so
 you can talk about where you are together. Speech becomes a voiceover: a
 reply starts over the pictures already queued, and an interruption stops
 the voice without changing the picture. Concurrent video generation uses
-GPU time and may slow replies.
+GPU time and may slow replies. While two lines are still waiting to be spoken,
+the voice and the picture come before the writing of further ones.
+
+### Talking over the avatar
+
+Words decide whether a sound made over the avatar's voice stops it. "Mm-hm",
+"wow" and laughter do not, however long. A soft "wait" does. The sound is
+transcribed on this host as soon as it is long enough. If that fails, its
+length and loudness decide.
+
+A runtime that keeps the conversation is told how much of the reply was heard,
+so it can go on from there.
 
 ### Giving the caller space
 

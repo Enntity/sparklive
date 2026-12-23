@@ -22,7 +22,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from studio.builder import DEFAULT_VOICE_SEED_TEXT, build_avatar_pack, mint_expressive_voice_registers, slugify_avatar
 
-# What each profile loads. `on_demand` packs build avatars: they load when asked for and unload afterwards.
+# What each profile loads. `on_demand` packs, mostly the ones that build avatars, load when asked for and unload afterwards.
 PROFILES = {
     "presence": {
         "fits": "a 128 GB Spark (~67 GiB at rest, ~81 GiB building an avatar)",
@@ -43,10 +43,11 @@ PROFILES = {
         "description": "Everything on the box with zero tradeoffs: Qwen4-35B-A3B (mind + Bank-2 autonomic /v1/systemone), embeddings, Image 2.1, and LTX 2.5.",
     },
     "rtx-96g": {
-        "fits": "a 128 GB RTX Spark laptop (96 GiB GPU max: ~75 GiB at rest, ~81-94 GiB building an avatar)",
-        "sparkles": ["drama3", "flashhead", "parakeet", "qwen4", "qwen3-embedding"],
-        "on_demand": ["ltx25", "qwen-image"],
-        "description": "Zero UX tradeoffs on 96 GiB GPU: Qwen4 Bank-2 handles autonomic /v1/systemone reactions, keeping Q4 PLE resident plus embeddings, Image 2.1, and LTX 2.5.",
+        "fits": "a 128 GB RTX Spark laptop (96 GiB GPU max: ~92 GiB, whatever it is doing)",
+        "windows_gb": 150,
+        "sparkles": ["drama3", "flashhead", "parakeet", "qwen4", "qwen-image", "ltx25"],
+        "on_demand": ["qwen3-embedding"],
+        "description": "Everything loaded at once on a 96 GiB GPU, so a call can paint, film a new gesture or open a scene in seconds: Qwen4-35B-A3B (mind + Bank-2 /v1/systemone), Image 2.1 and LTX 2.5. Embeddings load when asked for.",
     },
     "rtx-64g": {
         "fits": "a 64 GB RTX Spark (~48-52 GiB at rest, ~54-58 GiB portrait gen)",
@@ -111,6 +112,24 @@ def _stack_dir(name: str, default: str) -> Path:
 def _needs_docker() -> None:
     if not shutil.which("docker"):
         sys.exit("Docker was not found. `sparklive install` and `sparklive up` run the stack with Docker Compose.")
+
+
+def _windows_note(profile: str) -> str:
+    """Under Windows, what the GPU holds counts against memory plus page file, and Linux is killed when they run out."""
+    need = PROFILES[profile].get("windows_gb", 0)
+    shell = need and shutil.which("powershell.exe", path=f"{os.environ.get('PATH', '')}:/mnt/c/Windows/System32/WindowsPowerShell/v1.0")
+    if not shell:
+        return ""
+    ask = [shell, "-NoProfile", "-Command", "(Get-CimInstance Win32_OperatingSystem).TotalVirtualMemorySize"]
+    try:
+        have = int(subprocess.run(ask, capture_output=True, text=True, timeout=30).stdout) / 2**20
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return ""
+    if have >= need:
+        return ""
+    return (f"\nWindows can hold {have:.0f} GB in memory and page file together, and this profile needs about {need}. When it runs out, "
+            f"Windows stops Linux in the middle of a call. Make the page file {need - have:.0f} GB larger: Windows Settings > System > "
+            "About > Advanced system settings > Performance > Advanced > Virtual memory. Then restart Windows.")  # fmt: skip
 
 
 def cmd_profiles(_args: argparse.Namespace) -> int:
@@ -250,7 +269,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         if code:
             return code
     flag = "" if args.profile == "presence" else f" --profile {args.profile}"
-    print(f"\nInstalled. Start it with: ./bin/sparklive up{flag}")
+    print(f"\nInstalled. Start it with: ./bin/sparklive up{flag}{_windows_note(args.profile)}")
     return 0
 
 
@@ -347,7 +366,7 @@ def cmd_up(args: argparse.Namespace) -> int:
     _needs_docker()
     code = subprocess.call(cmd, env=env)
     if not code:
-        print(_after_up(args.profile, args.bot_kind or _setting("SPARKLIVE_BOT_KIND", "local-glitter")))
+        print(_after_up(args.profile, args.bot_kind or _setting("SPARKLIVE_BOT_KIND", "local-glitter")) + _windows_note(args.profile))
     return code
 
 

@@ -38,6 +38,26 @@ class EmbodimentTests(unittest.TestCase):
         txt = clean_speakable_text("[laughs] **Awesome** work on `foo()`! See [docs](https://example.com).")
         self.assertEqual(txt, "[laughs] Awesome work on foo()! See docs.")
 
+    def test_code_is_never_said_however_it_arrives(self):
+        reply = "Here's the program, and it ran clean:\n\n```python\nif n < 2: return False.\n\nprint(n)\n```\n\nTen primes, `2` to 29."
+        for size in (1, 2, 3, 7, len(reply)):
+            with self.subTest(size=size):
+                sp = StreamingSentenceSplitter(first_min_chars=18)
+                said = [p for i in range(0, len(reply), size) for p in sp.push(reply[i:i + size])] + sp.flush()
+                self.assertEqual(said, ["Here's the program, and it ran clean:", "Ten primes, 2 to 29."])
+        sp = StreamingSentenceSplitter(first_min_chars=18)  # cut off before the code ended
+        self.assertEqual(sp.push("Like this. ```js\nlet a = 1; ") + sp.flush(), ["Like this."])
+
+    def test_a_list_in_brackets_is_said_and_a_footnote_is_not(self):
+        for written, said in (
+            ("It printed [2, 3, 5, 7, 11, 13, 17, 19, 23, 29], saved as primes.py.", "It printed 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, saved as primes.py."),
+            ("[curious] The answer is [42].", "[curious] The answer is 42."),
+            ("It has ['tea', \"milk\"] in it.", "It has 'tea', \"milk\" in it."),
+            ("It opened in 2025.[1] It is tall[2][13].", "It opened in 2025. It is tall."),
+            ("[laughs softly] Sure. [it's a secret] Come closer.", "[laughs softly] Sure. [it's a secret] Come closer."),
+        ):
+            self.assertEqual(clean_speakable_text(written), said)
+
     def test_register_steering_priority_hierarchy(self):
         d = EmbodimentDirector()
         # 1. Explicit inline tag wins

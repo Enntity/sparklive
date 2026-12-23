@@ -155,6 +155,8 @@ _MOMENT_CUE_RE = re.compile(
 )
 _CUE_WORDS_RE = re.compile(r"[a-z][a-z' -]{1,30}", re.I)  # a direction, not a footnote or a number
 _MARKDOWN_STRIP_RE = re.compile(r"```[\s\S]*?```|`([^`]+)`|\*\*([^*]+)\*\*|\*([^*]+)\*|\[([^\]]+)\]\([^)]+\)")
+_FOOTNOTE_RE = re.compile(r"(?<=\S)\[\d{1,3}\]")
+_LIST_RE = re.compile(r"\[((?=[\"'])[^\]]+|[^\]]*\d[^\]]*)\]")  # numbers or quoted words: hers to say, not a cue
 _EMOJI_RE = re.compile(r"[\U00010000-\U0010ffff]")
 _ABBREV_END_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|Jr|Sr|St|vs|etc|e\.g|i\.e)\.$", re.I)
 VOICE_TONE_CRITERIA: dict[str, str] = {
@@ -233,6 +235,7 @@ def clean_speakable_text(text: str) -> str:
         return " "
 
     out = _MARKDOWN_STRIP_RE.sub(_repl, text)
+    out = _LIST_RE.sub(r"\1", _FOOTNOTE_RE.sub("", out))
     out = _EMOJI_RE.sub("", out)
     # Normalize Drama 3 whisper variants to `[whispering]` for crisp unvoiced onset, and the ways to
     # end a tone to `[normal]`
@@ -251,6 +254,8 @@ class StreamingSentenceSplitter:
     def __init__(self, first_min_chars: int = 24, max_chars: int = 220, first_clause_chars: int = 0,
                  min_clause_tail: int = 0, join_short: bool = False) -> None:
         self._buf = ""
+        self._ticks = ""  # what may be the start of a ``` that has not all arrived
+        self._in_code = False
         self._ended = ""  # a `[normal]` written with nothing to say after it: it goes with the next piece
         self._emitted = 0
         self.first_min_chars = first_min_chars
@@ -262,8 +267,20 @@ class StreamingSentenceSplitter:
     def push(self, delta: str) -> list[str]:
         if not delta:
             return []
-        self._buf += delta
+        self._buf += self._without_code(delta)
         return self._drain(final=False)
+
+    def _without_code(self, delta: str) -> str:
+        """The part of a delta to say. What stands between ``` marks is to be read, never said."""
+        text = self._ticks + delta
+        whole = len(text) - (len(text) - len(text.rstrip("`"))) % 3
+        text, self._ticks = text[:whole], text[whole:]
+        said = []
+        for i, part in enumerate(text.split("```")):
+            self._in_code ^= i > 0
+            if not self._in_code:
+                said.append(part)
+        return "\n\n".join(said)
 
     def preview_boundary(self) -> list[str]:
         """Try an end-of-token sentence break without consuming any text.
@@ -276,6 +293,10 @@ class StreamingSentenceSplitter:
         return copy(self).push(" ")
 
     def flush(self) -> list[str]:
+        if not self._in_code:
+            self._buf += self._ticks
+        self._ticks = ""
+        self._in_code = False
         return self._drain(final=True)
 
     def _emit_whisper_isolated(self, raw_seg: str) -> list[str]:

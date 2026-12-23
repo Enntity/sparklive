@@ -99,6 +99,17 @@ class SparkLiveCli(unittest.TestCase):
             self.assertIn("needs a mind", sparklive("up", "--profile", "rtx-32g", env=env).stdout)
             self.assertNotIn("needs a mind", sparklive("up", "--bot-kind", "claude-code", env=env).stdout)  # it has one
 
+            # Under Windows, what the GPU holds counts against a limit Windows sets. Linux is killed at it.
+            self.assertNotIn("page file", sparklive("up", "--profile", "rtx-96g", env=env).stdout)
+            windows = Path(tmp) / "powershell.exe"
+            for limit_kb, warned in (("128450000\r\n", True), ("166195700\r\n", False), ("no answer", False)):
+                windows.write_text(f"#!/bin/sh\nprintf '{limit_kb}'\n")
+                windows.chmod(0o755)
+                for command in ("install", "up"):
+                    said = sparklive(command, "--profile", "rtx-96g", env=env).stdout
+                    self.assertEqual("page file" in said, warned, (command, limit_kb))
+                self.assertNotIn("page file", sparklive("up", "--profile", "compact", env=env).stdout)
+
     def test_up_gives_the_https_address_the_gateway_really_opened(self):
         """Not the one in the settings: another program may hold that port, and then there is none."""
         answers = {"ok": False, "state": "booting", "https_port": 8443}  # the engine is still loading its models

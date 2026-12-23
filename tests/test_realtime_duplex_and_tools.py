@@ -8,15 +8,16 @@ import asyncio
 import json
 import math
 import struct
+import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase, TestServer
 
 from bridge.adapters import BotEvent, OpenAISSEAdapter
-from bridge.call_session import VOICE_BRIDGE_KEY, DraftTone, covers_turn, mount_bridge_routes
+from bridge.call_session import VOICE_BRIDGE_KEY, DraftTone, Reply, covers_turn, mount_bridge_routes
 from bridge.embodiment import StreamingSentenceSplitter
 from bridge.tool_runner import BackgroundToolManager
 from bridge.turn_engine import (
@@ -291,15 +292,29 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             return resp
 
         self.motion_calls = []
+        self.dropped_moves = []
         self.motion_seen = asyncio.Event()
 
         async def m_direct(req):
-            self.motion_calls.append((await req.json()).get("gesture"))
+            asked = await req.json()
+            if "drop" in asked:
+                self.dropped_moves.append(asked["drop"])
+            else:
+                self.motion_calls.append(asked.get("gesture"))
             return web.json_response({"ok": True})
 
         async def m_speak(req):
             self.spoken_calls.append(await req.json())
             return web.json_response({"ok": True})
+
+        self.dreams: list[tuple[str, dict]] = []
+
+        async def m_dream(req):
+            self.dreams.append((req.path.rsplit("/", 1)[1], await req.json()))
+            return web.json_response({"ok": True}, status=200 if req.path.endswith("wake") else 202)
+
+        for route in ("dream", "world", "wake"):
+            mock_app.router.add_post(f"/v1/live/{route}", m_dream)
 
         async def m_stage_speak(req):
             if not self.staged_enabled:
@@ -459,6 +474,30 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertEqual(len(self.warm_requests), 1)
         self.assertEqual(self.warm_requests[0]["body"]["kv_bank"], 0)
 
+    async def test_a_request_whose_draft_failed_is_asked_again(self):
+        from bridge.adapters import BotEvent
+        self.stt_text_queue = ["Make me a picture."]
+        self.chat_script = [{"text_chunks": ["One picture coming right up! "]}]
+        answer, asked = self.bridge.adapter.stream_turn, []
+
+        async def stream_turn(text, **kw):
+            asked.append(text)
+            if len(asked) == 1:
+                yield BotEvent(kind="error", error="busy")
+                return
+            async for ev in answer(text, **kw):
+                yield ev
+
+        with patch.object(self.bridge.adapter, "stream_turn", stream_turn):
+            await self.bridge.ingest_mic_pcm16k(make_sine(220.0, 0.20, amp=0.25))
+            await self.bridge.ingest_mic_pcm16k(make_silence(0.14))  # eager_end
+            await asyncio.sleep(0.10)
+            await self.bridge.ingest_mic_pcm16k(make_silence(0.32))
+            res = await asyncio.wait_for(self.bridge._turn_task, timeout=2.0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(asked, ["Make me a picture."] * 2)
+        self.assertIn("One picture", self.spoken_calls[0]["text"])
+
     async def test_speculative_draft_cancels_silently_when_user_resumes_speaking(self):
         self.stt_text_queue = ["First half only.", "First half plus the second half."]
         self.chat_script = [
@@ -597,7 +636,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
 
     async def test_the_built_in_mind_can_ask_for_a_gesture_the_avatar_has_to_learn(self):
         asked = []
-        self.bridge.learn_gesture = lambda *what: asked.append(what) or ""
+        self.bridge.learn_gesture = lambda *what: asked.append(what[:3])
         self.bridge._moves = ["nod"]
         self.chat_script = [{"text_chunks": [], "tool_calls": [{"id": "g", "name": "gesture", "arguments": {
             "comment": "Give me a moment to learn that.", "name": "blow a kiss", "description": "Blow a kiss."}}],
@@ -627,21 +666,144 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         # Once learned, it is one of the gestures the avatar knows, and the promise to learn it is kept.
         while self.bridge._learning:
             await asyncio.sleep(0.01)
-        self.bridge.learn_gesture = lambda *what: "blow-a-kiss"
+
+        def learn(entity, name, description, show, scene="", right=True):
+            time.sleep(0.6)
+            show("blow-a-kiss", right)
+            return right
+        self.bridge.learn_gesture = learn
         await self.bridge.perform("nova", "blow a kiss")
         self.chat_script = [{"text_chunks": ["Sure. "]}]
         await self.bridge.run_turn(text="Now nod.")
         body = self.chat_requests[-1]["body"]
         self.assertIn("You already know: nod, blow-a-kiss.", body["tools"][0]["function"]["description"])
-        self.assertIn("learned the gesture 'blow a kiss' and shown it", body["messages"][-1]["content"])
+        self.assertIn("now seen you make the gesture 'blow a kiss'", body["messages"][-1]["content"])
 
-        def missed(*_):
-            raise RuntimeError("no take came out right")
-        self.bridge.learn_gesture = missed
-        await self.bridge.perform("nova", "curtsy")
-        self.chat_script = [{"text_chunks": ["Sure. "]}]
-        await self.bridge.run_turn(text="Did you do it?")
-        self.assertIn("'curtsy' and could not get it right", self.chat_requests[-1]["body"]["messages"][-1]["content"])
+        def broken(*_):
+            raise RuntimeError("the video model is gone")
+        for learn_gesture in (lambda *what: learn(*what, right=False), broken):
+            self.bridge.learn_gesture = learn_gesture
+            await self.bridge.perform("nova", "curtsy")
+            self.chat_script = [{"text_chunks": ["Sure. "]}]
+            await self.bridge.run_turn(text="Did you do it?")
+            self.assertIn("'curtsy' just now and it did not come out right", self.chat_requests[-1]["body"]["messages"][-1]["content"])
+            self.assertNotIn("curtsy", self.bridge._moves)
+
+    async def test_the_mind_can_dream_itself_somewhere_dream_a_scene_and_come_home(self):
+        self.bridge._dreams = ["me", "scene"]
+        self.bridge.hub = SimpleNamespace(telemetry={"active_scene": "studio"}, note_async_scene_staging=lambda: None,
+                                          begin_scene_transition=lambda **_: None)
+        told = []
+
+        async def hear(event):
+            if event["type"] == "call.scene":
+                told.append(event["stage"])
+        self.bridge.broadcast = hear
+
+        async def ask(show, words=""):
+            self.chat_script = [{"text_chunks": [], "tool_calls": [{"id": "d", "name": "dream", "arguments": {
+                "comment": "Close your eyes.", "show": show, "description": words}}]}]
+            before = len(self.dreams)
+            res = await self.bridge.run_turn(text="Take me somewhere.")
+            self.assertEqual((res["reply_text"], res["spawned_tasks"]), ("Close your eyes.", []))
+            for _ in range(100):
+                if len(self.dreams) > before:
+                    break
+                await asyncio.sleep(0.01)
+            return self.dreams[-1]
+
+        route, body = await ask("me", "On a moonlit beach, silver hair in a long braid, a red coat.")
+        self.assertEqual((route, body["prompt"], body["async"]), ("dream", "On a moonlit beach, silver hair in a long braid, a red coat.", True))
+        self.assertEqual(told, ["coming"])
+        self.assertEqual([t["function"]["name"] for t in self.chat_requests[0]["body"]["tools"]], ["dream"])
+        # Once there, the mind knows where it is; the same dream again is the same scene, ready at once.
+        self.bridge.hub.telemetry["active_scene"] = body["scene"]
+        self.chat_script = [{"text_chunks": ["It is cold. "]}]
+        await self.bridge.run_turn(text="How is it there?")
+        self.assertIn("silver hair in a long braid", self.chat_requests[-1]["body"]["messages"][-1]["content"])
+        self.assertEqual((await ask("me", body["prompt"]))[1]["scene"], body["scene"])
+        # A gesture there is made for the dream, and is not one she knows at home. A painted scene has no one to make it.
+        made = []
+        self.bridge.learn_gesture = lambda *what: made.append((what[1], what[4])) or True
+        self.bridge._moves = ["nod"]
+        await self.bridge.perform("nova", "bow")
+        self.assertEqual((made, self.bridge._moves), ([("bow", body["scene"])], ["nod"]))
+        route, body = await ask("scene", "A whale swims between the stars.")
+        self.assertEqual(route, "world")
+        self.bridge.hub.telemetry["active_scene"] = body["scene"]
+        await self.bridge.perform("nova", "bow")
+        self.assertEqual((len(made), self.bridge._learned), (1, {"name": "bow", "learned": False}))
+        self.assertEqual(await ask("home"), ("wake", {}))
+
+        # The call that dreamt it ends at home, whoever hangs up and however.
+        await self.bridge.leave_scene()
+        self.assertEqual((len(self.dreams), self.dreams[-1][0]), (5, "wake"))
+        await self.bridge.leave_scene()
+        self.assertEqual(len(self.dreams), 5)
+
+        # Called off before it came, it is not missed.
+        self.bridge.dream_seconds = 0.2
+        told.clear()
+        coming = asyncio.create_task(self.bridge.dream("nova", "me", "In a forest."))
+        await asyncio.sleep(0.05)
+        await self.bridge.dream("nova", "home")
+        await coming
+        self.assertEqual(told, ["coming", "home"])  # whoever shows that it is coming can stop
+
+        # A dream that never comes is owned up to.
+        told.clear()
+        await self.bridge.dream("nova", "me", "In a library.")
+        self.assertEqual(told, ["coming", "failed"])
+        # Where she is still counts then: a gesture is made for the place she never left.
+        asked = asyncio.create_task(self.bridge.dream("nova", "me", "On the moon."))
+        await asyncio.sleep(0.05)
+        self.bridge.hub.telemetry["active_scene"] = self.dreams[-1][1]["scene"]
+        await asked
+        await self.bridge.dream("nova", "scene", "A comet.")
+        made.clear()
+        await self.bridge.perform("nova", "bow")
+        self.assertEqual(made, [("bow", self.bridge.hub.telemetry["active_scene"])])
+        self.bridge._learned = {"name": "a dream", "learned": False}
+        self.chat_script = [{"text_chunks": ["Sorry. "]}]
+        await self.bridge.run_turn(text="Well?")
+        self.assertIn("tried to show the caller 'a dream' just now and it did not come out right", self.chat_requests[-1]["body"]["messages"][-1]["content"])
+
+    async def test_the_story_of_a_scene_is_told_over_the_scene(self):
+        self.bridge._dreams = ["me", "scene"]
+        stage = {"active_scene": "studio"}
+        self.bridge.hub = SimpleNamespace(telemetry=stage, note_async_scene_staging=lambda: None)
+
+        async def mind(text, **_):
+            yield BotEvent("text_delta", text="Close your eyes")  # what it says first needs no full stop
+            yield BotEvent("direct", scene="scene", text=f"A whale {text}.")
+            yield BotEvent("text_delta", text="There it is, singing. ")
+            yield BotEvent("turn_end")
+        self.bridge.adapter.stream_turn = mind
+        said = lambda: [c["text"] for c in self.spoken_calls]
+
+        async def tell(text):
+            self.spoken_calls.clear()
+            turn = asyncio.create_task(self.bridge.run_turn(text=text))
+            await asyncio.sleep(0.3)
+            self.assertEqual(len(said()), 1)
+            self.assertIn("Close your eyes", said()[0])
+            return turn
+
+        turn = await tell("sleeps")
+        stage["active_scene"] = self.dreams[-1][1]["scene"]
+        await turn
+        self.assertIn("There it is", said()[1])
+
+        # One that is not coming does not keep her quiet, and nor does a caller who cuts in.
+        with patch("bridge.call_session.SCENE_ARRIVES", 0.5):
+            await (await tell("dives"))
+            self.assertIn("There it is", said()[1])
+        turn = self.bridge._turn_task = await tell("leaps")
+        await self.bridge.barge_in(reason="test")
+        await asyncio.wait({turn}, timeout=1)
+        self.assertTrue(turn.done())
+        self.assertEqual(len(said()), 1)
+        self.bridge._dream = ""
 
     async def test_completed_background_tool_defers_while_user_speaking_and_folds_into_next_turn(self):
         cal_gate = asyncio.Event()
@@ -795,6 +957,142 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertTrue(wdata["warmed_kv"])
         self.assertEqual(self.voice_warm_calls, 1)
 
+    async def test_words_decide_what_interrupts_a_reply(self):
+        class _Hub:
+            speaking_hint = True
+
+        self.bridge.hub = _Hub()
+        soft, long = make_sine(220.0, 0.1, amp=0.35) + make_silence(0.06), make_sine(220.0, 0.24, amp=0.35)
+        for sound, words, stops in ((soft, "Wait.", True), (soft, "How old is it?", True), (soft, "Mm-hmm.", False),
+                                    (soft, "", False), (soft, "Tuesday", False), (soft, "was old and", False),
+                                    (long, "Yeah, wow.", False), (long, "Hold on", True), (long, "", True)):
+            with self.subTest(words=words, long=sound is long):
+                self.bridge.fast_vad.reset()
+                self.bridge._reply = Reply("Tell me a story.", 0, ["The dragon was old, and she liked it."])
+                self.stt_text_queue[:], before = [words], self.barge_count
+                await self.bridge.ingest_mic_pcm16k(sound)
+                await self.bridge._weighing
+                self.assertEqual((self.barge_count - before, self.bridge.fast_vad.in_turn), (int(stops), stops))
+        # A "yeah" that goes on into a question is one utterance, with its first word.
+        self.bridge.fast_vad.reset()
+        self.stt_text_queue[:] = ["Yeah", "Yeah, but why"]
+        for _ in range(2):
+            await self.bridge.ingest_mic_pcm16k(long)
+            await self.bridge._weighing
+        self.assertTrue(self.bridge.fast_vad.in_turn)
+        self.assertEqual(len(self.bridge.fast_vad.sound()), 2 * len(long))
+
+    async def test_an_interrupted_reply_is_remembered_as_far_as_it_was_heard(self):
+        class _Hub:
+            speaking_hint, voice_frames = False, 1000
+
+            def voice_frames_due(self):
+                return self.voice_frames
+
+            def silence_audio_queues(self):
+                pass
+
+        hub = self.bridge.hub = _Hub()
+        self.bridge.adapter.note_heard = AsyncMock()
+        for seconds, heard in ((1.5, "Her name was Sable, and"), (0, ""), (60, "Her name was Sable, and she was old.")):
+            self.bridge.history.clear()
+            self.chat_script = [{"text_chunks": ["Her name was Sable, and she was old."]}]
+            self.assertTrue((await self.bridge.run_turn(text="Tell me a story."))["ok"])
+            hub.voice_frames += int(seconds * 25)
+            await self.bridge.barge_in()
+            self.bridge.adapter.note_heard.assert_awaited_once_with(heard)
+            self.bridge.adapter.note_heard.reset_mock()
+            self.assertEqual([m["content"] for m in self.bridge.history], ["Tell me a story."] + [heard] * bool(heard))
+        await self.bridge.barge_in()  # nothing is being said now
+        self.bridge.adapter.note_heard.assert_not_awaited()
+
+    async def test_a_tools_result_is_captioned_and_outlives_an_interruption(self):
+        hub = self.bridge.hub = SimpleNamespace(speaking_hint=False, voice_frames=1000, silence_audio_queues=lambda: None)
+        hub.voice_frames_due = lambda: hub.voice_frames
+        shown, broadcast = [], self.bridge.broadcast
+
+        async def hear(event):
+            if event["type"] == "assistant.saying":
+                shown.append(event["text"])
+            await broadcast(event)
+        self.bridge.broadcast = hear
+
+        async def weather(_args):
+            return {"temp_f": 42}
+        self.bridge.tool_manager.register("weather", "Weather.", {"type": "object", "properties": {}}, weather, background=True)
+        self.chat_script = [
+            {"text_chunks": ["Let me check. "], "tool_calls": [{"id": "w", "name": "weather", "arguments": {}}]},
+            {"text_chunks": ["It is forty-two degrees and clear in Denver. "]}]
+        await self.bridge.run_turn(text="Weather?")
+        for _ in range(100):
+            if len(self.bridge.history) == 4:
+                break
+            await asyncio.sleep(.02)
+        hub.voice_frames += 25
+        await asyncio.sleep(.25)
+        self.assertEqual(shown[-1], "It is forty-two degrees and clear in Denver.")
+        await self.bridge.barge_in()
+        self.assertEqual([m["content"] for m in self.bridge.history], [
+            "Weather?", "Let me check.", "[Background result: weather={\"temp_f\": 42}]", "It is forty-two"])
+
+    def test_a_greeting_calls_the_avatar_by_its_name(self):
+        from bridge.call_session import by_name
+        for heard, name, meant in (
+            ("Hi Villa, quick question.", "vela", "Hi Vela, quick question."),
+            ("Hey, Vala. Are you there?", "vela", "Hey, Vela. Are you there?"),
+            ("Good morning Wren!", "ren", "Good morning Ren!"),
+            ("Thanks, Myra.", "mira", "Thanks, Mira."),
+            ("Hi Vela.", "vela", "Hi Vela."),
+            ("Hey, run the tests.", "ren", "Hey, run the tests."),
+            ("Hi Rose, meet Iris.", "iris", "Hi Rose, meet Iris."),
+            ("Hi Callie, it's me.", "vela", "Hi Callie, it's me."),
+            ("We rented a Villa in Spain.", "vela", "We rented a Villa in Spain."),
+            ("Hi there.", "default", "Hi there."),
+        ):
+            with self.subTest(heard):
+                self.assertEqual(by_name(heard, name), meant)
+
+    def test_captions_turn_where_a_sentence_ends(self):
+        from bridge.call_session import caption_pages
+        tower = ("The caps tower like cathedral domes, breathing out soft teal light, and the spores drift down like slow "
+                 "violet snow.")
+        self.assertEqual(caption_pages(["Eyes closed.", f"Glowing forest, mushroom country. {tower} No sun here."]), [
+            "Eyes closed.", "Glowing forest, mushroom country.",  # said before and after it opened
+            "The caps tower like cathedral domes, breathing out soft teal",
+            "light, and the spores drift down like slow violet snow. No sun here."])  # in halves, no leftover word
+        self.assertEqual(caption_pages(["Pretty calm, thanks. How's yours going?"]), ["Pretty calm, thanks. How's yours going?"])
+        self.assertEqual(caption_pages(["Six counts out, and if six feels forced,", "go to eight."]),  # one sentence in two breaths
+                         ["Six counts out, and if six feels forced, go to eight."])
+        for size in range(1, 400, 7):
+            text = ("word " * 80)[:size].strip()
+            pages = caption_pages([text])
+            self.assertEqual(" ".join(pages), text)
+            self.assertLessEqual(max(map(len, pages)), 100)
+
+    async def test_captions_keep_to_what_is_being_said(self):
+        hub = self.bridge.hub = SimpleNamespace(speaking_hint=False, voice_frames=500)
+        hub.voice_frames_due = lambda: hub.voice_frames
+        shown = []
+
+        async def broadcast(event):
+            if event["type"] == "assistant.saying":
+                shown.append(event["text"])
+
+        self.bridge.broadcast = broadcast
+        story = ("Her name was Sable, and she was old enough to remember when the peaks below were still under water. "
+                 "Every morning she climbed the same route, because the warm air over the ridge carried her for free.")
+        self.chat_script = [{"text_chunks": [story]}]
+        self.assertTrue((await self.bridge.run_turn(text="Tell me a story."))["ok"])
+        await asyncio.sleep(.25)
+        self.assertEqual(shown, [])  # she has not begun
+        for _ in range(16):
+            hub.voice_frames += 25
+            await asyncio.sleep(.12)
+        self.assertEqual(" ".join(shown), story)  # each line once, in turn
+        self.assertTrue(all(len(line) <= 100 for line in shown))
+        await asyncio.sleep(.15)
+        self.assertFalse([t for t in self.bridge._aux_tasks if t.get_coro().__name__ == "_caption"])
+
     async def test_background_tool_delivery_queues_cleanly_while_assistant_still_playing(self):
         class _SpeakingHub:
             speaking_hint = True
@@ -927,7 +1225,10 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
 
     def _enable_phone_clips(self):
         self._enable_autonomic_lite()
-        self.bridge.config["presentation"] = {"avatar": {"gestures": ["lookup-note", "lookup-scroll", "lookup-phone"]}}
+        self.bridge.config["presentation"] = {"avatar": {
+            "gestures": ["nod", "lookup-note", "lookup-scroll", "lookup-phone"],
+            "working": {"lookup-note": "writes in a notebook", "lookup-scroll": "scrolls on a phone",
+                        "lookup-phone": "looks something up on a phone"}}}
         self.bridge._call_owner = SimpleNamespace(closed=False, send_json=self._ignore_job)
         return self.bridge._call_owner
 
@@ -1032,6 +1333,35 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertFalse(await self.bridge._choose_motion(ws, "After disconnect"))
         self.assertEqual(self.motion_calls, ["lookup-note"])
 
+    async def test_work_looks_like_work_until_it_is_done(self):
+        ws = self._enable_phone_clips()
+        self.bridge.work_gesture_seconds = .05
+        self.score_choice = "lookup-note"
+        job = dict(stage="progress", id="a", name="background", label="Running")
+        await self.bridge._call_job(ws, job)
+        await asyncio.sleep(.2)
+        self.assertNotIn("lookup-note", self.score_request["questions"]["gesture"]["criteria"])  # not twice in a row
+        self.assertNotIn("none", self.score_request["questions"]["gesture"]["criteria"])
+        self.assertNotIn("nod", self.score_request["questions"]["gesture"]["criteria"])
+        self.score_choice = "lookup-phone"
+        await asyncio.sleep(.1)
+        self.assertEqual(self.motion_calls[0], "lookup-note")
+        self.assertIn("lookup-phone", self.motion_calls)
+        for one, next_one in zip(self.motion_calls, self.motion_calls[1:]):  # also when the choice was no help
+            self.assertNotEqual(one, next_one)
+        self.bridge.hub = SimpleNamespace(speaking_hint=True)  # talking over it is enough to look at
+        await asyncio.sleep(.06)
+        before = len(self.motion_calls)
+        await asyncio.sleep(.15)
+        self.assertEqual(len(self.motion_calls), before)
+        self.bridge.hub = None
+        last = self.motion_calls[-1]
+        await self.bridge._call_job(ws, dict(job, stage="display"))
+        await self.bridge._call_job(ws, dict(job, stage="done"))
+        await asyncio.sleep(.1)
+        self.assertEqual(len(self.motion_calls), before)
+        self.assertEqual(self.dropped_moves, [last])  # what has not begun yet would come too late
+
     async def test_autonomic_reactions_have_a_per_call_rotation(self):
         ws = self._enable_phone_clips()
         self.bridge.config["presentation"]["avatar"]["gestures"] = ["nod", "shrug"]
@@ -1048,6 +1378,64 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.bridge._recent_reactions.clear()
         await self.bridge._choose_motion(ws, "And then")
         self.assertEqual(set(self.score_request["questions"]["gesture"]["criteria"]), {"none", "nod"})
+        # Shaking the head says no, whatever was just said.
+        self.bridge.config["presentation"]["avatar"].update(gestures=["nod", "head-shake"])
+        self.bridge._recent_reactions.clear()
+        await self.bridge._choose_motion(ws, "And then")
+        self.assertEqual(set(self.score_request["questions"]["gesture"]["criteria"]), {"none", "nod"})
+        # Nor does it pick up a phone, or put more to the engine than one question holds.
+        self.bridge.config["presentation"]["avatar"].update(
+            gestures=["lookup-note", *(f"move-{i}" for i in range(40))], working={"lookup-note": "writes"})
+        self.bridge._recent_reactions.clear()
+        await self.bridge._choose_motion(ws, "And then")
+        options = self.score_request["questions"]["gesture"]["criteria"]
+        self.assertEqual(len(options), 15)
+        self.assertNotIn("lookup-note", options)
+
+    async def test_a_job_that_ends_without_words_leaves_the_call_as_it_was(self):
+        ws = self._enable_phone_clips()
+        job = dict(id="a", name="workspace_shell", label="Running a command")
+        await self.bridge._call_job(ws, dict(job, stage="progress"))
+        await self.bridge._call_job(ws, dict(stage="display", id="b", artifacts=[]))
+        await self.bridge._call_job(ws, dict(job, stage="done"))
+        self.assertEqual(self.bridge._call_job_id, "")
+        # What it printed is shown after that, and is no work in hand.
+        await self.bridge._call_job(ws, dict(stage="display", id="c", artifacts=[]))
+        self.assertEqual(self.bridge._call_job_id, "")
+
+    async def test_a_page_shown_on_the_way_does_not_end_the_work(self):
+        ws = self._enable_phone_clips()
+        job = dict(id="a", name="research", label="Reading")
+        await self.bridge._call_job(ws, dict(job, stage="progress"))
+        await self.bridge._call_job(ws, dict(job, stage="display", sources=[{"url": "https://a.example"}]))
+        self.assertEqual(self.bridge._call_job_id, "a")
+        await self.bridge._call_job(ws, dict(job, stage="error"))
+
+    async def test_every_answer_is_given_once_the_caller_lets_her(self):
+        ws = self._enable_phone_clips()
+        said, noted, talking = [], [], True
+
+        async def speak(text, **_):
+            said.append(text)
+            return len(said) != 1  # the caller cut in before the first word of the first try
+
+        async def control(op, data):
+            noted.append((op, data["id"]))
+        self.bridge._speak_proactive_text, self.bridge.adapter.control_job = speak, control
+        self.bridge._is_user_speaking = lambda: talking
+        jobs = [asyncio.create_task(self.bridge._call_job(ws, dict(id="a", name="research", stage="done", message="Sunny.")))]
+        await asyncio.sleep(.1)
+        # Meanwhile she runs a command for them, and paints them a picture.
+        shell = dict(id="b", name="workspace_shell", label="Running a command")
+        await self.bridge._call_job(ws, dict(shell, stage="progress"))
+        await self.bridge._call_job(ws, dict(shell, stage="done"))
+        jobs.append(asyncio.create_task(self.bridge._call_job(ws, dict(id="c", name="generate_image", stage="done", message="Look."))))
+        await asyncio.sleep(.1)
+        self.assertEqual(said, [])
+        talking = False
+        await asyncio.wait_for(asyncio.gather(*jobs), 5)
+        self.assertEqual((said, noted), (["Sunny.", "Sunny.", "Look."], [("spoken", "a"), ("spoken", "c")]))
+        self.assertFalse(self.bridge._call_job_id or self.bridge._answers)
 
     async def test_uncommitted_workspace_draft_never_moves_avatar(self):
         self._enable_phone_clips()

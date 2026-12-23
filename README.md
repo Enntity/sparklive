@@ -88,14 +88,14 @@ Port `8790` stays plain HTTP for the box itself, native apps and the command lin
 
 ### Profiles
 
-`install` and `up` take `--profile`. Every profile except `avatar-only` includes avatar building: the motion and portrait models are installed too, load when the studio asks for them, and unload afterwards.
+`install` and `up` take `--profile`. Every profile except `avatar-only` includes avatar building: the motion and portrait models are installed too, load when the studio asks for them, and unload afterwards. On `rtx-96g` they stay loaded, which is what lets a call film a new gesture while you wait.
 
 | Profile | What runs on the box | Mind | Download | GPU memory, at rest / building an avatar |
 |---|---|---|---|---|
 | `presence` (default) | Voice, video, ears, Qwen4-35B-A3B (Bank-2 `/v1/systemone` autonomic + local mind), on-demand Image 2.1 & LTX 2.5 | On the box, or connect a cloud model / Enntity Runtime | 104 GB | ~67 / ~81 GiB |
 | `compact` | Voice, video, ears, on-demand Image 2.1 & LTX 2.5 | Off the box | 60 GB | 26 / 43 GiB |
 | `single-box` | Everything in `presence`, plus `qwen3-embedding-4b` (128 GB DGX Spark, zero tradeoffs) | On the box ("This Spark" in the Mind panel), or any of the others | 107 GB | ~75 / ~88 GiB |
-| `rtx-96g` | Voice, video, ears, Qwen4-35B-A3B (resident PLE + Bank-2 `/v1/systemone`), embeddings, on-demand Image 2.1 & LTX 2.5 (128 GB RTX Spark / 96 GiB GPU max) | On the box | 107 GB | ~75 / ~81–94 GiB |
+| `rtx-96g` | Voice, video, ears, Qwen4-35B-A3B (resident PLE + Bank-2 `/v1/systemone`), Image 2.1 & LTX 2.5 all loaded, for new gestures and scenes in seconds; on-demand embeddings (128 GB RTX Spark / 96 GiB GPU max) | On the box | 107 GB | ~92 / ~92 GiB |
 | `rtx-64g` | Voice, video, ears, Qwen4-35B-A3B (parallel mmap PLE + Bank-2 `/v1/systemone`), on-demand Image 2.1 (64 GB RTX Spark; drops LTX 2.5) | On the box | 76 GB | ~48–52 / ~54–58 GiB |
 | `rtx-32g` | Voice, video, ears, HybridFastVAD, on-demand Image 2.1 (32 GB RTX Spark; offloads mind & drops LTX 2.5) | Off the box (or smaller local model) | 35 GB | ~23 / ~29 GiB |
 | `avatar-only` | Voice and video, for avatars you bring yourself | Yours, over the API | 22 GB | 25 GiB (builds no avatars) |

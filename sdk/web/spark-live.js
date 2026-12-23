@@ -982,6 +982,11 @@ export class SparkLiveClient extends EventTarget {
     return r.json();
   }
 
+  /** Take the call somewhere: "me" is the avatar elsewhere, "scene" anything at all, "home" back to its own room. */
+  dream(show, text = "") {
+    this.callWs?.send(JSON.stringify({ type: "user.dream", show, text }));
+  }
+
   sendCallAction(action, data = {}) {
     if (!["cancel", "upload", "displayed"].includes(action)) throw new Error("Unsupported call action");
     this.callWs?.send(JSON.stringify({ ...data, type: (this.callProtocol ? "call." : "lite.") + action }));

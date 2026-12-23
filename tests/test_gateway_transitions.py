@@ -6,11 +6,13 @@ import numpy as np
 os.environ.setdefault("SPARKLIVE_ENABLE_WEBRTC", "0")
 
 from gateway.webrtc_gateway import (  # noqa: E402
+    DREAM_FADE_MS,
     GlitterMediaHub,
     OPUS_SAMPLES_PER_PKT,
     PreparedFrame,
     VIDEO_H,
     VIDEO_W,
+    drift,
     encode_jpeg_rgb,
     prepare_frame_slice,
 )
@@ -81,6 +83,27 @@ def test_frame_accurate_transition_arms_from_overlay_without_flashing_base():
     assert int(hub._trans_from_rgb[0, 0, 0]) == 240
     assert int(hub._trans_from_rgb[0, 0, 2]) == 20
     assert abs(hub._trans_dur - 0.32) < 1e-6
+
+
+def test_a_scene_drifts_in_like_a_dream():
+    rng = np.random.default_rng(1)
+    old, new = (np.repeat(np.repeat(rng.integers(0, 256, (32, 32, 3), np.uint8), 16, 0), 16, 1) for _ in range(2))
+    # It leaves from exactly what was on screen, lands on exactly what comes next, and never jumps on the way.
+    assert np.array_equal(drift(old, new, 0.0), old) and np.array_equal(drift(old, new, 1.0), new)
+    way = [drift(old, new, t) for t in np.linspace(0, 1, 28)]
+    steps = [np.abs(a.astype(int) - b).mean() for a, b in zip(way, way[1:])]
+    assert max(steps) < 0.12 * np.abs(old.astype(int) - new).mean()
+    # Half way it is a glow with ripples in it: neither picture, nor a plain mix of both.
+    plain = (old.astype(np.float32) + new) / 2
+    assert np.abs(way[14] - plain).mean() > 12
+
+    # Only a change of scene does that.
+    hub = GlitterMediaHub("http://127.0.0.1:8791")
+    hub.last_rgb, hub.last_jpeg, hub.has_live_rgb, hub.has_live_frame = old, encode_jpeg_rgb(old), True, True
+    z48 = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
+    for scene in (True, False):
+        hub._arm_frame_transition(PreparedFrame(new, b"", b"", (z48, z48), False, transition_ms=320, new_scene=scene), 5.0)
+        assert hub._trans_drifts is scene
 
 
 def test_begin_scene_transition_dedups_already_pulled_scene_gen():
@@ -417,6 +440,40 @@ def test_broadcast_lead_is_bounded_and_barge_or_switch_invalidates_it(monkeypatc
     asyncio.run(scenario())
 
 
+def test_a_scene_change_is_painted_beside_the_loop_that_sends_the_voice(monkeypatch):
+    import asyncio
+    import contextlib
+    import threading
+    from collections import deque
+    from gateway import webrtc_gateway as gateway
+
+    painters, drift = [], gateway.drift
+    monkeypatch.setattr(gateway, "drift", lambda *a: painters.append(threading.get_ident()) or drift(*a))
+
+    async def scenario():
+        hub = GlitterMediaHub("http://127.0.0.1:1")
+        sent = hub.video_subscribers[1] = deque()
+        hub.last_rgb, hub.last_jpeg = _solid_rgb(0, 0, 0), encode_jpeg_rgb(_solid_rgb(0, 0, 0))
+        hub.has_live_rgb = hub.has_live_frame = True
+        z, new = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16), _solid_rgb(200, 200, 200)
+        for i in range(8):
+            hub.frame_q.append(PreparedFrame(new, encode_jpeg_rgb(new), b"", (z, z), False))
+        hub.frame_q[0].transition_ms, hub.frame_q[0].new_scene = 200, True
+        task = asyncio.create_task(hub._broadcast_loop())
+        try:
+            await asyncio.sleep(.45)
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        way = [int(frame[0, 0, 0]) for frame in sent]
+        assert all(b >= a - 2 for a, b in zip(way, way[1:]))  # JPEG rounds
+        assert way[0] < 20 and way[-1] >= 198 and any(20 < v < 180 for v in way)
+
+    asyncio.run(scenario())
+    assert painters and threading.get_ident() not in painters
+
+
 def test_render_handoff_preserves_published_motion_window(monkeypatch):
     from types import SimpleNamespace
 
@@ -464,10 +521,11 @@ def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(mon
 
     monkeypatch.delenv("SPARKLIVE_GLITTER_SCALE", raising=False)
 
-    async def run(interrupt):
+    async def run(interrupt=False, home=False):
         hub = GlitterMediaHub("http://127.0.0.1:1")
         hub.video_subscribers[1] = []
         hub.last_jpeg = b"ready"
+        hub._engine_scene_gen = 4
         count = 12
         size = 1024 * 1024 * 3
         audio = np.arange(PCM44_SAMPLES_PER_FRAME * count, dtype=np.int16)
@@ -476,11 +534,14 @@ def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(mon
 
         class Response:
             status = 200
-            headers = {"x-sparklive-side": "1024"}
+            headers = {"x-sparklive-side": "1024", **({
+                "x-sparklive-scene-gen": "5", "x-sparklive-transition-ms": "320"} if home else {})}
 
             def __init__(self):
                 self.content = self
                 self.i = 0
+                if home:  # the engine's answer to coming home overtakes the block that shows it
+                    hub.begin_scene_transition(live_world=False, engine_scene_gen=5)
 
             async def readexactly(self, n):
                 if n == 16:
@@ -514,6 +575,7 @@ def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(mon
             await asyncio.sleep(0)
             assert (f"&dropped={count - n}" in urls[-1]) == interrupt
             assert [f.rgb[0, 0, 0] for f in hub.frame_q] == list(range(n))
+            assert (hub.frame_q[0].transition_ms, hub.frame_q[0].new_scene) == ((DREAM_FADE_MS, True) if home else (0, False))
             assert b"".join(f.pcm44 for f in hub.frame_q) == audio[:n*PCM44_SAMPLES_PER_FRAME].tobytes()
             opus = np.concatenate([pkt for f in hub.frame_q for pkt in f.pcm48_pkts])
             assert np.array_equal(opus, resample_i16_44k_to_48k(audio)[:n*2*OPUS_SAMPLES_PER_PKT])
@@ -522,8 +584,181 @@ def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(mon
             await asyncio.gather(task, return_exceptions=True)
             hub._encode_pool.shutdown()
 
-    asyncio.run(run(False))
-    asyncio.run(run(True))
+    asyncio.run(run())
+    asyncio.run(run(interrupt=True))
+    asyncio.run(run(home=True))
+
+
+def test_viewers_hear_of_a_scene_with_its_first_picture():
+    hub = GlitterMediaHub("http://127.0.0.1:1")
+    try:
+        assert hub._scene_on_stage("studio") == "studio"  # nobody is watching: nothing to wait for
+        hub.video_subscribers[1] = []
+        assert hub._scene_on_stage("dream-1") == "studio"  # the engine is there; its pictures are still queued
+        hub._arm_frame_transition(PreparedFrame(None, b"", b"", (), False, transition_ms=DREAM_FADE_MS, new_scene=True), 1.0)
+        assert hub._tel_wake.is_set()
+        assert hub._scene_on_stage("dream-1") == "dream-1"
+        assert [hub._scene_on_stage("studio") for _ in range(4)] == ["dream-1"] * 3 + ["studio"]  # a cut without a mark
+    finally:
+        hub._encode_pool.shutdown()
+
+
+def test_a_new_scene_is_told_at_once_not_at_the_next_look():
+    import asyncio
+    import json
+    from types import SimpleNamespace
+
+    async def run():
+        hub, scene, staging, told = GlitterMediaHub("http://127.0.0.1:1"), "studio", False, []
+
+        class Health:
+            status = 200
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return False
+
+            async def json(self):
+                return {"active_scene": scene, "dream_staging": staging}
+
+        hub._http = SimpleNamespace(get=lambda *_, **__: Health())
+        hub.video_subscribers[1] = []
+        hub.datachannels = [SimpleNamespace(readyState="open", send=lambda m: told.append(json.loads(m)["shown_scene"]))]
+        task = asyncio.create_task(hub._telemetry_loop())
+        try:
+            await asyncio.sleep(0.05)
+            scene = "dream-1"
+            hub._arm_frame_transition(PreparedFrame(None, b"", b"", (), False, transition_ms=DREAM_FADE_MS, new_scene=True), 1.0)
+            await asyncio.sleep(0.05)
+            assert not task.done() and told[-1] == "dream-1"
+            # One being painted is looked for more often than once a second, and fetched when it is ready.
+            staging = True
+            hub._tel_wake.set()
+            await asyncio.sleep(0.05)
+            scene, looks = "dream-2", len(told)
+            await asyncio.sleep(0.3)
+            assert len(told) == looks + 1 and hub.telemetry["active_scene"] == "dream-2"
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            hub._encode_pool.shutdown()
+
+    asyncio.run(run())
+
+
+def test_an_interruption_does_not_lose_the_way_into_a_scene(monkeypatch):
+    import asyncio
+    import struct
+
+    monkeypatch.delenv("SPARKLIVE_LEGACY_HANDOFF", raising=False)
+
+    async def run():
+        hub = _studio_hub(0)
+        hub.video_subscribers[1] = []
+        hub.last_jpeg = b"ready"
+        hub._engine_scene_gen = 4
+        hub.force_speech_pulls = 1
+        asked, done = [], asyncio.Event()
+        rgb = np.zeros((24, VIDEO_H, VIDEO_W, 3), np.uint8).tobytes()
+
+        class Response:
+            status = 200
+
+            def __init__(self, spoken):
+                self.content, self.spoken = self, spoken
+                self.headers = {"x-sparklive-chunk-frames": "24", "x-sparklive-scene-gen": "5",
+                                "x-sparklive-transition-ms": "320" if spoken else "0"}
+
+            async def readexactly(self, n):
+                return struct.pack("<4sIII", b"SAL1", int(self.spoken), len(rgb), 0)
+
+            async def read(self):
+                return rgb
+
+            def release(self):
+                if not self.spoken:
+                    done.set()
+
+        class Session:
+            async def get(self, url):
+                asked.append(url)
+                if len(asked) == 1:
+                    hub.silence_audio_queues()  # talked over just as the new place arrives
+                    return Response(True)
+                return Response(False)
+
+        hub._http = Session()
+        task = asyncio.create_task(hub._pull_loop())
+        try:
+            await asyncio.wait_for(done.wait(), 4)
+            fades = [(f.transition_ms, f.new_scene) for f in hub.frame_q if f.transition_ms]
+            assert fades == [(DREAM_FADE_MS, True)]
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            hub._encode_pool.shutdown()
+
+    asyncio.run(run())
+
+
+def test_a_new_shot_of_a_place_drifts_in_behind_the_pictures_before_it(monkeypatch):
+    import asyncio
+    import struct
+
+    monkeypatch.delenv("SPARKLIVE_LEGACY_HANDOFF", raising=False)
+
+    async def run():
+        hub = _studio_hub(0)
+        hub.video_subscribers[1] = []
+        hub.last_jpeg = b"ready"
+        hub._engine_scene_gen = 5
+        hub._live_world_mode = True
+        hub._active_chunk_frames = 32
+        hub.force_speech_pulls = 1
+        asked, done = [], asyncio.Event()
+        rgb = np.zeros((32, VIDEO_H, VIDEO_W, 3), np.uint8).tobytes()
+
+        class Response:
+            status = 200
+
+            def __init__(self, shot):
+                self.content = self
+                self.headers = {"x-sparklive-chunk-frames": "32", "x-sparklive-scene-gen": "5",
+                                "x-sparklive-live-world": "1", "x-sparklive-transition-ms": "1100" if shot else "0"}
+
+            async def readexactly(self, n):
+                return struct.pack("<4sIII", b"SAL1", 0, len(rgb), 0)
+
+            async def read(self):
+                return rgb
+
+            def release(self):
+                pass
+
+        class Session:
+            async def get(self, url):
+                asked.append(url)
+                if len(asked) == 3:
+                    done.set()
+                    await asyncio.sleep(9)
+                return Response(len(asked) == 2)
+
+        hub._http = Session()
+        task = asyncio.create_task(hub._pull_loop())
+        try:
+            await asyncio.wait_for(done.wait(), 4)
+            await asyncio.sleep(0.2)
+            fades = [(i, f.new_scene, f.clear_overlay_on_show) for i, f in enumerate(hub.frame_q) if f.transition_ms]
+            assert len(hub.frame_q) == 64
+            assert fades == [(32, True, False)]
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            hub._encode_pool.shutdown()
+
+    asyncio.run(run())
 
 
 def test_mid_idle_speech_return_and_resume_deliver_exact_engine_frames(monkeypatch):
@@ -652,10 +887,69 @@ def test_paired_sender_reports_use_one_media_clock_and_echo_the_right_id(monkeyp
         report = SimpleNamespace(sender_info=SimpleNamespace(ntp_timestamp=0, rtp_timestamp=999))
         asyncio.run(track._send_rtcp([report]))
         assert report.sender_info.rtp_timestamp == 456 + 2 * rate
-    video.track._t0 += 1
-    report = SimpleNamespace(sender_info=SimpleNamespace(ntp_timestamp=0, rtp_timestamp=123))
-    asyncio.run(video._send_rtcp([report]))
-    assert report.sender_info.rtp_timestamp == 123
+
+
+def test_no_picture_is_much_larger_than_the_others():
+    # A whole one every ten seconds, or a new scene, was five times the size of the rest. Then the
+    # caller's browser holds back every picture by a fifth of a second, and the voice with them.
+    import inspect
+    from gateway import webrtc_gateway as gateway
+    import av
+    from aiortc.codecs.h264 import H264Encoder
+
+    rng, rate = np.random.default_rng(3), 2_000_000
+    old, new = (np.kron(rng.integers(0, 255, (64, 64, 3), np.uint8), np.ones((8, 8, 1), np.uint8)) for _ in range(2))
+    asks = "target_bitrate" in inspect.signature(H264Encoder._encode_frame).parameters  # aiortc 1.18
+
+    def sizes(even):
+        class Encoder(H264Encoder):
+            pass
+        if even:
+            gateway._even_pictures(Encoder)
+        encoder, out = Encoder(), []
+        if not asks:
+            encoder.target_bitrate = rate
+        for i in range(300):
+            picture = np.roll(old if i < 260 else new, i % 16, axis=1)
+            frame = av.VideoFrame.from_ndarray(picture, format="rgb24").reformat(format="yuv420p")
+            frame.pts = i
+            nals = list(encoder._encode_frame(frame, force_keyframe=i == 280, target_bitrate=rate) if asks
+                        else encoder._encode_frame(frame, i == 280))
+            out.append((sum(map(len, nals)), any(nal[0] & 31 == 5 for nal in nals)))
+        encoder.reset()
+        assert encoder.codec is None
+        return [n for n, _ in out], [i for i, (_, whole) in enumerate(out) if whole]
+
+    before, whole = sizes(False)
+    assert 250 in whole and max(before[1:]) > rate / 8 * .08
+    after, whole = sizes(True)
+    assert 0 in whole and 280 in whole and 250 not in whole
+    assert max(after) <= rate / 8 * .08 * 1.1
+
+
+def test_a_late_picture_or_sound_carries_the_time_it_was_sent(monkeypatch):
+    # Stamped as if they were on time, all that follow look late. The caller's browser holds every
+    # one of them back by as much, and the voice with them, for the rest of the call.
+    import asyncio
+    from types import SimpleNamespace
+    from gateway import webrtc_gateway as gateway
+
+    now = [100.0]
+    monkeypatch.setattr(gateway, "_media_time", lambda: now[0])
+
+    async def sleep(seconds):
+        now[0] += seconds
+
+    monkeypatch.setattr(gateway.asyncio, "sleep", sleep)
+    for rate, step in ((gateway.VIDEO_FPS, 1), (gateway.OPUS_SR, gateway.OPUS_SAMPLES_PER_PKT)):
+        track, begun = SimpleNamespace(_t0=now[0], _pts=0), now[0]
+        for stall in (0, 0, .05, 0, 0, .21, 0, 0, 1.3, 0):
+            now[0] += stall
+            asyncio.run(gateway._keep_time(track, rate, step))
+            assert track._pts % step == 0
+            assert -.001 <= now[0] - begun - track._pts / rate <= .08
+            track._pts += step
+        assert track._t0 == begun
 
 def test_gateway_native_resolution_opt_out(monkeypatch):
     monkeypatch.setenv("SPARKLIVE_GLITTER_SCALE", "1")
@@ -866,6 +1160,20 @@ def test_pacing_spaces_video_fragments_with_a_per_picture_deadline(monkeypatch):
     asyncio.run(run())
     assert data == packets
     assert waits == [(n, .001) for n in (1, 2, 3, 4, 32, 33, 34, 35)]
+
+
+def test_a_browser_is_told_the_true_time_its_report_was_held(monkeypatch):
+    from types import SimpleNamespace
+    from gateway import webrtc_gateway as gateway
+
+    monkeypatch.setattr(gateway, "_media_time", lambda: 7.0)
+    other, library = object(), SimpleNamespace(time=time)
+    gateway._answer_in_real_time(library)
+    assert library.time.monotonic() == 7.0 and library.time.sleep is time.sleep
+    assert time.monotonic() != 7.0  # the rest of the program keeps its clock
+    changed = SimpleNamespace(time=other)
+    gateway._answer_in_real_time(changed)
+    assert changed.time is other  # a version that keeps time some other way is left alone
 
 
 def test_a_voice_over_starts_on_the_pictures_already_queued():

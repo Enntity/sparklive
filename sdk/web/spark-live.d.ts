@@ -33,6 +33,7 @@ export class SparkLiveClient extends EventTarget {
   startCamera(opts?: { intervalMs?: number; width?: number; height?: number }): Promise<void>;
   stopCamera(): Promise<void>;
   sendText(text: string, opts?: { attachCamera?: boolean }): void;
+  dream(show: "me" | "scene" | "home", text?: string): void;
   speak(text: string, opts?: SpeakOptions): Promise<Record<string, unknown>>;
   direct(opts?: DirectOptions): Promise<Record<string, unknown>>;
   bargeIn(): Promise<Record<string, unknown>>;

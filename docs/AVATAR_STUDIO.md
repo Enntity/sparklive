@@ -155,7 +155,7 @@ Repeat `--keep` for each approved reference, or omit it to audition all five. To
 
 ### Learned gestures
 
-Any avatar with a portrait and a bank can be asked for a gesture it does not have. Studio films it from the request, checks it like any other clip, plays it and keeps it in this machine's copy of the pack, so the next request plays at once and a restart keeps it. It takes about 20 seconds when the first take is good, and a minute or two when it is not. The conversation carries on meanwhile. The same model draws dreams, so filming waits while one is showing. The mind is told whether the gesture worked. Nothing is added to the pack the avatar came from. A registered avatar keeps its approved clips as they are.
+Any avatar with a portrait and a bank can be asked for a gesture it does not have. Studio paints the pose, looks at it, films through it and plays the film, about 6 to 9 seconds after the request. Then it looks at the film too. One that shows the gesture is kept in this machine's copy of the pack, so the next request plays at once and a restart keeps it. One that does not is filmed anew the next time. The conversation carries on meanwhile. The same model draws dreams, so filming waits while one is showing. The mind is told whether the gesture worked. Nothing is added to the pack the avatar came from. A registered avatar keeps its approved clips as they are.
 
 An avatar keeps 24 learned gestures (`SPARKLIVE_GESTURES_KEPT`). Past that, the one played longest ago is dropped. Standard moves and the clips an avatar came with are never dropped. Learned gestures play when someone asks for them, never as one of the avatar's own silent reactions.
 

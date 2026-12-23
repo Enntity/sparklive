@@ -100,6 +100,25 @@ class FirstRun(unittest.TestCase):
         self.assertIn("is not attached yet. Run the command above", form)  # and not called before it is there
         self.assertIn("Agent not attached", PAGE)
 
+    def test_captions_wait_for_the_voice_and_leave_the_mouth_free(self):
+        self.assertIn('else if (ev.type === "assistant.saying") setCaption(spoken(ev.text), { fade: 7000 });', PAGE)
+        for early in ("assistant.text_delta", "assistant.turn_end"):  # the words come seconds before the voice
+            self.assertRegex(PAGE, rf'ev\.type === "{early}"[^)]*&& !inStep\)')
+        self.assertIn("text.length > 110 ?", PAGE)
+        self.assertIn('if (!speaking && document.body.classList.contains("speaking")) endCaption();', PAGE)  # and leave with it
+
+    def test_nothing_covers_the_hands_while_the_caller_only_watches(self):
+        stir = PAGE[PAGE.index("function stir() {"):PAGE.index("function drawDock() {")]
+        for busy in ("!S.mic", '":is(.typing, .drawer)"', ":hover", ":focus-visible"):  # a muted caller always sees it
+            self.assertIn(busy, stir)
+        self.assertIn('body.replace("rest", "waking")', stir)  # the tap that brings the buttons back presses none
+        self.assertIn("body:is(.rest, .waking) #dock { pointer-events: none; }", PAGE)
+        self.assertIn("body.rest #dock { opacity: 0; }", PAGE)
+        dock = PAGE[PAGE.index("function drawDock() {"):PAGE.index("function countFrames(")]
+        self.assertIn("stir();", dock)
+        self.assertIn('body.classList.toggle("reaching", ', PAGE)  # and the picture is not faded out where hands are held up
+        self.assertIn("body.reaching #figure { --reach: 1; }", PAGE)
+
     def test_a_clip_played_or_made_by_hand_says_what_is_happening(self):
         motion = PAGE[PAGE.index("async function loadMotion("):PAGE.index("/* ---------- keys, boot ---------- */")]
         # play: by name, waiting for the engine to show it; the button pulses, then is lit while it plays
@@ -126,6 +145,29 @@ class FirstRun(unittest.TestCase):
         # a making this page did not start is shown too, and watched to its end
         self.assertIn("else if (busy && !S.forge) watchMaking();", motion)
         self.assertIn(".making { position: sticky;", PAGE)  # the line stays in view wherever the list is scrolled
+
+    def test_a_result_stays_on_screen_until_the_next_one_can_be_seen(self):
+        show = PAGE[PAGE.index("async function showJob("):PAGE.index("// The avatar dreams when it wants to")]
+        self.assertLess(show.index("preview ||= await previewOf("), show.index("card.replaceChildren("))
+        self.assertNotIn("hideResult();", show)  # nothing is cleared to make room
+        # the words that follow a picture already shown must not take its place while it loads
+        self.assertLess(show.index("if (!job.sources?.length && !job.artifacts?.length) return"), show.index("++showing"))
+        preview = PAGE[PAGE.index("async function previewOf("):PAGE.index("let showing")]
+        for kind in ("image\\/(png|jpeg|webp)", '"video/mp4"', "text\\/"):
+            self.assertIn(kind, preview)
+        self.assertIn("text.textContent =", preview)  # never markup
+
+    def test_the_stage_says_whether_the_avatar_is_dreaming(self):
+        self.assertIn('S.client.dream("scene", prompt);', PAGE)
+        # with the picture: the engine is already in the next scene while the last one still plays
+        self.assertIn('!["", "studio", "home"].includes(t.shown_scene ?? t.active_scene ?? "")', PAGE)
+        self.assertRegex(PAGE, r"body\.live-dream #figure \{ --open: 1; \}")
+        # The stage is the scene's: a result from before it steps aside, one that came since stays.
+        self.assertIn('if (state === "here" && showing === before) hideResult();', PAGE)
+        # in the header, where no shared result can cover it
+        self.assertIn('id="wake"', PAGE[PAGE.index('<div id="topRight">'):PAGE.index("</header>")])
+        self.assertNotIn("/v1/live/world", PAGE)  # one way in, whoever asks
+        self.assertLess(PAGE.index("function setDream(state)"), PAGE.index('$("wake").onclick'))
 
     def test_deleting_an_avatar_or_a_clip_is_asked_first(self):
         home = PAGE[PAGE.index("async function removeAvatar("):PAGE.index("async function goHome(")]

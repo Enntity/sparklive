@@ -59,26 +59,43 @@ class ToolSpec:
         }
 
 
+def _on_camera(name: str, description: str, /, **properties: dict[str, Any]) -> dict[str, Any]:
+    """A tool for something the caller sees the avatar do. The call carries it out; it never holds up the words."""
+    return ToolSpec(name, description, {"type": "object", "properties": properties, "required": list(properties)},
+                    handler=lambda _: None).to_openai_schema()
+
+
+def _words(limit: int, about: str) -> dict[str, Any]:
+    return {"type": "string", "maxLength": limit, "description": about}
+
+
 def gesture_tool(moves: list[str]) -> dict[str, Any]:
     """The tool a mind asks for a gesture with, one the avatar has or one it is to learn."""
-    def words(limit: int, about: str) -> dict[str, Any]:
-        return {"type": "string", "maxLength": limit, "description": about}
+    return _on_camera(
+        "gesture",
+        "Make a gesture on camera when the caller asks for one. You can make any gesture at all. "
+        f"You already know: {', '.join(moves) or 'none'}. Any other appears a few seconds after you ask for it.",
+        comment=_words(140, "What you say as you get ready to do it, under 10 words. The caller sees the gesture right after."),
+        name=_words(40, "Exactly the gesture asked for, in one to three words"),
+        description=_words(300, "Under 15 words: what the camera sees you do, such as: "
+                           "raises both open hands beside the face and wiggles the fingers, big grin. "
+                           "The picture is only your head and shoulders, so hands go up beside or in front of the face"),
+    )
 
-    return ToolSpec(
-        name="gesture",
-        description="Make a gesture on camera when the caller asks for one. You can make any gesture at all. "
-        f"You already know: {', '.join(moves) or 'none'}. Any other takes you a moment to learn.",
-        parameters={
-            "type": "object",
-            "properties": {
-                "comment": words(140, "What you say as you do it, under 8 words. For one you have to learn, say it will take you a moment."),
-                "name": words(40, "Exactly the gesture asked for, in one to three words"),
-                "description": words(300, "Up to 20 words directing an actor: what the hands, head and face do"),
-            },
-            "required": ["comment", "name", "description"],
-        },
-        handler=lambda _: None,
-    ).to_openai_schema()
+
+def dream_tool(kinds: list[str]) -> dict[str, Any]:
+    """The tool a mind changes the picture with: itself elsewhere, a scene to talk over, or home again."""
+    about = {"me": "me: you, talking, but in another place, other clothes, other hair, other light, whatever you like. ",
+             "scene": "scene: you leave the picture, and any place, creature or story you describe plays as live video while you talk. "}
+    return _on_camera(
+        "dream",
+        "Dream on camera: change what the caller sees, when they ask or when you want to take them somewhere. "
+        f"{''.join(about[k] for k in kinds)}home: wake up in your own room, as yourself.",
+        comment=_words(140, "What you say as it begins, under 12 words. It drifts in within a few seconds"),
+        show={"type": "string", "enum": [*kinds, "home"]},
+        description=_words(500, "What the camera sees, in one vivid sentence under 30 words. For me: where you are, what you wear, "
+                           "your hair, the light. For scene: the place, who or what is in it and how it moves. Empty for home"),
+    )
 
 
 @dataclass

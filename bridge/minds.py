@@ -304,6 +304,7 @@ def presentation_for(mind: dict[str, Any], motions: dict[str, Any] | None = None
         "surface": "voice_chat",
         "avatar": {
             "packId": mind["slug"],
+            "dreams": list((motions or {}).get("dreams") or ()),  # "me": itself elsewhere, "scene": anything, painted live
             "displayName": mind.get("name") or mind["slug"],
             "continuousPresence": True,
             "idleMoods": list(MOODS),
@@ -311,6 +312,7 @@ def presentation_for(mind: dict[str, Any], motions: dict[str, Any] | None = None
             "audioEmotions": list(MOODS),
             "emotions": [c["id"] for c in clips if c.get("category") == "emotion"],
             "gestures": [c["id"] for c in clips if c.get("category") == "gesture"],
+            "working": {c["id"]: c["work"] for c in clips if c.get("work")},  # what it does while a job runs
             "learnsGestures": bool((motions or {}).get("learns")),  # any other is filmed when it is asked for
             "learned": list((motions or {}).get("learned") or ()),  # shown when asked for, never of its own accord
         },

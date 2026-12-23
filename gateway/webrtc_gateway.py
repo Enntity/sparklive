@@ -19,6 +19,7 @@ Key real-time hardening:
 import argparse
 import asyncio
 import base64
+import contextlib
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ import mimetypes
 import re
 import io
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -36,6 +38,7 @@ import ssl
 import struct
 import sys
 import time
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 # Each WebRTC encoder has its own worker pool. Do not let the two BLAS
@@ -50,11 +53,28 @@ from aiohttp import web
 import numpy as np
 from PIL import Image, ImageOps
 
+
+def _even_pictures(encoder: type) -> None:
+    """Keep every picture near the size of the others: none over 80 ms' worth of the bitrate, and a whole
+    one only when the browser asks. After one large picture a browser holds all that follow back by up to
+    a quarter of a second, to be ready for the next, and the voice with them."""
+    def codec(self):
+        codec = self.__dict__.get("codec")
+        if codec is not None and not codec.is_open:  # aiortc is still setting it up
+            rate = codec.bit_rate or 0
+            codec.gop_size = 1 << 30
+            codec.options = {**codec.options, "maxrate": str(rate), "bufsize": str(rate * 80 // 1000)}
+        return codec
+
+    encoder.codec = property(codec, lambda self, codec: self.__dict__.update(codec=codec))
+
+
 ENABLE_WEBRTC = os.environ.get("SPARKLIVE_ENABLE_WEBRTC", "1") != "0"
 if ENABLE_WEBRTC:
     try:
         import av
         from aiortc import MediaStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
+        from aiortc import rtcrtpreceiver as aiortc_rtcrtpreceiver
         from aiortc.codecs import get_capabilities, h264 as aiortc_h264, vpx as aiortc_vpx
 
         aiortc_vpx.DEFAULT_BITRATE = 4_000_000
@@ -63,6 +83,7 @@ if ENABLE_WEBRTC:
         aiortc_h264.DEFAULT_BITRATE = 4_000_000
         aiortc_h264.MIN_BITRATE = 2_000_000
         aiortc_h264.MAX_BITRATE = 4_000_000 if os.getenv("SPARKLIVE_GLITTER_SCALE", "2") == "2" else 8_000_000
+        _even_pictures(aiortc_h264.H264Encoder)
     except Exception:
         ENABLE_WEBRTC = False
 
@@ -84,6 +105,17 @@ def _select_media_clock():
 
 _media_time = _select_media_clock()
 
+
+def _answer_in_real_time(receiver) -> None:
+    """A browser learns the round trip from how long its report was held here. A slewing clock misstates
+    that by up to 300 ms, and once a few packets were sent again the browser waits that much longer for
+    every picture, and for the voice."""
+    if getattr(receiver, "time", None) is time and _media_time is not time.monotonic:
+        receiver.time = SimpleNamespace(**{**vars(time), "monotonic": _media_time})
+
+
+if ENABLE_WEBRTC:
+    _answer_in_real_time(aiortc_rtcrtpreceiver)
 
 VIDEO_FPS = 25
 VIDEO_W = 512
@@ -107,6 +139,8 @@ UNREACHABLE_PREFIXES = ("10.100.", "172.17.", "172.18.", "172.19.")
 
 
 _SILENCE = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
+DREAM_FADE_MS = 1100  # into a scene, from one to another, and home again
+SCENE_WAITS = 3  # a scene whose first picture carried no mark is taken as shown after so many looks
 
 
 @dataclass(slots=True)
@@ -118,6 +152,7 @@ class PreparedFrame:
     is_speaking: bool
     transition_ms: int = 0
     clear_overlay_on_show: bool = False
+    new_scene: bool = False  # the first of a dream, or of the way back from one
 
 
 @dataclass(slots=True)
@@ -198,6 +233,31 @@ def _match_raster(rgb: np.ndarray, target: np.ndarray) -> np.ndarray:
     return np.asarray(Image.fromarray(rgb).resize(
         (target.shape[1], target.shape[0]), Image.Resampling.BILINEAR
     ), dtype=np.uint8)
+
+
+def drift(old: np.ndarray, new: np.ndarray, t: float) -> np.ndarray:
+    """One picture turning into the next the way dreams begin and end: both ripple and glow while they change over."""
+    mix = Image.blend(Image.fromarray(old), Image.fromarray(new), t * t * (3.0 - 2.0 * t))
+    depth = math.sin(math.pi * t)
+    if depth < 0.01:
+        return np.asarray(mix)
+    w, h = mix.size
+    glow = mix.resize((w // 20, h // 20), Image.Resampling.BOX).point(lambda v: min(255, int(v * 1.15) + 10))
+    soft = Image.blend(mix, glow.resize((w, h), Image.Resampling.BICUBIC), 0.6 * depth)
+    pixels = np.asarray(soft.convert("RGBX")).view(np.uint32)[..., 0]
+    sway = np.rint(0.014 * w * depth * np.sin(2 * np.pi * (2.5 * np.arange(h) / h + t))).astype(np.intp)
+    columns = np.clip(np.arange(w) + sway[:, None], 0, w - 1)
+    return np.take_along_axis(pixels, columns, 1)[..., None].view(np.uint8)[..., :3].copy()
+
+
+def change_over(old: np.ndarray, new: np.ndarray | None, jpg: bytes, t: float, drifts: bool) -> tuple[np.ndarray, bytes]:
+    """The picture this far from the old one to the new, which may only be there as a JPEG."""
+    if new is None:
+        new = _decode_jpeg_to_rgb(jpg)
+    old = _match_raster(old, new)
+    rgb = drift(old, new, t) if drifts else np.asarray(
+        Image.blend(Image.fromarray(old), Image.fromarray(new), t * t * (3.0 - 2.0 * t)))
+    return rgb, encode_jpeg_rgb(rgb, quality=88, subsampling=2)
 
 
 def _decode_jpeg_to_rgb(jpg: bytes) -> np.ndarray:
@@ -385,6 +445,16 @@ def _pace_video_bursts(sender):
     transport._send_rtp = paced
 
 
+async def _keep_time(track, rate: int, step: int) -> None:
+    """Wait for the next frame's moment. After a stall it carries the time it is sent. As one that
+    was due earlier, it would have the browser hold back all that follow, and the voice with them."""
+    late = _media_time() - track._t0 - track._pts / rate
+    if late < 0:
+        await asyncio.sleep(-late)
+    elif late > .08:
+        track._pts += round(late * rate / step) * step
+
+
 def _pair_report_clocks(video_sender, audio_sender):
     """Use one sample clock for both WebRTC sender reports on a slewing VM.
 
@@ -404,10 +474,9 @@ def _pair_report_clocks(video_sender, audio_sender):
     def bind(sender, rate):
         original = sender._send_rtcp
         origin = None
-        track_start = None
 
         async def send(packets):
-            nonlocal origin, track_start
+            nonlocal origin
             for packet in packets:
                 info = getattr(packet, "sender_info", None)
                 if info is None:
@@ -415,13 +484,11 @@ def _pair_report_clocks(video_sender, audio_sender):
                 elapsed = _media_time() - started
                 ticks = round(elapsed * rate)
                 # aiortc extrapolates from the last encode completion. Only
-                # sample that mapping once per uninterrupted track timeline.
-                # Subsequent reports advance at the actual RTP sample rate,
-                # even when a large keyframe takes longer to compress.
-                epoch = getattr(sender.track, "_t0", None)
-                if origin is None or epoch != track_start:
+                # sample that mapping once. Subsequent reports advance at the
+                # actual RTP sample rate, even when a large keyframe takes
+                # longer to compress.
+                if origin is None:
                     origin = info.rtp_timestamp - ticks
-                    track_start = epoch
                 info.rtp_timestamp = (origin + ticks) & 0xffffffff
                 info.ntp_timestamp = ntp + round(elapsed * (1 << 32))
                 # Match the report ID echoed by the remote peer for RTT.
@@ -543,9 +610,11 @@ class GlitterMediaHub:
         self.frame_q: deque[PreparedFrame] = deque(maxlen=240)
         self._active_chunk_frames: int = CHUNK_FRAMES
         self._live_world_mode: bool = False
+        self.voice_frames = 0
         self._scene_gen: int = 0
         self._engine_scene_gen: int = 0
         self._trans_from_rgb: np.ndarray | None = None
+        self._trans_drifts = False
         self._trans_waiting_new: bool = False
         self._trans_pending_cut: bool = False
         self._trans_pending_barge: bool = False
@@ -597,6 +666,7 @@ class GlitterMediaHub:
         self._pending_tail_frames = 0
         self._tail_task: asyncio.Task | None = None
         self._pending_async_scene = False
+        self._scene_fade_owed = False  # a new scene's first block can be talked over before it shows
         self._last_trans_rgb: np.ndarray | None = None
         self.pull_chunks_total = 0
         self._detail = os.getenv("SPARKLIVE_GLITTER_SCALE", "2") == "2"
@@ -604,6 +674,9 @@ class GlitterMediaHub:
         self.detail_ms = self.detail_kernel_ms = self.detail_read_ms = 0.0
         self.detail_frames = self.detail_profiled_frames = 0
         self.telemetry: dict = {"ok": False, "state": "booting"}
+        self._tel_wake = asyncio.Event()
+        self._shown_scene = ""
+        self._scene_waits = 0  # how often the engine was found in a scene that is not on the stage yet
         self.datachannels: set = set()
         self.pcs: set = set()
         self._peer_tasks: dict[object, set[asyncio.Task]] = {}
@@ -766,6 +839,9 @@ class GlitterMediaHub:
         dissolving directly from any active overlay photo/video or the previous live frame."""
         if frame.transition_ms <= 0:
             return
+        if frame.new_scene:
+            self._scene_waits = SCENE_WAITS
+            self._tel_wake.set()
         if frame.clear_overlay_on_show and self._has_overlay_media():
             snap_rgb = self._snapshot_displayed_rgb(now_tick)
             self._reset_overlay_media()
@@ -773,6 +849,7 @@ class GlitterMediaHub:
             snap_rgb = self._snapshot_current_rgb()
         if snap_rgb is not None:
             self._trans_from_rgb = snap_rgb
+            self._trans_drifts = frame.new_scene
             self._trans_dur = max(0.08, min(1.5, float(frame.transition_ms) / 1000.0))
             self._trans_start = now_tick - (0.5 / VIDEO_FPS)
             self._trans_waiting_new = False
@@ -986,6 +1063,10 @@ class GlitterMediaHub:
             n += 1
         return n
 
+    def voice_frames_due(self) -> int:
+        """Pairs of voice sent so far, once those already queued have gone too."""
+        return self.voice_frames + sum(pair.is_speaking for pair in self.frame_q)
+
     def _voice_ahead(self) -> int:
         """Pairs until the queued voice ends."""
         return next((i for i in range(len(self.frame_q), 0, -1) if self.frame_q[i - 1].is_speaking), 0)
@@ -1010,6 +1091,7 @@ class GlitterMediaHub:
                 pair = slot(picture)
                 pair.rgb, pair.jpeg = new.rgb, new.jpeg
                 pair.transition_ms, pair.clear_overlay_on_show = new.transition_ms, new.clear_overlay_on_show
+                pair.new_scene = new.new_scene
                 picture += 1
             if new.is_speaking:
                 pair = slot(voice)
@@ -1593,6 +1675,7 @@ class GlitterMediaHub:
                 pkts48 = frame.pcm48_pkts
                 pcm44 = frame.pcm44
                 is_spk = frame.is_speaking
+                self.voice_frames += is_spk
                 self._last_broadcast_was_speaking = is_spk
                 self._used_idle_pingpong = False
                 if not is_spk and frame.jpeg:
@@ -1611,7 +1694,7 @@ class GlitterMediaHub:
 
             disp_rgb = self.last_rgb
             disp_jpeg = self.last_jpeg
-            self._last_trans_rgb = None
+            changing = None
             if self._trans_from_rgb is not None and not self._trans_waiting_new and disp_jpeg:
                 if self._trans_start <= 0.0:
                     self._trans_start = now_tick
@@ -1620,19 +1703,13 @@ class GlitterMediaHub:
                     self._trans_from_rgb = None
                     self._trans_start = 0.0
                 else:
-                    t_clamped = max(0.0, t_tr)
-                    alpha_tr = t_clamped * t_clamped * (3.0 - 2.0 * t_clamped)
-                    new_rgb = (
-                        disp_rgb
-                        if (self.has_live_rgb and disp_rgb is not None and frame is not None and frame.rgb is not None)
-                        else _decode_jpeg_to_rgb(disp_jpeg)
-                    )
-                    disp_rgb = (
-                        (1.0 - alpha_tr) * _match_raster(self._trans_from_rgb, new_rgb).astype(np.float32)
-                        + alpha_tr * new_rgb.astype(np.float32)
-                    ).clip(0, 255).astype(np.uint8)
-                    self._last_trans_rgb = disp_rgb
-                    disp_jpeg = encode_jpeg_rgb(disp_rgb, quality=88, subsampling=2)
+                    raw = self.has_live_rgb and disp_rgb is not None and frame is not None and frame.rgb is not None
+                    # In a thread. Under load it can take longer than a frame, and this loop sends the voice.
+                    disp_rgb, disp_jpeg = await asyncio.get_running_loop().run_in_executor(
+                        None, change_over, self._trans_from_rgb, disp_rgb if raw else None, disp_jpeg,
+                        max(0.0, t_tr), self._trans_drifts)
+                    changing = disp_rgb
+            self._last_trans_rgb = changing
 
             out_rgb, out_jpeg, pcm44, pkts48, is_spk = self.compose_output_tick(
                 disp_rgb,
@@ -1802,6 +1879,8 @@ class GlitterMediaHub:
                     buf_qs += "&upscale=2&progressive=1"
                 # Always. A reply can be committed while this request is on its way.
                 buf_qs += f"&idle={self._spare_idle()}"
+                if self._live_world_mode:
+                    buf_qs += f"&pictures={sum(map(self._pictured, self.frame_q))}"
                 if self._unshown:
                     buf_qs += f"&dropped={self._unshown}"
                     self._unshown = 0
@@ -1859,6 +1938,7 @@ class GlitterMediaHub:
                     scene_changed_on_engine = (prev_eg > 0 and hdr_scene_gen != prev_eg)
                     if scene_changed_on_engine:
                         self._pending_async_scene = False
+                        self._scene_fade_owed = hdr_trans_ms > 0
                     if hdr_chunk_f > 0:
                         lw_opt = (hdr_live_world == "1") if hdr_live_world in ("0", "1") else None
                         self.note_engine_chunk_frames(hdr_chunk_f, live_world=lw_opt)
@@ -1875,6 +1955,11 @@ class GlitterMediaHub:
                 # Drop a stale silent chunk that was already in flight when a scene switch occurred
                 if not is_speaking and scene_gen != self._scene_gen and not scene_changed_on_engine:
                     continue
+                # A place changes to a new shot of itself behind the pictures already queued.
+                new_shot = (hdr_trans_ms > 0 and rgb_len > 0 and self._live_world_mode and not scene_changed_on_engine
+                            and not self._scene_fade_owed and not self._trans_pending_cut)
+                if new_shot:
+                    hdr_trans_ms = 0
                 # Determine frame-accurate transition for THIS chunk's Frame 0 (`head[0]`):
                 cut_trans_ms = 0
                 if not is_speaking and self._trans_pending_barge and self._barge_gen == barge_gen:
@@ -1885,11 +1970,11 @@ class GlitterMediaHub:
                     # apply a crisp 120 ms crossfade directly into the new reply!
                     self._trans_pending_barge = False
                     cut_trans_ms = max(80, min(320, hdr_trans_ms if hdr_trans_ms > 0 else 120))
-                if scene_changed_on_engine:
+                if scene_changed_on_engine or self._scene_fade_owed:
                     self._trans_pending_cut = False
                     self._force_scene_pull = False
-                    if hdr_trans_ms > 0:
-                        cut_trans_ms = max(cut_trans_ms, max(80, min(1500, hdr_trans_ms)))
+                    if self._scene_fade_owed:
+                        cut_trans_ms = DREAM_FADE_MS
                 elif self._trans_pending_cut and scene_gen == self._scene_gen:
                     if hdr_scene_gen == 0 or hdr_trans_ms > 0:
                         self._trans_pending_cut = False
@@ -1939,7 +2024,7 @@ class GlitterMediaHub:
                         self.note_engine_chunk_frames(n_frames)
                 # Only align contiguous FlashHead blocks. Never bridge across
                 # a scene switch, dropped idle tail, overlay or interruption.
-                stamp = (barge_gen, flush_gen, scene_gen)
+                stamp = (barge_gen, flush_gen)
                 studio = (self._active_chunk_frames == 24 and not self._live_world_mode
                           and not self._has_overlay_media() and frames_rgb is not None)
                 if generation != stamp or cut_trans_ms or scene_changed_on_engine or not studio:
@@ -1981,7 +2066,7 @@ class GlitterMediaHub:
                         frames_rgb, correction = await loop.run_in_executor(
                             self._encode_pool, release_slice, speech_end, correction, frames_rgb
                         )
-                    if stamp != (self._barge_gen, self._flush_gen, self._scene_gen):
+                    if stamp != (self._barge_gen, self._flush_gen):
                         idle_end = speech_end = correction = previous = motion = last_clip = None
                         continue
                     if frames_rgb is not original:
@@ -2025,13 +2110,17 @@ class GlitterMediaHub:
                 if cut_trans_ms > 0 and head:
                     head[0].transition_ms = cut_trans_ms
                     head[0].clear_overlay_on_show = True
+                    head[0].new_scene = self._scene_fade_owed
+                elif new_shot and head:
+                    head[0].transition_ms, head[0].new_scene = DREAM_FADE_MS, True
                 if (self._cut_in_flight(barge_gen, is_speaking, n_frames)
-                        or progressive and stamp != (self._barge_gen, self._flush_gen, self._scene_gen)):
+                        or progressive and stamp != (self._barge_gen, self._flush_gen)):
                     continue
                 if self._flush_gen == flush_gen:
                     if entering_speech and studio and not cut_trans_ms and head and self.has_live_rgb:
                         self._idle_trimmed += self._retire_still_tail()
                     self._enqueue(head)
+                    self._scene_fade_owed = False
                     if head:
                         self._broadcast_wake.set()
                     if progressive:
@@ -2043,7 +2132,7 @@ class GlitterMediaHub:
                             started = time.monotonic()
                             raw = await resp.content.readexactly(count * frame_bytes)
                             self.detail_read_ms += (time.monotonic() - started) * 1000
-                            if stamp != (self._barge_gen, self._flush_gen, self._scene_gen):
+                            if stamp != (self._barge_gen, self._flush_gen):
                                 self._cut_in_flight(barge_gen, True, n_frames - i)
                                 break
                             part = np.frombuffer(raw, np.uint8).reshape(count, side, side, 3)
@@ -2068,7 +2157,7 @@ class GlitterMediaHub:
                                 p48_all[i * 2 * OPUS_SAMPLES_PER_PKT:], 0, count, True,
                                 need_jpeg, need_webrtc, max(0, keep_rgb_until - i)
                             )
-                            if stamp != (self._barge_gen, self._flush_gen, self._scene_gen):
+                            if stamp != (self._barge_gen, self._flush_gen):
                                 self._cut_in_flight(barge_gen, True, n_frames - i)
                                 break
                             self.frame_q.extend(batch)
@@ -2110,6 +2199,14 @@ class GlitterMediaHub:
                 if resp is not None:
                     resp.release()
 
+    def _scene_on_stage(self, scene: str) -> str:
+        """The scene viewers see. The engine is ahead of it by the pictures already queued."""
+        if scene == self._shown_scene or self._scene_waits >= SCENE_WAITS or not self.has_active_viewers():
+            self._shown_scene, self._scene_waits = scene, 0
+        else:
+            self._scene_waits += 1
+        return self._shown_scene
+
     async def _telemetry_loop(self):
         assert self._http is not None
         while True:
@@ -2117,6 +2214,7 @@ class GlitterMediaHub:
                 async with self._http.get(f"{self.engine_url}/health", timeout=aiohttp.ClientTimeout(total=4.0)) as r:
                     if r.status == 200:
                         self.telemetry = await r.json()
+                        self.telemetry["shown_scene"] = self._scene_on_stage(str(self.telemetry.get("active_scene") or ""))
                         self.telemetry["buf_frames"] = len(self.frame_q)
                         self.telemetry["webrtc_peers"] = len(self.pcs)
                         self.telemetry["ws_viewers"] = len(self.ws_clients)
@@ -2154,7 +2252,12 @@ class GlitterMediaHub:
                 raise
             except Exception:
                 pass
-            await asyncio.sleep(1.0 if self.has_active_viewers() else 2.5)
+            seen = self.telemetry
+            painting = seen.get("dream_staging") and seen.get("active_scene") == seen.get("shown_scene")
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._tel_wake.wait(),
+                                       2.5 if not self.has_active_viewers() else 0.1 if painting else 1.0)
+            self._tel_wake.clear()
 
 
 AtlasMediaHub = GlitterMediaHub  # backward-compatible alias
@@ -2179,12 +2282,7 @@ if ENABLE_WEBRTC:
             super().stop()
 
         async def recv(self):
-            target = self._t0 + self._pts / VIDEO_FPS
-            delay = target - _media_time()
-            if delay > 0:
-                await asyncio.sleep(delay)
-            elif delay < -0.08:
-                self._t0 = _media_time() - self._pts / VIDEO_FPS
+            await _keep_time(self, VIDEO_FPS, 1)
             arr = self.q.popleft() if self.q else self.hub.last_rgb
             frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
             frame.pts = self._pts
@@ -2209,12 +2307,7 @@ if ENABLE_WEBRTC:
             super().stop()
 
         async def recv(self):
-            target = self._t0 + self._pts / OPUS_SR
-            delay = target - _media_time()
-            if delay > 0:
-                await asyncio.sleep(delay)
-            elif delay < -0.08:
-                self._t0 = _media_time() - self._pts / OPUS_SR
+            await _keep_time(self, OPUS_SR, OPUS_SAMPLES_PER_PKT)
             pcm = self.q.popleft() if self.q else np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
             frame = av.AudioFrame.from_ndarray(pcm.reshape(1, -1), format="s16", layout="mono")
             frame.sample_rate = OPUS_SR

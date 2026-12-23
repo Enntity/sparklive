@@ -18,7 +18,7 @@ COLORS = {
 }
 
 
-def edit_portrait(engine: str, portrait: bytes, color: str, seed: int = 42):
+def edit_portrait(engine: str, portrait: bytes, color: str, seed: int = 0):
     if color not in COLORS:
         raise ValueError("Select a Studio backdrop")
     # Qwen Image 2.1 often interprets other colored "screens" as a
@@ -48,7 +48,7 @@ def edit_portrait(engine: str, portrait: bytes, color: str, seed: int = 42):
     return raw, seed
 
 
-def edit_reference(engine: str, portrait: bytes, prompt: str, seed: int = 42):
+def edit_reference(engine: str, portrait: bytes, prompt: str, seed: int = 0):
     from PIL import Image
 
     if not prompt.strip() or not 0 <= seed < 2**31:
@@ -95,7 +95,7 @@ def configure(parser, *, custom=False):
         parser.add_argument("--prompt", required=True)
     else:
         parser.add_argument("--color", choices=COLORS, default="charcoal")
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seed", type=int, default=0, help="0 picks a new one")
     parser.add_argument("--glitter-url", default="http://127.0.0.1:8791")
     parser.set_defaults(func=run)
 

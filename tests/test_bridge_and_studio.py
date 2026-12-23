@@ -343,10 +343,11 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         bridge = self.app[VOICE_BRIDGE_KEY]
         asked, filmed = [], threading.Event()
 
-        def learn(entity, name, description):
+        def learn(entity, name, description, show, scene):
             asked.append((name, description))
             filmed.wait(5)
-            return "blow-a-kiss"
+            show("blow-a-kiss", True)
+            return True
 
         bridge.learn_gesture = learn
         async with self.client.post("/v1/bridge/config", json={"kind": "agent-ws"}) as r:

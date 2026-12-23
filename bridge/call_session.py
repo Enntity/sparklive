@@ -21,14 +21,17 @@ import base64
 from collections import deque
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
+import hashlib
 import io
 import ipaddress
 from urllib.parse import urlsplit
 import json
 import math
 import os
+import random
 import re
 import struct
+import textwrap
 import time
 import uuid
 import wave
@@ -57,7 +60,7 @@ from .embodiment import (
     TONE_TO_DIRECTIVE,
     VOICE_TONE_CRITERIA,
 )
-from .tool_runner import BackgroundTask, BackgroundToolManager, gesture_tool, parse_tool_arguments
+from .tool_runner import BackgroundTask, BackgroundToolManager, dream_tool, gesture_tool, parse_tool_arguments
 from .turn_engine import AtdTurnDetector, HybridFastVAD, TurnEvent
 
 _AUTO_SYNTH_CUE_PREFIX_RE = re.compile(
@@ -202,6 +205,72 @@ def covers_turn(heard: str, final: str) -> bool:
     return same >= 4 and same >= 0.6 * max(len(a), len(b))
 
 
+SCENE_ARRIVES = 12.0  # seconds a painted scene has before its story is told without it
+
+# Said to show that one is listening, and to take the word.
+_ASIDES = frozenset("ah aha awesome cool ha haha hm hmm huh mhm mm mmhm mmhmm mmm nice oh okay ok right sure uh um "
+                    "uhhuh wow yeah yep yes".split())
+_STOPS = frozenset("actually but hang hey hold no pause sorry stop wait".split())
+
+
+_ADDRESSED = re.compile(r"\b((?:hi|hey|hello|thanks|thank you|(?:good)?bye|good (?:morning|afternoon|evening|night))[ ,]+)"
+                        r"((?-i:[A-Z])[a-z]+)\b", re.I)
+
+
+def by_name(text: str, name: str) -> str:
+    """Speech recognition does not know the avatar's name. In a greeting, a name that sounds like it is it."""
+    def sound(word: str) -> tuple[bool, str]:
+        word = word.lower()
+        return word[0] in "aeiou", re.sub(r"(.)\1+", r"\1", re.sub(r"[aeiouyhw]", "", word))
+
+    own = re.split(r"[^a-z]", name.lower())[0]
+    return _ADDRESSED.sub(lambda m: m[1] + own.capitalize() if own and sound(m[2]) == sound(own) else m[0], text)
+
+
+def caption_pages(said: list[str]) -> list[str]:
+    """What is said, in captions of two lines: whole sentences, and a long one in even parts."""
+    pages: list[str] = []
+    for segment in re.split(r"(?<=[.!?…])\n", "\n".join(said)):
+        segment, page = segment.replace("\n", " "), ""
+        for sentence in re.split(r"(?<=[.!?…]) +", segment):
+            if len(page) + len(sentence) < 100:
+                page = f"{page} {sentence}".strip()
+                continue
+            parts = -(-len(sentence) // 100)
+            *whole, page = [page] * bool(page) + textwrap.wrap(sentence, min(100, len(sentence) // parts + 8))
+            pages += whole
+        pages += [page] * bool(page)
+    return pages
+
+
+def plain_words(text: str) -> list[str]:
+    return re.findall(r"\w+", re.sub(r"['’-]", "", text.lower()))
+
+
+@dataclass
+class Reply:
+    """What the avatar has been given to say to one turn, and how much voice had been sent before it."""
+    user_text: str
+    start: int
+    said: list[str] = field(default_factory=list)
+    kept: bool = False  # already in the history, whole
+    aside: bool = False  # said between turns: nobody's answer, so an interruption cuts no exchange short
+
+    def heard(self, sent: int) -> str:
+        """The words that much voice covers, at some 16 characters a second."""
+        text, count = " ".join(self.said), max(0, sent - self.start) * 16 // 25
+        return text if count >= len(text) else text[:count + 1].rpartition(" ")[0]
+
+    def line(self, sent: int) -> tuple[str, bool]:
+        """The caption for that much voice, and whether it is the last. Nothing before the first word."""
+        heard, end, page = self.heard(sent), -1, ""
+        for page in caption_pages(self.said) if heard else ():
+            end += len(page) + 1
+            if len(heard) <= end:
+                break
+        return page, bool(heard) and heard == " ".join(self.said)
+
+
 @dataclass
 class SpeculativeDraft:
     """In-flight eager turn draft: runs STT + tone + LLM streaming while holding TTS & tools."""
@@ -306,8 +375,9 @@ class VoiceCallBridge:
         self._energy_posts: set[asyncio.Task[Any]] = set()
         self._aux_tasks: set[asyncio.Task[Any]] = set()
         self.history: list[dict[str, str]] = []
-        self._call_job_id = ""
-        self._motion_job = ""
+        self._call_job_id = self._worked_with = ""  # the job in hand, and the move made for it
+        self._answers: list[str] = []  # jobs whose answer waits for a quiet moment, first come first told
+        self.work_gesture_seconds = 8.0
         self._pause_task: asyncio.Task | None = None
         self._pause_after = float(os.getenv("SPARKLIVE_CALL_PAUSE_SECONDS", "1.0"))
         self._pause_cooldown = 0
@@ -373,6 +443,12 @@ class VoiceCallBridge:
         self.learn_gesture: Any = None  # slug, name, description -> clip to play (studio), set by the gateway
         self._learning: set[tuple[str, str]] = set()
         self._moves: list[str] | None = None  # the gestures of an avatar that can learn others
+        self._dreams: list[str] = []  # what this avatar can dream: itself elsewhere ("me"), a painted "scene"
+        self.dream_seconds = 45.0  # one that has not appeared by then is not coming
+        self._dream = ""  # the scene asked for last
+        self._dreamt: dict[str, str] = {}  # which kind each one is
+        self._reply: Reply | None = None  # the one being spoken
+        self._weighing: asyncio.Task[bool] | None = None  # was that sound an interruption?
         self._learned: dict[str, Any] = {}  # the last one it set out to learn in this call, and whether it did
         self._mind_sig: tuple[Any, ...] | None = None
         self._config_without_mind: dict[str, Any] | None = None
@@ -572,6 +648,7 @@ class VoiceCallBridge:
         from .minds import adapter_config_for, presentation_for
         avatar = presentation_for({"slug": entity}, motions)["avatar"]
         self._moves = list(avatar["gestures"]) if avatar["learnsGestures"] else None
+        self._dreams = avatar["dreams"]
         if mind is not None:
 
             if self._config_without_mind is None:
@@ -656,6 +733,8 @@ class VoiceCallBridge:
         immediately halting audio + talking video and transitioning into attentive listening.
         """
         self._drop_pause()
+        reply, self._reply = self._reply, None
+        heard = reply.heard(getattr(self.hub, "voice_frames", 0)) if reply else ""
         self._barge_epoch += 1
         self.embodiment.clear_delivery()
         self._cancel_speculative_draft(reason=reason)
@@ -679,6 +758,13 @@ class VoiceCallBridge:
             except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
                 pass
         await self.adapter.notify_barge_in()
+        if reply and not reply.aside:
+            await self.adapter.note_heard(heard)
+            if policy(self.adapter).get("retainTranscript", True):
+                if reply.kept:
+                    self.history[-2:] = []
+                self.history += [{"role": role, "content": text} for role, text in
+                                 (("user", reply.user_text), ("assistant", heard)) if text]
         try:
             http = await self._session()
             await http.post(
@@ -743,7 +829,10 @@ class VoiceCallBridge:
 
     def _scene_words(self) -> str:
         """The words of the dream or scene the call is in now. "" in the avatar's own room."""
-        return self.scenes.get(str((getattr(self.hub, "telemetry", None) or {}).get("active_scene") or ""), "")
+        return self.scenes.get(self._active_scene(), "")
+
+    def _active_scene(self) -> str:
+        return str((getattr(self.hub, "telemetry", None) or {}).get("active_scene") or "")
 
     def _split_prompt_context(
         self, *, identity: str, social_note: str, bg_ctx: str
@@ -756,10 +845,9 @@ class VoiceCallBridge:
         if scene:
             scene = f'You and the caller are now in this scene, which you both see: "{scene}"'
         learned = self._learned and (
-            f"You have since learned the gesture '{self._learned['name']}' and shown it to the caller."
+            f"The caller has now seen you make the gesture '{self._learned['name']}'."
             if self._learned["learned"] else
-            f"You tried to learn the gesture '{self._learned['name']}' and could not get it right, so the caller "
-            "has not seen it. Say so if it comes up.")
+            f"You tried to show the caller '{self._learned['name']}' just now and it did not come out right. Say so if it comes up.")
         pace = ""
         if self.config.get("conversational") and getattr(self.adapter, "is_local_glitter", False):
             pace = (
@@ -776,6 +864,8 @@ class VoiceCallBridge:
 
     def _tools(self) -> list[dict[str, Any]]:
         moves = [] if self._moves is None else [gesture_tool(self._moves)]
+        if self._dreams:
+            moves.append(dream_tool(self._dreams))
         return [*moves, *self.tool_manager.openai_tools()]
 
     def _adapter_stream_kwargs(
@@ -1102,7 +1192,7 @@ class VoiceCallBridge:
                     return
                 draft.stt_done_at = time.monotonic()
                 draft.stt_engine_ms = stt.get("total_ms")
-                draft.user_text = str(stt.get("text") or "").strip()
+                draft.user_text = by_name(str(stt.get("text") or "").strip(), await self._resolve_entity())
                 if isinstance(stt.get("prosody"), dict):
                     draft.prosody_raw = dict(stt["prosody"])
                     draft.prosody_obs = self.embodiment.prosody.observe(
@@ -1343,6 +1433,14 @@ class VoiceCallBridge:
                 if self._partial_task is not None:
                     self._partial_task.cancel()
                     self._partial_task = None
+            if self._weighing is not None and ev.kind in ("eager_end", "turn_resumed", "turn_end"):
+                if not await self._weighing:
+                    continue
+            if ev.kind in ("speech_start", "backchannel") and ev.source != "words":
+                self._weighing = None
+                if ev.source == "hybrid_vad" and ev.meta.get("playing"):
+                    self._weighing = self._track_aux(self._weigh(ev))
+                    continue
             if ev.kind == "speech_start":
                 self._heard_tone = ("", None)
                 self._drop_pause()
@@ -1390,6 +1488,39 @@ class VoiceCallBridge:
                             audio_wav=pcm16k_to_wav(ev.pcm_bytes, 16000),
                             attach_camera=self._camera_active,
                         )
+
+    async def _weigh(self, ev: TurnEvent) -> bool:
+        """Whether a sound made over the avatar's voice is meant to stop it. Its words tell better than
+        its length: a soft "wait" is, and a long "mm-hm" is not."""
+        long, words = ev.kind == "speech_start", None
+        try:
+            http = await self._session()
+            async with http.post(
+                f"{self.engine_url}/v1/audio/transcriptions", data=pcm16k_to_wav(self.fast_vad.sound(), 16000),
+                headers={"Content-Type": "audio/wav"}, timeout=aiohttp.ClientTimeout(total=.3),
+            ) as response:
+                if response.status == 200:
+                    words = plain_words(str((await response.json()).get("text") or ""))
+        except (asyncio.TimeoutError, aiohttp.ClientError, ValueError):
+            pass
+        if self._weighing is not asyncio.current_task():
+            return False  # another sound came
+        if words and _ASIDES.issuperset(words):
+            stops = False
+        elif long:
+            stops = True
+        else:  # soft enough to be the avatar's own voice from the speakers
+            said = " ".join(plain_words(" ".join(self._reply.said))) if self._reply else ""
+            stops = (len(words or "") > 1 or not _STOPS.isdisjoint(words or ())) and " ".join(words) not in said
+        if stops:
+            if not long:
+                self.fast_vad.begin()
+            await self._handle_turn_events([replace(ev, kind="speech_start", source="words")])
+        else:
+            if long:
+                self.fast_vad.dismiss()
+            await self.broadcast({"type": "user.backchannel", "source": ev.source, **ev.meta})
+        return stops
 
     async def ingest_mic_pcm16k(self, pcm_bytes: bytes, *, owner: Any = None) -> None:
         """Feed live 16 kHz mono int16 mic PCM (from WebRTC uplink or `/ws/call`)."""
@@ -1470,36 +1601,96 @@ class VoiceCallBridge:
         else:
             self._track_aux(self.broadcast(msg))
 
+    async def dream(self, entity: str, show: str, words: str = "") -> None:
+        """Be somewhere else on camera, or show a scene to talk over, or come home. The conversation carries on."""
+        call, http = self._call_owner, await self._session()
+        home = show == "home"
+        name = "dream-" + hashlib.sha1(f"{show}:{words}".encode()).hexdigest()[:12]  # dreamt again, it is there at once
+        self._dream = wanted = "" if home else name
+        body = {} if home else {"entity": entity, "scene": name, "prompt": words, "async": True}
+        try:
+            if not home and (show not in self._dreams or not words.strip()):
+                raise ValueError(f"cannot dream {show!r}")
+            if not home:
+                self._dreamt[name] = show
+                self.note_scene(json.dumps(body).encode())  # before it is made: a caller can hang up meanwhile
+                await self.broadcast({"type": "call.scene", "show": show, "stage": "coming"})
+            route = "wake" if home else "dream" if show == "me" else "world"
+            async with http.post(f"{self.engine_url}/v1/live/{route}", json=body) as r:
+                if r.status not in (200, 202):
+                    raise RuntimeError((await r.text())[:200])
+                if home:
+                    if self.hub:
+                        self.hub.begin_scene_transition(live_world=False, engine_scene_gen=int((await r.json()).get("scene_gen") or 0))
+                    await self.broadcast({"type": "call.scene", "show": show, "stage": "home"})
+                    return
+            if self.hub:
+                self.hub.note_async_scene_staging()
+            until = time.monotonic() + self.dream_seconds
+            while self.hub and self._dream == name and self._active_scene() != name:
+                if time.monotonic() > until:
+                    raise RuntimeError("it never appeared")
+                await asyncio.sleep(0.1)
+        except Exception as exc:
+            print(f"[call] dream: {exc}", flush=True)
+            if call is self._call_owner and self._dream == wanted:
+                self._learned = {"name": "home" if home else "a dream", "learned": False}
+                await self.broadcast({"type": "call.scene", "show": show, "stage": "failed"})
+
+    async def leave_scene(self) -> None:
+        """A call that went somewhere ends at home."""
+        if self.scenes:
+            self.scenes.clear()
+            self._dreamt.clear()
+            self._dream = ""
+            async with (await self._session()).post(f"{self.engine_url}/v1/live/wake", json={}):
+                pass
+
     async def perform(self, entity: str, gesture: str, description: str = "") -> None:
-        """Play a gesture, filmed first when the avatar does not know it. The conversation carries on."""
-        call, asked = self._call_owner, (entity, gesture)
+        """Play a gesture, filmed first when the avatar does not know it, or is in a dream. The conversation carries on."""
+        call, asked, loop = self._call_owner, (entity, gesture), asyncio.get_running_loop()
         if asked in self._learning:
             return  # it plays when it is ready
+        scene = self._active_scene()
+        shows = self._dreamt.get(scene)
+        scene = scene if shows else ""
+        if shows == "scene":  # nobody is on camera to make it
+            self._learned = {"name": gesture, "learned": False}
+            return
+        waited = shown = False
+
+        async def play(clip: str, right: bool = True) -> None:
+            nonlocal shown
+            showing = str(self.config.get("entity") or "")
+            if call is not self._call_owner or (showing and showing != entity):
+                return
+            shown = True
+            if waited:
+                self._learned = {"name": gesture, "learned": right}
+                await self.broadcast({"type": "call.gesture", "name": gesture, "stage": "ready"})
+            await (await self._session()).post(f"{self.engine_url}/v1/live/direct", json={"source": "bot", "gesture": clip})
+            if hasattr(self.hub, "trim_idle_for_gesture"):
+                self.hub.trim_idle_for_gesture()
+
         try:
             if len(self._learning) >= 3:  # one is filmed at a time
                 raise RuntimeError("too many gestures are waiting to be learned")
             self._learning.add(asked)
-            if self.learn_gesture:
-                filming = asyncio.get_running_loop().run_in_executor(None, self.learn_gesture, entity, gesture, description)
-                done, _ = await asyncio.wait({filming}, timeout=0.5)
-                if not done:
-                    await self.broadcast({"type": "call.gesture", "name": gesture, "stage": "learning"})
-                gesture = await filming
-                if not done:
-                    await self.broadcast({"type": "call.gesture", "name": gesture, "stage": "ready"})
-            showing = str(self.config.get("entity") or "")
-            if not gesture or call is not self._call_owner or (showing and showing != entity):
-                return
-            http = await self._session()
-            await http.post(f"{self.engine_url}/v1/live/direct", json={"source": "bot", "gesture": gesture})
-            if hasattr(self.hub, "trim_idle_for_gesture"):
-                self.hub.trim_idle_for_gesture()
-            if self._moves is not None and gesture not in self._moves:
-                self._moves.append(gesture)
-                self._learned = {"name": asked[1], "learned": True}
+            if not self.learn_gesture:
+                return await play(gesture)
+            show = lambda clip, right: asyncio.run_coroutine_threadsafe(play(clip, right), loop).result(10)
+            making = loop.run_in_executor(None, self.learn_gesture, entity, gesture, description, show, scene)
+            if not (await asyncio.wait({making}, timeout=0.5))[0]:
+                waited = True
+                await self.broadcast({"type": "call.gesture", "name": gesture, "stage": "learning"})
+            known = gesture.strip().lower().replace(" ", "-")
+            if await making and not scene and call is self._call_owner and self._moves is not None and known not in self._moves:
+                self._moves.append(known)
                 self._fire_kv_warm()  # the tool now names it
         except Exception as exc:
             print(f"[call] gesture '{gesture}': {exc}", flush=True)
+            if shown:
+                return  # seen, though it could not be kept
             await self.broadcast({"type": "call.gesture", "name": gesture, "stage": "failed"})
             if call is self._call_owner:
                 self._learned = {"name": asked[1], "learned": False}
@@ -1507,45 +1698,53 @@ class VoiceCallBridge:
             self._learning.discard(asked)
 
     async def _choose_motion(self, ws: web.WebSocketResponse, state: str, *, job: str = "") -> bool:
-        """One optional autonomic decision on committed events. Never block playback."""
+        """One autonomic decision on committed events, optional unless a job is running. Never block playback."""
         avatar = (self.config.get("presentation") or {}).get("avatar") or {}
-        choices = {g: g.replace("-", " ") for g in avatar.get("gestures") or ()
-                   if isinstance(g, str) and g and g != "none" and g not in (avatar.get("learned") or ())}
+        working = avatar.get("working") or {}
+        choices = dict(working) if job else {
+            g: g.replace("-", " ") for g in avatar.get("gestures") or ()
+            if isinstance(g, str) and g and g not in ("none", "head-shake")  # shaking the head is an answer: no
+            and g not in working and g not in (avatar.get("learned") or ())}
         epoch = self._barge_epoch
 
         def current() -> bool:
             return (ws is self._call_owner and not ws.closed and self._barge_epoch == epoch
-                    and not self._is_user_speaking() and (not job or job == self._motion_job))
+                    and not self._is_user_speaking() and (not job or job == self._call_job_id))
 
         if not choices or not current():
             return False
         # Space out optional reactions across listening turns. The director
-        # can choose rest. Explicit directions and work motions are unfiltered.
-        if not job:
+        # can choose rest. Explicit directions are unfiltered.
+        if job and len(choices) > 1:
+            choices.pop(self._worked_with, None)
+        elif not job:
             for recent in self._recent_reactions:
                 choices.pop(recent, None)
             self._recent_reactions.append("")
             if not choices:
                 return False
+            # A question holds about seventeen choices.
+            choices = {"none": "natural resting movement", **dict(random.sample(list(choices.items()), min(14, len(choices))))}
+        gesture = random.choice(list(choices)) if job else "none"
         try:
             http = await self._session()
             payload = {
                 "priority": "interactive", "model": "qwen4-bank2", "remember": False,
                 "state": state[:480],
                 "questions": {"gesture": {
-                    "type": "choice", "instructions": "What silent gesture fits now? Prefer none in ordinary conversation. Use a prop only while working.",
-                    "criteria": {"none": "natural resting movement", **choices},
+                    "type": "choice", "criteria": choices,
+                    "instructions": "Which movement fits this work best?" if job
+                                    else "What silent gesture fits now? Prefer none in ordinary conversation.",
                 }},
             }
             async with http.post(f"{self.engine_url}/v1/systemone", json=payload,
                                  timeout=aiohttp.ClientTimeout(total=0.45)) as r:
-                if r.status != 200:
-                    return False
-                data = await r.json()
-            gesture = data["answers"]["gesture"]["choice"]
-            if data.get("backend") != "qwen4-bank2" or gesture not in choices or not current():
-                return False
+                data = await r.json() if r.status == 200 else {}
+            if data.get("backend") == "qwen4-bank2" and data["answers"]["gesture"]["choice"] in choices:
+                gesture = data["answers"]["gesture"]["choice"]
         except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, ValueError, TypeError):
+            pass
+        if gesture == "none" or not current():
             return False
         try:
             http = await self._session()
@@ -1554,7 +1753,9 @@ class VoiceCallBridge:
                                  timeout=aiohttp.ClientTimeout(total=3)) as r:
                 if r.status != 200:
                     return False
-                if not job and current() and self._recent_reactions:
+                if job:
+                    self._worked_with = gesture
+                elif current() and self._recent_reactions:
                     self._recent_reactions[-1] = gesture
                 if hasattr(self.hub, "trim_idle_for_gesture"):
                     self.hub.trim_idle_for_gesture()
@@ -1562,41 +1763,94 @@ class VoiceCallBridge:
         except (aiohttp.ClientError, asyncio.TimeoutError):
             return False
 
+    async def _look_busy(self, ws: web.WebSocketResponse, state: str, jid: str) -> None:
+        """A job can take a minute. The avatar works on it for as long, between the things it says."""
+        self._worked_with = ""
+        while ws is self._call_owner and not ws.closed and self._call_job_id == jid:
+            if not self._worked_with or not self._is_assistant_playing():
+                await self._choose_motion(ws, state, job=jid)
+            await asyncio.sleep(self.work_gesture_seconds)
+
+    async def _put_down(self, gesture: str) -> None:
+        """The work is done. A move for it that has not begun yet would come too late."""
+        try:
+            http = await self._session()
+            async with http.post(f"{self.engine_url}/v1/live/direct", json={"source": "bot", "drop": gesture},
+                                 timeout=aiohttp.ClientTimeout(total=3)):
+                pass
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            pass
+
     async def _call_job(self, ws: web.WebSocketResponse, job: dict[str, Any]) -> None:
         """Only the initiating call can receive results. Keep the microphone free."""
         if ws is not self._call_owner or ws.closed:
             return
         jid, stage = job["id"], job["stage"]
-        first = self._call_job_id != jid
-        self._call_job_id = "" if stage == "answered" else jid
-        self._motion_job = jid if stage == "progress" else ""
+        first = stage == "progress" and self._call_job_id != jid
+        if stage == "progress":
+            self._call_job_id = jid
+        elif self._call_job_id == jid and not (stage == "display" and job.get("sources")):  # a page read on the way
+            self._call_job_id = ""
+        if stage == "answered" and jid in self._answers:
+            self._answers.remove(jid)
         await ws.send_json(wire_event(ws, {"type": "call.job", "job": job}))
-        if first and stage == "progress" and self._direct_delivery():
-            self._track_aux(self._choose_motion(ws, f"Working on: {job.get('label', '')}", job=jid))
+        if not self._call_job_id and self._worked_with:
+            self._track_aux(self._put_down(self._worked_with))
+            self._worked_with = ""
+        if first and self._direct_delivery():
+            self._track_aux(self._look_busy(ws, f"On a video call, busy with: {job.get('label', '')}", jid))
         if stage not in ("done", "error") or not job.get("message"):
             return
-        quiet = time.monotonic()
+        self._answers.append(jid)
+        waiting = lambda: ws is self._call_owner and not ws.closed and jid in self._answers
+
+        async def deliver() -> None:
+            spoken = await self._speak_proactive_text(job["message"][:350], requested=True, tone=delivery.freeze())
+            if spoken and waiting():
+                self._answers.remove(jid)
+                await self.adapter.control_job("spoken", {"id": jid})
+
+        quiet, tries = time.monotonic(), 0
         # Overlap the director with the existing playout drain, never await it.
         delivery = DraftTone()
         if self._runtime_classifier() == "qwen4-bank2" or self._direct_delivery():
             self._track_aux(self._classify_draft("", "", delivery, reply=job["message"]))
         pause = 0.36
-        while ws is self._call_owner and not ws.closed and self._call_job_id == jid:
+        while waiting() and tries < 3:  # an engine without a voice for it gets no more
             if (self._is_user_speaking() or self._is_assistant_playing() or self._turn_lock.locked()
-                    or (self._turn_task and not self._turn_task.done())):
+                    or (self._turn_task and not self._turn_task.done()) or self._answers[0] != jid):
                 quiet = time.monotonic()
                 if self._is_user_speaking():
                     pause = 0.42
             elif time.monotonic() - quiet > pause:
-                async def deliver() -> None:
-                    spoken = await self._speak_proactive_text(job["message"][:350], requested=True, tone=delivery.freeze())
-                    if spoken and ws is self._call_owner and not ws.closed and self._call_job_id == jid:
-                        await self.adapter.control_job("spoken", {"id": jid})
-                        if self._call_job_id == jid:
-                            self._call_job_id = ""
+                tries += 1
                 self._turn_task = self._track_aux(deliver())
-                return
+                # Cut off before its first word, it is still owed.
+                await asyncio.wait({self._turn_task})
+                quiet = time.monotonic()
             await asyncio.sleep(0.06)
+        if jid in self._answers:
+            self._answers.remove(jid)
+
+    def _begin_reply(self, user_text: str, *, aside: bool = False) -> Reply:
+        """What is said from here on, with its captions."""
+        due = getattr(self.hub, "voice_frames_due", None)
+        self._reply = reply = Reply(user_text, due() if due else 0, aside=aside)
+        if due:
+            self._track_aux(self._caption(reply))
+        return reply
+
+    async def _caption(self, reply: Reply) -> None:
+        """Send each line of a reply as its voice goes out. The words are written long before."""
+        turn, shown = self._turn_task, ""
+        while reply is self._reply:
+            line, last = reply.line(self.hub.voice_frames)
+            if line != shown:
+                shown = line
+                await self.broadcast({"type": "assistant.saying", "text": line})
+            if last and (turn is None or turn.done()):
+                return
+            await asyncio.sleep(.1)
 
     async def _speak_proactive_text(self, text: str, *, tone: str = "", requested: bool = False, followup: bool = False) -> bool:
         if self._is_user_speaking() or self._turn_lock.locked():
@@ -1606,6 +1860,7 @@ class VoiceCallBridge:
         async with self._turn_lock:
             if self._is_user_speaking() or cancel_ev.is_set():
                 return False
+            self._reply = None
             entity = await self._resolve_entity()
             http = await self._session()
             plan = self.embodiment.plan_segment(
@@ -1617,6 +1872,7 @@ class VoiceCallBridge:
             if not plan.text:
                 return False
             self._speaking_live = True
+            reply = self._begin_reply("", aside=True)
             prefill = requested and hasattr(self.hub, "begin_speech_prefill") and self.hub.begin_speech_prefill()
             try:
                 async with http.post(
@@ -1627,6 +1883,7 @@ class VoiceCallBridge:
                     if requested and (sr.status != 200 or cancel_ev.is_set()):
                         return False
                     if sr.status == 200:
+                        reply.said.append(text.strip())
                         self.embodiment.clear_delivery()
                         self._note_drama_spoken(entity, plan)
                         if requested:
@@ -1707,6 +1964,8 @@ class VoiceCallBridge:
             spoken_any = False
             # If the avatar is still finishing a previous sentence, queue seamlessly instead of cutting off!
             queue_first_seg = self._is_assistant_playing()
+            compact = "; ".join(f"{t.name}={t.result_text if t.status == 'completed' else t.error}" for t in pending)
+            reply = self._begin_reply(f"[Background result: {compact}]")
 
             async def _speak(seg_text: str) -> None:
                 nonlocal seg_idx, said, spoken_any
@@ -1727,6 +1986,7 @@ class VoiceCallBridge:
                     timeout=aiohttp.ClientTimeout(total=30.0),
                 ) as sr:
                     if sr.status == 200:
+                        reply.said.append(seg_text.strip())
                         self.embodiment.clear_delivery()
                         self._note_drama_spoken(entity, plan)
                 await self.broadcast(
@@ -1778,11 +2038,9 @@ class VoiceCallBridge:
             if spoken_any or (reply_text and not cancel_event.is_set()):
                 self.tool_manager.mark_delivered([t.task_id for t in pending])
             if reply_text and not cancel_event.is_set():
-                compact = "; ".join(
-                    f"{t.name}={t.result_text if t.status == 'completed' else t.error}" for t in pending
-                )
-                self.history.append({"role": "user", "content": f"[Background result: {compact}]"})
+                self.history.append({"role": "user", "content": reply.user_text})
                 self.history.append({"role": "assistant", "content": reply_text})
+                reply.kept = True
                 self._trim_history()
                 await self.broadcast(
                     {
@@ -1805,7 +2063,7 @@ class VoiceCallBridge:
         # Only a negotiated, live session can offer a second thought. Never
         # schedule from a job, proactive message, detached mind or HTTP prompt.
         ws, adapter, owner = self._call_owner, self.adapter, self._turn_task
-        if (ws is None or ws.closed or self._pause_after <= 0 or self._call_job_id
+        if (ws is None or ws.closed or self._pause_after <= 0 or self._call_job_id or self._answers
                 or not self._feature("callPause") or not self._direct_delivery()
                 or not hasattr(adapter, "pause_request")):
             return
@@ -1817,7 +2075,7 @@ class VoiceCallBridge:
         def valid():
             return (ws is self._call_owner and not ws.closed and self.adapter is adapter
                     and self._turn_task is owner and epoch == self._barge_epoch
-                    and not self._call_job_id and not self._is_user_speaking()
+                    and not self._call_job_id and not self._answers and not self._is_user_speaking()
                     and self._spec_draft is None)
 
         def playing():
@@ -1892,7 +2150,7 @@ class VoiceCallBridge:
             await asyncio.sleep(0.05)
         else:
             return
-        if reply and self._call_owner is not None and not self._motion_job and self._direct_delivery():
+        if reply and self._call_owner is not None and not self._call_job_id and self._direct_delivery():
             self._track_aux(self._choose_motion(self._call_owner, f"Caller: {user_text[:180]}\nJust said: {reply[:260]}"))
         if score:
             await self._ask_sparkscore_voice_tone(user_text, delivery_hint)
@@ -2097,6 +2355,7 @@ class VoiceCallBridge:
             self._cancel_event.set()
         if self._turn_task and not self._turn_task.done():
             self._turn_task.cancel()
+        self._reply = None
         cancel_ev = asyncio.Event()
         self._cancel_event = cancel_ev
         task = asyncio.create_task(
@@ -2179,7 +2438,7 @@ class VoiceCallBridge:
                             return {"ok": False, "error": f"stt_http_{r.status}"}
                         stt = await r.json()
                     t_stt_ms = round((time.monotonic() - t_stt0) * 1000.0, 1)
-                    user_text = str(stt.get("text") or "").strip()
+                    user_text = by_name(str(stt.get("text") or "").strip(), await self._resolve_entity())
                     if isinstance(stt.get("prosody"), dict):
                         prosody_obs = self.embodiment.prosody.observe(stt["prosody"], text=user_text, update_baseline=True)
                 except Exception as exc:
@@ -2217,6 +2476,7 @@ class VoiceCallBridge:
 
             snap_b64 = self._fresh_camera_b64() if attach_camera else None
 
+            reply = self._begin_reply(user_text)
             splitter = self._sentence_splitter()
             full_reply_parts: list[str] = []
             spawned_tasks: list[BackgroundTask] = []
@@ -2239,11 +2499,15 @@ class VoiceCallBridge:
                 await asyncio.sleep(0)  # same dispatch order as eager turns
             after_opening = False
             next_direction = ""
+            arriving: asyncio.Task[Any] | None = None
 
             async def _speak_segment(seg_text: str, *, tone_override: str = "") -> None:
                 nonlocal seg_idx, knee_tone, said, t_first_seg_ms, t_first_speak_ack_ms
                 nonlocal staged_tts_hit, staged_pcm_ms, staged_frames
-                nonlocal role, after_opening, next_direction, recent
+                nonlocal role, after_opening, next_direction, recent, arriving
+                if arriving is not None:  # its story is told over it, and painting it is quick while nobody talks
+                    await asyncio.wait({arriving}, timeout=SCENE_ARRIVES)
+                    arriving = None
                 if cancel_ev.is_set() or self._barge_epoch != turn_barge_epoch or not seg_text.strip():
                     return
                 if seg_idx == 0 and t_first_seg_ms is None:
@@ -2389,6 +2653,7 @@ class VoiceCallBridge:
                 if accepted and plan.source not in ("held-register", "held-cue"):
                     next_direction = plan.holds[0] if conversational and plan.holds else ""
                 spoken_regs.append(plan.voice_register)
+                reply.said.append(seg_text.strip())
                 await self.broadcast(
                     {
                         "type": "assistant.speak_segment",
@@ -2405,41 +2670,43 @@ class VoiceCallBridge:
                 seg_idx += 1
 
             async def _iter_events():
-                if speculative_draft is not None:
-                    while True:
-                        if cancel_ev.is_set():
-                            speculative_draft.cancel_event.set()
-                            return
-                        ev = await speculative_draft.queue.get()
-                        if ev is None:
-                            return
-                        yield ev
-                else:
-                    nonlocal included_pending_ids
-                    identity = str(self.config.get("identity") or "") if self.adapter is self.agent_ws else ""
-                    bg_ctx, included_pending_ids = self.tool_manager.format_context_block(
-                        include_pending_results=True
-                    )
-                    tools = self._tools()
-                    sys_hint, ctx_kw = self._split_prompt_context(
-                        identity=identity, social_note=social_note, bg_ctx=bg_ctx
-                    )
-                    extra_kw = self._adapter_stream_kwargs(
-                        tools=tools,
-                        extra_headers={"x-lloom-request-class": "foreground", "x-sparklive-bank": "0"},
-                        **ctx_kw,
-                    )
-                    if policy(self.adapter).get("callerNotes"):
-                        extra_kw["profile"] = self._call_profile
-                    async for ev in self.adapter.stream_turn(
-                        user_text,
-                        system_hint=sys_hint,
-                        history=self.history,
-                        snapshot_b64=snap_b64,
-                        cancel_event=cancel_ev,
-                        **extra_kw,
-                    ):
-                        yield ev
+                nonlocal included_pending_ids
+                begun = False
+                while speculative_draft is not None:
+                    if cancel_ev.is_set():
+                        speculative_draft.cancel_event.set()
+                        return
+                    ev = await speculative_draft.queue.get()
+                    if ev is None:
+                        return
+                    if ev.kind == "error" and not begun:
+                        break  # asked again below, so that no request is lost with its draft
+                    begun = True
+                    yield ev
+                identity = str(self.config.get("identity") or "") if self.adapter is self.agent_ws else ""
+                bg_ctx, included_pending_ids = self.tool_manager.format_context_block(
+                    include_pending_results=True
+                )
+                tools = self._tools()
+                sys_hint, ctx_kw = self._split_prompt_context(
+                    identity=identity, social_note=social_note, bg_ctx=bg_ctx
+                )
+                extra_kw = self._adapter_stream_kwargs(
+                    tools=tools,
+                    extra_headers={"x-lloom-request-class": "foreground", "x-sparklive-bank": "0"},
+                    **ctx_kw,
+                )
+                if policy(self.adapter).get("callerNotes"):
+                    extra_kw["profile"] = self._call_profile
+                async for ev in self.adapter.stream_turn(
+                    user_text,
+                    system_hint=sys_hint,
+                    history=self.history,
+                    snapshot_b64=snap_b64,
+                    cancel_event=cancel_ev,
+                    **extra_kw,
+                ):
+                    yield ev
 
             try:
                 async for ev in _iter_events():
@@ -2463,7 +2730,8 @@ class VoiceCallBridge:
                         for seg in splitter.flush():
                             await _speak_segment(seg, tone_override=explicit_tone)
                         for tc in ev.tool_calls:
-                            if tc.get("name") == "gesture" and self._moves is not None:
+                            if (tc.get("name") == "gesture" and self._moves is not None) or (
+                                    tc.get("name") == "dream" and self._dreams):
                                 asked = parse_tool_arguments(tc.get("arguments"))
                                 line = str(asked.get("comment") or "").strip()[:140]
                                 if line and not full_reply_parts:
@@ -2471,8 +2739,8 @@ class VoiceCallBridge:
                                     await self.broadcast({"type": "assistant.text_delta", "text": line})
                                     for seg in [*splitter.push(line), *splitter.flush()]:
                                         await _speak_segment(seg, tone_override=explicit_tone)
-                                self._track_aux(self.perform(
-                                    entity, str(asked.get("name") or "")[:40], str(asked.get("description") or "")[:600]))
+                                act, what = (self.perform, "name") if tc["name"] == "gesture" else (self.dream, "show")
+                                self._track_aux(act(entity, str(asked.get(what) or "")[:40], str(asked.get("description") or "")[:600]))
                                 continue
                             task = await self.tool_manager.spawn(
                                 str(tc.get("id") or ""),
@@ -2493,6 +2761,11 @@ class VoiceCallBridge:
                             await http.post(f"{self.engine_url}/v1/live/direct", json={"source": "bot", "mood": ev.mood})
                         if ev.gesture:
                             self._track_aux(self.perform(entity, ev.gesture, ev.text))
+                        if ev.scene:
+                            for seg in splitter.flush():
+                                await _speak_segment(seg, tone_override=explicit_tone)
+                            coming = self._track_aux(self.dream(entity, ev.scene, ev.text))
+                            arriving = coming if ev.scene == "scene" else None
                     elif ev.kind == "overlay" and ev.image_b64:
                         if self.hub is not None and hasattr(self.hub, "set_overlay"):
                             try:
@@ -2570,6 +2843,7 @@ class VoiceCallBridge:
                         self.history.append({"role": "user", "content": user_text})
                         self.history.append({"role": "assistant", "content": reply_text})
                         self._trim_history()
+                        reply.kept = True
                     if role and seg_idx and self._barge_epoch == turn_barge_epoch:
                         self.embodiment.remember_delivery(entity, next_direction)
                     timing_payload = {
@@ -2802,6 +3076,7 @@ def mount_bridge_routes(
             if not bridge._session_warmed:
                 bridge._track_aux(bridge.warm_call_session())
             await ws.send_json(wire_event(ws, {"type": "bridge.hello", "config": bridge.public_config(),
+                                             "captions": hasattr(bridge.hub, "voice_frames_due"),
                                              "callerNotes": allow_profile, "sessionTools": tools_enabled,
                                              "localReview": local_call_review(req, adapter)}))
             async for msg in ws:
@@ -2839,6 +3114,9 @@ def mount_bridge_routes(
                                 data["attach_camera"] if "attach_camera" in data else bridge._camera_active
                             ),
                         )
+                    elif mtype == "user.dream":  # from the page. The mind has a tool for it
+                        bridge._track_aux(bridge.dream(
+                            await bridge._resolve_entity(), str(data.get("show") or ""), str(data.get("text") or "")[:600]))
                     elif mtype == "user.barge_in":
                         await bridge.barge_in(reason="client_barge_in")
                     elif mtype == "tool.cancel" and data.get("task_id"):
@@ -2857,7 +3135,8 @@ def mount_bridge_routes(
                     elif mtype == "bridge.clear_history":
                         if exclusive:
                             await bridge.barge_in(reason="history_clear")
-                            bridge._call_job_id = bridge._motion_job = ""
+                            bridge._call_job_id = ""
+                            bridge._answers.clear()
                             await bridge.adapter.close()
                             tools_enabled = await authorize()
                         bridge.forget_call()
@@ -2867,6 +3146,7 @@ def mount_bridge_routes(
         finally:
             bridge.call_clients.discard(ws)
             if not bridge.call_clients:
+                bridge._track_aux(bridge.leave_scene())
                 guard = getattr(bridge.hub, "echo_guard", None)
                 if guard is not None:
                     guard.reset()
@@ -2876,7 +3156,8 @@ def mount_bridge_routes(
                 bridge.embodiment.clear_delivery()
                 bridge.clear_camera()
             if exclusive:
-                bridge._call_job_id = bridge._motion_job = ""
+                bridge._call_job_id = ""
+                bridge._answers.clear()
                 bridge._call_profile = None
                 try:
                     await bridge.barge_in(reason="call_closed")

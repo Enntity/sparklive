@@ -243,7 +243,7 @@ def mount_studio_routes(
                 raise ValueError("Select a portrait first")
             raw = _decode_b64_payload(body["portrait_b64"])
             color = str(body.get("color", "charcoal"))
-            seed = int(body.get("seed", 42))
+            seed = int(body.get("seed") or 0)
             edited, seed = await asyncio.to_thread(edit_portrait, engine_url, raw, color, seed)
         except (ValueError, TypeError) as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)

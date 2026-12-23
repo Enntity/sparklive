@@ -315,7 +315,6 @@ def generate_portrait(
     *,
     flux2_pack_path: str = "",
     size: str = "768x768",
-    steps: int = 4,
     seed: int = 0,
     variation: str = "",
 ) -> dict[str, Any]:
@@ -344,7 +343,6 @@ def generate_portrait(
             {
                 "prompt": full_prompt,
                 "size": size,
-                "steps": steps,
                 "seed": eff_seed,
                 "response_format": "b64_json",
             },

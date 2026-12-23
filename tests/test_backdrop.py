@@ -38,7 +38,7 @@ def test_green_screen_uses_reference_and_rejects_unchanged_or_wrong_color():
     edited = png("green")
     with patch("studio.backdrop._http_json") as call:
         call.return_value = {"data": [{"b64_json": base64.b64encode(edited).decode()}]}
-        assert edit_portrait("http://engine/", reference, "green") == (edited, 42)
+        assert edit_portrait("http://engine/", reference, "green", 42) == (edited, 42)
         url, body = call.call_args.args
         assert url == "http://engine/v1/images/edits"
         assert base64.b64decode(body["image_b64"]) == reference
@@ -51,6 +51,9 @@ def test_green_screen_uses_reference_and_rejects_unchanged_or_wrong_color():
             edit_portrait("http://engine", reference, "green")
         edit_reference("http://engine", reference, "silver earrings", 7)
         assert call.call_args.args[1]["prompt"] == "silver earrings"
+        # An edit that starts from the noise its picture was made of barely changes it.
+        call.return_value = {"data": [{"b64_json": base64.b64encode(edited).decode()}]}
+        assert edit_portrait("http://engine", reference, "green")[1] != edit_portrait("http://engine", reference, "green")[1]
 
 
 def test_bad_inputs_never_reach_engine():
@@ -98,4 +101,4 @@ class StudioBackdrop(AioHTTPTestCase):
             self.assertEqual(base64.b64decode((await request.json())["image_b64"]), b"candidate")
             self.busy = True
             self.assertEqual((await self.client.post("/v1/studio/backdrop", json=body)).status, 409)
-            edit.assert_called_once_with("http://engine", b"abc", "pearl", 42)
+            edit.assert_called_once_with("http://engine", b"abc", "pearl", 0)

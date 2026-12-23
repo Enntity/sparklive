@@ -44,6 +44,7 @@ class BotEvent:
     tone: str = ""
     mood: str = ""
     gesture: str = ""
+    scene: str = ""  # "me", "scene" or "home": what to dream, in the words of `text`
     image_b64: str = ""
     caption: str = ""
     error: str = ""
@@ -85,6 +86,10 @@ class BotAdapter:
         return False
 
     async def notify_barge_in(self) -> None:
+        return None
+
+    async def note_heard(self, text: str) -> None:
+        """The reply was cut off. The caller heard this much of it."""
         return None
 
     async def close(self) -> None:
@@ -898,6 +903,7 @@ class AgentWSAdapter(BotAdapter):
             target_q.put_nowait(BotEvent(kind="text_delta", text=str(msg.get("text") or ""), tone=str(msg.get("tone") or "")))
         elif mtype == "assistant.direct":
             target_q.put_nowait(BotEvent(kind="direct", mood=str(msg.get("mood") or ""), gesture=str(msg.get("gesture") or ""),
+                                         scene=str(msg.get("dream") or ""),
                                          text=str(msg.get("description") or "")[:600]))
         elif mtype == "assistant.overlay":
             target_q.put_nowait(BotEvent(kind="overlay", image_b64=str(msg.get("image_b64") or ""), caption=str(msg.get("caption") or "")))
