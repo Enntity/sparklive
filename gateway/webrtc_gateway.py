@@ -56,20 +56,64 @@ import numpy as np
 from PIL import Image, ImageOps
 
 
-def _even_pictures(encoder: type) -> None:
+def _even_pictures(encoder: type, hardware: str = "") -> None:
     """Keep every picture near the size of the others: none over 80 ms' worth of the bitrate, and a whole
     one only when the browser asks. After one large picture a browser holds all that follow back by up to
-    a quarter of a second, to be ready for the next, and the voice with them."""
+    a quarter of a second, to be ready for the next, and the voice with them.
+
+    `hardware` names the encoder of the graphics card. Beside her voice and her face the processors can
+    take longer over a picture than it is shown for, and then pictures are lost while she speaks.
+
+    Each picture is written in the colours of HD video and says so. A browser takes one of this size to be
+    in them, and one that was not had bluer hair and a more orange skin than her portrait."""
+    from av.video.reformatter import ColorRange, Colorspace
+
     def codec(self):
         codec = self.__dict__.get("codec")
         if codec is not None and not codec.is_open:  # aiortc is still setting it up
             rate = codec.bit_rate or 0
             codec.gop_size = 1 << 30
-            codec.thread_count = 2  # a picture waits for the slowest, and an idle VM can take 700 ms to wake one
-            codec.options = {**codec.options, "maxrate": str(rate), "bufsize": str(rate * 80 // 1000)}
+            codec.colorspace, codec.color_range = Colorspace.ITU709, ColorRange.MPEG
+            codec.color_primaries = codec.color_trc = 1  # BT.709
+            even = {"maxrate": str(rate), "bufsize": str(rate * (60 if codec.name == hardware else 80) // 1000)}
+            if codec.name == hardware:
+                codec.options = {"preset": "p1", "tune": "ull", "profile": "baseline", "rc": "cbr", "delay": "0",
+                                 "zerolatency": "1", "forced-idr": "1", "multipass": "qres", **even}
+            else:
+                codec.thread_count = 2  # a picture waits for the slowest, and an idle VM can take 700 ms to wake one
+                codec.options = {**codec.options, **even}
         return codec
 
-    encoder.codec = property(codec, lambda self, codec: self.__dict__.update(codec=codec))
+    def set_codec(self, codec):
+        if hardware and codec is not None:
+            codec = type(codec).create(hardware, "w")
+        self.__dict__["codec"] = codec
+
+    encode_frame = encoder._encode_frame
+
+    def encode(self, frame, force_keyframe, target_bitrate=None):
+        frame = frame.reformat(format="yuv420p", dst_colorspace=Colorspace.ITU709, dst_color_range=ColorRange.MPEG)
+        # Opening the card's encoder again for each new bitrate would take a quarter of a second.
+        codec = self.__dict__.get("codec")
+        if codec is not None and codec.is_open and codec.name == hardware:
+            codec.bit_rate = target_bitrate or self.target_bitrate
+        return encode_frame(self, frame, force_keyframe, *([target_bitrate] if target_bitrate else []))
+
+    encoder.codec = property(codec, set_codec)
+    encoder._encode_frame = encode
+
+
+def _hardware_encoder() -> str:
+    """The graphics card's H.264 encoder if it works here. Its first picture takes half a second, before any call."""
+    import av
+    try:
+        codec = av.CodecContext.create("h264_nvenc", "w")
+        codec.width, codec.height, codec.pix_fmt = 256, 256, "yuv420p"
+        codec.time_base = fractions.Fraction(1, 25)
+        codec.encode(av.VideoFrame(256, 256, "yuv420p"))
+        return codec.name
+    except (ValueError, av.FFmpegError):  # no such encoder, card or driver
+        return ""
 
 
 ENABLE_WEBRTC = os.environ.get("SPARKLIVE_ENABLE_WEBRTC", "1") != "0"
@@ -77,7 +121,7 @@ if ENABLE_WEBRTC:
     try:
         import av
         from aiortc import MediaStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
-        from aiortc import rtcrtpreceiver as aiortc_rtcrtpreceiver
+        from aiortc import rtcrtpreceiver as aiortc_rtcrtpreceiver, rtcrtpsender as aiortc_rtcrtpsender
         from aiortc.codecs import get_capabilities, h264 as aiortc_h264, vpx as aiortc_vpx
 
         aiortc_vpx.DEFAULT_BITRATE = 4_000_000
@@ -86,7 +130,9 @@ if ENABLE_WEBRTC:
         aiortc_h264.DEFAULT_BITRATE = 4_000_000
         aiortc_h264.MIN_BITRATE = 2_000_000
         aiortc_h264.MAX_BITRATE = 4_000_000 if os.getenv("SPARKLIVE_GLITTER_SCALE", "2") == "2" else 8_000_000
-        _even_pictures(aiortc_h264.H264Encoder)
+        hardware = _hardware_encoder()
+        _even_pictures(aiortc_h264.H264Encoder, hardware)
+        print(f"[WebRTC] pictures are encoded by {hardware or 'the processors'}", flush=True)
     except Exception:
         ENABLE_WEBRTC = False
 
@@ -107,6 +153,21 @@ def _select_media_clock():
 
 
 _media_time = _select_media_clock()
+
+
+def _stamp_packets_evenly(sender_module) -> None:
+    """Stamp each packet with the clock its pictures are paced by. The system's own time can run fast or
+    slow by a hundredth in a VM. A browser takes that for a line filling up, asks for ever less, and has
+    the smallest picture quality for the rest of the call."""
+    clock = sender_module.clock
+    ntp, started = clock.current_ntp_time(), _media_time()
+    sender_module.clock = SimpleNamespace(
+        current_datetime=clock.current_datetime,
+        current_ntp_time=lambda: ntp + round((_media_time() - started) * (1 << 32)))
+
+
+if ENABLE_WEBRTC:
+    _stamp_packets_evenly(aiortc_rtcrtpsender)
 
 
 def _answer_in_real_time(receiver) -> None:
@@ -2328,6 +2389,9 @@ if ENABLE_WEBRTC:
             await _keep_time(self, VIDEO_FPS, 1)
             arr = self.q.popleft() if self.q else self.hub.last_rgb
             frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+            side = VIDEO_W * (2 if self.hub._detail else 1)
+            if frame.width < side:  # her first picture may be a still. With another size the encoder starts over
+                frame = frame.reformat(side, side)
             frame.pts = self._pts
             frame.time_base = fractions.Fraction(1, VIDEO_FPS)
             self._pts += 1

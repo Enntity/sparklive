@@ -287,3 +287,7 @@ for each peer within the first 23 ms of each 40 ms picture. The first
 packet, audio and control messages pass immediately. The detailed H.264
 sender limits adaptation to 4 Mbps to bound the packet train. Set `SPARKLIVE_RTP_PACING=0` to compare the transport's original
 behavior. This leaves the audio clock and frame rate unchanged.
+
+The graphics card encodes the pictures where it can (`h264_nvenc`), and the
+processors (x264) elsewhere. The gateway tries the card once at startup and
+prints which one it uses. It takes about 180 MiB of GPU memory per viewer.

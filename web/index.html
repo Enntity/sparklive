@@ -37,18 +37,16 @@ svg { display: block; }
   background: radial-gradient(closest-side, rgba(34,211,238,.8), rgba(34,211,238,0)); }
 .aura .v { right: 10%; bottom: -4%; width: 50%; height: 72%;
   background: radial-gradient(closest-side, rgba(139,112,246,.85), rgba(139,112,246,0)); }
-body.speaking .aura { animation: breathe 1.6s ease-in-out infinite; }
 @keyframes breathe { 50% { opacity: 1; transform: scale(1.04); } }
 /* A figure at home, the whole picture in a dream: --open widens it with the picture that changes beneath. */
 @property --open { syntax: "<number>"; inherits: false; initial-value: 0; }
-@property --reach { syntax: "<number>"; inherits: false; initial-value: 0; }  /* wider while hands are up beside the face */
-#figure { position: absolute; inset: 0; opacity: 0; transition: opacity .8s ease, --open 1.1s ease-in-out, --reach .6s ease-in-out; --open: 0; --reach: 0;
-  --m: radial-gradient(ellipse calc(47% + 3% * var(--reach)) 76% at 50% 63%, #000 calc(54% + 20% * var(--reach)), transparent 100%),
+#figure { position: absolute; inset: 0; opacity: 0; transition: opacity .8s ease, --open 1.1s ease-in-out; --open: 0;
+  /* Soft, and wide enough for raised hands. It stays the same while she gestures: a frame that opens then is a spotlight. */
+  --m: radial-gradient(ellipse 50% 80% at 50% 62%, #000 56%, rgb(0 0 0 / .82) 72%, rgb(0 0 0 / .4) 86%, transparent),
     linear-gradient(90deg, transparent, rgb(0 0 0 / var(--open)) 7%, rgb(0 0 0 / var(--open)) 93%, transparent);
   -webkit-mask-image: var(--m); mask-image: var(--m); }
 #figure.has { opacity: var(--fo, 1); }
 body.live-dream #figure { --open: 1; }
-body.reaching #figure { --reach: 1; }
 #figure img, #figure video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 #figure video { opacity: 0; transition: opacity .7s ease; }
 #figure video.on { opacity: 1; }
@@ -1565,7 +1563,6 @@ function wire(client) {
     const speaking = t.state === "speaking";
     if (!speaking && document.body.classList.contains("speaking")) endCaption();
     document.body.classList.toggle("speaking", speaking);
-    document.body.classList.toggle("reaching", !/^(idle|speech|live_settle|scene|world|nod|head-shake|$)/.test(t.active_clip ?? ""));
     const away = !["", "studio", "home"].includes(t.shown_scene ?? t.active_scene ?? "");
     if (away !== (dream === "here") && (away || dream !== "coming")) setDream(away ? "here" : "");
     if (t.mood && t.mood !== (ENGINE_MOOD[S.mood] || S.mood)) { S.mood = studioMood(t.mood); drawTag(); if (S.tab === "express") renderDrawer(); }

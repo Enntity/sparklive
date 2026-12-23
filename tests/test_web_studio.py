@@ -116,8 +116,8 @@ class FirstRun(unittest.TestCase):
         self.assertIn("body.rest #dock { opacity: 0; }", PAGE)
         dock = PAGE[PAGE.index("function drawDock() {"):PAGE.index("function countFrames(")]
         self.assertIn("stir();", dock)
-        self.assertIn('body.classList.toggle("reaching", ', PAGE)  # and the picture is not faded out where hands are held up
-        self.assertIn("body.reaching #figure { --reach: 1; }", PAGE)
+        self.assertNotIn("reach", PAGE[PAGE.index("#figure {"):PAGE.index("#figure img")])
+        self.assertIn("radial-gradient(ellipse 50% 80% at 50% 62%, ", PAGE)  # one frame, wide enough for raised hands: one that opens for them is a spotlight
 
     def test_a_clip_played_or_made_by_hand_says_what_is_happening(self):
         motion = PAGE[PAGE.index("async function loadMotion("):PAGE.index("/* ---------- keys, boot ---------- */")]

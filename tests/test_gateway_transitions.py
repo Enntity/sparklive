@@ -2,6 +2,7 @@
 import os
 import time
 import numpy as np
+from fractions import Fraction
 
 os.environ.setdefault("SPARKLIVE_ENABLE_WEBRTC", "0")
 
@@ -945,11 +946,11 @@ def test_no_picture_is_much_larger_than_the_others():
     old, new = (np.kron(rng.integers(0, 255, (64, 64, 3), np.uint8), np.ones((8, 8, 1), np.uint8)) for _ in range(2))
     asks = "target_bitrate" in inspect.signature(H264Encoder._encode_frame).parameters  # aiortc 1.18
 
-    def sizes(even):
+    def sizes(even, hardware=""):
         class Encoder(H264Encoder):
             pass
         if even:
-            gateway._even_pictures(Encoder)
+            gateway._even_pictures(Encoder, hardware)
         encoder, out = Encoder(), []
         if not asks:
             encoder.target_bitrate = rate
@@ -961,16 +962,75 @@ def test_no_picture_is_much_larger_than_the_others():
                         else encoder._encode_frame(frame, i == 280))
             out.append((sum(map(len, nals)), any(nal[0] & 31 == 5 for nal in nals)))
         # One thread out of twenty waited 700 ms for a processor in a virtual machine that was idle.
-        assert not even or encoder.codec.thread_count == 2
+        assert not even or hardware or encoder.codec.thread_count == 2
+        assert not hardware or encoder.codec.name == hardware
         encoder.reset()
         assert encoder.codec is None
         return [n for n, _ in out], [i for i, (_, whole) in enumerate(out) if whole]
 
     before, whole = sizes(False)
     assert 250 in whole and max(before[1:]) > rate / 8 * .08
-    after, whole = sizes(True)
-    assert 0 in whole and 280 in whole and 250 not in whole
-    assert max(after) <= rate / 8 * .08 * 1.1
+    # The graphics card's encoder, where there is one, gives pictures as even, and each one at once.
+    for hardware in {"", gateway._hardware_encoder()}:
+        after, whole = sizes(True, hardware)
+        assert 0 in whole and 280 in whole and 250 not in whole
+        assert min(after) > 0 and max(after) <= rate / 8 * .08 * 1.1
+
+    # A new bitrate counts at once, and the same encoder goes on: opening one again takes a quarter of a second.
+    if hardware := gateway._hardware_encoder():
+        class Encoder(H264Encoder):
+            pass
+        gateway._even_pictures(Encoder, hardware)
+        encoder, out = Encoder(), []
+        for i in range(120):
+            now = rate if i < 60 else 2 * rate
+            picture = np.roll(old, 8 * i, axis=0) ^ rng.integers(0, 32, old.shape, np.uint8)
+            frame = av.VideoFrame.from_ndarray(np.tile(picture, (2, 2, 1)), format="rgb24").reformat(format="yuv420p")
+            frame.pts = i
+            if not asks:
+                encoder.target_bitrate = now
+            nals = list(encoder._encode_frame(frame, False, target_bitrate=now) if asks else encoder._encode_frame(frame, False))
+            out.append(sum(map(len, nals)))
+            first = encoder.codec if not i else first
+        assert encoder.codec is first
+        assert encoder.codec.bit_rate > rate and abs(sum(out[70:]) / sum(out[10:60]) - encoder.codec.bit_rate / rate) < .15
+
+
+def test_a_browser_shows_her_in_the_colours_of_her_portrait():
+    from gateway import webrtc_gateway as gateway
+    import av
+    from aiortc.codecs.h264 import H264Encoder
+    from av.video.reformatter import Colorspace
+
+    for hardware in {"", gateway._hardware_encoder()}:
+        class Encoder(H264Encoder):
+            pass
+        gateway._even_pictures(Encoder, hardware)
+        encoder, reader = Encoder(), av.CodecContext.create("h264", "r")
+        for colour in ((81, 192, 214), (207, 152, 117)):  # her hair, her skin
+            frame = av.VideoFrame.from_ndarray(np.full((1024, 1024, 3), colour, np.uint8), format="rgb24")
+            frame.pts, frame.time_base = 0, Fraction(1, 25)
+            nals = encoder._encode_frame(frame, True)
+            shown = reader.decode(av.Packet(b"".join(b"\0\0\0\1" + nal for nal in nals)))
+            for picture in shown:
+                assert picture.colorspace == Colorspace.ITU709  # it says so, and it is so
+                seen = picture.reformat(format="rgb24", src_colorspace=Colorspace.ITU709).to_ndarray()[512, 512]
+                assert np.abs(seen.astype(int) - colour).max() <= 3
+            assert shown
+
+
+def test_a_box_without_a_hardware_encoder_uses_the_processors(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from gateway import webrtc_gateway as gateway
+
+    class Unknown(Exception):
+        pass
+
+    def none(*_):
+        raise Unknown
+    monkeypatch.setitem(sys.modules, "av", SimpleNamespace(CodecContext=SimpleNamespace(create=none), FFmpegError=Unknown))
+    assert gateway._hardware_encoder() == ""
 
 
 def test_a_late_picture_or_sound_carries_the_time_it_was_sent(monkeypatch):
@@ -1206,6 +1266,43 @@ def test_pacing_spaces_video_fragments_with_a_per_picture_deadline(monkeypatch):
     asyncio.run(run())
     assert data == packets
     assert waits == [(n, .001) for n in (1, 2, 3, 4, 32, 33, 34, 35)]
+
+
+
+def test_packets_are_stamped_with_the_clock_her_pictures_are_paced_by(monkeypatch):
+    """The system's clock ran fast in a VM, and the browser asked for ever less picture quality."""
+    from types import SimpleNamespace
+    from gateway import webrtc_gateway as gateway
+
+    now = [100.0]
+    monkeypatch.setattr(gateway, "_media_time", lambda: now[0])
+    clock = SimpleNamespace(current_datetime=object(), current_ntp_time=lambda: (7 << 32) + round(now[0] * 1.01 * (1 << 32)))
+    library = SimpleNamespace(clock=clock)
+    gateway._stamp_packets_evenly(library)
+    first = library.clock.current_ntp_time()
+    now[0] += 40.0
+    assert first == clock.current_ntp_time() - round(40.4 * (1 << 32))
+    assert library.clock.current_ntp_time() - first == 40 << 32
+    assert library.clock.current_datetime is clock.current_datetime
+
+
+def test_her_first_still_has_the_size_of_the_pictures_after_it():
+    """Another size starts the encoder over, and the call stood still for a third of a second."""
+    from types import SimpleNamespace
+    from gateway import webrtc_gateway as gateway
+
+    if not gateway.ENABLE_WEBRTC:
+        return
+    hub = SimpleNamespace(video_subscribers={}, _pull_wake=asyncio.Event(), _detail=True,
+                          last_rgb=np.zeros((512, 512, 3), dtype=np.uint8))
+
+    async def widths():
+        track = gateway.GlitterVideoTrack(hub)
+        still = await track.recv()
+        track.q.append(np.zeros((1024, 1024, 3), dtype=np.uint8))
+        return still.width, (await track.recv()).width
+
+    assert asyncio.run(widths()) == (1024, 1024)
 
 
 def test_a_browser_is_told_the_true_time_its_report_was_held(monkeypatch):
