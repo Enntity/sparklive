@@ -3,7 +3,7 @@
 
 SparkLive builds a new live 25 fps voice + video avatar from a face and a voice, on the box, with no cloud service. Build time depends on the hardware and installed models. Much of it goes into filming the avatar's idle and gesture clips.
 
-In the browser the studio is four steps in one room: **Face** (describe someone or drop a photo), **Voice** (pick, roll again, or record your own by reading a line aloud), **Mind** (the name, manner and brain this face is for; see `docs/CONNECTING_BOTS.md`), and **Meet**, which builds the avatar, films the core idle and gesture clips from the portrait when a motion model is loaded, and turns the page into the call. More clips can be made from the ✦ drawer during a call. Making a clip there shows the sentence it is filmed from, to keep or rewrite, and a clip the studio made can be deleted. Portraits are photorealistic unless the description names a style. The tiers below describe what is built and the command-line equivalents.
+In the browser the studio is four steps in one room: **Face** (describe someone or drop a photo), **Voice** (pick, roll again, or record your own by reading a line aloud), **Mind** (the name, manner and brain this face is for; see `docs/CONNECTING_BOTS.md`), and **Meet**, which builds the avatar, films the core idle and gesture clips from the portrait when a motion model is loaded, and turns the page into the call. More clips can be made from the ✦ drawer during a call. Making a clip there shows the sentence it is filmed from, to keep or rewrite, and a clip the studio made can be deleted. Describe a person, an animal, a puppet or anything else, in any language and style. The engine's mind makes a portrait for a call out of it, a little different for each of the three. A person is a photo unless you say otherwise. The tiers below describe what is built and the command-line equivalents.
 
 ---
 
@@ -40,7 +40,7 @@ Provide either your own assets or let Glitter generate them on-demand:
 
 ### How Studio films motion
 
-On a fresh browser build with an LTX-2.5 engine advertising `motion_forge`, `adaptive_cut` and `studio_landing`, Studio first films one listening take. It picks a frame close to the original expression from the moving part, before the return. The selected image becomes `identity/home.png` for the live anchor and subsequent clips. The local build keeps the input in `identity/original.png` and records the frame and seed in the manifest. The calibration take is never played. This costs one extra take during authoring and adds no call-time model work.
+On a fresh browser build with an LTX-2.5 engine advertising `motion_forge`, `adaptive_cut` and `studio_landing`, Studio first looks at the mouth. The home picture is the face an avatar comes back to between its moves, so a laughing portrait is repainted with closed lips. Then it films one listening take. It picks a frame close to the original expression from the moving part, before the return. The selected image becomes `identity/home.png` for the live anchor and subsequent clips. The local build keeps the input in `identity/original.png` and records the frame and seed in the manifest. The calibration take is never played. This costs one extra take during authoring and adds no call-time model work.
 
 The same selection runs with `create --local-motion` and new [guided listening builds](GUIDED_MOTION.md). Use `--reference source` to retain the supplied portrait. Existing packs and partial motion rebuilds keep their home frame.
 
@@ -58,13 +58,15 @@ With `capabilities.studio_landing`, Studio asks for a generated return toward th
 
 On engines with `studio_landing`, a failure to hold framing, stay quiet or settle back at the portrait switches the next attempt to 105 frames. A weak or blink-only performance gets another full-length chance. After two misses all adaptive retries use the shorter performance. Studio still chooses the cut after filming. Custom directions, tightly timed gestures and older engines keep their existing timing. The guided nod and head shake continue to use depth guides. This processing happens during authoring and adds no work to calls.
 
-For repeated framing failures on standard listening idles, Studio changes to a webcam listening prompt for both passes. To limit a push toward the camera during the return, it can use a fixed two-pass shot with 41 + 55 or 57 + 63 frames. The first pass is still free to move. The second targets the final visible frame. See `short_bridge` and `direction` in the take history. Guided batches keep a successful direction for subsequent listening clips. If short returns repeatedly fail, Studio can revisit a previously successful adaptive direction with fresh seeds.
+A crisp studio portrait alone is easily taken for a photograph: the film model slowly zooms in on it, and nobody moves. So with an engine that advertises `posed_cut`, Studio first paints the avatar a moment later, in the same framing with the head tilted, turned or leaning back, and the film goes through that picture on its way. The painting is measured before anything is filmed: one that zooms, hardly moves or moves too far is painted again. Each of the four quiet performances starts with another pose.
+
+Which words keep a portrait still differs from one to the next. Studio has a few directions for standard listening idles and uses the one with the best record on this portrait for both passes, across its clips. Without `posed_cut`, to limit a push toward the camera during the return, it can use a fixed two-pass shot with 41 + 55 or 57 + 63 frames. The first pass is still free to move. The second targets the final visible frame. See `short_bridge` and `direction` in the take history. If short returns repeatedly fail, Studio can revisit a previously successful adaptive direction with fresh seeds.
 
 A motion jump confined to the return can trigger a second alignment from the raw take over the last six frames. Studio checks all six intervals against the same cutoff, keeps the original frame count and rejects holds or failed face alignment. If that fails, or the start is abrupt or either end waits, the way out and the way home are played at an even pace, still slightly moving where the next clip takes over. Only then is the take rejected.
 
 **Rest and accents**
 
-- **Rest** cycles through four quiet performances in shuffled order. A blink alone is insufficient. Studio checks the lower face and shoulders, rejects freezes and caps apparent zoom at 2%. Bright hair and textured clothing can change many pixels during a small turn. For large appearance changes, Studio also checks how quickly the face shifts over six frames, how far the head turns and how close the face gets to its starting point before the blend.
+- **Rest** cycles through four quiet performances in shuffled order. A blink alone is insufficient. Studio checks the lower face and shoulders, rejects freezes and caps zoom at 3%. A camera takes the head and the shoulders along together, so only what both grow or shrink by counts. Bright hair and textured clothing can change many pixels during a small turn. For large appearance changes, Studio also checks how quickly the face shifts over six frames, how far the head turns and how close the face gets to its starting point before the blend.
 - **Accents** are the moves: a deep breath, an easy shrug, a natural shift, and each mood's own performance. One follows each run of rest, never two back to back, taken from a shuffled bag of their own.
 
 ### Directing a listening nod
@@ -81,6 +83,7 @@ Studio reviews the decoded video before adding it to the bank. This runs locally
 
 - **Performance.** Studio tracks the upper face, lower face and shoulders before the final easing frames. Idles need movement beyond the eyes. A nod needs both sides of the face to dip and recover together, with movement relative to the shoulders. The dip must cover at least 2% of the frame height and dominate sideways travel and tilt. Studio adds the larger of those two movements to the dip and rejects totals above 15% to limit bows. A head shake needs two sideways beats, with reversal strength at least 40% of the total horizontal range. A still interval of a second also fails review. Studio checks for much shorter holds at the edges of finished clips.
 - **Return.** Studio checks the distance from the starting pose on the raw take and compares the decoded first and last frames at review resolution. The seam must reach 35 dB PSNR. For nods and head shakes, the estimated head displacement on the raw take must be within 3% of the frame and estimated zoom within 4.5%. Rest clips have tighter limits on framing and excursion than accents. For textured portraits Studio checks both cheeks and the center of the face. On clips of at least 192 frames it can also verify the return directly against the opening pose and backwards through the return window. This avoids rejecting a slow lean on accumulated tracking error alone. The framing, pre-blend residual and freeze checks still apply.
+- **Sight.** The engine looks at six moments of a standard clip that passed the measurements. Nobody else may be in the picture, the avatar keeps facing the camera, and in an idle the hands stay down. A cartoon can scratch its ear without moving more than a person would. A wave, thumbs-up, peace sign, shrug, laugh or look at a phone has to be seen for what it is. A nod and other small moves are measured instead.
 - **Retries.** Studio tries up to four takes for rest, five for the standard listening nod and the smile, six for a move in your own words, and three for other moves. A fixed seed gives each rest variation a separate sequence. A guided batch can spend unused attempts from earlier successful rest clips on later ones, up to 16 attempts total for four idles. Older engines alternate 120 and 144 frames at 25 fps with 87 frames for the return. Standard listening clips keep the same direction on both passes, even after framing failures. Studio can rephrase its own direction for head shakes. Your custom words stay in place. The progress stream reports the missed check. The accepted clip’s `review.takes` in `manifest.json` records each seed, the direction text, prompt key, reported lengths, return target and measurements.
 - **If all attempts fail**, Studio goes on with the other moves and comes back to this one at the end, with new takes. If those fail too, it reports the missing move. A rejected replacement leaves the previous Studio file and compiled bank intact. Older engines that keep raw clips in memory can still hold their last take until reloaded.
 
@@ -92,7 +95,7 @@ python tools/compile_entity_pack.py --pack examples/studio-pack/nova.tar --check
 
 This works with extracted directories and archives in both manifest formats. It prints one JSON record per video and exits with a nonzero status if any fail. The separate `--check` option still validates files and metadata without decoding.
 
-The checks assume a centered portrait at Studio’s 25 fps. Movement is measured as a fraction of the image. A deep lean can resemble a camera push. The direction tests cover nods and head shakes. Other gestures receive technical checks, so review their meaning and timing at 1× before publishing.
+The checks assume a centered portrait at Studio’s 25 fps. Movement is measured as a fraction of the image. A deep lean of the whole figure can resemble a camera push. The direction tests cover nods and head shakes. Other gestures receive technical checks, so review their meaning and timing at 1× before publishing.
 
 **One light.** The video model's renders differ in exposure and contrast: a clip's return to the portrait comes out darker than its performance, and its first frames darker than the portrait. Played back, that is the light in the room changing every few seconds. Filming with `match_portrait_tone: true` brings every frame onto the portrait's tones: one gain and offset per colour channel, fitted over the parts of the frame that have not moved since the portrait, so a hand passing through does not dim the room. What stands still says nothing about skin, which the video model also lets drift within a clip, so the colour of the face is followed separately and kept to the portrait's.
 
@@ -155,16 +158,38 @@ Repeat `--keep` for each approved reference, or omit it to audition all five. To
 
 ### Learned gestures
 
-Any avatar with a portrait and a bank can be asked for a gesture it does not have. Studio paints the pose, looks at it, films through it and plays the film, about 6 to 9 seconds after the request. Then it looks at the film too. One that shows the gesture is kept in this machine's copy of the pack, so the next request plays at once and a restart keeps it. One that does not is filmed anew the next time. The conversation carries on meanwhile. The same model draws dreams, so filming waits while one is showing. The mind is told whether the gesture worked. Nothing is added to the pack the avatar came from. A registered avatar keeps its approved clips as they are.
+Any avatar with a portrait and a bank can be asked for a gesture it does not have. Studio paints the pose, with whatever arms the avatar has, looks at it, films through it and plays the film, about 6 to 9 seconds after the request. Then it looks at the film too. One that shows the gesture is kept in this machine's copy of the pack, so the next request plays at once and a restart keeps it. One that does not is filmed anew the next time. The conversation carries on meanwhile. The same model draws dreams, so filming waits while one is showing. The mind is told whether the gesture worked. Nothing is added to the pack the avatar came from. A registered avatar keeps its approved clips as they are.
 
 An avatar keeps 24 learned gestures (`SPARKLIVE_GESTURES_KEPT`). Past that, the one played longest ago is dropped. Standard moves and the clips an avatar came with are never dropped.
 
-**Surprises.** Once in a while an avatar makes a gesture nobody asked for. When a line is over, the bridge asks the engine's autonomic question whether the moment can take a playful gesture. Mostly it cannot. When it can, a learned gesture that is just what they talk about is made at once. Otherwise the avatar thinks up something to hold up that belongs to what the caller told, a toy kayak after a story about one, and Studio films it while the conversation goes on. If it is still quiet when the film is ready, the avatar makes the gesture then. If not, it keeps it until it fits, on this call or a later one. A film that does not show exactly one of the thing is thrown away and nobody hears of it.
+**Surprises.** Once in a while an avatar makes a gesture nobody asked for. When a line is over, the bridge asks the engine's autonomic question whether the moment can take a playful gesture. Mostly it cannot. When it can, a learned gesture that is just what they talk about is made at once. Otherwise its mind thinks up, in character, something to hold up or do that belongs to what the caller told, and Studio films it while the conversation goes on. If it is still quiet when the film is ready, the avatar makes the gesture then. If not, it keeps it for the next lull and asks first whether it still fits what they talk about. A film that does not show exactly one of the thing is thrown away and nobody hears of it.
 
-- At most two are thought up on a call, and two minutes pass between surprises. The first half minute of a call has none.
+- What it is comes from the avatar's mind. SparkLive has no list of things to make and none to avoid. If yours should stay away from something, say so in its persona.
+- `surprises` in the avatar's `manner` is how many seconds pass between two of them (120 if it says nothing). The first may come after a quarter of that. Zero turns them off.
 - There are none while somebody is sad or for a minute after, while a job runs, or in a dream.
 - The film stands still from the caller's last word until the avatar's voice is heard, so an answer comes as fast as without it.
 - The mind is not asked. It is told what the hands did once the caller has seen it, so it can answer when they bring it up.
+
+### Manner
+
+How an avatar comes across belongs to its pack, in the `manner` field of `manifest.json`:
+
+```json
+"manner": {
+  "like": "a gruff old skipper",
+  "talk": "Short, dry sentences. Teases, never gushes.",
+  "surprises": 300,
+  "pause": 5
+}
+```
+
+- `like` says in a few words who it talks like. Every quick question about how it should look or sound uses it.
+- `talk` directs its spoken style and goes to its mind with the persona.
+- `surprises` and `pause` are in seconds, 0 for never. `pause` is how long a silence lasts before it may go on by itself.
+
+When a pack has no manner, the engine's mind writes one from the persona, once, before the avatar's next call, and marks it with `from`. It writes a new one when the persona changes. To choose your own, send it with the avatar's mind (`PUT /v1/mind/{slug}` with a `manner`), or put it in the manifest of a pack you ship, without `from`: SparkLive then never touches it. Do not edit the manifest of an avatar that is registered with a Runtime by hand. Its pack is pinned, and the gateway refuses a changed one. An avatar with neither persona nor manner talks naturally and briefly.
+
+### Who can ask for a gesture
 
 Every kind of mind can ask: the built-in one and cloud models with a `gesture` tool, a Runtime or agent with `assistant.direct`. This needs LTX-2.5 on the engine. Without it, the avatar only has the gestures in its pack.
 

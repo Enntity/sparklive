@@ -68,7 +68,7 @@ cp deploy/.env.example deploy/.env
 
 The first screen is "Who are you calling?", with Mira, the starter avatar, already there. On the default `presence` profile (and `single-box`, `rtx-96g`, `rtx-64g`), Qwen4-35B-A3B runs on the box for both conversation and Bank-2 autonomic reactions, so she answers with no API key; you can still click her to swap to Claude, OpenAI, or an Enntity Runtime. On `compact` and `rtx-32g` she is marked "Needs a mind" until you pick a provider. Making your own avatar is four steps:
 
-1. **Face**: describe a face, or drop a photo. Portraits are photorealistic unless you name a style.
+1. **Face**: describe a person, a creature or a cartoon in your own words, or drop a photo.
 2. **Voice**: pick one of three voices rolled to suit the face, roll again in another style, or record your own by reading a line aloud. Only record a voice that is yours, or that you have consent to use.
 3. **Mind**: a name, a manner, and the brain behind it. The panel shows how long the model takes to say its first word.
 4. **Meet**: the avatar is built, the engine films its idle and gesture clips from the portrait (each plays as it lands), and the page becomes the call. Talk, or type.

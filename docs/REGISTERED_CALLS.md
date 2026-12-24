@@ -28,26 +28,25 @@ One registered WebSocket owns a call. A standalone HTTP turn owns a transient se
 
 ## Timing and delivery
 
-A registered adapter offering a draft or read-only preview defaults to two-phase hybrid VAD. The bridge can start transcription and speech preparation after 80 ms of quiet, or 40 ms with autonomic draft delivery. The caller still has 520 ms of quiet before confirmation. Speech resumption invalidates the draft. Early hybrid transcription pads the recognizer input to 240 ms of trailing silence without changing the microphone stream or the endpoint. Explicit detector and VAD settings take precedence. A short idle render reservation protects prefill unless disabled with `SPARKLIVE_CONVERSATIONAL=0`.
+A registered adapter offering a draft or read-only preview defaults to two-phase hybrid VAD. The bridge can start transcription and speech preparation after 80 ms of quiet, or 20 ms with autonomic draft delivery. The caller still has 500 ms of quiet before confirmation. Speech resumption invalidates the draft. Early hybrid transcription pads the recognizer input to 240 ms of trailing silence without changing the microphone stream or the endpoint. Explicit detector and VAD settings take precedence. A short idle render reservation protects prefill unless disabled with `SPARKLIVE_CONVERSATIONAL=0`.
 
 Read-only previews use a provisional turn ID. Confirmation reuses it only for unchanged audio. A directed reply can use native cues with the anchor when there is no calibrated alternate voice. A short reply may be kept in one breath. For a matching prefill, the acknowledgement deadline is measured from the start of staging, with a maximum of 230 ms. A timeout falls back to fresh synthesis. Ambiguous commits must never be spoken twice.
 
 Inspect `stage_outcome`, `stage_lead_ms`, `stage_waiting_for`, `draft_token_ms`, `draft_phrase_ms`, `tone_backend`, `tone_status`, `tone_ms` and `directed` on turn receipts. Draft times start at the eager pause. For a read-only preview, a complete predicted phrase can arrive before the first confirmed text delta. Measure actual response time at the client using the microphone end and first speaking pair. Compare the gateway health counter `speech_gap_frames_total` before and after the call. It counts silent pairs inserted because the render queue emptied between speaking frames. It excludes genuine pauses inside rendered audio. A sequence check alone misses these gaps.
 
-For a dedicated DFlash2 host, set `GLITTER_SPARKQWEN_LIVE_GRAPHS=1` on the engine to exercise the decoder before the first call. The Mira demo enables it. It uses extra startup time and GPU memory. Set it to zero to skip this preparation. Keep the pack and classifier resident for the duration of the call.
+With a DFlash2 mind the engine exercises the decoder before the first call. It takes about two seconds of startup and some GPU memory. Set `GLITTER_SPARKQWEN_LIVE_GRAPHS=0` on the engine to skip this preparation. Keep the pack and classifier resident for the duration of the call.
 
 ### Keeping one speaker reference
 
-When a pack's expressive recordings change the perceived speaker, set
-`SPARKLIVE_VOICE_CONSISTENCY_MODE=single_reference` on its gateway and
-restart the gateway. This applies to all avatars served by that gateway.
-Both staged and immediate speech start from the avatar's warm reference
+Expressive recordings can change the perceived speaker, so by default
+every line starts from one recording. Both staged and immediate speech start from the avatar's warm reference
 for each segment. The bridge carries no synthesized audio history into
 the next segment. Text context, facial direction and gestures still work.
 Automatic soft and excited cues become `[gently]` and `[thrilled]`.
 Explicit cues keep their wording. Whispers keep their own register.
 
-Leave the setting at `anchored` (default) for Studio-calibrated references.
+Set `SPARKLIVE_VOICE_CONSISTENCY_MODE=anchored` on the gateway to let moods use
+their own Studio-calibrated references. It applies to all avatars it serves.
 Compare recorded speech with the planned text before accepting a voice.
 A successful stage commit only confirms that the renderer accepted it.
 
@@ -80,7 +79,7 @@ standard authentication and streaming behavior.
 ## Speculative speech and captions
 
 Registered calls using the autonomic draft adapter start a tentative
-recognition pass after 40 ms of silence by default. The ordinary commit
+recognition pass after 20 ms of silence by default. The ordinary commit
 and longer clause timers still decide when the caller has finished.
 Set `SPARKLIVE_VAD_EAGER_MS` to tune the first pass separately. The
 same splitter handles tentative and live audio. A tentative phrase can
@@ -92,25 +91,17 @@ means that no speakable phrase had arrived at commit. The foreground
 continues the same response immediately. Measure `draft_token_ms`,
 `draft_phrase_ms` and the client audio onset alongside the stage count.
 
-Set `SPARKLIVE_INTERIM_STT=1` to enable provisional microphone captions
-on this local path. During continuous speech the gateway can transcribe
+Provisional microphone captions are on for this local path. Set
+`SPARKLIVE_INTERIM_STT=0` to turn them off. During continuous speech the gateway can transcribe
 up to the latest ten seconds of audio at a time. These extra recognition
 requests use GPU time. The current call owner sees `user.partial` while
 speaking. Only the final transcript goes to conversation history. A new
 speech boundary cancels pending caption work.
 
-One tested configuration for a dedicated mobile GPU with cached idle
-motion and local Q4 uses the following settings. The 20 ms setting
-increases cancellation and recognition work on short pauses. Check
-GPU contention and interruption behavior on the target machine.
-
-```sh
-# Glitter environment
-export GLITTER_LIVE_SHORT_ONSET=paced
-# Gateway environment
-export SPARKLIVE_VAD_EAGER_MS=20 SPARKLIVE_VAD_COMMIT_MS=500 SPARKLIVE_VAD_CLAUSE_MS=600
-export SPARKLIVE_FIRST_CLAUSE_CHARS=28 SPARKLIVE_HANDOFF_FRAMES=36 SPARKLIVE_INTERIM_STT=1
-```
+The defaults are tuned for one machine that runs everything, and no call
+needs a setting to be fast. The 20 ms pass makes more cancellation and
+recognition work on short pauses. If the GPU is shared with other work, try
+`SPARKLIVE_VAD_EAGER_MS=80`.
 
 ## FlashHead transitions
 
@@ -120,20 +111,18 @@ published frames for motion and the mood portrait for identity. An explicit
 interrupt or scene change can still cut queued media. The browser rejects
 bitmaps decoded after a more recent frame was painted.
 
-For cached idles, set `SPARKLIVE_HANDOFF_FRAMES` to the idle frames to hold
-ready. The first speech block can take a second behind other GPU work, which
+`SPARKLIVE_HANDOFF_FRAMES` is how many idle frames to hold ready (default 36). The first speech block can take a second behind other GPU work, which
 is 25 frames, and a draft uses up some more. A reply does not wait for them:
 the renderer joins earlier and the gateway drops what is left over (up to 48
-frames). Leaving it unset keeps the smaller draft refill budget on
-uncached engines. Explicit zero restores legacy idle trimming at onset.
+frames). Zero restores legacy idle trimming at onset.
 The setting applies across avatar packs. It does not change LTX scenes.
 
 Compare deltas in `/health` across a call. Increasing
 `idle_hold_frames_total` means the queue drained before onset. A larger
 refill budget trades some latency for fewer holds. Check `idle_trim_frames_total`,
 `speech_gap_frames_total` and browser audio events separately.
-For mobile GPUs, try `GLITTER_LIVE_SHORT_ONSET=paced` if multiple
-16-frame blocks starve playback.
+Glitter paces short first blocks so that they do not starve playback on a
+mobile GPU.
 
 For 24-frame Studio playback the normal gateway passes the generated
 frames through, including progressive chunks. Glitter uses a single decoded
@@ -260,10 +249,13 @@ the voice and the picture come before the writing of further ones.
 
 ### Talking over the avatar
 
-Words decide whether a sound made over the avatar's voice stops it. "Mm-hm",
-"wow" and laughter do not, however long. A soft "wait" does. The sound is
-transcribed on this host as soon as it is long enough. If that fails, its
-length and loudness decide.
+What a sound made over the avatar's voice means decides whether it stops the
+avatar. "Mm-hm", "wow" and laughter do not, however long. A soft "wait" does.
+There is no list of words, so this works in any language the speech recognizer
+knows. The avatar lowers its voice as soon as the sound is long enough. The
+sound is transcribed on this host, a quick score says what it means, and the
+avatar goes on at full voice or stops. That takes about 0.15 seconds. If no
+score comes, the length of the sound and the number of words decide.
 
 A runtime that keeps the conversation is told how much of the reply was heard,
 so it can go on from there.
@@ -277,8 +269,8 @@ choose silence. A new turn cancels the pending decision. After a spoken
 continuation the bridge skips the next two eligible replies. A continuation
 cannot trigger another one. Tool jobs have their own completion path.
 
-Set `SPARKLIVE_CALL_PAUSE_SECONDS` on the gateway to change the quiet
-interval (default 2.5 seconds, minimum 0.8 seconds, 0 disables it). Generation,
+How long the quiet lasts belongs to the avatar: `pause` in the `manner` of its
+pack (2.5 seconds if it says nothing, minimum 0.8, and 0 for one who never goes on). Generation,
 voice direction and playout take additional time. A local review marks the
 extra segment with source `call_pause`.
 

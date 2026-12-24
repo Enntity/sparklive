@@ -145,7 +145,7 @@ class CallScheduling(unittest.IsolatedAsyncioTestCase):
                 bridge.adapter = SimpleNamespace(policy=CONTRACT["policy"][owner])
                 bridge._set_draft_window()
                 self.assertEqual(bridge.fast_vad.eager_hangover_frames, 4)
-                self.assertEqual(bridge.fast_vad.commit_hangover_frames, 26)
+                self.assertEqual(bridge.fast_vad.commit_hangover_frames, 25)
                 self.assertFalse(await bridge._use_atd())
                 self.assertTrue(bridge._reserve_for_preview())
                 bridge.config["turn_detector"] = "atd"
@@ -180,6 +180,7 @@ class CallScheduling(unittest.IsolatedAsyncioTestCase):
         from types import SimpleNamespace
         from bridge.call_session import VoiceCallBridge
         b = VoiceCallBridge("http://127.0.0.1:1")
+        b.config["voice_consistency_mode"] = "anchored"
         b.adapter = SimpleNamespace(policy=CONTRACT["policy"]["persistent"],
                                     info={"features": ["directedSpeech", "shortSpokenTurns"]})
         self.assertTrue(b._direction_enabled("sample"))

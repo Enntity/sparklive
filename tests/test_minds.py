@@ -342,6 +342,36 @@ class MindHttpTests(AioHTTPTestCase):
         for path, body in (("/v1/mind/keys", []), ("/v1/mind/test", ["x"]), ("/v1/bridge/config", [1])):
             r = await self.client.post(path, json=body)
             self.assertEqual(r.status, 400, path)
+        # How it comes across goes to its pack, not into the mind.
+        asked = []
+        with unittest.mock.patch.object(self.bridge, "find_manner", lambda *a: asked.append(a) or {}):
+            for body in ({"persona": "You are Nova."}, {"manner": {"like": "a close friend"}}, {"manner": {}}):
+                r = await self.client.put("/v1/mind/nova", json=body)
+                self.assertNotIn("manner", (await r.json())["mind"])
+            await asyncio.gather(*self.bridge._aux_tasks)
+        self.assertEqual(sorted(map(repr, asked)), sorted(map(repr, [
+            ("nova", "You are Nova.", None), ("nova", "You are Nova.", {"like": "a close friend"}), ("nova", "You are Nova.", {})])))
+
+    async def test_a_manner_the_engine_had_no_time_for_is_asked_for_again(self):
+        asked, busy = [], [RuntimeError("busy")] * 2
+
+        def find(_slug, persona, _own):
+            asked.append(persona)
+            if busy:
+                raise busy.pop()
+            return {"like": "a shy nurse"}
+
+        with unittest.mock.patch.object(self.bridge, "find_manner", find), unittest.mock.patch("bridge.call_session._MANNER_WAITS", (.01, .01)):
+            await self.client.put("/v1/mind/nova", json={"persona": "You are Nova."})
+            await asyncio.gather(*self.bridge._aux_tasks)
+            self.assertEqual(asked, ["You are Nova."] * 3)
+            # Who it was before is not asked about any more.
+            asked.clear(), busy.append(RuntimeError("busy"))
+            await self.client.put("/v1/mind/nova", json={"persona": "You are a cook."})
+            await self.client.put("/v1/mind/nova", json={"persona": "You are a nurse."})
+            await asyncio.gather(*self.bridge._aux_tasks)
+        self.assertEqual((asked[0], asked[-1]), ("You are a cook.", "You are a nurse."))
+        self.assertEqual(asked.count("You are a cook."), 1)
         r = await self.client.put("/v1/mind/nova", data='{"brain":{"max_tokens":1e999}}', headers={"content-type": "application/json"})
         self.assertEqual(r.status, 400)
         r = await self.client.get("/v1/mind/models", params={"provider": "custom", "base_url": f"{self.mock_base}/v1?x=1"})

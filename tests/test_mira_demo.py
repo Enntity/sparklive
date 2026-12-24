@@ -24,7 +24,7 @@ class Demo(unittest.TestCase):
                 for key in ('LITE_TOOLS', 'LITE_IMAGES', 'LITE_WORKSPACE_IMAGE'):
                     self.assertEqual(key in env, tools)
                 self.assertEqual(env['SPARKLIVE_ENABLE_WEBRTC'], '0')
-                self.assertEqual(env['SPARKLIVE_LITE_DELIVERY'], 'autonomic')
+                self.assertFalse([k for k in env if k.startswith('SPARKLIVE_VAD') or k == 'SPARKLIVE_LITE_DELIVERY'])
                 self.assertEqual(env['SPARKLIVE_LITE_AVATAR'], 'mira')
                 self.assertEqual(env['LITE_MEMORY'], str(root / 'state/lite/notes.sqlite'))
                 self.assertTrue({'LITE_WEB_KEY_FILE', 'OPENAI_API_KEY', 'SPARKLIVE_LITE_REGISTERS'}.isdisjoint(env))

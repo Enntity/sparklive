@@ -84,9 +84,11 @@ def slugify(value: str) -> str:
 
 
 def identity_of(mind: dict[str, Any]) -> str:
-    """Who an avatar is, as it is told: its name and manner."""
-    name = str(mind.get("name") or "").strip()
-    return " ".join(part for part in (f"Your name is {name}." if name else "", str(mind.get("persona") or "").strip()) if part)
+    """Who an avatar is, as it is told: its name, persona and manner."""
+    name, manner = str(mind.get("name") or "").strip(), mind.get("manner") or {}
+    return " ".join(part for part in (
+        f"Your name is {name}." if name else "", str(mind.get("persona") or "").strip(),
+        f"You talk like {manner['like']}." if manner.get("like") else "", manner.get("talk", "")) if part)
 
 
 def compose_system_prompt(mind: dict[str, Any]) -> str:
@@ -314,14 +316,15 @@ def presentation_for(mind: dict[str, Any], motions: dict[str, Any] | None = None
             "gestures": [c["id"] for c in clips if c.get("category") == "gesture"],
             "working": {c["id"]: c["work"] for c in clips if c.get("work")},  # what it does while a job runs
             "learnsGestures": bool((motions or {}).get("learns")),  # any other is filmed when it is asked for
-            "learned": list((motions or {}).get("learned") or ()),  # of its own accord it shows these once in a while
+            "learned": list((motions or {}).get("learned") or ()),
+            "manner": dict((motions or {}).get("manner") or {}),  # how it comes across, as its pack says
         },
     }
 
 
 def adapter_config_for(mind: dict[str, Any], store: MindStore, motions: dict[str, Any] | None = None) -> dict[str, Any]:
     """Translate a mind into the Voice-Call Bridge's adapter config."""
-    brain = mind.get("brain") or {}
+    brain, mind = mind.get("brain") or {}, {**mind, "manner": (motions or {}).get("manner")}
     registration = store.binding_for(mind["slug"], brain)
     if brain.get("mode") == "runtime":
 
@@ -446,7 +449,8 @@ def mount_mind_routes(app: web.Application, *, bridge: Any, store: MindStore) ->
 
     async def put_mind(req: web.Request) -> web.Response:
         try:
-            store.put(req.match_info["slug"], await req.json())
+            body = await req.json()
+            bridge.look_for_manner(store.put(req.match_info["slug"], body)["slug"], body.get("manner"))
         except (ValueError, TypeError, OverflowError) as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
         return web.json_response({"ok": True, "mind": store.public(req.match_info["slug"])})

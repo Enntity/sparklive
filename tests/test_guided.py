@@ -525,6 +525,79 @@ def test_studio_uses_clean_endpoint_and_retries_a_failed_return(tmp_path):
     assert not second["missed"] and second["raw_endpoint_db"] == 28
 
 
+def test_a_film_is_looked_at_beside_the_picture_it_starts_from(tmp_path):
+    import io
+
+    from PIL import Image
+    from studio.motions import _moments
+
+    write_movie(tmp_path / "film.mp4", [np.full((512, 512, 3), 3 * i, np.uint8) for i in range(71)])
+    look = lambda **how: np.asarray(Image.open(io.BytesIO(_moments(tmp_path / "film.mp4", **how))).convert("L"), float)[128]
+    np.testing.assert_allclose(look()[128::256], [30, 60, 90, 120, 150, 180], atol=4)
+    apart = look(first=True)
+    assert apart[128] < 4 and apart[268] == 255
+    np.testing.assert_array_equal(apart[280:], look())
+
+
+def test_a_film_goes_through_a_second_pose_in_the_same_framing(tmp_path):
+    import base64, io
+
+    from PIL import Image
+    from studio.motions import LEAN_TRIES, MotionForgeManager
+
+    def png(picture):
+        out = io.BytesIO()
+        Image.fromarray(picture).save(out, "PNG")
+        return out.getvalue()
+
+    y, x = np.mgrid[0:160, 0:160].astype("f") - 79.5
+    figure = lambda x, y: np.repeat(np.clip(40 + 170 * np.exp(-(x**2 + (y + 20) ** 2) / 700) + 120 * np.exp(-(x**2 + (y - 70) ** 2) / 2500)
+                                            + 20 * np.sin(x / 9) * np.sin(y / 7), 0, 255).astype("u1")[..., None], 3, axis=2)
+    leaned = png(np.where((y < 16)[..., None], figure(x - 12, y), figure(x, y)))
+    zoomed_in = png(figure(x / 1.12, y / 1.12))
+    home = tmp_path / "portrait.png"
+    home.write_bytes(png(figure(x, y)))
+    output = tmp_path / "idle-warm.mp4"
+
+    def film(paintings, misses=(), **capability):
+        output.unlink(missing_ok=True)
+        asked, filmed = [], []
+
+        def request(url, payload=None, timeout=None):
+            if url.endswith("/health"):
+                return {"capabilities": {"adaptive_cut": True, "studio_landing": True, **capability}}
+            if url.endswith("/v1/images/edits"):
+                asked.append(payload["prompt"])
+                return {"data": [{"b64_json": base64.b64encode(paintings[min(len(asked), len(paintings)) - 1]).decode()}]}
+            filmed.append(payload)
+            output.write_bytes(b"clip")
+            frames = 105 if payload.get("pass_latents") else 249
+            return dict(total_frames=120, performance_frames=frames, gesture_frames=33 if frames == 105 else 65, return_frames=87,
+                        bookend_frame=95, return_attempts=1, latent_b64="AA==", decoupled_return=True)
+
+        with (
+            patch("studio.motions._http_json", side_effect=request),
+            patch("studio.motions.ensure_ltx_prompt", return_value="encoded"),
+            patch("studio.motions.clip_quality", return_value={"frames": 120, "seam_db": 40}),
+            patch("studio.motions.motion_miss", side_effect=[*misses, *[""] * 4]),
+            patch("studio.motions._validate_adaptive_cut"),
+            patch("studio.guided.assembly.finish_take", return_value=28),
+        ):
+            MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks").film_source_motion(home, output, 123)
+        return asked, filmed
+
+    same = home.read_bytes()
+    asked, [take] = film([same, zoomed_in, leaned], posed_cut=True)  # nobody moved, then the camera did
+    assert len(set(asked)) == 3
+    pose = output.with_suffix(".pose.png")
+    assert take["pose_path"] == str(pose) and pose.read_bytes() == leaned and take["pose_frame"] == 40 and take["pass_latents"] == 14
+    asked, [take] = film([same], posed_cut=True)
+    assert len(asked) == LEAN_TRIES and "pose_path" not in take
+    asked, takes = film([leaned], ["held its framing"] * 3, posed_cut=True)
+    assert len(set(asked)) == len(takes) == 4 and all(take["adaptive_cut"] and take["pose_path"] for take in takes)
+    assert film([leaned])[0] == []  # an engine from before
+
+
 def test_browser_compiles_the_reviewed_frames(tmp_path):
     from studio.motions import MotionForgeManager, find_standard_motion
 

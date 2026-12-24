@@ -22,7 +22,6 @@ from .builder import (
     adopt_shipped_avatars,
     can_clone_voice,
     DEFAULT_VOICE_SEED_TEXT,
-    PORTRAIT_VARIATIONS,
     VOICE_STYLE_PRESETS,
     build_avatar_pack,
     generate_portrait,
@@ -315,27 +314,24 @@ def mount_studio_routes(
 
         loop = asyncio.get_running_loop()
         rng = random.SystemRandom()
-        var_offset = rng.randint(0, len(PORTRAIT_VARIATIONS) - 1)
         generated = 0
         with tempfile.TemporaryDirectory(prefix="sparklive-portraits-") as td:
             for idx in range(count):
                 if req.transport is None or req.transport.is_closing():
                     break
                 out_png = Path(td) / f"portrait_{idx}.png"
-                variation = PORTRAIT_VARIATIONS[(var_offset + idx) % len(PORTRAIT_VARIATIONS)]
                 seed = rng.randint(1, 2_147_483_646)
                 t0 = time.monotonic()
                 try:
                     res = await loop.run_in_executor(
                         None,
-                        lambda p=out_png, v=variation, sd=seed: generate_portrait(
+                        lambda p=out_png, sd=seed: generate_portrait(
                             engine_url,
                             prompt,
                             p,
                             flux2_pack_path=flux2_pack,
                             size=size,
                             seed=sd,
-                            variation=v,
                         ),
                     )
                     img_b64 = base64.b64encode(out_png.read_bytes()).decode("ascii")

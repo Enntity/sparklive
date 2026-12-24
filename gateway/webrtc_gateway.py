@@ -298,6 +298,13 @@ def _fit_pil_frame(img: Image.Image, fit: str = "cover") -> np.ndarray:
     return np.asarray(canvas, dtype=np.uint8).copy()
 
 
+def _at_level(pcm44: bytes, pkts48: tuple[np.ndarray, np.ndarray], start: float, end: float):
+    """One tick of sound, from one level to another without a click."""
+    def scaled(samples):
+        return (samples * np.linspace(start, end, len(samples), dtype=np.float32)).astype("<i2")
+    return scaled(np.frombuffer(pcm44, "<i2")).tobytes(), tuple(np.split(scaled(np.concatenate(pkts48)), 2))
+
+
 def _match_raster(rgb: np.ndarray, target: np.ndarray) -> np.ndarray:
     """Only fit an overlay or cross-resolution transition, never ordinary frames."""
     if rgb.shape == target.shape:
@@ -698,15 +705,13 @@ class GlitterMediaHub:
         self._trans_start: float = 0.0
         self._trans_dur: float = 0.0
         self._drop_silent_on_next_speech: bool = False
-        self._immediate_speech = os.environ.get("SPARKLIVE_IMMEDIATE_SPEECH") == "1"
+        self._immediate_speech = os.environ.get("SPARKLIVE_IMMEDIATE_SPEECH", "1") == "1"
         # Cached FlashHead rests are cheap enough to pull through a draft.
         # Keep a render's worth of idle, so the engine's nine-frame motion
         # prefix is also the end of the idle shown to the caller.
-        handoff = os.environ.get("SPARKLIVE_HANDOFF_FRAMES")
-        self._handoff_frames = max(0, min(48, int(handoff or "0")))
-        # Uncached renderers keep the smaller draft refill budget. Only an
-        # explicit zero opts back into the old latency-first cut.
-        self._keep_motion_window = handoff is None or self._handoff_frames > 0
+        self._handoff_frames = max(0, min(48, int(os.environ.get("SPARKLIVE_HANDOFF_FRAMES") or "36")))
+        # An explicit zero opts back into the old latency-first cut.
+        self._keep_motion_window = self._handoff_frames > 0
         # FlashHead continues the actual sent history. Warping those frames
         # here makes the renderer and caller see different performances.
         self._legacy_handoff = os.environ.get("SPARKLIVE_LEGACY_HANDOFF") == "1"
@@ -734,6 +739,7 @@ class GlitterMediaHub:
         self.force_speech_pulls = 0
         self.frame_seq = 0
         self._barge_gen = 0
+        self._voice_level = self._voice_goes_to = 1.0
         self._unshown = 0  # frames the engine sent that an interruption threw away
         self._tail_speaking = False
         self._flush_gen = 0
@@ -1279,6 +1285,10 @@ class GlitterMediaHub:
             self._unshown += count
         return True
 
+    def lower_voice(self, lowered: bool) -> None:
+        """Somebody talks over the voice, and whether that is meant to stop it is being decided. Go on softly meanwhile."""
+        self._voice_goes_to = .3 if lowered else 1.0
+
     def silence_audio_queues(self):
         """Stop the voice at once on barge-in. The studio engine continues from the last frame that
         is still shown. Any other renderer drops its queue and arms a crisp 160 ms smoothstep
@@ -1326,6 +1336,7 @@ class GlitterMediaHub:
         self._end_speech_playout()
 
     def _end_speech_playout(self):
+        self._voice_level = self._voice_goes_to = 1.0
         self.speaking_hint = False
         self._speech_prefilling = False
         self.force_speech_pulls = 0
@@ -1823,6 +1834,9 @@ class GlitterMediaHub:
                 advance_video=True,
                 need_rgb=bool(self.video_subscribers),
             )
+            if self._voice_level != 1.0 or self._voice_goes_to != 1.0:
+                pcm44, pkts48 = _at_level(pcm44, pkts48, self._voice_level, self._voice_goes_to)
+                self._voice_level = self._voice_goes_to
             if self.echo_guard is not None:
                 self.echo_guard.playback(pcm44)
             # Only a stream tick counts. Snapshot and health probes cannot establish display.
@@ -2030,10 +2044,7 @@ class GlitterMediaHub:
                 self.pull_chunks_total += 1
                 # Ensure previous chunk's pipelined tail finished and appended before pushing new head (strict FIFO!)
                 if self._tail_task is not None:
-                    try:
-                        await self._tail_task
-                    except asyncio.CancelledError:
-                        pass
+                    await asyncio.wait({self._tail_task})  # cut short or not. Stopping this loop still stops it here
                     self._tail_task = None
                 scene_changed_on_engine = False
                 if hdr_scene_gen > 0:
@@ -3641,6 +3652,7 @@ def create_app(
             bridge.motions_for = app[motion_manager_key].inspect_entity_motions
             bridge.learn_gesture = app[motion_manager_key].learn
             bridge.think_of_gesture = app[motion_manager_key].think_of
+            bridge.find_manner = app[motion_manager_key].find_manner
             bridge.voice_profiles = app[DELIVERY_KEY]
     except Exception as exc:
         if managed:

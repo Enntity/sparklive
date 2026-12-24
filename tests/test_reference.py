@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import argparse
+import base64
+import io
 import json
 from pathlib import Path
 from unittest.mock import patch
@@ -13,6 +15,11 @@ from studio.guided.assembly import write_movie
 from studio.guided.pipeline import run
 from studio.guided.reference import select_frame
 from studio.motions import MotionForgeManager
+
+
+def png(rgb):
+    Image.fromarray(rgb).save(out := io.BytesIO(), "PNG")
+    return out.getvalue()
 
 
 def cli(*args):
@@ -177,7 +184,8 @@ def test_automatic_reference_only_for_new_motion_sources(tmp_path, case):
     np.testing.assert_array_equal(seen[-1], np.asarray(Image.open(job / "input" / saved["home"])))
 
 
-def test_browser_uses_selected_pixels_on_shared_mount(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mouths", [["closed"], ["open", "open", "closed"]])
+def test_browser_uses_selected_pixels_on_shared_mount(tmp_path, monkeypatch, mouths):
     from studio.builder import build_avatar_pack
     from studio.guided.models import digest
 
@@ -187,19 +195,31 @@ def test_browser_uses_selected_pixels_on_shared_mount(tmp_path, monkeypatch):
     upload = tmp_path / "portrait.png"
     Image.fromarray(image).save(upload)
     original = digest(upload)
+    parent.mkdir(parents=True)
+    (parent / "original.png").write_bytes(b"of a build that was broken off")
     monkeypatch.setenv("SPARKLIVE_ENGINE_AVATARS_DIR", "/engine")
     caps = {"capabilities": {"motion_forge": True, "adaptive_cut": True, "studio_landing": True}}
 
-    def request(url, payload=None, timeout=None):
+    edits = []
+
+    def request(url, payload=None, timeout=None, headers=None):
         if url.endswith("/health"):
             return caps
+        if url.endswith("/v1/systemone"):
+            return {"answers": {"shows": {"choice": mouths.pop(0), "confidence": 0.9}}}
+        if url.endswith("/v1/images/edits"):  # a laughing portrait is painted at rest, and looked at again
+            assert payload["image_path"].startswith("/engine/ava-avatar/identity/") and "lips closed" in payload["prompt"]
+            edits.append(image + 4 * (len(edits) + 1))
+            return {"data": [{"b64_json": base64.b64encode(png(edits[-1])).decode()}]}
+        source = Image.open(tmp_path / Path(payload["image_path"]).relative_to("/engine")).convert("RGB")
+        filmed.append(int(np.asarray(source).mean() - image.mean() + 0.5))
         assert payload["export_mp4_path"].startswith("/engine/ava-avatar/identity/")
         assert payload["image_path"].startswith("/engine/ava-avatar/identity/")
         assert not payload["enqueue"] and payload["tail_blend_frames"] == 0
         write_movie(tmp_path / Path(payload["export_mp4_path"]).relative_to("/engine"), [image + 3] * 48)
         return {"decoupled_return": True, "gesture_frames": 33, "latent_b64": "AA=="}
 
-    anchor = []
+    anchor, filmed = [], []
 
     def compile_face(base, slug, name, path, banks, **kwargs):
         anchor.append(digest(path))
@@ -221,6 +241,7 @@ def test_browser_uses_selected_pixels_on_shared_mount(tmp_path, monkeypatch):
     assert anchor == [digest(home)]
     assert receipt["reference_sha256"] == digest(home) != original
     assert receipt["portrait_sha256"] == digest(parent / "original.png") == original
+    assert not mouths and (len(edits), filmed) in ((0, [0]), (2, [8]))
     assert not list(parent.rglob("*.mp4"))
     install.assert_not_called()
 
@@ -328,23 +349,30 @@ def test_early_compact_retry_depends_on_the_miss(tmp_path, miss, compact):
         patch("studio.motions._http_json", side_effect=request),
         patch("studio.motions.ensure_ltx_prompt", return_value="encoded"),
         patch("studio.motions.clip_quality", side_effect=quality),
-        patch("studio.motions.motion_miss", side_effect=[miss, "", ""]),
+        patch("studio.motions.motion_miss", side_effect=[miss, *[""] * 4]),
         patch("studio.guided.assembly.finish_take", return_value=30),
     ):
         result = manager.film_source_motion(home, path, 15)
-    assert [call.get("pass_latents") for call in calls] == [None, 14 if compact else None]
+        # The camera drifts in a long take of the next clip as well.
+        path.unlink()
+        manager.film_source_motion(home, path, 16, rest_history=[*result["review"]["takes"], {"missed": ""}])
+    assert [call.get("pass_latents") for call in calls[:2]] == [None, 14 if compact else None]
     assert [t["missed"] for t in result["review"]["takes"]] == [miss, ""]
+    assert calls[-1].get("pass_latents") == (14 if miss == "held its framing" else None)
 
 
 def test_framing_fallback_survives_resume_and_matches_return(tmp_path):
     from studio.motions import _listening_direction, _LISTENING_DIRECTIONS
 
-    normal, webcam, locked = _LISTENING_DIRECTIONS
-    failures = [{"direction": normal, "missed": "held its framing"}] * 2
-    assert _listening_direction(failures[:1]) == normal
-    assert _listening_direction(failures) == webcam
-    assert _listening_direction(failures + [{"direction": webcam, "missed": ""}]) == webcam
-    assert _listening_direction(failures + [{"direction": webcam, "missed": "held its framing"}] * 2) == locked
+    # Which words keep a picture still differs from one to the next, so each finds its own.
+    first, second, *others = _LISTENING_DIRECTIONS
+    failures = [{"direction": first, "missed": "held its framing"}] * 2
+    assert _listening_direction([]) == first
+    assert _listening_direction(failures) == _listening_direction([dict(failures[0], missed="stayed quiet")]) == second
+    good = [*failures, {"direction": second, "missed": ""}]
+    assert _listening_direction(good) == _listening_direction([*good, dict(failures[0], direction=second)]) == second
+    assert _listening_direction([*good, *[dict(failures[0], direction=second)] * 3]) == others[0]
+    assert _listening_direction([dict(failures[0], direction=d) for d in _LISTENING_DIRECTIONS]) == first
     home = tmp_path / "home.png"
     home.write_bytes(b"portrait")
     manager = MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks")
@@ -352,7 +380,7 @@ def test_framing_fallback_survives_resume_and_matches_return(tmp_path):
     def request(url, payload=None, timeout=None):
         if url.endswith("/health"):
             return {"capabilities": {"adaptive_cut": True, "studio_landing": True}}
-        assert payload["prompt"] == payload["return_prompt"] == "webcam"
+        assert payload["prompt"] == payload["return_prompt"] == "second"
         Path(payload["export_mp4_path"]).write_bytes(b"video")
         assert "adaptive_cut" not in payload and payload["decoupled_return"]
         assert payload["pass_latents"] == 10 and payload["tail_blend_frames"] == 0
@@ -361,7 +389,7 @@ def test_framing_fallback_survives_resume_and_matches_return(tmp_path):
                     total_frames=96, return_frames=55, bookend_frame=63)
 
     def encode(base, text, **kwargs):
-        return {normal: "default", webcam: "webcam"}[text]
+        return {first: "first", second: "second"}[text]
 
     with (
         patch("studio.motions._http_json", side_effect=request),
@@ -371,13 +399,13 @@ def test_framing_fallback_survives_resume_and_matches_return(tmp_path):
         patch("studio.guided.assembly.finish_take", return_value=30),
     ):
         take = manager.film_source_motion(home, tmp_path / "idle-warm-b.mp4", 19, rest_history=failures)
-    assert take["review"]["takes"][0]["direction"] == webcam
+    assert take["review"]["takes"][0]["direction"] == second
 
 
 def test_failed_short_returns_revisit_the_proven_adaptive_direction():
     from studio.motions import _listening_plan, _LISTENING_DIRECTIONS, REST_TAKES
 
-    normal, webcam, locked = _LISTENING_DIRECTIONS
+    _, webcam, locked, *_ = _LISTENING_DIRECTIONS
     accepted = {"direction": locked, "missed": ""}
     miss = {"direction": webcam, "missed": "held its framing", "short_bridge": True}
     failed = [miss] * REST_TAKES

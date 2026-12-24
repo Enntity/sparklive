@@ -441,6 +441,54 @@ def test_broadcast_lead_is_bounded_and_barge_or_switch_invalidates_it(monkeypatc
     asyncio.run(scenario())
 
 
+def test_the_voice_goes_on_softly_while_somebody_talks_over_it(monkeypatch):
+    import asyncio
+    import contextlib
+    from collections import deque
+    from types import SimpleNamespace
+    from gateway import webrtc_gateway as gateway
+
+    async def scenario():
+        clock = [0.0]
+        monkeypatch.setattr(gateway, "_media_time", lambda: clock[0])
+        hub = GlitterMediaHub("http://127.0.0.1:1")
+        sent, heard = hub.audio_subscribers.setdefault(1, deque()), []
+        hub.echo_guard = SimpleNamespace(playback=heard.append, reset=lambda: None)
+        loud, loud44 = np.full(OPUS_SAMPLES_PER_PKT, 10000, np.int16), np.full(1764, 10000, "<i2").tobytes()
+
+        async def play(frames):
+            for _ in range(frames):
+                hub.frame_q.append(PreparedFrame(None, b"j", loud44, (loud, loud), True))
+                clock[0] += .04
+                hub._broadcast_wake.set()
+                await asyncio.sleep(.045)
+            out = np.concatenate(list(sent))
+            sent.clear()
+            return out
+
+        task = asyncio.create_task(hub._broadcast_loop())
+        try:
+            assert (await play(2) == 10000).all()
+            hub.lower_voice(True)
+            out = await play(3)
+            assert out[0] > 9900 and (np.diff(out.astype(int)) <= 0).all() and 1500 < out[-1] < 5000  # no click
+            assert abs(int(np.frombuffer(heard[-1], "<i2")[-1]) - int(out[-1])) < 20  # an echo is as soft as the voice was
+            hub.lower_voice(False)
+            out = await play(3)
+            assert (np.diff(out.astype(int)) >= 0).all() and out[-1] == 10000
+            # Cut off while it was soft: the next line has its full voice.
+            hub.lower_voice(True)
+            await play(2)
+            hub.silence_audio_queues()
+            assert (await play(2) == 10000).all()
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())
+
+
 def test_a_scene_change_is_painted_beside_the_loop_that_sends_the_voice(monkeypatch):
     import asyncio
     import contextlib

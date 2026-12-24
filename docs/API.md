@@ -32,7 +32,7 @@ The gateway limits the difference between queued audio and video to one 40 ms fr
 
 The browser stage requests mono audio with echo cancellation and noise suppression. It leaves automatic gain off to avoid amplifying speaker spill. Custom clients can set `new SparkLiveClient({ autoGainControl: false })`. The SDK keeps the previous default of `true` for existing integrations.
 
-The gateway compares incoming speech with the last second of outgoing sound before turn detection. Matching frames become silence of the same length. No recording is written. This works with WebRTC and paired WebSocket media. `GET /health` reports `echo_guard` and the cumulative `echo_suppressed_frames_total` in 20 ms frames. Set `SPARKLIVE_ECHO_GUARD=0` to disable the check. For hybrid VAD, `SPARKLIVE_BARGE_IN_RMS_RATIO` multiplies the speech threshold during playback only. The default is 1.35. Try 2 on a laptop speakerphone, then reduce it if quiet interruptions get missed.
+The gateway compares incoming speech with the last second of outgoing sound before turn detection. Matching frames become silence of the same length. No recording is written. This works with WebRTC and paired WebSocket media. `GET /health` reports `echo_guard` and the cumulative `echo_suppressed_frames_total` in 20 ms frames. Set `SPARKLIVE_ECHO_GUARD=0` to disable the check. For hybrid VAD, `SPARKLIVE_BARGE_IN_RMS_RATIO` multiplies the speech threshold during playback only. The default is 2, which suits a laptop speakerphone. Try 1.35 with a headset if quiet interruptions get missed.
 
 Check `webrtc_enabled` before diagnosing network problems. Setting `SPARKLIVE_ENABLE_WEBRTC=0` or missing WebRTC dependencies disables the offer endpoint. An established peer increments `webrtc_peers` while a paired viewer increments `ws_viewers`. Even with WebRTC media, a tool-enabled session uses its authenticated call socket for microphone input, so a control WebSocket alone does not indicate fallback.
 
@@ -53,7 +53,7 @@ Check `webrtc_enabled` before diagnosing network problems. Setting `SPARKLIVE_EN
 ## Speech, Prosody, Vision & LLM
 - `POST /v1/audio/transcriptions` — Parakeet 0.6B STT (raw WAV or OpenAI multipart); returns `text`, timings, AND zero-latency CPU `prosody` (`rms_db`, `peak_db`, `dynamic_range_db`, `brightness_db`, `f0_median_hz`, `f0_range_st`, `f0_end_rise_st`, `voicing_pct`, `speech_ratio`, `active_secs`, `words_per_sec`).
 - `POST /v1/audio/speech` — OpenAI-compatible 44.1 kHz WAV/PCM Drama 3 TTS. `response_format: "json"` answers `{wav_b64, …}` instead, and with `return_codes: true` also `codes` (the 10 codebooks just spoken): how the studio keeps a rolled voice.
-- `POST /v1/systemone` — Typed multi-question text/vision autonomic scoring (`priority: "opportunistic" | "pause"`), served by Qwen4 Bank-2 (`qwen4-bank2`) by default (with automatic fallback to legacy `sparkscore-d3` when loaded).
+- `POST /v1/systemone` — Typed multi-question text/vision autonomic scoring (`priority: "opportunistic" | "pause" | "interactive" | "over_speech"`; only the last is answered while the avatar speaks), served by Qwen4 Bank-2 (`qwen4-bank2`) by default (with automatic fallback to legacy `sparkscore-d3` when loaded).
 - `POST /v1/chat/completions` — Local Glitter LLM SSE endpoint (when running `single-box` profile).
 - `POST /v1/embeddings` — Local Qwen3-Embedding endpoint.
 
@@ -69,7 +69,7 @@ A mind belongs to one avatar slug. The Voice-Call Bridge uses the mind of whiche
 - `GET /v1/mind/models?provider=<id>&base_url=<url>` — Model ids from that endpoint's own list.
 - `POST /v1/mind/keys` `{provider, api_key, base_url?}` — Save a provider key (`provider: "runtime"` saves an Enntity Runtime token). A cloud provider's key is only ever sent to that provider's own address; a `custom` key only to the `base_url` it was saved with. A key in the gateway's environment is used the same way and no other.
 - `POST /v1/mind/test` `{name, persona, brain, api_key?}` — One short streamed turn straight to the model, or to the attached agent when the brain is one: `{ok, reply, first_token_ms, total_ms}`. Does not touch the avatar. An agent is not asked while it is answering a call.
-- `GET | PUT | DELETE /v1/mind/{slug}` — Read, save or remove a mind (any avatar name except `providers` and `models`, which are the lists above): `{name, persona, brain: {mode: "direct" | "runtime", provider, model, base_url, temperature, max_tokens, runtime_url}}`.
+- `GET | PUT | DELETE /v1/mind/{slug}` — Read, save or remove a mind (any avatar name except `providers` and `models`, which are the lists above): `{name, persona, brain: {mode: "direct" | "runtime", provider, model, base_url, temperature, max_tokens, runtime_url}}`. A `PUT` can also carry [`manner`](AVATAR_STUDIO.md#manner), how the avatar comes across. It goes into the avatar's pack and stays as you wrote it. Send `{}` to have it written from the persona again.
 
 ## Avatar Studio
 - `GET /studio` — Browser Avatar Studio UI.

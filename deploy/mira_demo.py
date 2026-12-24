@@ -85,15 +85,11 @@ def environment(data, tools, node):
     env = {key: os.environ[key] for key in ('HOME', 'PATH', 'LANG', 'LD_LIBRARY_PATH', 'XDG_RUNTIME_DIR')
            if key in os.environ}
     env.update(
-        GLITTER_SPARKLE_PATH=str(ENGINE / 'sparkles'), GLITTER_LIVE_KEEP_WARM='1',
-        GLITTER_SPARKQWEN_LIVE_GRAPHS=os.environ.get('GLITTER_SPARKQWEN_LIVE_GRAPHS', '1'),
+        GLITTER_SPARKLE_PATH=str(ENGINE / 'sparkles'),
         SPARKLIVE_STATE_DIR=str(data / 'state'), SPARKLIVE_PACKS_DIR=str(data / 'state/avatars'),
         SPARKLIVE_BANKS_DIR=str(data / 'assets/banks'), SPARKLIVE_ASSETS_DIR=str(data / 'assets'),
         SPARKLIVE_LITE_CMD=shlex.join([node, str(LITE / 'src/cli.js'), 'acp']),
-        SPARKLIVE_LITE_AVATAR='mira', SPARKLIVE_LITE_DELIVERY='autonomic', SPARKLIVE_ENABLE_WEBRTC='0',
-        SPARKLIVE_TURN_DETECTOR='hybrid_vad', SPARKLIVE_CONVERSATIONAL='1', SPARKLIVE_FIRST_CLAUSE_CHARS='28',
-        SPARKLIVE_VAD_EAGER_MS='80', SPARKLIVE_VAD_COMMIT_MS='520', SPARKLIVE_MAX_HISTORY_FRAMES='80',
-        SPARKLIVE_ANCHORED_CFG='1.0', SPARKLIVE_IMMEDIATE_SPEECH='1',
+        SPARKLIVE_LITE_AVATAR='mira', SPARKLIVE_ENABLE_WEBRTC='0',
         LITE_MEMORY=str(data / 'state/lite/notes.sqlite'),
     )
     if tools:

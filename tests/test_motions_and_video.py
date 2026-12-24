@@ -95,6 +95,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.chat_preempted = 0
         self.film = b"\x80" * 48  # four moments of two pixels by two
         self.looks: list[str] = []  # what the engine's own eyes make of the next takes; "yes" after that
+        self.sure = 0.9
 
         mock_glitter = web.Application()
 
@@ -230,7 +231,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             body = await req.json()
             self.glitter_requests.append(("/v1/systemone", body))
             choice = self.looks.pop(0) if self.looks else "yes"
-            return web.json_response({"ok": True, "answers": {"shows": {"choice": choice, "confidence": 0.9}}})
+            return web.json_response({"ok": True, "answers": {"shows": {"choice": choice, "confidence": self.sure}}})
 
         async def mock_chat(req):
             body = await req.json()
@@ -362,7 +363,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertEqual((rest["frames"], rest["gesture_frames"], rest["pass_latents"]), (120, 33, 14))
         self.assertEqual([p for p, _ in self.glitter_requests if p == "/v1/images/edits"], [])
         # each idle is directed in its own words; the camera is described, never a zoom to avoid
-        directions = [t for t in encoded if "Static camera" in t]
+        directions = [t for t in encoded if "Static" in t]
         self.assertEqual(len(directions), 3)
         self.assertTrue(any("nods yes once" in t for t in directions))
         self.assertFalse(any("zoom" in t.lower() for t in directions))
@@ -406,6 +407,16 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertEqual({p.stem: p.read_bytes() for p in faces.iterdir()}, dict(zip(seen, painted[1:])))
         paints = [b for p, b in self.glitter_requests if p == "/v1/images/edits"]
         self.assertEqual(len(paints), len(seen) + 2)  # once for the avatar, not once a clip
+        # Each is judged beside the portrait. On a face that is stern anyway, concern shows in no other way.
+        looks = [b for p, b in self.glitter_requests if p == "/v1/systemone" and "soft" in b["questions"]["shows"].get("criteria", {})]
+        self.assertEqual(len(looks), len(seen) + 1)
+        from io import BytesIO
+
+        from PIL import Image
+
+        both = Image.open(BytesIO(base64.b64decode(looks[-1]["images"][0].split(",")[1])))
+        self.assertGreater(both.width, 2 * both.height)
+        self.assertEqual(both.getpixel((both.width - 9, 9)), (30 + len(seen), 9, 9))
         self.assertTrue(all(b["image_path"].endswith("identity/home.png") and "now" not in b for b in paints))
         # It rests on clips that start and end on the concerned face, and no smile is asked for in them.
         for clip in filmed.values():
@@ -596,25 +607,70 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         from studio.api import MOTION_MANAGER_KEY
 
         await self._build_nova_bank()
-        manager = self.app[MOTION_MANAGER_KEY]
+        manager, who = self.app[MOTION_MANAGER_KEY], "You are Nova, a retired {pirate}."
         self.chat_preempted = 2  # somebody talks: it asks again
         with patch.object(manager, "learn"):
-            for said, idea in (("The person wiggles all ten fingers.", None), ("", None), ("Nod | The person nods.", None),  # it has that
-                               ("Petting a toy cow | The person holds up one toy cow.", None),  # our example, not an idea
-                               ("Cutting a toy cake | The person holds up one toy cake and cuts it with Knives.", None),
-                               ("Dangling a toy bra | The person holds up one pink toy bra.", None),
-                               ("Waving a toy shuriken | The person holds up one toy shuriken.", None),
-                               ("**Strumming a toy guitar** | The person holds up one red toy guitar with mock bravado.\n",
-                                ("strumming-a-toy-guitar", "The person holds up one red toy guitar with mock bravado."))):
+            for said, idea in (("The person wiggles all ten fingers.", None), ("", None), ("Nothing", None),
+                               ("Petting a tiny cow | The person holds up one small cow.", None),  # our example, not an idea
+                               ("**Face palm.**", ("face-palm", "")), ("face palm | The person covers the face.", ("face-palm", "")),  # it has that
+                               ("**Strumming a tiny guitar** | The person holds up one red guitar with mock bravado.\n",
+                                ("strumming-a-tiny-guitar", "The person holds up one red guitar with mock bravado."))):
                 self.ideas = said
                 self.glitter_requests.clear()
-                self.assertEqual(await asyncio.to_thread(manager.think_of, "nova", "Caller: I found my old guitar."), idea)
+                self.assertEqual(await asyncio.to_thread(manager.think_of, who, "Caller: I found my old {guitar}.", ["nod", "face-palm"]), idea)
             manager.learn.assert_not_called()
         (path, body), = self.glitter_requests
         self.assertEqual(path, "/v1/chat/completions")
-        self.assertIn("I found my old guitar.", body["messages"][0]["content"])
+        for part in (who, "I found my old {guitar}.", "nod, face palm"):
+            self.assertIn(part, body["messages"][0]["content"])
         # It never takes the place of the conversation, nor makes a reply wait.
         self.assertEqual((self.chat_headers["x-sparklive-bank"], self.chat_headers["x-lloom-request-class"]), ("2", "background"))
+
+    async def test_a_pack_says_how_its_avatar_comes_across(self):
+        from bridge.call_contract import Registry
+        from gateway.pack_sync import compute_pack_digest
+        from studio.api import MOTION_MANAGER_KEY
+
+        await self._build_nova_bank()
+        manager, pack = self.app[MOTION_MANAGER_KEY], self.packs_dir / "nova-avatar"
+        kept = lambda: json.loads((pack / "manifest.json").read_text())
+        before = kept()
+        self.assertEqual(manager.inspect_entity_motions("nova")["manner"], {})
+        self.assertEqual(manager.find_manner("nova", ""), {})  # nothing to write it from
+        self.ideas = "I would rather not."
+        self.assertEqual((await asyncio.to_thread(manager.find_manner, "nova", "You sing sea shanties."), kept()), ({}, before))
+        self.ideas = '{"like": "a retired pirate", "surprises": "often", "pause": "never", "talk": "You growl."}'
+        manner = {"like": "a retired pirate", "talk": "You growl.", "surprises": 60, "pause": 0}
+        with tempfile.TemporaryDirectory() as state, patch.dict("os.environ", {"SPARKLIVE_RUNTIME_BINDINGS": ""}):
+            manager.registry = Registry(state)
+            manager.registry.enroll("nova", "lite", "session-nova", ["node"], digest=compute_pack_digest(pack)[0])
+            try:
+                self.assertEqual(await asyncio.to_thread(manager.find_manner, "nova", "You sing sea shanties."), manner)
+                manager.registry.approved("nova", pack)  # as it is now
+            finally:
+                manager.registry = None
+        self.assertEqual({**kept(), "manner": None}, {**before, "manner": None})
+        self.assertEqual(manager.inspect_entity_motions("nova")["manner"], manner)
+        self.glitter_requests.clear()
+        self.assertEqual(await asyncio.to_thread(manager.find_manner, "nova", "You sing sea shanties."), manner)
+        self.assertEqual(self.glitter_requests, [])  # once
+        self.ideas = '{"like": "a shy nurse", "talk": "You whisper."}'
+        self.assertEqual((await asyncio.to_thread(manager.find_manner, "nova", "You are a nurse now."))["like"], "a shy nurse")
+        # What somebody wrote themselves stays, whoever the avatar becomes.
+        mine = {"like": "a close friend", "pause": 4}
+        self.assertEqual(await asyncio.to_thread(manager.find_manner, "nova", "You are a nurse now.", {**mine, "mood": "x"}), mine)
+        self.assertEqual((await asyncio.to_thread(manager.find_manner, "nova", "You are a cook now."), kept()["manner"]), (mine, mine))
+        # A film would take the engine from the mind, so it waits for the one that is on.
+        self.glitter_requests.clear()
+        with manager._filming:
+            asked = asyncio.create_task(asyncio.to_thread(manager.find_manner, "nova", "You are a cook now.", {}))
+            await asyncio.sleep(.1)
+            self.assertEqual(self.glitter_requests, [])
+        self.assertEqual((await asked)["like"], "a shy nurse")
+        await asyncio.to_thread(manager.find_manner, "nova", "You are a cook now.", mine)
+        # An empty one gives it back to the mind, which needs a persona for it.
+        self.assertEqual(await asyncio.to_thread(manager.find_manner, "nova", " ", {}), mine)
+        self.assertEqual((await asyncio.to_thread(manager.find_manner, "nova", "You are a cook now.", {}))["like"], "a shy nurse")
 
     async def test_a_gesture_nobody_waits_for_gives_way_and_is_filmed_once(self):
         from studio import motions
@@ -905,8 +961,8 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
 
     async def test_a_take_whose_camera_pushes_in_is_filmed_again(self):
         # the video model sometimes pushes its camera in, 6-7%, and pulls back as the clip comes
-        # home. The clips of hand-made packs stay under 3%; a clip to rest on is held to 2%.
-        seeds = await self._film_idle_with_takes([(0.10, 0.015, 0.20, 0.03), (0.10, 0.015, 0.20, 0.012)])
+        # home. The clips of hand-made packs stay under 3%, and so does a clip to rest on.
+        seeds = await self._film_idle_with_takes([(0.10, 0.015, 0.20, 0.036), (0.10, 0.015, 0.20, 0.012)])
         self.assertEqual(len(seeds), 2)
         self.glitter_requests.clear()
         seeds = await self._film_idle_with_takes(
@@ -940,6 +996,32 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             self.assertFalse(take["one_shot"])
             self.assertTrue(take["decoupled_return"])
 
+    async def test_a_film_to_idle_on_is_seen_to_idle(self):
+        # The numbers of a take are fine with a cartoon that scratches its ear, or a stranger's hand at the edge.
+        await self._build_nova_bank()
+        # Nobody turns their back on a caller. A gesture has to be the one it is named for, but a nod is too small to
+        # tell from stills, and measured instead.
+        for clip, looks, taken in (("idle-warm", ["hands", "other", "yes", "away", "yes", "yes"], 4), ("nod", ["other", "hands", "yes"], 2),
+                                   ("wave", ["hands", "yes", "nothing", "other", "hands", "yes", "yes"], 3)):
+            self.glitter_requests.clear()
+            self.looks, self.sure = looks, 0.5
+            with unittest.mock.patch("studio.motions._moments", return_value=b"png"):
+                await self._stream(clips=[clip], force=True)
+            self.assertEqual(self.looks, [])
+            self.assertEqual(len([1 for path, _ in self.glitter_requests if path == "/v1/live/forge_gesture"]), taken)
+
+    async def test_the_words_that_kept_a_portrait_still_are_used_for_its_next_clip(self):
+        from studio.api import MOTION_MANAGER_KEY
+
+        await self._build_nova_bank()
+        manager = self.app[MOTION_MANAGER_KEY]
+        moved, still = {**GOOD_TAKE, "zoom": 0.06}, GOOD_TAKE
+        with unittest.mock.patch("studio.motions.clip_quality", side_effect=[moved, still, still]):
+            await self._stream(clips=["idle-warm", "idle-warm-b"], force=True)
+        self.assertEqual([t["missed"] for t in manager._rests["nova"]], ["held its framing", "", ""])
+        self.assertTrue(manager.remove_avatar("nova"))
+        self.assertEqual(manager._rests, {})
+
     async def test_the_studio_says_when_no_take_held_its_framing(self):
         _, manifest = await self._build_nova_bank()
         await self._film_idle_with_takes([(0.10, 0.015, 0.20, 0.06)] * REST_TAKES, expect_ok=False, clip="idle-warm-c")
@@ -953,7 +1035,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
 
         yy, xx = np.mgrid[0:160, 0:160].astype(np.float32) - 79.5
 
-        def film(name, poses):  # each pose: (scale, shift in pixels)
+        def film(name, poses, still_below=160):  # each pose: (scale, shift in pixels)
             path = Path(self.packs_dir) / name
             with av.open(str(path), "w") as out:
                 stream = out.add_stream("mpeg4", rate=25)
@@ -961,7 +1043,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
                 stream.pix_fmt = "yuv420p"
                 stream.bit_rate = 4_000_000
                 for scale, dx in poses:
-                    x, y = (xx - dx) / scale, yy / scale
+                    x, y = (np.where(yy + 79.5 < still_below, moved, held) for moved, held in (((xx - dx) / scale, xx), (yy / scale, yy)))
                     face = 110 * np.exp(-(x**2 + (y + 10) ** 2) / 900) + 60 * np.exp(-((x - 30) ** 2 + (y - 45) ** 2) / 500)
                     img = np.clip(40 + face + 25 * np.sin(x / 9) * np.sin(y / 7), 0, 255).astype(np.uint8)
                     out.mux(stream.encode(av.VideoFrame.from_ndarray(np.repeat(img[:, :, None], 3, axis=2), format="rgb24")))
@@ -973,6 +1055,8 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         swayed = film("swayed.mp4", [(1.0, 4.0 * r) for r in ramp])
         self.assertAlmostEqual(pushed["zoom"], 0.06, delta=0.012)
         self.assertLess(swayed["zoom"], 0.008)
+        # a nod: the head grows, and the shoulders stay
+        self.assertLess(film("nodded.mp4", [(1 + 0.06 * r, 0.0) for r in ramp], still_below=96)["zoom"], 0.015)
 
     async def test_a_bank_goes_without_a_rest_clip_that_never_stays_quiet(self):
         _, manifest = await self._build_nova_bank()
@@ -1087,7 +1171,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
 
         from studio.motions import clip_is_natural, clip_quality
 
-        def film(path, offsets):
+        def film(path, offsets, dark=1, drift=0):
             with av.open(str(path), "w") as out:
                 stream = out.add_stream("mpeg4", rate=25)
                 stream.width = stream.height = 160
@@ -1095,7 +1179,8 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
                 for dx in offsets:
                     img = np.full((160, 160, 3), 40, np.uint8)
                     img[50:110, 50 + dx : 110 + dx] = 220
-                    out.mux(stream.encode(av.VideoFrame.from_ndarray(img, format="rgb24")))
+                    img = img // dark + (drift if dx else 0)
+                    out.mux(stream.encode(av.VideoFrame.from_ndarray(img.astype(np.uint8), format="rgb24")))
                 out.mux(stream.encode())
             return clip_quality(path)
 
@@ -1106,6 +1191,10 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertTrue(clip_is_natural(out_and_back))
         self.assertFalse(clip_is_natural(never_back))
         self.assertFalse(clip_is_natural(held))
+        # A black figure on a black wall: two levels brighter is home, and a move is still a move.
+        dark = film(self.packs_dir / "dark.mp4", [0] + [1] * 39, dark=8, drift=2)
+        self.assertLess(dark["residual"], 0.15)
+        self.assertGreater(film(self.packs_dir / "dark-away.mp4", [i for i in range(40)], dark=5)["residual"], 0.15)
         self.assertIsNone(clip_quality(self.packs_dir / "missing.mp4"))
 
     async def _clip_rows(self):
@@ -1909,7 +1998,6 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
     async def test_gateway_media_hub_chunk_cushion_scales_for_ltx25(self):
         from gateway.webrtc_gateway import (
             GlitterMediaHub,
-            IDLE_TARGET_FRAMES,
             PreparedFrame,
             SPEAK_TARGET_FRAMES,
         )
@@ -1918,7 +2006,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         hub = GlitterMediaHub("http://127.0.0.1:8791")
         self.assertGreaterEqual(hub.frame_q.maxlen or 0, 180)
         self.assertEqual(hub._speak_target_frames(), SPEAK_TARGET_FRAMES)
-        self.assertEqual(hub._idle_target_frames(), IDLE_TARGET_FRAMES)
+        self.assertEqual(hub._idle_target_frames(), 38)  # enough idle for the first block of a reply
 
         hub.note_engine_chunk_frames(48, live_world=True)
         self.assertEqual(hub._speak_target_frames(), 72)
@@ -1959,7 +2047,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
 
         hub.note_engine_chunk_frames(24)
         self.assertEqual(hub._speak_target_frames(), SPEAK_TARGET_FRAMES)
-        self.assertEqual(hub._idle_target_frames(), IDLE_TARGET_FRAMES)
+        self.assertEqual(hub._idle_target_frames(), 38)  # enough idle for the first block of a reply
 
 
 def test_quiet_listening_can_move_detailed_hair_without_a_gesture():
@@ -1977,7 +2065,7 @@ def test_quiet_listening_can_move_detailed_hair_without_a_gesture():
         ("dip", 0.022), ("turn", 0.025), ("face_return", 0.024),
         ("face_step_6", 0.04), ("landing_offset", 0.022), ("tilt", 0.10),
         ("sway", 0.08), ("motion", 0.04), ("reach", 0.63), ("frames", 72),
-        ("zoom", 0.03), ("residual", 0.2), ("held", True),
+        ("zoom", 0.036), ("residual", 0.2), ("held", True),
     ]:
         assert motion_miss({**q, key: value}, rest=True), key
 
@@ -1998,7 +2086,7 @@ def test_long_listener_checks_the_actual_landing_and_bilateral_motion():
     for key, value in [
         ("from_center", 0.08), ("end_center", 0.02), ("end_cheeks", 0.03), ("face_step_p95", 0.034),
         ("both_step_6", 0.038), ("face_step_6", 0.06), ("dip", 0.026), ("turn", 0.04),
-        ("held", True), ("zoom", 0.024), ("residual", 0.22),
+        ("held", True), ("zoom", 0.036), ("residual", 0.22),
     ]:
         assert motion_miss({**q, key: value}, rest=True), key
 

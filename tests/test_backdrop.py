@@ -15,7 +15,6 @@ from PIL import Image
 
 from studio.api import mount_studio_routes
 from studio.backdrop import edit_portrait, edit_reference
-from studio.builder import PORTRAIT_VARIATIONS, portrait_prompt
 from studio.motion_review import backdrop_detail, backdrop_drift
 
 
@@ -23,14 +22,6 @@ def png(color):
     buffer = io.BytesIO()
     Image.new("RGB", (512, 512), color).save(buffer, format="PNG")
     return buffer.getvalue()
-
-
-def test_default_backdrop_applies_to_all_portrait_paths():
-    for variation in ["", *PORTRAIT_VARIATIONS]:
-        prompt = portrait_prompt("A cook in a red apron", variation)
-        assert "seamless deep charcoal studio backdrop" in prompt
-        assert "room" not in prompt and "bokeh" not in prompt
-    assert "deep charcoal" not in portrait_prompt("woman against a pearl backdrop")
 
 
 def test_green_screen_uses_reference_and_rejects_unchanged_or_wrong_color():

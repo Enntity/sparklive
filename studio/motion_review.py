@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,8 @@ GESTURE_RESIDUAL_OK = 0.45
 # A hand can still be coming to rest when a gesture lands. For a head
 # gesture a displacement over 3% of the frame can leave two sets of eyes.
 HEAD_OFFSET_OK = 0.03
+# Those that a still picture shows. A nod or a wink is told by its movement alone.
+LARGE_GESTURES = frozenset({"wave", "thumbs-up", "peace", "shrug", "laugh"})
 MIN_MOTION = 0.008  # weak pixel change needs corroboration across the head
 # Appearance change above this threshold needs additional motion checks.
 # A textured portrait can easily exceed it while barely turning.
@@ -21,10 +24,10 @@ REST_REACH_OK = 0.30
 # Allow three cells on the 80 x 80 review grid in a quarter second.
 REST_FACE_STEP_OK = 3 / 80
 # The video model sometimes pushes its camera in, 6-7%, and pulls back as the clip comes home. The
-# clips of hand-made packs zoom under 3%, a lean towards the camera included, and takes filmed
-# here are either under 1.5% or pushed in. A clip to rest on is held closer than an accent.
+# clips of hand-made packs zoom under 3%, a lean towards the camera included, and a take that pushes
+# in goes past that. A clip to rest on is held closer than an accent.
 ZOOM_OK = 0.045
-REST_ZOOM_OK = 0.02
+REST_ZOOM_OK = 0.03
 
 
 def _tracks(small: Any) -> Any:
@@ -165,17 +168,32 @@ def _review_grid(gray: Any) -> Any:
 
 def _peak_zoom(small: Any) -> float:
     """The most a clip's picture grows or shrinks against its first frame, as a fraction: for each
-    frame, the least-squares scale and shift that carry the first frame onto it."""
+    frame, the least-squares scale and shift that carry the first frame onto it. A camera takes the
+    head and the shoulders along together. In a nod or a tilt the head alone grows or shrinks."""
     import numpy as np
 
     n = small.shape[1]
     first = small[0]
     gy, gx = np.gradient(first)
     yy, xx = np.mgrid[0:n, 0:n] - (n - 1) / 2
-    inner = (slice(5, n - 5), slice(5, n - 5))
-    basis = np.stack([(gx * xx + gy * yy)[inner].ravel(), gx[inner].ravel(), gy[inner].ravel()], axis=1)
-    change = (small - first)[(slice(None), *inner)].reshape(len(small), -1).T
-    return float(np.abs(np.linalg.lstsq(basis, change, rcond=None)[0][0]).max())
+
+    def scale(top: int, bottom: int) -> Any:
+        part = (slice(top, bottom), slice(5, n - 5))
+        basis = np.stack([(gx * xx + gy * yy)[part].ravel(), gx[part].ravel(), gy[part].ravel()], axis=1)
+        change = (small - first)[(slice(None), *part)].reshape(len(small), -1).T
+        return np.linalg.lstsq(basis, change, rcond=None)[0][0]
+
+    whole, head, body = scale(5, n - 5), scale(5, n * 9 // 16), scale(n * 13 // 20, n - 5)
+    return float(np.where(head * body > 0, np.abs([whole, head, body]).min(axis=0), 0).max())
+
+
+def zoomed(home: bytes, painted: bytes) -> float:
+    """How much larger or smaller a painting shows what the portrait shows."""
+    import numpy as np
+    from PIL import Image
+
+    return _peak_zoom(_review_grid(np.stack([
+        np.asarray(Image.open(io.BytesIO(png)).convert("L").resize((160, 160)), dtype=np.float32) for png in (home, painted)])))
 
 
 def _margins(gray: Any) -> Any:
@@ -233,7 +251,7 @@ def clip_quality(mp4_path: Path, *, landing: int = LANDING_FRAMES) -> dict[str, 
         return None
     if len(gray) < 2:
         return None
-    contrast = float(gray[0].std()) or 1.0
+    contrast = max(24.0, float(gray[0].std()))  # as in the engine: less is a dark or foggy picture, whose noise is no move
     from_home = np.abs(gray - gray[0]).mean(axis=(1, 2)) / contrast
     small = _review_grid(gray)
     mse = float(np.mean((gray[-1] - gray[0]) ** 2))
@@ -337,7 +355,7 @@ def motion_miss(
         )
         if not (small or quiet or listening):
             return "stayed quiet"
-    if clip_id in {"wave", "thumbs-up", "peace", "shrug", "laugh"} and quality["posture"] < 0.008:
+    if clip_id in LARGE_GESTURES and quality["posture"] < 0.008:
         return "moved beyond a blink"
     if clip_id == "nod" and quality["dip"] < max(0.02, quality["sway"], quality["tilt"]):
         return WEAK_NOD

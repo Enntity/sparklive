@@ -12,12 +12,12 @@ from .enntity_runtime import EnntityRuntimeAdapter
 
 
 def avatars() -> set[str]:
-    """The avatars the operator gave Runtime Lite, separated by commas."""
+    """The avatars the operator gave Runtime Lite, separated by commas. All of them when there is no list."""
     return {name.strip() for name in os.environ.get("SPARKLIVE_LITE_AVATAR", "").split(",")} - {""}
 
 
 def enabled(avatar: str) -> bool:
-    return avatar in avatars() and bool(os.environ.get("SPARKLIVE_LITE_CMD"))
+    return bool(os.environ.get("SPARKLIVE_LITE_CMD")) and avatar in (avatars() or {avatar})
 
 
 class LiteAdapter(EnntityRuntimeAdapter):
@@ -29,7 +29,7 @@ class LiteAdapter(EnntityRuntimeAdapter):
         avatar = presentation["avatar"]
         if not enabled(avatar["packId"]):
             raise ValueError("Runtime Lite is not configured for this avatar")
-        delivery = os.environ.get("SPARKLIVE_LITE_DELIVERY")
+        delivery = os.environ.get("SPARKLIVE_LITE_DELIVERY", "autonomic")
         self.autonomic = delivery == "autonomic"
         # Configured for this adapter's single opted-in avatar. Uncalibrated
         # avatars keep their existing anchor even when a cue is present.
@@ -40,8 +40,7 @@ class LiteAdapter(EnntityRuntimeAdapter):
         super().__init__(
             command=shlex.split(os.environ["SPARKLIVE_LITE_CMD"]),
             presentation={**presentation, "avatar": {**avatar, "continuousPresence": False},
-                          "litePalette": True, "liteDelivery": "casual" if self.casual else "default",
-                          "liteAutonomic": self.autonomic},
+                          "litePalette": True},
             connect_timeout=4.0, registration=registration,
         )
         self.policy = dict(CONTRACT["policy"]["session"])
