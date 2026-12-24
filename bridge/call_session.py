@@ -251,6 +251,12 @@ class Reply:
     said: list[str] = field(default_factory=list)
     kept: bool = False  # already in the history, whole
     aside: bool = False  # said between turns: nobody's answer, so an interruption cuts no exchange short
+    did: list[dict[str, Any]] = field(default_factory=list)  # the gestures and dreams its mind called for
+
+    def answer(self, said: str) -> dict[str, Any]:
+        """Its line in the history. What it did belongs there: a mind that sees only that a gesture was
+        asked for makes it again, whatever is said next."""
+        return {"role": "assistant", "content": said, **({"did": self.did} if self.did else {})}
 
     def heard(self, sent: int) -> str:
         """The words that much voice covers, at some 16 characters a second."""
@@ -802,8 +808,8 @@ class VoiceCallBridge:
             if policy(self.adapter).get("retainTranscript", True):
                 if reply.kept:
                     self.history[-2:] = []
-                self.history += [{"role": role, "content": text} for role, text in
-                                 (("user", reply.user_text), ("assistant", heard)) if text]
+                self.history += [turn for turn in ({"role": "user", "content": reply.user_text}, reply.answer(heard))
+                                 if turn["content"] or turn.get("did")]
         try:
             http = await self._session()
             await http.post(
@@ -2973,6 +2979,7 @@ class VoiceCallBridge:
                                     for seg in [*splitter.push(line), *splitter.flush()]:
                                         await _speak_segment(seg, tone_override=explicit_tone)
                                 moved = moved or tc["name"] == "gesture"
+                                reply.did.append(tc)
                                 act, what = (self.perform, "name") if tc["name"] == "gesture" else (self.dream, "show")
                                 self._track_aux(act(entity, str(asked.get(what) or "")[:40], str(asked.get("description") or "")[:600]))
                                 continue
@@ -3079,8 +3086,7 @@ class VoiceCallBridge:
                 if reply_text or moved:
                     # Lite owns a private, erasable working set for the duration of this call.
                     if policy(self.adapter).get("retainTranscript", True):
-                        self.history.append({"role": "user", "content": user_text})
-                        self.history.append({"role": "assistant", "content": reply_text})
+                        self.history += [{"role": "user", "content": user_text}, reply.answer(reply_text)]
                         self._trim_history()
                         reply.kept = True
                     if role and seg_idx and self._barge_epoch == turn_barge_epoch:
@@ -3275,8 +3281,10 @@ def mount_bridge_routes(
         ws.call_protocol = req.query.get("call_protocol") == "1"
         if bridge.minds is not None:
             try:
-                if bridge._manner_found and not (bridge.call_clients or bridge._call_owner):
-                    bridge._mind_sig = None
+                if not (bridge.call_clients or bridge._call_owner):
+                    bridge.forget_call()  # now, and not when the last one hung up: its answer may still have been under way
+                    if bridge._manner_found:
+                        bridge._mind_sig = bridge._mind_sig and bridge._mind_sig[:1]
                 await bridge._sync_mind(await bridge._resolve_entity())
             except (ValueError, OSError) as exc:
                 raise web.HTTPConflict(text="Runtime binding unavailable") from exc

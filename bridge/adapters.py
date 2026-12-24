@@ -198,6 +198,12 @@ class OpenAISSEAdapter(BotAdapter):
         for turn in (history or [])[-32:]:
             role = turn.get("role")
             content = turn.get("content")
+            for call in turn.get("did") or ():
+                messages += [
+                    {"role": "assistant", "content": None, "tool_calls": [{"id": call["id"], "type": "function", "function": {
+                        "name": call["name"], "arguments": json.dumps(call["arguments"])}}]},
+                    {"role": "tool", "tool_call_id": call["id"], "content": '{"ok": true}'},
+                ]
             if role in ("user", "assistant") and content:
                 messages.append({"role": role, "content": content})
         if user_text:
@@ -476,6 +482,11 @@ class AnthropicSSEAdapter(BotAdapter):
         for turn in (history or [])[-12:]:
             role = turn.get("role")
             content = turn.get("content")
+            for call in (turn.get("did") or ()) if tools else ():  # refused in a request that has none
+                messages += [
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": call["id"], "name": call["name"], "input": call["arguments"]}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call["id"]}]},
+                ]
             if role in ("user", "assistant") and content:
                 messages.append({"role": role, "content": content})
         effective_user = f"[Live context]\n{turn_context}\n\n{user_text}" if turn_context else user_text

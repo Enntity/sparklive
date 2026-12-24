@@ -377,6 +377,28 @@ class MindHttpTests(AioHTTPTestCase):
         r = await self.client.get("/v1/mind/models", params={"provider": "custom", "base_url": f"{self.mock_base}/v1?x=1"})
         self.assertEqual(r.status, 400)
 
+    async def test_no_caller_is_answered_with_what_another_one_said(self):
+        for slug in ("nova", "rex"):
+            await self.client.put(f"/v1/mind/{slug}", json={"name": slug.title(), "persona": f"You are {slug}.", "brain": self._brain()})
+        told = lambda: json.dumps(self.upstream_requests[-1]["messages"])
+        # The same avatar's next caller; and another avatar's, after one whose manner was found during the call.
+        for callee, found in (("nova", False), ("rex", True)):
+            ws = await self.client.ws_connect("/ws/call")
+            await self.client.post("/v1/bridge/turn", json={"text": "My grandmother died."})
+            self.bridge._manner_found = found
+            await ws.close()
+            self.bridge.history.append({"role": "user", "content": "And my grandmother's dog."})  # an answer that was under way
+            for _ in range(100):
+                if not self.bridge.call_clients:
+                    break
+                await asyncio.sleep(.01)
+            self.active_entity = callee
+            ws = await self.client.ws_connect("/ws/call")
+            await self.client.post("/v1/bridge/turn", json={"text": "Hey there!"})
+            self.assertIn("Hey there!", told())
+            self.assertNotIn("grandmother", told())
+            await ws.close()
+
     async def test_saved_mind_answers_as_the_avatar_by_name(self):
         r = await self.client.put(
             "/v1/mind/nova", json={"name": "Nova", "persona": "Warm, curious, quick to laugh.", "brain": self._brain()}

@@ -717,6 +717,23 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             self.assertIn("'curtsy' just now and it would not work", self.chat_requests[-1]["body"]["messages"][-1]["content"])
             self.assertNotIn("curtsy", self.bridge._moves)
 
+    async def test_a_gesture_made_without_a_word_is_remembered_as_done(self):
+        # Asked for and not answered, it is made again whatever is said next: a thumbs up for a death in the family.
+        self.bridge._moves = ["thumbs-up"]
+        for cut_off in (False, True):
+            self.bridge.history.clear()
+            self.chat_script = [{"text_chunks": [], "tool_calls": [{"id": "g", "name": "gesture", "arguments": {"name": "thumbs-up"}}]}]
+            self.assertEqual((await self.bridge.run_turn(text="Thumbs up?"))["reply_text"], "")
+            if cut_off:
+                await self.bridge.barge_in()
+            self.chat_script = [{"text_chunks": ["I am sorry. "]}]
+            await self.bridge.run_turn(text="My grandmother died.")
+            asked = self.chat_requests[-1]["body"]["messages"][1:]
+            self.assertEqual([m["role"] for m in asked], ["user", "assistant", "tool", "user"])
+            self.assertEqual(asked[1]["tool_calls"], [{"id": "g", "type": "function", "function": {
+                "name": "gesture", "arguments": '{"name": "thumbs-up"}'}}])
+            self.assertEqual(asked[2]["tool_call_id"], "g")
+
     async def test_the_avatar_thinks_about_a_gesture_it_is_still_working_out(self):
         moods, filmed = [], threading.Event()
 
