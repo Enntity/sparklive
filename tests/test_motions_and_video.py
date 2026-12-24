@@ -638,7 +638,9 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertEqual(manager.inspect_entity_motions("nova")["manner"], {})
         self.assertEqual(manager.find_manner("nova", ""), {})  # nothing to write it from
         self.ideas = "I would rather not."
-        self.assertEqual((await asyncio.to_thread(manager.find_manner, "nova", "You sing sea shanties."), kept()), ({}, before))
+        with self.assertRaises(ValueError):  # and is asked again
+            await asyncio.to_thread(manager.find_manner, "nova", "You sing sea shanties.")
+        self.assertEqual(kept(), before)
         self.ideas = '{"like": "a retired pirate", "surprises": "often", "pause": "never", "talk": "You growl."}'
         manner = {"like": "a retired pirate", "talk": "You growl.", "surprises": 60, "pause": 0}
         with tempfile.TemporaryDirectory() as state, patch.dict("os.environ", {"SPARKLIVE_RUNTIME_BINDINGS": ""}):
