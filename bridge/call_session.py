@@ -1049,15 +1049,18 @@ class VoiceCallBridge:
         await self._classify_draft(heard, "", vote, said=self._said)
         if vote.choice in ("playful", "excited", "soft") and vote.confidence >= .6 and not self._is_assistant_playing():
             self._heard = vote.choice
-            await self._set_mood(REGISTER_PROFILES[vote.choice]["mood"])
+            await self._direct(mood=REGISTER_PROFILES[vote.choice]["mood"])
 
-    async def _set_mood(self, mood: str) -> None:
-        with contextlib.suppress(aiohttp.ClientError, asyncio.TimeoutError):
+    async def _direct(self, **what: Any) -> bool:
+        """Tell the avatar what to do with its face and hands."""
+        try:
             async with (await self._session()).post(
-                f"{self.engine_url}/v1/live/direct", timeout=aiohttp.ClientTimeout(total=1),
-                json={"source": "bot", "mood": mood},
-            ):
-                pass
+                f"{self.engine_url}/v1/live/direct", timeout=aiohttp.ClientTimeout(total=3),
+                json={"source": "bot", **what},
+            ) as r:
+                return r.status == 200
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return False
 
     def _sentence_splitter(self) -> StreamingSentenceSplitter:
         limit = self._first_clause_chars()
@@ -1747,29 +1750,19 @@ class VoiceCallBridge:
         waited = shown = False
         self._gestured = self._turn_task
 
-        async def ponder() -> None:
-            """Whoever tries to remember how something goes does not beam at you meanwhile."""
-            speaking = False
-            while not shown and not making.done():
-                said, speaking = speaking, self._is_assistant_playing()
-                if said and not speaking:
-                    await self._set_mood("think")
-                await asyncio.sleep(0.1)
-
         async def play(clip: str) -> None:
             nonlocal shown
             showing = str(self.config.get("entity") or "")
             if call is not self._call_owner or (showing and showing != entity):
                 return
             shown = True
+            await self._direct(gesture=clip, asked=True, mood="warm")  # whatever was sad is over
+            if hasattr(self.hub, "trim_idle_for_gesture"):
+                self.hub.trim_idle_for_gesture()
+            self._staging = self._track_aux(self._watch(clip))
             if waited:
                 self._learned = {"name": gesture, "learned": True}
                 await self.broadcast({"type": "call.gesture", "name": gesture, "stage": "ready"})
-            await (await self._session()).post(f"{self.engine_url}/v1/live/direct", json={
-                "source": "bot", "gesture": clip, "asked": True, "mood": "warm"})  # whatever was sad is over
-            self._staging = self._track_aux(self._watch(clip))
-            if hasattr(self.hub, "trim_idle_for_gesture"):
-                self.hub.trim_idle_for_gesture()
 
         try:
             if len(self._learning) >= 3:  # one is filmed at a time
@@ -1784,7 +1777,10 @@ class VoiceCallBridge:
                 if not shown:
                     self._learned = {"name": gesture, "learned": None}
                 await self.broadcast({"type": "call.gesture", "name": gesture, "stage": "learning"})
-                self._track_aux(ponder())
+                if not scene:  # it starts at home
+                    await self._direct(wait_ms=20000)
+                    if "nod" in self._avatar().get("gestures", ()):  # words would slow the making down, a nod does not
+                        await self._move("nod")
             kept = await making
             if not kept and not shown:
                 raise RuntimeError("no film showed it")
@@ -1792,7 +1788,6 @@ class VoiceCallBridge:
                 known = self._add_gesture(gesture)
                 if self._moves is not None and known not in self._moves:
                     self._moves.append(known)
-                    self._fire_kv_warm()  # the tool now names it
         except Exception as exc:
             print(f"[call] gesture '{gesture}': {exc}", flush=True)
             if shown:
@@ -1803,6 +1798,8 @@ class VoiceCallBridge:
                 self._consider_pause(failed=gesture)  # whoever is waiting for it is told
         finally:
             self._learning.discard(asked)
+            if waited:
+                self._fire_kv_warm()  # which waited too, and the tool may name it now
 
     def _avatar(self) -> dict[str, Any]:
         return (self.config.get("presentation") or {}).get("avatar") or {}
@@ -1867,18 +1864,10 @@ class VoiceCallBridge:
 
     async def _move(self, gesture: str, mood: str = "") -> bool:
         """Have the avatar make a gesture by itself, once it is quiet."""
-        try:
-            async with (await self._session()).post(
-                f"{self.engine_url}/v1/live/direct", timeout=aiohttp.ClientTimeout(total=3),
-                json={"source": "bot", "gesture": gesture, **({"mood": mood} if mood else {})},
-            ) as r:
-                if r.status != 200:
-                    return False
-            if hasattr(self.hub, "trim_idle_for_gesture"):
-                self.hub.trim_idle_for_gesture()
-            return True
-        except (aiohttp.ClientError, asyncio.TimeoutError):
-            return False
+        moved = await self._direct(gesture=gesture, **({"mood": mood} if mood else {}))
+        if moved and hasattr(self.hub, "trim_idle_for_gesture"):
+            self.hub.trim_idle_for_gesture()
+        return moved
 
     def _moment(self, ws: web.WebSocketResponse, job: str = "") -> Any:
         """Whether the moment a movement is meant for is still there, whenever that is asked."""
@@ -1997,16 +1986,6 @@ class VoiceCallBridge:
                 await self._choose_motion(ws, state, job=jid)
             await asyncio.sleep(self.work_gesture_seconds)
 
-    async def _put_down(self, gesture: str) -> None:
-        """The work is done. A move for it that has not begun yet would come too late."""
-        try:
-            http = await self._session()
-            async with http.post(f"{self.engine_url}/v1/live/direct", json={"source": "bot", "drop": gesture},
-                                 timeout=aiohttp.ClientTimeout(total=3)):
-                pass
-        except (aiohttp.ClientError, asyncio.TimeoutError):
-            pass
-
     async def _call_job(self, ws: web.WebSocketResponse, job: dict[str, Any]) -> None:
         """Only the initiating call can receive results. Keep the microphone free."""
         if ws is not self._call_owner or ws.closed:
@@ -2021,7 +2000,7 @@ class VoiceCallBridge:
             self._answers.remove(jid)
         await ws.send_json(wire_event(ws, {"type": "call.job", "job": job}))
         if not self._call_job_id and self._worked_with:
-            self._track_aux(self._put_down(self._worked_with))
+            self._track_aux(self._direct(drop=self._worked_with))  # a move that has not begun yet would come too late
             self._worked_with = ""
         if first and self._direct_delivery():
             self._track_aux(self._look_busy(ws, f"On a video call, busy with: {job.get('label', '')}", jid))
@@ -2398,8 +2377,8 @@ class VoiceCallBridge:
             return
         if not getattr(self.adapter, "supports_warm", False):
             return
-        if self._is_user_speaking() or self._is_assistant_playing():
-            return
+        if self._is_user_speaking() or self._is_assistant_playing() or any(name for _, name in self._learning):
+            return  # what somebody waits to see goes first
         history_snap = list(self.history)
         tools_snap = self._tools()
         # Keep warmed Bank-0 prefix strictly aligned with the static system prompt + history + tools!
@@ -2972,7 +2951,8 @@ class VoiceCallBridge:
                             if (tc.get("name") == "gesture" and self._moves is not None) or (
                                     tc.get("name") == "dream" and self._dreams):
                                 asked = parse_tool_arguments(tc.get("arguments"))
-                                line = str(asked.get("comment") or "").strip()[:140]
+                                # A dream drifts in under words. A gesture is made sooner without a voice.
+                                line = str(asked.get("comment") or "").strip()[:140] if tc["name"] == "dream" else ""
                                 if line and not full_reply_parts:
                                     full_reply_parts.append(line)
                                     await self.broadcast({"type": "assistant.text_delta", "text": line})

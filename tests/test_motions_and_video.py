@@ -589,12 +589,10 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
                          ["nod", "blow-a-kiss", "thumbs-up", "bow"])
         self.assertFalse((self.packs_dir / "nova-avatar" / "clips" / "salute.mp4").exists())
         self.glitter_requests.clear()
-        # A film that cuts to the gesture is made again. If that cuts too, it is not one to keep.
+        # A film that cuts to the gesture is not one to keep. Another through the same painting would cut too.
         self.takes_that_cut = 1
-        self.assertTrue(await learn("stretch", "Stretch both arms up."))
-        self.takes_that_cut = 2
         self.assertFalse(await learn("fold-arms", "Fold both arms."))
-        self.assertEqual(filmed(), ["stretch"] * 2 + ["fold-arms"] * 2)
+        self.assertEqual(filmed(), ["fold-arms"])
         self.assertNotIn("fold-arms", [c["id"] for c in json.loads(manifest.read_text())["clips"]])
         self.glitter_requests.clear()
         # How an avatar rests, and its moods, are not gestures to be learned in passing.
@@ -770,11 +768,14 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertEqual(steps(), ["read", "paint", "look", "film", "shown", "look", "save"])
         paint, look, film = (b for _, b in self.glitter_requests[1:4])
         self.assertIn("salute gesture: Hand to brow. ", paint["prompt"])
-        self.assertEqual(film["pose_frame"], 24)
+        self.assertEqual((film["pose_frame"], film["frames"], film["pass_latents"]), (16, 48, 7))
         self.assertEqual((paint["image_path"], paint["now"]), (film["image_path"], True))
         self.assertFalse(Path(film["pose_path"]).exists())
         # One free pass, which the live renderer brings home: an end pinned to the portrait films no gesture.
-        self.assertEqual([film[k] for k in ("decoupled_return", "bookend_home", "bookend_settle")], [False, False, True])
+        # Nobody waits for a way home to be filmed. The one in the bank needs its own.
+        self.assertEqual([film[k] for k in ("decoupled_return", "bookend_home", "bookend_settle")], [False] * 3)
+        kept = self.glitter_requests[-1][1]
+        self.assertEqual((kept["bookend_settle"], kept["image_path"]), (True, film["image_path"]))
         self.assertTrue(self.glitter_requests[0][1]["prompt"].startswith("Salute: Hand to brow. "))
         self.assertIn("salute", json.dumps(look["questions"]))
         self.assertFalse(look["remember"])

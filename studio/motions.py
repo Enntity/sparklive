@@ -72,11 +72,11 @@ _HANDS_DOWN = "Then the hands go back down out of frame, eyes on the camera with
 # an idle filmed here comes home to about 0.06 once it is on the portrait's tones.
 MAX_TAKES = 3
 OWN_TAKES = 6  # a move in somebody's own words: nobody has tried it on this avatar, or found how it goes best
-CALL_TAKE_FRAMES = 72  # with somebody waiting to see it
+CALL_TAKE_FRAMES = 48  # with somebody waiting to see it: the hands up, the gesture, the hands down
 # The film model rarely gets a hand right from words; the image model nearly always does. So the gesture
 # at its height is painted from the portrait first, and the film goes through the painting at this frame.
 CALL_POSES = 2
-CALL_POSE_FRAME = 24
+CALL_POSE_FRAME = 16
 # Told of a person's hands, it gives a jellyfish pink ones.
 _POSE = ("Keep this exact close-up and this exact figure. The head stays the same size, in the same place. With its own arms, "
          "made of what the rest of its body is made of, it now does the {name} gesture: {words}. They are held up close to the "
@@ -1122,28 +1122,24 @@ class MotionForgeManager:
                         show(cid)
                     states[cid] = "ready"
                     return True
-                # Read first: the painter needs the memory the film model's reader rests in.
                 prompt = ensure_ltx_prompt(self._base(), spec["prompt"]) or spec["prompt"]
                 read = time.monotonic()
                 pose = Path(tmp) / "pose.png"
                 right = self._paint_pose({**(home or {"on_stage": True}), "now": bool(show)}, name, words, pose, shows)
                 painted = time.monotonic()
-                film = lambda: _forge(f"{self._base()}/v1/live/forge_gesture", {
+                take = _forge(f"{self._base()}/v1/live/forge_gesture", {
                     "id": made, "entity": slug, "prompt": prompt, "mood": spec["mood"], "one_shot": True, **home,
                     # Held to the portrait at its end, a take only smiles. It performs freely, hands
                     # down again by the end, and the live renderer brings the face home.
-                    "frames": CALL_TAKE_FRAMES, "pass_latents": 10, "decoupled_return": False,
-                    "bookend_home": False, "bookend_settle": True, "match_portrait_tone": True,
+                    "frames": CALL_TAKE_FRAMES, "pass_latents": 7, "decoupled_return": False,
+                    "bookend_home": False, "bookend_settle": False, "match_portrait_tone": True,
                     "seed": random.SystemRandom().randint(1, 2_147_483_646), "live_take": True, "force": True, "now": bool(show),
                     **({"pose_path": _engine_visible_avatar_path(pose, self.packs_root), "pose_frame": CALL_POSE_FRAME} if right else {}),
                 })
-                take = film()
-                if take.get("cuts"):  # to a pose far from the portrait, instead of moving there
-                    take = film()
                 strip = Image.frombytes("RGB", tuple(take["preview_size"]), base64.b64decode(take["preview_rgb_b64"]))
                 posed, side = right, strip.height
                 right = right or shows(_png(strip), "Four moments of one short clip")
-            right = right and not take.get("cuts")
+            right = right and not take.get("cuts")  # to a pose far from the portrait, instead of moving there
             now = time.monotonic()
             print(f"[studio] {slug} '{name}': ready in {now - began:.1f} s (read {read - began:.1f}, "
                   f"painted {painted - read:.1f}, filmed {now - painted:.1f}), "
@@ -1228,7 +1224,10 @@ class MotionForgeManager:
     def _save_take(self, slug: str, spec: dict[str, Any], *, trial: Path) -> dict[str, Any]:
         """Put the take a call has just seen, which the engine still holds, into the avatar's bank."""
         res = _http_json(f"{self._base()}/v1/live/forge_gesture", {
-            "id": spec["id"], "keep_take": True, "export_mp4_path": _engine_visible_avatar_path(trial, self.packs_root)}, timeout=60.0)
+            "id": spec["id"], "keep_take": True, "export_mp4_path": _engine_visible_avatar_path(trial, self.packs_root),
+            # In the bank it needs its own way home.
+            "bookend_settle": True, "image_path": _engine_visible_avatar_path(self._pack_dir(slug) / "identity" / "home.png", self.packs_root),
+        }, timeout=60.0)
         if not trial.is_file() and res.get("b64_mp4"):
             trial.write_bytes(base64.b64decode(res["b64_mp4"]))
         add_bank_clip(self.banks_dir, slug, {**spec, "added": True}, str(res["latent_dtype"]), list(res["latent_shape"]),

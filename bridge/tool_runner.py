@@ -79,10 +79,6 @@ def gesture_tool(moves: list[str]) -> dict[str, Any]:
         description=_words(300, "Under 15 words: what the camera sees you do, such as: "
                            "raises both open hands beside the face and wiggles the fingers, big grin. "
                            "The picture is only your head and shoulders, so hands go up beside or in front of the face"),
-        # Last: once it is spoken, voice and face leave little of the machine for writing the rest.
-        comment=_words(140, "Empty for a gesture you know. For any other, what somebody mumbles who is trying to remember "
-                       "how it goes, such as: Like, both hands in a heart? Or: Which fingers is it again? "
-                       "They can see you, so never that it is coming or done"),
     )
 
 

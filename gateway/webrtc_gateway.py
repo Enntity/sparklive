@@ -1255,9 +1255,10 @@ class GlitterMediaHub:
         self._pull_wake.set()
 
     def trim_idle_for_gesture(self):
-        """Wake pull loop immediately when a gesture or mood fires WITHOUT popping any buffered frames."""
+        """Ask for the next pictures now, however many are queued: a gesture can take the place of those."""
         if self.speaking_hint:
             return
+        self._force_scene_pull = True
         self._pull_wake.set()
 
     def _cut_voice(self) -> None:
@@ -2914,9 +2915,9 @@ def create_app(
                         if key_file and data.get("entity", bound_entity) != bound_entity and mtype != "switch":
                             continue
                         if mtype == "direct":
+                            await hub._http.post(f"{engine_url}/v1/live/direct", json=data)
                             if data.get("gesture"):
                                 hub.trim_idle_for_gesture()
-                            await hub._http.post(f"{engine_url}/v1/live/direct", json=data)
                         elif mtype == "barge_in":
                             hub.silence_audio_queues()
                             await hub._http.post(f"{engine_url}/v1/live/barge_in")

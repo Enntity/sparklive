@@ -579,7 +579,7 @@ def test_an_idle_pull_asks_for_all_the_frames_it_is_short_of(monkeypatch):
     import asyncio
     from types import SimpleNamespace
 
-    async def asked(hint):
+    async def asked(hint, queued=12, gesture=False):
         monkeypatch.setenv("SPARKLIVE_HANDOFF_FRAMES", "36")
         hub = GlitterMediaHub("http://127.0.0.1:1")
         hub._active_chunk_frames = 24
@@ -587,7 +587,9 @@ def test_an_idle_pull_asks_for_all_the_frames_it_is_short_of(monkeypatch):
         hub.last_jpeg = b"ready"
         hub.speaking_hint = hint
         hub.frame_q.extend(SimpleNamespace(is_speaking=False, pcm44=b"", transition_ms=0, clear_overlay_on_show=False)
-                           for _ in range(12))
+                           for _ in range(queued))
+        if gesture:
+            hub.trim_idle_for_gesture()
         url = asyncio.get_running_loop().create_future()
 
         async def get(where):
@@ -604,6 +606,8 @@ def test_an_idle_pull_asks_for_all_the_frames_it_is_short_of(monkeypatch):
             hub._encode_pool.shutdown()
 
     assert "&want=26" in asyncio.run(asked(False))
+    # Nor does a gesture that is ready wait for a queue that is full: it takes the place of what is in it.
+    assert "&idle=40" in asyncio.run(asked(False, queued=40, gesture=True))
     assert "want=" not in asyncio.run(asked(True))  # the voice must not wait behind them
 
 

@@ -18,7 +18,6 @@ import asyncio
 from dataclasses import dataclass, field
 import json
 import os
-import re
 import shlex
 import uuid
 from typing import Any, AsyncIterator
@@ -118,9 +117,6 @@ class EchoAdapter(BotAdapter):
             yield BotEvent(kind="text_delta", text=tok + " ")
             await asyncio.sleep(0.01)
         yield BotEvent(kind="turn_end")
-
-
-_COMMENT = re.compile(r'\s*\{\s*"comment"\s*:\s*("(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*")')
 
 
 class OpenAISSEAdapter(BotAdapter):
@@ -366,7 +362,6 @@ class OpenAISSEAdapter(BotAdapter):
                     return
 
                 tc_acc: dict[int, dict[str, Any]] = {}
-                spoken = False
                 async for raw_line in resp.content:
                     if cancel_event and cancel_event.is_set():
                         return
@@ -386,7 +381,6 @@ class OpenAISSEAdapter(BotAdapter):
                     delta = choices[0].get("delta") or {}
                     content = delta.get("content")
                     if isinstance(content, str) and content:
-                        spoken = True
                         yield BotEvent(kind="text_delta", text=content)
                     delta_tcs = delta.get("tool_calls")
                     if isinstance(delta_tcs, list):
@@ -403,11 +397,6 @@ class OpenAISSEAdapter(BotAdapter):
                                     slot["name"] += str(fn["name"])
                                 if fn.get("arguments"):
                                     slot["arguments"] += str(fn["arguments"])
-                            # What is said along with a gesture comes first: say it while the rest is written.
-                            if not spoken and slot["name"] == "gesture" and (said := _COMMENT.match(slot["arguments"])):
-                                spoken = True
-                                if line := json.loads(said[1]).strip()[:140]:
-                                    yield BotEvent(kind="text_delta", text=line + " ")
                 if tc_acc:
                     norm = self._normalize_tool_calls(tc_acc)
                     if norm:

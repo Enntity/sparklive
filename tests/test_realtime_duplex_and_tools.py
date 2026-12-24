@@ -286,14 +286,13 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
                     ]
                 }
                 await resp.write(f"data: {json.dumps(c1)}\n\n".encode("utf-8"))
-                if spec.get("gap"):
-                    await asyncio.wait_for(spec["gap"].wait(), 3)
                 await resp.write(f"data: {json.dumps(c2)}\n\n".encode("utf-8"))
             await resp.write(b"data: [DONE]\n\n")
             await resp.write_eof()
             return resp
 
         self.motion_calls = []
+        self.waits = []
         self.active_clip = ""
         self.mood_calls = []
         self.score_busy = 0
@@ -308,6 +307,8 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
                 self.motion_calls.append(asked["gesture"])
                 work = asked["gesture"].startswith("lookup")  # neither is done with a sad face
                 self.assertEqual(asked.get("mood"), "warm" if work or asked.get("asked") else None)
+            elif "wait_ms" in asked:
+                self.waits.append(asked["wait_ms"])
             elif "mood" in asked:
                 self.mood_calls.append(asked["mood"])
             return web.json_response({"ok": True})
@@ -657,22 +658,13 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.bridge.learn_gesture = lambda *what: asked.append(what[:3])
         self.bridge._moves = ["nod"]
         self.chat_script = [{"text_chunks": [], "tool_calls": [{"id": "g", "name": "gesture", "arguments": {
-            "comment": "Give me a moment to learn that.", "name": "blow a kiss", "description": "Blow a kiss."}}],
-            "gap": asyncio.Event()}]
-        gap = self.chat_script[0]["gap"]
-        turn = asyncio.create_task(self.bridge.run_turn(text="Blow me a kiss!"))
-        for _ in range(100):
-            if self.spoken_calls:
-                break
-            await asyncio.sleep(0.02)
-        self.assertEqual(len(self.spoken_calls), 1)  # said while the rest of the request is still being written
-        gap.set()
-        res = await turn
-        self.assertEqual(len(self.spoken_calls), 1)
-        self.assertEqual((res["reply_text"], res["spawned_tasks"]), ("Give me a moment to learn that.", []))
-        self.assertTrue(any("moment to learn" in c["text"] for c in self.spoken_calls))
+            "comment": "Give me a moment to learn that.", "name": "blow a kiss", "description": "Blow a kiss."}}]}]
+        res = await self.bridge.run_turn(text="Blow me a kiss!")
+        # Nothing asks it for words, and any it adds stay unsaid: a voice would keep the machine from making it.
+        self.assertEqual((self.spoken_calls, res["reply_text"], res["spawned_tasks"]), ([], "", []))
         tools = self.chat_requests[0]["body"]["tools"]
         self.assertEqual([t["function"]["name"] for t in tools], ["gesture"])
+        self.assertEqual(tools[0]["function"]["parameters"]["required"], ["name", "description"])
         # A few tokens to choose in, which are not spoken. Without them it chooses aloud.
         self.assertEqual(self.chat_requests[0]["body"]["thinking_token_budget"], 6)
         self.assertIn("You already know: nod.", tools[0]["function"]["description"])
@@ -734,12 +726,14 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
                 "name": "gesture", "arguments": '{"name": "thumbs-up"}'}}])
             self.assertEqual(asked[2]["tool_call_id"], "g")
 
-    async def test_the_avatar_thinks_about_a_gesture_it_is_still_working_out(self):
-        moods, filmed = [], threading.Event()
+    async def test_a_gesture_in_the_making_has_the_engine_to_itself(self):
+        # The avatar nods, if it can, and waits where it will start. The next reply is got ready when it is made.
+        warmed, filmed = [], threading.Event()
+        self.bridge.config = {**self.bridge.config, "presentation": {"avatar": {"gestures": ["nod"]}}}
 
-        async def set_mood(mood):
-            moods.append(mood)
-        self.bridge._set_mood = set_mood
+        async def warm_prefix(**_):
+            warmed.append(filmed.is_set())
+        self.bridge.adapter.warm_prefix = warm_prefix
 
         def learn(entity, name, description, show, scene=""):
             filmed.wait(5)
@@ -748,21 +742,15 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.bridge.learn_gesture = learn
         making = asyncio.create_task(self.bridge.perform("nova", "bow"))
         await asyncio.sleep(0.6)
-        self.assertEqual(moods, [])  # not before it has said something
-        for said in (1, 2):  # "you mean like this?" and then "hang on"
-            self.bridge._speaking_live = True
-            await asyncio.sleep(0.3)
-            self.assertEqual(len(moods), said - 1)
-            self.bridge._speaking_live = False
-            await asyncio.sleep(0.3)
-            self.assertEqual(moods, ["think"] * said)
+        self.assertEqual((len(self.waits), self.motion_calls), (1, ["nod"]))
+        self.bridge._fire_kv_warm()
+        await asyncio.sleep(0.05)
+        self.assertEqual(warmed, [])
         filmed.set()
         await making
-        self.bridge._speaking_live = True
-        await asyncio.sleep(0.3)
-        self.bridge._speaking_live = False
-        await asyncio.sleep(0.3)
-        self.assertEqual(moods, ["think"] * 2)  # it is over
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.motion_calls, ["nod", "bow"])
+        self.assertEqual(warmed, [True])
 
     async def test_the_mind_can_dream_itself_somewhere_dream_a_scene_and_come_home(self):
         self.bridge._dreams = ["me", "scene"]
@@ -1457,7 +1445,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.bridge.broadcast, self.bridge._moves = hear, ["nod"]
         self.bridge._fire_kv_warm = lambda: warmed.append(1)
         self.chat_script = [{"text_chunks": [], "tool_calls": [{"id": "g", "name": "gesture", "arguments": {
-            "name": "nod", "description": "Nod.", "comment": ""}}]}]
+            "name": "nod", "description": "Nod."}}]}]
         await self.bridge.run_turn(text="Nod for me.")
         for _ in range(100):
             if warmed:
