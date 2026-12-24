@@ -57,11 +57,18 @@ class LiteConfig(unittest.TestCase):
 @unittest.skipUnless(CLI.is_file() and shutil.which("node"), "requires a local Runtime Lite checkout and Node 22")
 class LiteStdio(unittest.IsolatedAsyncioTestCase):
     async def test_pause_proposal_is_optional_and_only_acknowledged_speech_enters_the_call(self):
-        import json
         from aiohttp import web
         from aiohttp.test_utils import TestServer
 
-        prompts, decisions = [], []
+        prompts, decisions, reading = [], [], asyncio.Event()
+
+        async def score(_request):
+            return web.json_response({"answers": {"it": {"probabilities": {}}}})
+
+        async def warm(_request):
+            reading.set()
+            await asyncio.sleep(2)
+            return web.json_response({})
 
         async def respond(request):
             payload = await request.json()
@@ -70,7 +77,11 @@ class LiteStdio(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("tools", payload)
                 self.assertNotIn("pauseOnly", payload)
                 self.assertEqual(request.headers["x-lloom-request-class"], "background")
-                reply = json.dumps({"line": "New thought " + str(len(decisions))})
+                reply = "New thought " + str(len(decisions))
+                if "your hands would not do it" in payload["messages"][0]["content"]:
+                    await asyncio.sleep(1.8)  # the chip has only just stopped filming
+                else:
+                    reply = json.dumps({"line": reply})
             else:
                 prompts.append(payload["messages"])
                 reply = "Answer."
@@ -79,6 +90,8 @@ class LiteStdio(unittest.IsolatedAsyncioTestCase):
 
         app = web.Application()
         app.router.add_post("/v1/chat/completions", respond)
+        app.router.add_post("/v1/chat/warm", warm)
+        app.router.add_post("/v1/systemone", score)
         server = TestServer(app)
         await server.start_server()
         self.addAsyncCleanup(server.close)
@@ -104,21 +117,34 @@ class LiteStdio(unittest.IsolatedAsyncioTestCase):
                 answers = [m["content"] for m in prompts[-1] if m["role"] == "assistant"]
                 self.assertEqual(answers, ["Answer.", "Answer. New thought 2"])
                 self.assertEqual(len(decisions), 2)
+                # Reading ahead goes before a second thought, but not before the word on what did not work.
+                ahead = asyncio.create_task(adapter.warm_prefix())
+                await asyncio.wait_for(reading.wait(), 2)
+                self.assertEqual(await adapter.pause_request("pause"), {})
+                self.assertEqual((await adapter.pause_request("pause", failed="bow"))["line"], "New thought 3")
+                await asyncio.wait_for(ahead, 1)
             finally:
                 await adapter.close()
 
-    async def test_cancel_then_promote_memory_command_in_real_child(self):
+    async def test_only_a_turn_that_was_heard_leaves_a_note(self):
         from aiohttp import web
         from aiohttp.test_utils import TestServer
 
+        judged = []
+
         async def respond(request):
-            payload = await request.json()
-            self.assertIn("completed memory operation", payload["messages"][-1]["content"])
-            return web.Response(text='data: {"choices":[{"delta":{"content":"Noted."}}]}\n\ndata: [DONE]\n\n',
-                                content_type="text/event-stream")
+            asked = (await request.json())["messages"][-1]["content"]
+            reply = json.dumps({"note": "I like tea."}) if asked.startswith("You keep notes") else "Noted."
+            data = json.dumps({"choices": [{"delta": {"content": reply}}]})
+            return web.Response(text="data: " + data + "\n\ndata: [DONE]\n\n", content_type="text/event-stream")
+
+        async def score(request):
+            judged.append((await request.json())["state"])
+            return web.json_response({"answers": {"it": {"probabilities": {"remember": .9}}}})
 
         app = web.Application()
         app.router.add_post("/v1/chat/completions", respond)
+        app.router.add_post("/v1/systemone", score)
         server = TestServer(app)
         await server.start_server()
         self.addAsyncCleanup(server.close)
@@ -135,23 +161,27 @@ class LiteStdio(unittest.IsolatedAsyncioTestCase):
                 async def run(text, gate, cancel):
                     return [e async for e in adapter.stream_turn(text, profile="a"*64, commit_event=gate, cancel_event=cancel)]
                 gate, cancel = asyncio.Event(), asyncio.Event()
-                task = asyncio.create_task(run("Remember that the cancelled idea.", gate, cancel))
+                task = asyncio.create_task(run("Remember that I like coffee.", gate, cancel))
                 await asyncio.sleep(.08)
                 self.assertFalse(task.done())
                 cancel.set()
-                self.assertEqual(await asyncio.wait_for(task, 2), [])
+                self.assertNotIn("turn_end", [e.kind for e in await asyncio.wait_for(task, 2)])
                 gate, cancel = asyncio.Event(), asyncio.Event()
-                task = asyncio.create_task(run("Remember that the final idea.", gate, cancel))
+                task = asyncio.create_task(run("Remember that I like tea.", gate, cancel))
                 await asyncio.sleep(.08)
                 self.assertFalse(task.done())
                 gate.set()
                 events = await asyncio.wait_for(task, 2)
-                self.assertEqual(events[0].meta, {"name": "remember", "ok": True, "durable": True})
                 self.assertEqual(events[-1].kind, "turn_end")
                 self.assertEqual("".join(e.text for e in events if e.kind == "text_delta"), "Noted.")
                 with sqlite3.connect(os.environ["LITE_MEMORY"]) as db:
-                    self.assertEqual(db.execute("SELECT fact FROM notes").fetchall(), [("the final idea",)])
+                    for _ in range(40):  # the note is written after the reply
+                        if notes := db.execute("SELECT fact FROM notes").fetchall():
+                            break
+                        await asyncio.sleep(.05)
                 db.close()
+                self.assertEqual(notes, [("I like tea.",)])
+                self.assertEqual(judged, ["Said on a video call: Remember that I like tea."])
             finally:
                 await adapter.close()
 

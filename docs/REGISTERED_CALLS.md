@@ -280,8 +280,5 @@ packet, audio and control messages pass immediately. The detailed H.264
 sender limits adaptation to 4 Mbps to bound the packet train. Set `SPARKLIVE_RTP_PACING=0` to compare the transport's original
 behavior. This leaves the audio clock and frame rate unchanged.
 
-The chip's video encoder (NVENC, `h264_nvenc`) encodes the pictures where the
-gateway can reach it, and the CPU (x264) elsewhere. The gateway tries NVENC
-once at startup and prints which one it uses. It takes about 180 MiB of GPU
-memory per viewer. On Arm it needs PyAV 19.1 or later. A container needs GPU
-access with the `video` capability, as in `deploy/docker-compose.yml`.
+The CPU (x264, `veryfast`) encodes the pictures and follows the bitrate the
+browser asks for, picture by picture, without starting over.

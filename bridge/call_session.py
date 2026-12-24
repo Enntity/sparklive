@@ -387,7 +387,7 @@ class VoiceCallBridge:
         self._surprise_at = 0.0  # when the next gesture nobody asked for may come
         self._shown: set[str] = set()  # those that came on this call
         self._fresh = ""  # one that was filmed when its moment had passed
-        self._lately: deque[str] = deque(maxlen=2)  # the last exchanges, while a call is on
+        self._lately: deque[str] = deque(maxlen=12)  # the last exchanges, while a call is on
         self._call_profile: str | None = None
         self._call_owner: web.WebSocketResponse | None = None
         self._http_active = False
@@ -1912,10 +1912,10 @@ class VoiceCallBridge:
     async def _idle_hands(self, ws: web.WebSocketResponse, said: str) -> None:
         """What the body does by itself once a line is over: mostly nothing, or a nod."""
         self._lately.append(said)
-        if not await self._surprise(ws, "\n".join(self._lately)):
+        if not await self._surprise(ws):
             await self._choose_motion(ws, said)
 
-    async def _surprise(self, ws: web.WebSocketResponse, said: str) -> bool:
+    async def _surprise(self, ws: web.WebSocketResponse) -> bool:
         """Once in a while the moment can take a gesture nobody expects. The avatar's mind then says what it would
         do, beside the conversation: something it can do already, or something new, which is filmed while they go on
         and waits until it fits. The conversation itself hears of it when it is seen. It would announce it, and slower."""
@@ -1923,7 +1923,8 @@ class VoiceCallBridge:
         if (not gap or not self.think_of_gesture or not avatar.get("learnsGestures") or self._learning or self._scene_words()
                 or now < self._surprise_at and not self._fresh):
             return False
-        current, entity, loop = self._moment(ws), await self._resolve_entity(), asyncio.get_running_loop()
+        said, current = "\n".join([*self._lately][-2:]), self._moment(ws)
+        entity, loop = await self._resolve_entity(), asyncio.get_running_loop()
         if now < self._surprise_at:  # one was ready too late
             votes = await self._vote(said, {"no": "no, they have moved on, or it is a serious moment", "yes": "yes, it is still what they talk about"},
                                      f"Does a prank with the hands, '{self._fresh}', fit what was said last?")
@@ -1940,7 +1941,7 @@ class VoiceCallBridge:
         try:
             who = " ".join(filter(None, (f"You are {avatar.get('displayName') or entity}, {self._like()}.", avatar.get("persona"))))
             has = [g for g in avatar.get("gestures") or () if g not in (avatar.get("working") or {}) and g not in self._shown]
-            idea, words = await loop.run_in_executor(None, self.think_of_gesture, who, said, has) or ("", "")
+            idea, words = await loop.run_in_executor(None, self.think_of_gesture, who, "\n".join(self._lately), has) or ("", "")
             if idea and not words:
                 await ready(idea)
             elif idea and ws is self._call_owner and await loop.run_in_executor(

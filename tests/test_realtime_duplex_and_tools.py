@@ -1578,9 +1578,11 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertIn("Caller: Hi!\nCaller: What time is it?", self.score_request["state"] + "\n" + "\n".join(b._lately))
         self.playful = .6
         self.assertEqual(await self._line_over(ws, "Caller: The dog ate it!"), ["air-guitar"])
-        # Its own mind says which, from who it is, what was said last and what it can do besides its work.
+        self.assertNotIn("Caller: Hi!", self.score_request["state"])  # what fits now is a matter of the last words
+        # Its own mind says which, from who it is, what they talked about and what it can do besides its work. A name
+        # it hears last may be that of a dog that died.
         self.assertEqual(self.thought, [("You are Nova, a retired pirate. You sing sea shanties.",
-                                         "Caller: What time is it?\nCaller: The dog ate it!", ["nod", "air-guitar"])])
+                                         "Caller: Hi!\nCaller: What time is it?\nCaller: The dog ate it!", ["nod", "air-guitar"])])
         self.assertEqual(b._learned, {})  # not seen yet
         await asyncio.sleep(.25)
         self.assertFalse(b._staging.done())  # the hands are still up when they ask what that was

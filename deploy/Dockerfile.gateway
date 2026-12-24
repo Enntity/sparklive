@@ -6,8 +6,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libavutil-dev libswresample-dev libswscale-dev pkg-config build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-# PyAV has NVIDIA's video encoder on Arm since 19.1. The gateway changes how aiortc encodes and sends,
-# so a newer aiortc needs a run of tests/test_gateway_transitions.py first.
+# The gateway changes how aiortc encodes and sends, so a newer aiortc needs a run of
+# tests/test_gateway_transitions.py first.
 RUN pip install --no-cache-dir aiohttp 'aiortc>=1.17,<1.19' 'av>=19.1' pillow numpy opencv-python-headless
 
 WORKDIR /app

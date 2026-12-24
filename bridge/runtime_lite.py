@@ -87,7 +87,7 @@ class LiteAdapter(EnntityRuntimeAdapter):
         if not self.connected or "callPause" not in self.info.get("features", ()):
             return {}
         params = {"sessionId": self._session_id, "id": token, **({"failed": failed} if failed else {})}
-        return await asyncio.wait_for(await self._rpc("session/" + op, params), 1.6)
+        return await asyncio.wait_for(await self._rpc("session/" + op, params), 4.2 if failed else 1.6)
 
     async def warm_prefix(self, **kwargs: Any) -> bool:
         try:

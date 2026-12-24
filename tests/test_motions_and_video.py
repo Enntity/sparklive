@@ -240,7 +240,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
                 self.chat_preempted -= 1
                 return web.json_response({"error": {"code": "INTERACTIVE_PRIORITY"}}, status=503)
             self.glitter_requests.append(("/v1/chat/completions", body))
-            return web.json_response({"choices": [{"message": {"content": self.ideas}}]})
+            return web.json_response({"choices": [{"message": {"content": self.ideas if isinstance(self.ideas, str) else self.ideas.pop(0)}}]})
 
         async def mock_render_avatar(req):
             body = await req.json()
@@ -613,11 +613,13 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
                                ("**Face palm.**", ("face-palm", "")), ("face palm | The person covers the face.", ("face-palm", "")),  # it has that
                                ("**Strumming a tiny guitar** | The person holds up one red guitar with mock bravado.\n",
                                 ("strumming-a-tiny-guitar", "The person holds up one red guitar with mock bravado."))):
-                self.ideas = said
-                self.glitter_requests.clear()
-                self.assertEqual(await asyncio.to_thread(manager.think_of, who, "Caller: I found my old {guitar}.", ["nod", "face-palm"]), idea)
+                for sorrow, left in (("Yes.", None), ("No", idea)):
+                    self.ideas = [sorrow, said]
+                    self.glitter_requests.clear()
+                    self.assertEqual(await asyncio.to_thread(manager.think_of, who, "Caller: I found my old {guitar}.", ["nod", "face-palm"]), left)
             manager.learn.assert_not_called()
-        (path, body), = self.glitter_requests
+        (_, asked), (path, body) = self.glitter_requests
+        self.assertIn("I found my old {guitar}.", asked["messages"][0]["content"])
         self.assertEqual(path, "/v1/chat/completions")
         for part in (who, "I found my old {guitar}.", "nod, face palm"):
             self.assertIn(part, body["messages"][0]["content"])
