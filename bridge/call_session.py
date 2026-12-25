@@ -489,7 +489,7 @@ class VoiceCallBridge:
         self.motions_for: Any = None  # slug -> motion inventory (studio), set by the gateway
         self.learn_gesture: Any = None  # slug, name, description -> clip to play (studio), set by the gateway
         self.find_manner: Any = None  # slug, persona -> how it comes across on a call (studio), set by the gateway
-        self._learning: set[tuple[str, str]] = set()
+        self._learning: dict[tuple[str, str], str] = {}  # an avatar's gestures in the making, and the clip once there is one
         self._moves: list[str] | None = None  # the gestures of an avatar that can learn others
         self._manner: dict[str, Any] = {}  # how this avatar comes across, as its pack says (`studio.manner`)
         self._manner_found = False  # since the mind was set up
@@ -1907,7 +1907,7 @@ class VoiceCallBridge:
     async def perform(self, entity: str, gesture: str, description: str = "") -> None:
         """Play a gesture, filmed first when the avatar does not know it, or is in a dream. The conversation carries on."""
         call, asked, loop = self._call_owner, (entity, gesture), asyncio.get_running_loop()
-        if asked in self._learning:
+        if self._learning.get(asked) == "":
             return  # it plays when it is ready
         scene = self._active_scene()
         shows = self._dreamt.get(scene)
@@ -1924,6 +1924,8 @@ class VoiceCallBridge:
             if call is not self._call_owner or (showing and showing != entity):
                 return
             shown = True
+            if asked in self._learning:
+                self._learning[asked] = clip
             await self._direct(gesture=clip, asked=True, mood="warm")  # whatever was sad is over
             if hasattr(self.hub, "trim_idle_for_gesture"):
                 self.hub.trim_idle_for_gesture()
@@ -1932,10 +1934,12 @@ class VoiceCallBridge:
                 self._learned = {"name": gesture, "learned": True}
                 await self.broadcast({"type": "call.gesture", "name": gesture, "stage": "ready"})
 
+        if clip := self._learning.get(asked):  # seen, and not kept yet
+            return await play(clip)
         try:
             if len(self._learning) >= 3:  # one is filmed at a time
                 raise RuntimeError("too many gestures are waiting to be learned")
-            self._learning.add(asked)
+            self._learning[asked] = ""
             if not self.learn_gesture:
                 return await play(gesture)
             show = lambda clip: asyncio.run_coroutine_threadsafe(play(clip), loop).result(10)
@@ -1947,8 +1951,6 @@ class VoiceCallBridge:
                 await self.broadcast({"type": "call.gesture", "name": gesture, "stage": "learning"})
                 if not scene:  # it starts at home
                     await self._direct(wait_ms=20000)
-                    if "nod" in self._avatar().get("gestures", ()):  # words would slow the making down, a nod does not
-                        await self._move("nod")
             kept = await making
             if not kept and not shown:
                 raise RuntimeError("no film showed it")
@@ -1965,7 +1967,7 @@ class VoiceCallBridge:
                 self._learned = {"name": gesture, "learned": False}
                 self._consider_pause(failed=gesture)  # whoever is waiting for it is told
         finally:
-            self._learning.discard(asked)
+            self._learning.pop(asked, None)
             if waited:
                 self._fire_kv_warm()  # which waited too, and the tool may name it now
 
@@ -1987,7 +1989,7 @@ class VoiceCallBridge:
         """Ends when a gesture has been on screen, or never was. Speech would cut it off with the hands still up.
         One made for a job is dropped if the job is over before it begins. `begun` is called when it does."""
         seen, waited = False, time.monotonic()
-        while time.monotonic() - waited < (6 if seen else self.gesture_arrives):
+        while time.monotonic() - waited < (9 if seen else self.gesture_arrives):
             try:
                 async with (await self._session()).get(f"{self.engine_url}/health", timeout=aiohttp.ClientTimeout(total=1.0)) as r:
                     on = str((await r.json()).get("active_clip") or "").removeprefix("forged_") == clip

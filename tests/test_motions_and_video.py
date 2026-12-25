@@ -89,6 +89,9 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.during_forge = None  # something to do while a clip is being filmed
         self.paintings: list[bytes] = []
         self.takes_that_cut = 0
+        self.streams, self.film_fails = True, False  # shows a film while it is made
+        self.cut_to_size: list[bytes] = []  # the part of a painting that shows the avatar as large as at home
+        self.filmed_through = b""
         self.scene_shows = 0  # how many times filming is turned away for a scene
         self.paints = True
         self.ideas = ""  # what the engine's mind says an avatar would do with its hands
@@ -192,8 +195,13 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
                 self.forged_clips.pop(cid)
                 look = {"preview_size": [8, 2], "preview_rgb_b64": base64.b64encode(self.film).decode("ascii")}
                 self.takes_that_cut -= 1
-                return web.json_response({"ok": True, "id": cid, "live_take": True, "total_frames": 96,
-                                          "cuts": self.takes_that_cut >= 0, **look})
+                self.filmed_through = Path(body["pose_path"]).read_bytes() if body.get("pose_path") else b""
+                went = {"ok": True, "id": cid, "live_take": True, "total_frames": 96, "cuts": self.takes_that_cut >= 0, **look}
+                if not (body.get("stream") and self.streams):
+                    return web.json_response(went)
+                if self.film_fails:
+                    went = {"ok": False, "error": "the scene changed"}
+                return web.Response(text="".join(json.dumps(line) + "\n" for line in ({"ok": True, "on_screen": True, "id": cid}, went)))
             if body.get("keep_take") and not self.engine_compiles:
                 return web.json_response({"ok": False, "error": "this engine has no clip encoder"}, status=400)
             compiled = {}
@@ -262,7 +270,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
                 return web.json_response({"ok": False, "error": "not loaded"}, status=503)
             painted = self.paintings.pop(0) if self.paintings else EDITED_PNG
             return web.json_response(
-                {"ok": True, "data": [{"b64_json": base64.b64encode(painted).decode("ascii")}]}
+                {"ok": True, "data": [{"b64_json": base64.b64encode(p).decode("ascii")} for p in (painted, *self.cut_to_size)]}
             )
 
         async def mock_images_gen(req):
@@ -592,7 +600,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         # A film that cuts to the gesture is not one to keep. Another through the same painting would cut too.
         self.takes_that_cut = 1
         self.assertFalse(await learn("fold-arms", "Fold both arms."))
-        self.assertEqual(filmed(), ["fold-arms"])
+        self.assertEqual((filmed(), shown[-1]), (["fold-arms"], "fold-arms"))  # seen all the same
         self.assertNotIn("fold-arms", [c["id"] for c in json.loads(manifest.read_text())["clips"]])
         self.glitter_requests.clear()
         # How an avatar rests, and its moods, are not gestures to be learned in passing.
@@ -662,12 +670,13 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertEqual(await asyncio.gather(first, again), [True, True])
         self.assertEqual(shown, ["strumming-a-toy-guitar"] * 2)
         self.assertEqual(len([1 for p, b in self.glitter_requests if p == "/v1/live/forge_gesture" and b.get("live_take") and not b.get("keep_take")]), 1)
-        # Without a look at it, only somebody who waits for it gets to see it.
+        # Somebody who waits for it gets to see it without a look at it. Nobody waits to hear whether it is kept, and unseen it is not.
         with patch.object(motions, "_ask", side_effect=RuntimeError("HTTP 503: fg_busy")) as look:
-            for name, show, work, made in (("Ringing a toy bell", None, "rings a bell", False), ("Ring a toy bell", shown.append, "", True)):
-                self.assertEqual(await asyncio.to_thread(manager._film_for_call, "nova", motions.canon_motion_id(name), "The person rings it.", show, work=work), made)
-                self.assertEqual({c.args[2] for c in look.call_args_list}, {2.0 if show else 20.0})
+            for name, show, work in (("Ringing a toy bell", None, "rings a bell"), ("Ring a toy bell", shown.append, "")):
+                self.assertFalse(await asyncio.to_thread(manager._film_for_call, "nova", motions.canon_motion_id(name), "The person rings it.", show, work=work))
+                self.assertEqual({c.args[2] for c in look.call_args_list}, {2.0, 20.0} if show else {20.0})
                 look.reset_mock()
+        self.assertEqual(shown[2:], ["ring-a-toy-bell"])
 
     async def test_an_avatar_gets_things_to_do_while_a_job_runs_that_suit_it(self):
         from studio import motions
@@ -685,7 +694,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             "Cuffs | straightens a cuff | The person straightens one cuff.\n"
             "Pencil | twirls a pencil | The person twirls a short pencil.\n"
         )
-        self.looks = ["nothing"] * 3  # no picture and no film showed the first
+        self.looks = ["nothing"] * 6  # no picture and no moment of the film showed the first
         self.glitter_requests.clear()
         made = await asyncio.to_thread(manager.give_work, "nova")
         self.assertEqual(made, ["ring-cloth", "tweezers", "cuffs"])
@@ -731,19 +740,23 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         bank = lambda: [c["id"] for c in json.loads(manifest.read_text())["clips"]]
         self.glitter_requests.clear()
         self.assertTrue(await learn("salute", "Hand to brow."))
-        # Its pose is painted and looked at before it is filmed, which takes the longest. The film is looked at too.
-        self.assertEqual(steps(), ["read", "paint", "look", "film", "shown", "look", "save"])
-        paint, look, film = (b for _, b in self.glitter_requests[1:4])
+        # Its pose is painted and looked at before it is filmed, which takes the longest. The film is on screen while
+        # it is made, and looked at afterwards.
+        self.assertEqual(steps(), ["read", "read", "paint", "look", "film", "shown", "look", "save"])
+        paint, look, film = (b for _, b in self.glitter_requests[2:5])
         self.assertIn("salute gesture: Hand to brow. ", paint["prompt"])
-        self.assertEqual((film["pose_frame"], film["frames"], film["pass_latents"]), (16, 48, 7))
-        self.assertEqual((paint["image_path"], paint["now"]), (film["image_path"], True))
+        self.assertEqual((paint["image_path"], paint["now"], film["stream"]), (film["image_path"], True, True))
         self.assertFalse(Path(film["pose_path"]).exists())
-        # One free pass, which the live renderer brings home: an end pinned to the portrait films no gesture.
-        # Nobody waits for a way home to be filmed. The one in the bank needs its own.
-        self.assertEqual([film[k] for k in ("decoupled_return", "bookend_home", "bookend_settle")], [False] * 3)
+        # Up, there, and home again, each with room to get there, or things come and go in a single frame.
+        self.assertLess(49, film["pose_frame"])
+        self.assertLess(film["pose_frame"], film["gesture_frames"])
+        self.assertLess(film["gesture_frames"] + 40, film["frames"])
+        self.assertEqual([film[k] for k in ("decoupled_return", "bookend_home", "bookend_settle")], [False, True, False])
         kept = self.glitter_requests[-1][1]
         self.assertEqual((kept["bookend_settle"], kept["image_path"]), (True, film["image_path"]))
-        self.assertTrue(self.glitter_requests[0][1]["prompt"].startswith("Salute: Hand to brow. "))
+        up, down = (self.glitter_requests[i][1]["prompt"] for i in (0, 1))
+        self.assertIn("Salute: Hand to brow. ", up)
+        self.assertIn("lowers the raised hand or hands", down)
         self.assertIn("salute", json.dumps(look["questions"]))
         self.assertFalse(look["remember"])
         self.assertEqual(bank(), ["salute"])
@@ -752,7 +765,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.glitter_requests.clear()
         self.looks = ["nothing", "yes"]
         self.assertTrue(await learn("bow", "Bow politely."))
-        self.assertEqual(steps(), ["read", "paint", "look", "paint", "look", "film", "shown", "look", "save"])
+        self.assertEqual(steps(), ["read", "read", "paint", "look", "paint", "look", "film", "shown", "look", "save"])
         self.assertNotEqual(*[b["seed"] for p, b in self.glitter_requests if p == "/v1/images/edits"])
 
         # A film that lost the gesture on its way through a good picture is not one to keep. Any moment of it will do.
@@ -761,49 +774,57 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             self.looks = ["yes", *seen]
             self.assertEqual(await learn("curtsy" if kept else "heart", "Both hands."), kept)
             # Nobody waits for that look.
-            self.assertEqual(steps(), ["read", "paint", "look", "film", "shown", *["look"] * 4, *["save"] * kept])
+            self.assertEqual(steps(), ["read", "read", "paint", "look", "film", "shown", *["look"] * 4, *["save"] * kept])
 
-        # Nor is one that looks like the portrait in a fog.
-        home = self.packs_dir / "nova-avatar" / "identity" / "home.png"
-        from PIL import Image
-
-        portrait = home.read_bytes()
-        picture = Image.new("RGB", (2, 4))
-        picture.putdata([(0, 0, 0)] * 2 + [(255, 255, 255)] * 6)
-        picture.save(home)
-        for row, kept in ((b"\x60" * 3 + b"\xa0" * 3, False), (b"\x05" * 3 + b"\xf5" * 3, True)):
-            self.film = row * 8
-            self.assertEqual(await learn("juggle", "Three balls."), kept)
-        home.write_bytes(portrait)
-        self.film = b"\x80" * 48
-        await asyncio.to_thread(manager.remove_clip, "nova", "juggle")
-
-        # Some gestures no picture shows: they are filmed from the words, and it is the film that is looked at.
+        # Some gestures no picture shows. The film goes through the last one, and may show it.
         self.glitter_requests.clear()
         self.looks = ["nothing", "nothing", "yes"]
         self.assertTrue(await learn("shimmy", "Shake the shoulders."))
-        self.assertEqual(steps(), ["read", "paint", "look", "paint", "look", "film", "look", "shown", "save"])
-        self.assertNotIn("pose_path", next(b for _, b in self.glitter_requests if b.get("live_take")))
+        self.assertEqual(steps(), ["read", "read", "paint", "look", "paint", "look", "film", "shown", "look", "save"])
+        self.assertIn("pose_path", next(b for _, b in self.glitter_requests if b.get("live_take")))
 
-        # What never comes out right is not shown.
+        # A painting from further away is cut to the avatar's own size, unless what it does is then out of the picture.
+        self.cut_to_size = [_png((9, 9, 30))]
+        for sees, looks, through in ((["yes"], 1, True), (["nothing", "yes"], 2, False)):
+            self.glitter_requests.clear()
+            self.looks = [*sees, "yes"]
+            self.assertTrue(await learn("play-guitar", "Strum a guitar."))
+            self.assertEqual(steps(), ["read", "read", "paint", *["look"] * looks, "film", "shown", "look", "save"])
+            self.assertTrue(self.glitter_requests[2][1]["same_size"])
+            self.assertEqual(self.filmed_through == self.cut_to_size[0], through)
+            await asyncio.to_thread(manager.remove_clip, "nova", "play-guitar")
+        self.cut_to_size = []
+
+        # What never comes out right is seen, and forgotten: asked for again, it is filmed again.
         self.glitter_requests.clear()
-        self.looks = ["nothing"] * 3
+        self.looks = ["nothing"] * 6
         self.assertFalse(await learn("peace", "Two fingers up."))
-        self.assertEqual(steps()[-2:], ["film", "look"])
+        self.assertEqual(steps()[-6:], ["film", "shown", *["look"] * 4])
         self.assertEqual(bank(), ["salute", "bow", "curtsy", "shimmy"])
-        # The engine still holds that film. It is not the gesture: asked for again, it is filmed again.
         self.forged_clips["peace"] = {"id": "peace", "entity": "nova"}
         self.glitter_requests.clear()
         self.assertTrue(await learn("peace", "Two fingers up."))
-        self.assertEqual(steps(), ["read", "paint", "look", "film", "shown", "look", "save"])
+        self.assertEqual(steps(), ["read", "read", "paint", "look", "film", "shown", "look", "save"])
+
+        # A film can break off with its beginning on screen, and an engine from before shows only whole ones.
+        self.glitter_requests.clear()
+        self.film_fails = True
+        with self.assertRaisesRegex(RuntimeError, "the scene changed"):
+            await learn("tip-a-hat", "Tip a hat.")
+        self.assertEqual(steps()[-2:], ["film", "shown"])
+        self.streams = self.film_fails = False
+        self.assertTrue(await learn("tip-a-hat", "Tip a hat."))
+        self.assertEqual(steps()[-4:], ["film", "shown", "look", "save"])
+        self.streams = True
+        await asyncio.to_thread(manager.remove_clip, "nova", "tip-a-hat")
 
         # In a dream it is painted and filmed from the dreamt picture, and it stays there: the bank is her own look.
         self.glitter_requests.clear()
         dreamt = lambda: asyncio.to_thread(manager.learn, "nova", "salute", "Hand to brow.", lambda cid: self.glitter_requests.append(
             ("shown", {"id": cid})), "dream-1a2b")
         self.assertTrue(await dreamt())
-        self.assertEqual(steps(), ["read", "paint", "look", "film", "shown"])
-        paint, film, shown = (self.glitter_requests[i][1] for i in (1, 3, 4))
+        self.assertEqual(steps(), ["read", "read", "paint", "look", "film", "shown", "look"])
+        paint, film, shown = (self.glitter_requests[i][1] for i in (2, 4, 5))
         self.assertTrue(paint["on_stage"])
         self.assertFalse({"image_path"} & {*paint, *film})
         self.assertEqual((film["id"], shown["id"]), ("dream-1a2b-salute",) * 2)
@@ -812,7 +833,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.glitter_requests.clear()
         self.assertTrue(await dreamt())
         self.assertEqual(steps(), ["shown"])  # the engine still has it
-        self.looks = ["nothing"] * 3
+        self.looks = ["nothing"] * 6
         wave = lambda: asyncio.to_thread(manager.learn, "nova", "wave", "Wave.", lambda *_: None, "dream-1a2b")
         self.assertFalse(await wave())
         self.forged_clips["dream-1a2b-wave"] = {"id": "dream-1a2b-wave", "entity": "nova"}
@@ -824,7 +845,8 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.glitter_requests.clear()
         self.paints = False
         self.assertTrue(await learn("nod-off", "Doze."))
-        self.assertEqual(steps(), ["read", "paint", "film", "look", "shown", "save"])
+        self.assertEqual(steps(), ["read", "read", "paint", "film", "shown", "look", "save"])
+        self.assertNotIn("pose_path", next(b for _, b in self.glitter_requests if b.get("live_take")))
 
     async def test_a_registered_avatar_learns_gestures_and_keeps_what_was_approved(self):
         from bridge.call_contract import Registry

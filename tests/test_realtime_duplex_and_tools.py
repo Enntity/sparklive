@@ -772,7 +772,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             self.assertEqual(asked[2]["tool_call_id"], "g")
 
     async def test_a_gesture_in_the_making_has_the_engine_to_itself(self):
-        # The avatar nods, if it can, and waits where it will start. The next reply is got ready when it is made.
+        # The avatar waits where it will start, and starts nothing else that would have to end first. The next reply is got ready when it is made.
         warmed, filmed = [], threading.Event()
         self.bridge.config = {**self.bridge.config, "presentation": {"avatar": {"gestures": ["nod"]}}}
 
@@ -783,18 +783,24 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         def learn(entity, name, description, show, scene=""):
             filmed.wait(5)
             show("bow")
+            kept.wait(5)
             return True
-        self.bridge.learn_gesture = learn
+        self.bridge.learn_gesture, kept = learn, threading.Event()
         making = asyncio.create_task(self.bridge.perform("nova", "bow"))
         await asyncio.sleep(0.6)
-        self.assertEqual((len(self.waits), self.motion_calls), (1, ["nod"]))
+        await self.bridge.perform("nova", "bow")  # it plays when it is ready
+        self.assertEqual((len(self.waits), self.motion_calls), (1, []))
         self.bridge._fire_kv_warm()
         await asyncio.sleep(0.05)
         self.assertEqual(warmed, [])
         filmed.set()
+        while not self.motion_calls:
+            await asyncio.sleep(0.01)
+        await self.bridge.perform("nova", "bow")  # and again, though it is not kept yet
+        self.assertEqual(self.motion_calls, ["bow"] * 2)
+        kept.set()
         await making
         await asyncio.sleep(0.05)
-        self.assertEqual(self.motion_calls, ["nod", "bow"])
         self.assertEqual(warmed, [True])
 
     async def test_the_mind_can_dream_itself_somewhere_dream_a_scene_and_come_home(self):
