@@ -78,7 +78,7 @@ OWN_TAKES = 6  # a move in somebody's own words: nobody has tried it on this ava
 # at its height is painted from the portrait first, and the film goes there, stays, and goes home again. It is
 # made in passes of 49 frames, each of which shows 40 new ones, and somebody who waits for it sees each as it is done.
 CALL_POSES = 2
-CALL_FILM = {"frames": 168, "pass_latents": 7, "pose_frame": 56}
+CALL_FILM = {"frames": 144, "pass_latents": 7, "pose_frame": 56}
 # Told of a person's hands, it gives a jellyfish pink ones.
 _POSE = ("Keep this exact close-up and this exact figure. The head stays the same size, in the same place. With its own arms, "
          "made of what the rest of its body is made of, it now does the {name} gesture: {words}. The hands are held up close "
