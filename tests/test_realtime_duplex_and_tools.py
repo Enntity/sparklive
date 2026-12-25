@@ -1702,6 +1702,11 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             self.assertEqual(await self._line_over(ws), [])  # nothing but its work
         self.score_choice = "none"
         self.assertEqual(await self._line_over(ws), [])  # none of them has to do with it
+        self.score_choice, b._surprise_at = "air-guitar", 0
+        b.learn_gesture = lambda *what: what[3]("air-guitar") or True
+        await b.perform("nova", "air-guitar")
+        self.assertEqual(self.motion_calls[-1:], ["air-guitar"])
+        self.assertEqual(await self._line_over(ws), [])  # what somebody has just asked for is no surprise
 
     async def test_the_mind_hears_only_of_what_was_seen(self):
         ws, b = self._enable_surprises(), self.bridge

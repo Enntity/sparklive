@@ -418,7 +418,7 @@ class VoiceCallBridge:
         self._pause_cooldown = 0
         self._recent_reactions: deque[str] = deque(maxlen=2)
         self._surprise_at = 0.0  # when the next gesture nobody asked for may come
-        self._shown: set[str] = set()  # those that came on this call
+        self._shown: set[str] = set()  # those that came on this call, or were asked for
         self._lately: deque[str] = deque(maxlen=2)  # the last exchanges, while a call is on
         self._call_profile: str | None = None
         self._call_owner: web.WebSocketResponse | None = None
@@ -1924,6 +1924,7 @@ class VoiceCallBridge:
             if call is not self._call_owner or (showing and showing != entity):
                 return
             shown = True
+            self._shown.add(clip)
             if asked in self._learning:
                 self._learning[asked] = clip
             await self._direct(gesture=clip, asked=True, mood="warm")  # whatever was sad is over
