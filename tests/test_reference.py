@@ -79,7 +79,7 @@ def test_audition_keeps_rejected_first_take(tmp_path):
     home, trial = tmp_path / "portrait.png", tmp_path / "idle-warm.mp4"
     home.write_bytes(b"portrait")
 
-    def request(url, payload=None, timeout=None):
+    def request(url, payload=None, timeout=None, begun=None):
         if url.endswith("/health"):
             return {"capabilities": {"motion_forge": True}}
         trial.write_bytes(b"video")
@@ -202,7 +202,7 @@ def test_browser_uses_selected_pixels_on_shared_mount(tmp_path, monkeypatch, mou
 
     edits = []
 
-    def request(url, payload=None, timeout=None, headers=None):
+    def request(url, payload=None, timeout=None, headers=None, begun=None):
         if url.endswith("/health"):
             return caps
         if url.endswith("/v1/systemone"):
@@ -329,7 +329,7 @@ def test_early_compact_retry_depends_on_the_miss(tmp_path, miss, compact):
     path = tmp_path / "idle-warm.mp4"
     calls = []
 
-    def request(url, payload=None, timeout=None):
+    def request(url, payload=None, timeout=None, begun=None):
         if url.endswith("/health"):
             return {"capabilities": {"adaptive_cut": True, "studio_landing": True}}
         calls.append(payload)
@@ -377,7 +377,7 @@ def test_framing_fallback_survives_resume_and_matches_return(tmp_path):
     home.write_bytes(b"portrait")
     manager = MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks")
 
-    def request(url, payload=None, timeout=None):
+    def request(url, payload=None, timeout=None, begun=None):
         if url.endswith("/health"):
             return {"capabilities": {"adaptive_cut": True, "studio_landing": True}}
         assert payload["prompt"] == payload["return_prompt"] == "second"

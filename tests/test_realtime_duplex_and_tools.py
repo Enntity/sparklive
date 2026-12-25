@@ -2007,10 +2007,52 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         await asyncio.wait_for(self.bridge._spec_draft.stage.ack.wait(), 1)
         await self.bridge._ahead
         self.assertEqual((len(self.commit_staged_calls), self.stage), (1, ["hold_voice", "trim_idle_for_speech_onset"]))
+        # The engine hears when it may be shown with the line itself. It could be at work on her next pictures already.
+        self.assertTrue(300 < self.commit_staged_calls[0]["hold_ms"] <= 600)
         await self.bridge.ingest_mic_pcm16k(make_silence(.58), owner=self.bridge._call_owner)
         self.assertTrue((await asyncio.wait_for(self.bridge._turn_task, 2))["staged_tts_hit"])
         self.assertEqual((len(self.commit_staged_calls), self.stage[2:]), (1, ["release_voice"]))
         self.assertFalse(self.spoken_calls)
+
+    async def test_a_line_is_not_begun_while_the_hands_it_waits_for_are_up(self):
+        self._listen_closely(*["I might have to get him a raincoat."] * 2)
+        self._stage()
+        up = asyncio.Event()
+        self.bridge._asked_to_see = asyncio.create_task(up.wait())
+        await self._say(.2)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
+        await asyncio.wait_for(self.bridge._spec_draft.stage.ack.wait(), 1)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.58), owner=self.bridge._call_owner)
+        await asyncio.sleep(.05)
+        self.assertEqual((self.commit_staged_calls, self.stage), ([], []))  # her last picture would stand meanwhile
+        up.set()
+        self.assertTrue((await asyncio.wait_for(self.bridge._turn_task, 2))["staged_tts_hit"])
+        self.assertEqual((len(self.commit_staged_calls), self.commit_staged_calls[0]["hold_ms"]), (1, 0))
+
+    async def _begin_ahead(self):
+        self._listen_closely(*["I might have to get him a raincoat."] * 2)
+        self._stage()
+        await self._say(.2)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
+        await asyncio.wait_for(self.bridge._spec_draft.stage.ack.wait(), 1)
+        await self.bridge._ahead
+
+    async def test_a_line_that_was_begun_does_not_wait_for_hands_that_go_up_after_it(self):
+        await self._begin_ahead()
+        never = self.bridge._asked_to_see = asyncio.create_task(asyncio.Event().wait())  # they wait for the line
+        await self.bridge.ingest_mic_pcm16k(make_silence(.58), owner=self.bridge._call_owner)
+        self.assertTrue((await asyncio.wait_for(self.bridge._turn_task, 2))["staged_tts_hit"])
+        never.cancel()
+
+    async def test_a_line_that_was_begun_is_not_left_behind_when_the_mind_fails(self):
+        await self._begin_ahead()
+        self.bridge._spec_draft.queue = asyncio.Queue()
+        self.bridge._spec_draft.queue.put_nowait(BotEvent(kind="tool_status", text=""))
+        self.bridge._spec_draft.queue.put_nowait(BotEvent(kind="error", error="gone"))
+        await self.bridge.ingest_mic_pcm16k(make_silence(.58), owner=self.bridge._call_owner)
+        self.assertFalse((await asyncio.wait_for(self.bridge._turn_task, 2))["ok"])
+        await self.bridge._taking_back
+        self.assertEqual((self.stage[2:], self.barge_count), (["silence_audio_queues"], 1))
 
     async def test_a_line_made_too_early_is_taken_back_unheard(self):
         self._listen_closely("I might have to get him a raincoat.", "I might have to get him a raincoat.",
@@ -2065,6 +2107,21 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.bridge.engine_url = "http://127.0.0.1:1"
         await self.bridge._classify_draft("She said yes!", "", vote, reply="Oh my god!")
         self.assertEqual(vote.freeze(), "excited")
+
+    async def test_a_worried_face_is_not_called_soft(self):
+        """A mind takes that for tender, and would look worried as it says goodnight."""
+        self._enable_autonomic_lite()
+        self.score_choice = "concerned"
+        await self.bridge._classify_draft("My dog died.", "", vote := DraftTone(prior="soft"))
+        criteria = self.score_request["questions"]["voiceTone"]["criteria"]
+        self.assertIn("concerned", criteria)
+        self.assertNotIn("soft", criteria)
+        self.assertIn("Previous mood: concerned\n", self.score_request["state"])
+        self.assertEqual(vote.freeze(), "soft")
+        said = DraftTone()
+        self.assertTrue(said.write("concerned"))
+        self.assertEqual(said.freeze(), "soft")
+        self.assertEqual(self.bridge.embodiment.plan_segment("Oh no.", explicit_tone="concerned").voice_register, "soft")
 
     async def test_a_vote_the_mind_holds_up_is_asked_again_and_then_taken_from_the_face(self):
         self._enable_autonomic_lite()

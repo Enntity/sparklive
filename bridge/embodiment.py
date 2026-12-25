@@ -124,7 +124,8 @@ REPLY_TONES: dict[str, str] = {
     "warm": "at ease: a greeting, small talk, a plain question, thanks, goodbye",
     "playful": "amused: something funny, silly or embarrassing happened",
     "excited": "thrilled: they have great news",
-    "soft": "concerned: they are sad, hurt, worried or lost someone",
+    # For the soft register, whose face is a worried one. By that name a mind takes it for tender, and says goodnight with it.
+    "concerned": "they are sad, hurt, worried or lost someone",
     "thoughtful": "pondering: a hard choice or a big question",
     "curious": "intrigued: a story is starting",
     "whisper": "caller asks you to whisper",
@@ -142,6 +143,7 @@ TONE_TO_DIRECTIVE: dict[str, dict[str, str]] = {
     "excited": {"voice_register": "excited", "cue": "[excited]", "followup_cue": "[excited]"},
     "surprised": {"voice_register": "excited", "cue": "[surprised]", "followup_cue": "[excited]"},
     "soft": {"voice_register": "soft", "cue": "[softly]", "followup_cue": "[softly]"},
+    "concerned": {"voice_register": "soft", "cue": "[softly]", "followup_cue": "[softly]"},
     "whisper": {"voice_register": "whisper", "cue": "[whispering]", "followup_cue": "[whispering]"},
     "frown": {"voice_register": "soft", "cue": "[sighs] [softly]", "followup_cue": "[softly]"},
     "thoughtful": {"voice_register": "thoughtful", "cue": "[thoughtful]", "followup_cue": "[thoughtful]"},

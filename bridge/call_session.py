@@ -164,6 +164,10 @@ class EnergyVAD:
         return events
 
 
+def _register(tone: str) -> str:
+    return "soft" if tone == "concerned" else tone
+
+
 @dataclass
 class DraftTone:
     """A suggestion belongs to one utterance only. Freeze even an empty result."""
@@ -178,10 +182,10 @@ class DraftTone:
 
     def write(self, tone: str) -> bool:
         """The mind says itself how it means the reply, which needs no vote."""
-        if tone not in REPLY_TONES:
+        if tone not in REPLY_TONES and tone != "soft":
             return False
         if self.selected is None:
-            self.status, self.choice, self.confidence, self.backend = "ready", tone, 1.0, "mind"
+            self.status, self.choice, self.confidence, self.backend = "ready", _register(tone), 1.0, "mind"
         return True
 
     def freeze(self) -> str:
@@ -816,7 +820,8 @@ class VoiceCallBridge:
         if stage.task and not stage.task.done():
             stage.task.cancel()
         if stage.commit is not None:
-            self._taking_back = self._track_aux(self._take_back(stage.commit))
+            commit, stage.commit = stage.commit, None  # once
+            self._taking_back = self._track_aux(self._take_back(commit))
         elif stage.id:
             self._track_aux(self._tell_stage("cancel", stage.id))
 
@@ -834,10 +839,10 @@ class VoiceCallBridge:
         self._speak_ahead(draft)
         return True
 
-    async def _commit_stage(self, draft: SpeculativeDraft, mood: str) -> dict[str, Any]:
+    async def _commit_stage(self, draft: SpeculativeDraft, mood: str, hold_ms: int = 0) -> dict[str, Any]:
         async with (await self._session()).post(
             f"{self.engine_url}/v1/live/commit_staged",
-            json={"stage_id": draft.stage.id, "text": draft.stage.text, "mood": mood},
+            json={"stage_id": draft.stage.id, "text": draft.stage.text, "mood": mood, "hold_ms": hold_ms},
             timeout=aiohttp.ClientTimeout(total=5.0),
         ) as response:
             if response.status != 200:
@@ -899,10 +904,12 @@ class VoiceCallBridge:
         it, and the hub shows none of them before the turn is over."""
         due = self.fast_vad.ends_in()
         if (draft is not self._spec_draft or not due or not draft.paused.is_set() or draft.stage.outcome != "ready"
-                or draft.stage.commit is not None or not hasattr(self.hub, "hold_voice")):
+                or draft.stage.commit is not None or not hasattr(self.hub, "hold_voice")
+                or (self._asked_to_see is not None and not self._asked_to_see.done())):
             return
-        self.hub.hold_voice(due)
-        draft.stage.commit = self._ahead = self._track_aux(self._commit_stage(draft, draft.stage.payload.get("mood", "")))
+        self.hub.hold_voice()
+        draft.stage.commit = self._ahead = self._track_aux(
+            self._commit_stage(draft, draft.stage.payload.get("mood", ""), hold_ms=round(due * 1000)))
 
         async def _give_up() -> None:
             await asyncio.sleep(due + 1)
@@ -1134,7 +1141,7 @@ class VoiceCallBridge:
             http = await self._session()
             # Concern and a whisper outlast one reply. A joke carried over would leave the avatar
             # grinning at plain questions. The runtime owns the conversation: keep no transcript here.
-            state = f"Previous mood: {delivery.prior}\n" if delivery.prior in ("soft", "whisper") else ""
+            state = {"soft": "Previous mood: concerned\n", "whisper": "Previous mood: whisper\n"}.get(delivery.prior, "")
             if hint:
                 state += f"Delivery: {hint[:80]}\n"
             state += "\n".join(f"{who}: {words}" for who, words in (
@@ -1160,7 +1167,7 @@ class VoiceCallBridge:
                 vt = data["answers"]["voiceTone"]
                 choice = str(vt["choice"])
                 delivery.confidence = round(float(vt["confidence"]), 4)
-                delivery.choice = choice if choice in TONE_TO_DIRECTIVE else ""
+                delivery.choice = _register(choice) if choice in TONE_TO_DIRECTIVE else ""
                 delivery.status = "ready" if delivery.backend == "qwen4-bank2" else "unavailable"
         except Exception:
             if delivery.selected is None and not delivery.choice:
@@ -2870,7 +2877,8 @@ class VoiceCallBridge:
                 if arriving is not None:  # its story is told over it, and painting it is quick while nobody talks
                     await asyncio.wait({arriving}, timeout=SCENE_ARRIVES)
                     arriving = None
-                if seg_idx == 0 and self._asked_to_see is not None:
+                if (seg_idx == 0 and self._asked_to_see is not None
+                        and not (speculative_draft and speculative_draft.stage.commit)):  # it follows a line begun before it
                     await asyncio.wait({self._asked_to_see})
                 if cancel_ev.is_set() or self._barge_epoch != turn_barge_epoch or not seg_text.strip():
                     return
@@ -2974,6 +2982,8 @@ class VoiceCallBridge:
                                 # The device may already be playing. Never replay on a lost ACK.
                                 speculative_draft.stage.outcome = "commit_unknown"
                                 self._track_aux(self._tell_stage("cancel", speculative_draft.stage.id))
+                                if hasattr(self.hub, "release_voice"):
+                                    self.hub.release_voice()
                                 return
                             committed_staged = False
                         if not committed_staged:
@@ -3178,6 +3188,8 @@ class VoiceCallBridge:
                 self._speaking_live = False
                 if speculative_draft is not None:
                     self._drop_stage(speculative_draft.before)  # nothing was said that began like it
+                    if speculative_draft.stage.commit and speculative_draft.stage.outcome == "ready":
+                        self._drop_stage(speculative_draft.stage)  # nor what was begun ahead of its turn
                 if tone_task is not None and not tone_task.done():
                     tone_task.cancel()
 

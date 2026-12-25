@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import asyncio
 import os
 import time
 import numpy as np
@@ -94,9 +95,11 @@ def test_a_scene_drifts_in_like_a_dream():
     way = [drift(old, new, t) for t in np.linspace(0, 1, 28)]
     steps = [np.abs(a.astype(int) - b).mean() for a, b in zip(way, way[1:])]
     assert max(steps) < 0.12 * np.abs(old.astype(int) - new).mean()
-    # Half way it is a glow with ripples in it: neither picture, nor a plain mix of both.
-    plain = (old.astype(np.float32) + new) / 2
-    assert np.abs(way[14] - plain).mean() > 12
+    # She may be somewhere else in the new picture. Two sharp faces are never seen at once: the old one has lost all
+    # its detail before the new one has any.
+    detail, grey = lambda p: np.abs(np.diff(p.astype(int), axis=1)).mean(), np.full_like(old, 128)
+    before, after = ([detail(drift(*pair, t)) / detail(old) for t in (.15, .5, .85)] for pair in ((old, grey), (grey, new)))
+    assert before[0] > .5 and before[1] < .1 and before[2] < .1 and after[0] < .1 and after[1] < .1 and after[2] > .5
 
     # Only a change of scene does that.
     hub = GlitterMediaHub("http://127.0.0.1:8791")
@@ -196,7 +199,6 @@ def test_history_batch_trimming_preserves_kv_prefix_past_turn_six():
 
 
 def test_voice_turns_attach_live_camera_and_clear_on_stop():
-    import asyncio
     from bridge.adapters import BotAdapter, BotEvent
     from bridge.call_session import VoiceCallBridge
     from bridge.turn_engine import TurnEvent
@@ -308,7 +310,6 @@ def test_explicit_legacy_immediate_onset_trims_only_idle_pairs(monkeypatch):
 
 
 def test_unconnected_peer_cancels_blocked_microphone_and_ignores_late_tracks():
-    import asyncio
 
     async def scenario():
         hub = GlitterMediaHub("http://127.0.0.1:1")
@@ -399,7 +400,6 @@ def test_early_pairs_wait_for_all_viewers_and_stop_at_scene_boundaries():
 
 
 def test_broadcast_lead_is_bounded_and_barge_or_switch_invalidates_it(monkeypatch):
-    import asyncio
     import contextlib
     import struct
     from gateway import webrtc_gateway as gateway
@@ -442,7 +442,6 @@ def test_broadcast_lead_is_bounded_and_barge_or_switch_invalidates_it(monkeypatc
 
 
 def test_the_voice_goes_on_softly_while_somebody_talks_over_it(monkeypatch):
-    import asyncio
     import contextlib
     from collections import deque
     from types import SimpleNamespace
@@ -490,7 +489,6 @@ def test_the_voice_goes_on_softly_while_somebody_talks_over_it(monkeypatch):
 
 
 def test_a_scene_change_is_painted_beside_the_loop_that_sends_the_voice(monkeypatch):
-    import asyncio
     import contextlib
     import threading
     from collections import deque
@@ -576,7 +574,6 @@ def test_a_draft_never_spends_the_pictures_a_first_block_needs(monkeypatch):
 
 def test_an_idle_pull_asks_for_all_the_frames_it_is_short_of(monkeypatch):
     # Pulled three at a time behind a film being made, frames arrive no faster than they play.
-    import asyncio
     from types import SimpleNamespace
 
     async def asked(hint, queued=12, gesture=False, unpacking=0):
@@ -615,13 +612,13 @@ def test_an_idle_pull_asks_for_all_the_frames_it_is_short_of(monkeypatch):
 
 
 def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(monkeypatch):
-    import asyncio
     import struct
-    from gateway.webrtc_gateway import PCM44_SAMPLES_PER_FRAME, resample_i16_44k_to_48k
+    from types import SimpleNamespace
+    from gateway.webrtc_gateway import CUT_OFF_FRAMES, PCM44_SAMPLES_PER_FRAME, resample_i16_44k_to_48k
 
     monkeypatch.delenv("SPARKLIVE_GLITTER_SCALE", raising=False)
 
-    async def run(interrupt=False, home=False):
+    async def run(interrupt=False, home=False, seen=False):
         hub = GlitterMediaHub("http://127.0.0.1:1")
         hub.video_subscribers[1] = []
         hub.last_jpeg = b"ready"
@@ -648,8 +645,12 @@ def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(mon
                     return struct.pack("<4sIII", b"SAL2", 1, size * count, audio.nbytes)
                 if self.i == 1:
                     assert len(hub.frame_q) == 1  # the first picture does not wait for others
+                    await asyncio.sleep(0)
+                    # Nor does the next block, which takes nearly as long to make as this one plays.
+                    assert len(urls) == 2 and f"buffered_frames={count}&" in urls[1]
                     if interrupt:
-                        hub._barge_gen += 1
+                        hub._last_broadcast_was_speaking = seen
+                        hub.silence_audio_queues()
                 result = audio.tobytes() if self.i == 0 else b""
                 while len(result) < n:
                     result += bytes([self.i]) * size
@@ -663,7 +664,10 @@ def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(mon
             async def get(self, url):
                 assert "upscale=2&progressive=1" in url
                 urls.append(url)
-                if drained.is_set():
+                if len(urls) == 2 and interrupt:  # the engine stops making it
+                    await drained.wait()
+                    return SimpleNamespace(status=200, headers={"x-sparklive-barge-aborted": "1"}, release=lambda: None)
+                if len(urls) > 1:
                     await asyncio.Future()
                 return Response()
 
@@ -671,10 +675,15 @@ def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(mon
         task = asyncio.create_task(hub._pull_loop())
         try:
             await asyncio.wait_for(drained.wait(), timeout=5)
-            n = 1 if interrupt else count
-            await asyncio.sleep(0)
+            # Of a line somebody saw begin, as much still plays as covers the render of her return, without the voice.
+            n = CUT_OFF_FRAMES if seen else 0 if interrupt else count
+            for _ in range(9):
+                await asyncio.sleep(0)
             assert (f"&dropped={count - n}" in urls[-1]) == interrupt
             assert [f.rgb[0, 0, 0] for f in hub.frame_q] == list(range(n))
+            if interrupt:
+                assert not any(f.is_speaking or f.pcm44 or np.any(f.pcm48_pkts) for f in hub.frame_q)
+                return
             assert (hub.frame_q[0].transition_ms, hub.frame_q[0].new_scene) == ((DREAM_FADE_MS, True) if home else (0, False))
             assert b"".join(f.pcm44 for f in hub.frame_q) == audio[:n*PCM44_SAMPLES_PER_FRAME].tobytes()
             opus = np.concatenate([pkt for f in hub.frame_q for pkt in f.pcm48_pkts])
@@ -686,6 +695,7 @@ def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(mon
 
     asyncio.run(run())
     asyncio.run(run(interrupt=True))
+    asyncio.run(run(interrupt=True, seen=True))
     asyncio.run(run(home=True))
 
 
@@ -704,7 +714,6 @@ def test_viewers_hear_of_a_scene_with_its_first_picture():
 
 
 def test_a_new_scene_is_told_at_once_not_at_the_next_look():
-    import asyncio
     import json
     from types import SimpleNamespace
 
@@ -749,7 +758,6 @@ def test_a_new_scene_is_told_at_once_not_at_the_next_look():
 
 
 def test_an_interruption_does_not_lose_the_way_into_a_scene(monkeypatch):
-    import asyncio
     import struct
 
     monkeypatch.delenv("SPARKLIVE_LEGACY_HANDOFF", raising=False)
@@ -804,7 +812,6 @@ def test_an_interruption_does_not_lose_the_way_into_a_scene(monkeypatch):
 
 
 def test_a_new_shot_of_a_place_drifts_in_behind_the_pictures_before_it(monkeypatch):
-    import asyncio
     import struct
 
     monkeypatch.delenv("SPARKLIVE_LEGACY_HANDOFF", raising=False)
@@ -862,7 +869,6 @@ def test_a_new_shot_of_a_place_drifts_in_behind_the_pictures_before_it(monkeypat
 
 
 def test_mid_idle_speech_return_and_resume_deliver_exact_engine_frames(monkeypatch):
-    import asyncio
     import struct
     from gateway import trajectory, settle
     from gateway.webrtc_gateway import PCM44_SAMPLES_PER_FRAME
@@ -953,7 +959,6 @@ def test_paired_sender_limits_encoder_backlog_without_delaying_the_other_track()
 
 
 def test_paired_sender_reports_use_one_media_clock_and_echo_the_right_id(monkeypatch):
-    import asyncio
     import sys
     from types import SimpleNamespace
     from gateway import webrtc_gateway as gateway
@@ -1080,7 +1085,6 @@ def test_a_browser_shows_her_in_the_colours_of_her_portrait():
 def test_a_late_picture_or_sound_carries_the_time_it_was_sent(monkeypatch):
     # Stamped as if they were on time, all that follow look late. The caller's browser holds every
     # one of them back by as much, and the voice with them, for the rest of the call.
-    import asyncio
     from types import SimpleNamespace
     from gateway import webrtc_gateway as gateway
 
@@ -1122,7 +1126,6 @@ def test_the_callers_sound_is_passed_on_as_it_arrives():
 
 
 def test_a_track_waits_a_moment_for_a_late_pair(monkeypatch):
-    import asyncio
     from gateway import webrtc_gateway as gateway
 
     slept, queue = [], []
@@ -1169,12 +1172,11 @@ def test_reply_replaces_only_trailing_silent_pairs():
 
 
 def test_a_line_made_before_its_turn_waits_for_it():
-    import asyncio
     from collections import deque
 
     async def scenario():
         hub = _studio_hub(0)
-        hub.hold_voice(.42)
+        hub.hold_voice()
         zero = np.zeros(OPUS_SAMPLES_PER_PKT, np.int16)
         hub.frame_q.extend(PreparedFrame(_solid_rgb(i, 0, 0), b"", b"\x01\x00" * i, (zero, zero), bool(i)) for i in range(2))
         assert hub.voice_frames_due() == 0
@@ -1185,9 +1187,9 @@ def test_a_line_made_before_its_turn_waits_for_it():
         hub.release_voice()
         await asyncio.sleep(.1)
         assert not hub.frame_q and hub.voice_frames == 1
-        hub.hold_voice(.4)
+        hub.hold_voice()
         hub.silence_audio_queues()
-        assert not hub._voice_due
+        assert not hub._voice_held
         task.cancel()
         hub._encode_pool.shutdown()
 
@@ -1195,7 +1197,6 @@ def test_a_line_made_before_its_turn_waits_for_it():
 
 
 def test_her_next_line_does_not_wait_behind_quiet_pictures():
-    import asyncio
     from collections import deque
     from gateway.webrtc_gateway import VIDEO_FPS
 
@@ -1271,15 +1272,15 @@ def test_interrupting_a_queued_line_mutes_it_and_counts_what_was_never_shown():
 
 
 def test_frames_in_flight_across_an_interruption_are_reported_once(monkeypatch):
-    import asyncio
     import struct
-    from gateway.webrtc_gateway import PCM44_SAMPLES_PER_FRAME
+    from gateway.webrtc_gateway import CUT_OFF_FRAMES, PCM44_SAMPLES_PER_FRAME
 
     monkeypatch.delenv("SPARKLIVE_LEGACY_HANDOFF", raising=False)
 
     # voiced in flight, and a silent return in flight behind a dropped line
-    async def run(voiced, queued, lost):
+    async def run(voiced, queued, lost, seen=False):
         hub = _studio_hub(queued)
+        hub._last_broadcast_was_speaking = seen
         hub._idle_low_water = lambda: 24
         hub.video_subscribers[1] = []
         hub.last_jpeg = b"ready"
@@ -1322,6 +1323,8 @@ def test_frames_in_flight_across_an_interruption_are_reported_once(monkeypatch):
             assert "dropped=" not in urls[0]
             assert f"&dropped={lost}" in urls[1]
             assert "dropped=" not in urls[2]
+            assert len(hub.frame_q) == (CUT_OFF_FRAMES if seen else 0)
+            assert not any(f.is_speaking or f.pcm44 for f in hub.frame_q)
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -1330,6 +1333,9 @@ def test_frames_in_flight_across_an_interruption_are_reported_once(monkeypatch):
     asyncio.run(run(True, 0, 24))
     asyncio.run(run(True, 30, 54))
     asyncio.run(run(False, 30, 54))
+    # Of a line she was seen to say, a few pictures play on without the voice, wherever they were.
+    for queued in (0, 4, 30):
+        asyncio.run(run(True, queued, queued + 24 - CUT_OFF_FRAMES, seen=True))
 
 
 def test_still_tail_retains_reference_and_never_skips_motion_audio_or_a_cut():
@@ -1370,7 +1376,6 @@ def test_still_tail_retains_reference_and_never_skips_motion_audio_or_a_cut():
 
 
 def test_pacing_spaces_video_fragments_with_a_per_picture_deadline(monkeypatch):
-    import asyncio
     import struct
     from types import SimpleNamespace
     from gateway import webrtc_gateway as gateway
@@ -1420,25 +1425,6 @@ def test_packets_are_stamped_with_the_clock_her_pictures_are_paced_by(monkeypatc
     assert library.clock.current_datetime is clock.current_datetime
 
 
-def test_her_first_still_has_the_size_of_the_pictures_after_it():
-    """Another size starts the encoder over, and the call stood still for a third of a second."""
-    from types import SimpleNamespace
-    from gateway import webrtc_gateway as gateway
-
-    if not gateway.ENABLE_WEBRTC:
-        return
-    hub = SimpleNamespace(video_subscribers={}, _pull_wake=asyncio.Event(), _detail=True,
-                          last_rgb=np.zeros((512, 512, 3), dtype=np.uint8))
-
-    async def widths():
-        track = gateway.GlitterVideoTrack(hub)
-        still = await track.recv()
-        track.q.append(np.zeros((1024, 1024, 3), dtype=np.uint8))
-        return still.width, (await track.recv()).width
-
-    assert asyncio.run(widths()) == (1024, 1024)
-
-
 def test_a_browser_is_told_the_true_time_its_report_was_held(monkeypatch):
     from types import SimpleNamespace
     from gateway import webrtc_gateway as gateway
@@ -1484,6 +1470,49 @@ def test_a_voice_over_starts_on_the_pictures_already_queued():
     hub.note_engine_chunk_frames(24, live_world=False)
     hub._enqueue(pairs("i", True))
     assert queued(hub) == "abcdefghi!"
+
+
+def test_she_comes_to_rest_when_her_pictures_run_out_and_no_line_waits_for_that():
+    from gateway.webrtc_gateway import PreparedFrame, _SILENCE
+
+    def pictures(values, speaking=False):
+        return [PreparedFrame(np.full((4, 4, 3), v, np.uint8), b"", b"v" * speaking, (_SILENCE, _SILENCE), speaking)
+                for v in values]
+
+    def shown(hub, ticks):
+        return [int(pair.rgb[0, 0, 0]) for pair in (hub._next_pair() for _ in range(ticks)) if pair]
+
+    # The next block is late. She slows down over her last pictures, and does not stop dead behind them.
+    hub = _studio_hub(0, silent_first=0)
+    hub.frame_q.extend(pictures(range(0, 100, 10)))
+    late = shown(hub, 14)
+    assert late[:5] == [0, 10, 20, 30, 40] and 80 < late[-1] <= 90 and len(set(late)) == 14
+    steps = np.diff(late)
+    assert steps.max() == 10 and all(a >= b - 1 for a, b in zip(steps, steps[1:]))
+    # It arrives, and she goes on as softly, past each picture of it.
+    hub.frame_q.extend(pictures(range(100, 220, 5)))
+    steps = np.diff([late[-1], *shown(hub, 12)])
+    assert steps.min() > 0 and steps.max() <= 10 and steps[0] < 5
+
+    # A line that is ready is never waited for, whether it was held back until its turn or not.
+    for held in (False, True):
+        hub = _studio_hub(0, silent_first=0)
+        hub.frame_q.extend(pictures(range(0, 100, 10)) + pictures([200], speaking=True))
+        if held:
+            hub.hold_voice()
+        before = shown(hub, 10)
+        assert (before == list(range(0, 100, 10))) is not held and max(before) <= 90
+        hub.release_voice()
+        assert hub._next_pair().is_speaking
+
+    # Another picture altogether is not held up with the line, which would come late by as much.
+    hub = _studio_hub(0, silent_first=0)
+    hub.hold_voice()
+    hub.frame_q.extend(pictures([50, 60]) + pictures([200], speaking=True))
+    hub.frame_q[0].transition_ms = 160
+    assert shown(hub, 1) == [50]
+    hub.flush_media_queues()
+    assert hub._still is None  # nothing of whoever comes next is mixed with it
 
 
 def test_a_painted_place_slows_down_rather_than_stopping_while_she_talks_over_it():

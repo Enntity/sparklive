@@ -138,7 +138,7 @@ def test_offline_idle_uses_studio_without_installing_or_changing_the_active_bank
     trial = tmp_path / "idle-warm.mp4"
     review_log = []
 
-    def request(url, payload=None, timeout=None):
+    def request(url, payload=None, timeout=None, begun=None):
         if url.endswith("/health"):
             return {"capabilities": {"motion_forge": True}}
         calls.append(payload)
@@ -186,7 +186,7 @@ def test_studio_records_adaptive_cut_and_validates_output(tmp_path, accent, keep
         latent_b64="AA==", decoupled_return=True,
     )
 
-    def request(url, payload=None, timeout=None):
+    def request(url, payload=None, timeout=None, begun=None):
         if url.endswith("/health"):
             return {"capabilities": {"motion_forge": True, "adaptive_cut": True}}
         assert payload["adaptive_cut"] and not payload["enqueue"]
@@ -220,7 +220,7 @@ def test_adaptive_cut_retry_shortens_the_performance_without_fixing_the_cut(tmp_
     output = tmp_path / "idle-warm.mp4"
     calls = []
 
-    def request(url, payload=None, timeout=None):
+    def request(url, payload=None, timeout=None, begun=None):
         if url.endswith("/health"):
             return {"capabilities": {"motion_forge": True, "adaptive_cut": True}}
         calls.append(payload)
@@ -254,7 +254,7 @@ def test_offline_rest_uses_spare_attempts_without_repeating_seeds(tmp_path):
     seeds = []
     spare = []
 
-    def request(url, payload=None, timeout=None):
+    def request(url, payload=None, timeout=None, begun=None):
         if url.endswith("/health"):
             return {"capabilities": {"motion_forge": True}}
         seeds.append(payload["seed"])
@@ -337,7 +337,7 @@ def test_studio_laugh_returns_in_two_passes(tmp_path):
     home.touch()
     clip = tmp_path / "laugh.mp4"
 
-    def request(url, payload=None, timeout=None):
+    def request(url, payload=None, timeout=None, begun=None):
         if url.endswith("/health"):
             return {"capabilities": {"motion_forge": True}}
         assert payload["frames"] == 120 and payload["gesture_frames"] == 57
@@ -500,7 +500,7 @@ def test_studio_uses_clean_endpoint_and_retries_a_failed_return(tmp_path):
     home.touch()
     output = tmp_path / "idle-warm.mp4"
 
-    def request(url, payload=None, timeout=None):
+    def request(url, payload=None, timeout=None, begun=None):
         if url.endswith("/health"):
             return {"capabilities": {"adaptive_cut": True, "studio_landing": True}}
         assert payload["adaptive_cut"] and payload["tail_blend_frames"] == 0
@@ -563,7 +563,7 @@ def test_a_film_goes_through_a_second_pose_in_the_same_framing(tmp_path):
         output.unlink(missing_ok=True)
         asked, filmed = [], []
 
-        def request(url, payload=None, timeout=None):
+        def request(url, payload=None, timeout=None, begun=None):
             if url.endswith("/health"):
                 return {"capabilities": {"adaptive_cut": True, "studio_landing": True, **capability}}
             if url.endswith("/v1/images/edits"):
@@ -606,7 +606,7 @@ def test_browser_compiles_the_reviewed_frames(tmp_path):
     home.touch()
     output = tmp_path / "idle-warm.mp4"
 
-    def request(url, payload=None, timeout=None):
+    def request(url, payload=None, timeout=None, begun=None):
         if url.endswith("/health"):
             return {"capabilities": {"adaptive_cut": True, "studio_landing": True}}
         assert payload["tail_blend_frames"] == 0

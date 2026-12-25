@@ -215,6 +215,7 @@ UNREACHABLE_PREFIXES = ("10.100.", "172.17.", "172.18.", "172.19.")
 
 _SILENCE = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
 PLACE_FULL_SPEED_PICTURES = 64  # one took 2950 ms to paint 32 while she spoke
+SLOWS_OVER_PICTURES = 5  # her last ones, while nothing follows them yet
 DREAM_FADE_MS = 1100  # into a scene, from one to another, and home again
 SCENE_WAITS = 3  # a scene whose first picture carried no mark is taken as shown after so many looks
 
@@ -326,16 +327,19 @@ def _match_raster(rgb: np.ndarray, target: np.ndarray) -> np.ndarray:
 
 
 def drift(old: np.ndarray, new: np.ndarray, t: float) -> np.ndarray:
-    """One picture turning into the next the way dreams begin and end: both ripple and glow while they change over."""
-    mix = Image.blend(Image.fromarray(old), Image.fromarray(new), t * t * (3.0 - 2.0 * t))
-    depth = math.sin(math.pi * t)
-    if depth < 0.01:
-        return np.asarray(mix)
-    w, h = mix.size
-    glow = mix.resize((w // 20, h // 20), Image.Resampling.BOX).point(lambda v: min(255, int(v * 1.15) + 10))
-    soft = Image.blend(mix, glow.resize((w, h), Image.Resampling.BICUBIC), 0.6 * depth)
+    """One picture turning into the next the way dreams begin and end: the old one ripples out of focus into a glow, in
+    which the colours change over, and the new one comes into focus from there. Two sharp ones on top of each other
+    would show two faces."""
+    here, sharp = (old, 1.0 - 2.0 * t) if t < 0.5 else (new, 2.0 * t - 1.0)
+    if sharp > 0.99:
+        return here
+    here, (h, w) = Image.fromarray(here), old.shape[:2]
+    sizes = (w // 40, h // 40), Image.Resampling.BOX
+    a, b = (Image.fromarray(p).resize(*sizes) for p in (old, new))
+    glow = Image.blend(a, b, t * t * (3.0 - 2.0 * t)).point(lambda v: min(255, int(v * 1.08) + 6))
+    soft = Image.blend(glow.resize((w, h), Image.Resampling.BICUBIC), here, sharp * sharp * (3.0 - 2.0 * sharp))
     pixels = np.asarray(soft.convert("RGBX")).view(np.uint32)[..., 0]
-    sway = np.rint(0.014 * w * depth * np.sin(2 * np.pi * (2.5 * np.arange(h) / h + t))).astype(np.intp)
+    sway = np.rint(0.014 * w * (1.0 - sharp) * np.sin(2 * np.pi * (2.5 * np.arange(h) / h + t))).astype(np.intp)
     columns = np.clip(np.arange(w) + sway[:, None], 0, w - 1)
     return np.take_along_axis(pixels, columns, 1)[..., None].view(np.uint8)[..., :3].copy()
 
@@ -709,6 +713,9 @@ class GlitterMediaHub:
         self._in_place = False
         self._place_shown: np.ndarray | None = None
         self._place_step, self._place_speed = 0.0, 1.0
+        self._still: np.ndarray | None = None  # the picture she is at, `_step` on her way to the next one
+        self._step, self._speed = 0.0, 1.0
+        self._behind = 0.0  # pictures she would have shown by now at full speed
         self._active_chunk_frames: int = CHUNK_FRAMES
         self._live_world_mode: bool = False
         self.voice_frames = 0
@@ -758,7 +765,8 @@ class GlitterMediaHub:
         self.force_speech_pulls = 0
         self.frame_seq = 0
         self._barge_gen = 0
-        self._voice_due = 0.0  # until then a line is not shown, nor before its turn has come
+        self._finishing = 0  # pictures of a line cut short that still play, without the voice
+        self._voice_held = False  # a line is not shown before its turn has come
         self._voice_level = self._voice_goes_to = 1.0
         self._unshown = 0  # frames the engine sent that an interruption threw away
         self._tail_speaking = False
@@ -997,6 +1005,7 @@ class GlitterMediaHub:
         self._trans_pending_barge = False
         self._unshown = 0
         self.frame_q.clear()
+        self._still = None
         self.last_jpeg = b""
         self.has_live_frame = False
         self.has_live_rgb = False
@@ -1115,7 +1124,7 @@ class GlitterMediaHub:
         if not self.frame_q or self._has_overlay_media() or self._live_world_mode:
             return 0.0
         frame = self.frame_q[0]
-        if self._voice_due or not (frame.is_speaking and frame.jpeg and frame.pcm44 and self._paired_clock()):
+        if self._voice_held or not (frame.is_speaking and frame.jpeg and frame.pcm44 and self._paired_clock()):
             return 0.0
         if self._trans_pending_cut or self._trans_pending_barge or self._force_scene_pull:
             return 0.0
@@ -1164,18 +1173,18 @@ class GlitterMediaHub:
             n += 1
         return n
 
-    def hold_voice(self, seconds: float) -> None:
-        """A line is on its way before its turn, which is expected in that time. Until `release_voice` none of it is
-        shown, and `silence_audio_queues` takes it back."""
-        self._voice_due = time.monotonic() + seconds
+    def hold_voice(self) -> None:
+        """A line is on its way before its turn. Until `release_voice` none of it is shown, and
+        `silence_audio_queues` takes it back."""
+        self._voice_held = True
 
     def release_voice(self) -> None:
-        self._voice_due = 0.0
+        self._voice_held = False
         self._broadcast_wake.set()
 
     def voice_frames_due(self) -> int:
         """Pairs of voice sent so far, once those already queued for an earlier line have gone too."""
-        return self.voice_frames + (0 if self._voice_due else sum(pair.is_speaking for pair in self.frame_q))
+        return self.voice_frames + (0 if self._voice_held else sum(pair.is_speaking for pair in self.frame_q))
 
     def _voice_ahead(self) -> int:
         """Pairs until the queued voice ends."""
@@ -1238,6 +1247,49 @@ class GlitterMediaHub:
         if self._place_step and coming is not None and not fade and coming.shape == pair.rgb.shape:
             pair.rgb = np.asarray(Image.blend(Image.fromarray(pair.rgb), Image.fromarray(coming), self._place_step))
 
+    def _next_pair(self) -> PreparedFrame | None:
+        """The pair for this tick, if there is one. Her silent pictures can run out before the next ones are made, or
+        before it is her turn to speak. She slows down over the last of them, because stopping dead looks like a
+        broken call. A line that is ready never waits for that: it starts when it would have started anyway."""
+        silent, waits = 0, False
+        if self._keeps_motion() and not self._has_overlay_media():
+            silent = next((i for i, f in enumerate(self.frame_q)
+                           if f.is_speaking or f.pcm44 or f.rgb is None or f.transition_ms or f.clear_overlay_on_show),
+                          len(self.frame_q))
+            waits = silent == len(self.frame_q) or self._voice_held
+        if waits and not silent:
+            if not self.frame_q or self.frame_q[0].is_speaking:
+                return None
+            waits = False  # another picture altogether, which stands for itself
+        speed = 1.0
+        if waits and self._still is not None:
+            left = silent - self._step + (0 if self._tail_speaking else self._pending_tail_frames)
+            speed = min(speed, left / SLOWS_OVER_PICTURES, self._speed + 0.2)
+        self._speed = speed
+        if speed == 1.0:
+            if not waits:
+                for _ in range(min(silent, round(self._behind + self._step))):
+                    self.frame_q.popleft()
+                self._behind = 0.0
+            self._step = 0.0
+            if not self.frame_q or self._voice_held and self.frame_q[0].is_speaking:
+                return None
+            pair = self.frame_q.popleft()
+            self._still = pair.rgb
+            return pair
+        self._behind += 1.0 - speed
+        self._step += speed
+        if self._step >= 1.0:
+            self._step -= 1.0
+            silent -= 1
+            pair = self.frame_q.popleft()
+            self._still = pair.rgb
+        else:
+            pair = PreparedFrame(self._still, b"", b"", (_SILENCE, _SILENCE), False)
+        if silent and self._still.shape == self.frame_q[0].rgb.shape:
+            pair.rgb = np.asarray(Image.blend(Image.fromarray(self._still), Image.fromarray(self.frame_q[0].rgb), self._step))
+        return pair
+
     @staticmethod
     def _mute(pairs) -> None:
         for pair in pairs:
@@ -1293,6 +1345,8 @@ class GlitterMediaHub:
     def _cut_voice(self) -> None:
         """Take back a line. The picture carries on from the last frame that stays queued."""
         queued = len(self.frame_q)
+        if self._last_broadcast_was_speaking:
+            self._finishing = max(0, CUT_OFF_FRAMES - queued)
         first = next((i for i, f in enumerate(self.frame_q) if f.is_speaking or f.pcm44), queued)
         if first == queued and not (self._pending_tail_frames and self._tail_speaking):
             return  # nothing of it reached the queue, or only its return is left
@@ -1306,6 +1360,14 @@ class GlitterMediaHub:
             self._tail_task.cancel()
         self._tail_task = None
         self._pending_tail_frames = 0
+
+    def _still_plays(self, count: int) -> int:
+        """Of so many pictures of a line cut short that are only now arriving, those that play. They cover the render
+        of her return, as those that were queued do."""
+        plays = min(count, self._finishing)
+        self._finishing -= plays
+        self._unshown += count - plays
+        return plays
 
     def _cut_in_flight(self, barge_gen: int, is_speaking: bool, count: int) -> bool:
         """A block from before an interruption that must not play. A silent one may follow a dropped line."""
@@ -1324,6 +1386,7 @@ class GlitterMediaHub:
         is still shown. Any other renderer drops its queue and arms a crisp 160 ms smoothstep
         crossfade into the listening pose, keeping `last_rgb`/`last_jpeg` alive (zero black flash)."""
         self._barge_gen += 1
+        self._finishing = 0
         if self._keeps_motion() and not self._legacy_handoff and not self._has_overlay_media():
             if self._last_broadcast_was_speaking:
                 self._reset_ws_playout()
@@ -1366,7 +1429,7 @@ class GlitterMediaHub:
         self._end_speech_playout()
 
     def _end_speech_playout(self):
-        self._voice_due = 0.0
+        self._voice_held = False
         self._voice_level = self._voice_goes_to = 1.0
         self.speaking_hint = False
         self._speech_prefilling = False
@@ -1401,7 +1464,7 @@ class GlitterMediaHub:
 
     def flush_media_queues(self):
         """Instant clean cut on entity switch."""
-        self._voice_due = 0.0
+        self._voice_held = False
         self._reset_ws_playout()
         self._flush_gen += 1
         if self._tail_task is not None and not self._tail_task.done():
@@ -1411,6 +1474,7 @@ class GlitterMediaHub:
         self._trans_pending_barge = False
         self._unshown = 0
         self.frame_q.clear()
+        self._still = None
         self.last_jpeg = b""
         self.has_live_frame = False
         self.has_live_rgb = False
@@ -1799,7 +1863,7 @@ class GlitterMediaHub:
                     wake.cancel()
                 continue
 
-            frame = self.frame_q.popleft() if self.frame_q and not (self._voice_due and self.frame_q[0].is_speaking) else None
+            frame = self._next_pair()
             if frame is None and self._drop_silent_on_next_speech:
                 self._idle_holds += 1
             self._observe_speech_gap(frame)
@@ -1882,8 +1946,9 @@ class GlitterMediaHub:
             if self.video_subscribers:
                 # Keep the H.264 encoder at the same raster through a full overlay.
                 out_rgb = _match_raster(out_rgb, disp_rgb)
-            for q in list(self.video_subscribers.values()):
-                q.append(out_rgb)
+            if self.has_live_rgb or self._has_overlay_media():
+                for q in list(self.video_subscribers.values()):
+                    q.append(out_rgb)
             for aq in list(self.audio_subscribers.values()):
                 aq.append(pkts48[0])
                 aq.append(pkts48[1])
@@ -1916,6 +1981,50 @@ class GlitterMediaHub:
                 for ws in dead:
                     self.unregister_ws_client(ws)
             v_idx += 1
+
+    def _ahead(self) -> int:
+        """Pictures still to be shown, or voice to be heard over a place, with those being unpacked."""
+        queued = self._voice_ahead() if self._live_world_mode and self.speaking_hint else len(self.frame_q)
+        return queued + self._pending_tail_frames
+
+    async def _room_for_more(self) -> bool:
+        """Whether the next block is wanted now. If not, wait a moment, or until something changes."""
+        ahead = self._ahead()
+        if not self.has_active_viewers():
+            # Zero avatar video generation when no call / viewer is connected!
+            if self._tail_task is not None:
+                self._tail_task.cancel()
+                self._tail_task = None
+                self._pending_tail_frames = 0
+            self._unshown = 0
+            self.frame_q.clear()
+            self.speaking_hint = False
+            self._speech_prefilling = False
+            self.force_speech_pulls = 0
+            wait = 0.5
+        elif self.is_overlay_pausing_idle_pulls(time.monotonic()):
+            wait = 0.05
+        elif self._force_scene_pull:
+            self._force_scene_pull = False
+            return True
+        elif self.force_speech_pulls > 0:
+            self.force_speech_pulls -= 1
+            return True
+        elif self._pause_idle_for_voice(ahead):
+            # Segment 1 Drama 3 prefill (~150 ms) is in flight: let existing idle frames
+            # drain cleanly instead of pulling another 3-frame idle slice on top!
+            wait = 0.02
+        elif ahead >= (self._speak_target_frames() if self.speaking_hint else self._idle_low_water()):
+            # Idle hysteresis: don't hammer Glitter with idle pulls while cushion is healthy
+            wait = 0.04
+        else:
+            return True
+        self._pull_wake.clear()
+        try:
+            await asyncio.wait_for(self._pull_wake.wait(), timeout=wait)
+        except asyncio.TimeoutError:
+            pass
+        return False
 
     async def _pull_loop(self):
         from gateway.trajectory import join, join_speech
@@ -1958,91 +2067,38 @@ class GlitterMediaHub:
             finally:
                 self._pending_tail_frames = 0
 
+        def ask(ahead):
+            """Ask for the next block with so many still to be shown. An interruption or a flush that comes while the
+            answer is on its way makes that stale."""
+            buf_qs = f"?buffered_frames={sum(1 for f in self.frame_q if f.is_speaking) if self._drop_silent_on_next_speech else ahead}"
+            if self._detail:
+                buf_qs += "&upscale=2&progressive=1"
+            # Always. A reply can be committed while this request is on its way.
+            buf_qs += f"&idle={self._spare_idle()}"
+            self._behind = 0.0  # the renderer counts from here
+            if not self.speaking_hint and (short := self._idle_target_frames() - ahead) > 0:
+                buf_qs += f"&want={short}"
+            if self._live_world_mode:
+                buf_qs += f"&pictures={sum(map(self._pictured, self.frame_q))}"
+            if self._unshown:
+                buf_qs += f"&dropped={self._unshown}"
+                self._unshown = 0
+            return ((self._speak_gen, self._scene_gen, self._barge_gen, self._flush_gen),
+                    asyncio.ensure_future(self._http.get(f"{self.engine_url}/v1/live/next_chunk{buf_qs}")))
+
+        asked = None
         while True:
             resp = None
             try:
-                if not self.has_active_viewers():
-                    idle_end = speech_end = correction = generation = previous = motion = last_clip = None
-                    # Zero avatar video generation when no call / viewer is connected!
-                    if self._tail_task is not None:
-                        self._tail_task.cancel()
-                        self._tail_task = None
-                        self._pending_tail_frames = 0
-                    self._unshown = 0
-                    self.frame_q.clear()
-                    self.speaking_hint = False
-                    self._speech_prefilling = False
-                    self.force_speech_pulls = 0
-                    self._pull_wake.clear()
-                    try:
-                        await asyncio.wait_for(self._pull_wake.wait(), timeout=0.5)
-                    except asyncio.TimeoutError:
-                        pass
-                    continue
-                if self.is_overlay_pausing_idle_pulls(time.monotonic()):
-                    self._pull_wake.clear()
-                    try:
-                        await asyncio.wait_for(self._pull_wake.wait(), timeout=0.05)
-                    except asyncio.TimeoutError:
-                        pass
-                    continue
-                queued = self._voice_ahead() if self._live_world_mode and self.speaking_hint else len(self.frame_q)
-                eff_q = queued + self._pending_tail_frames
-                target_q = self._speak_target_frames() if self.speaking_hint else self._idle_target_frames()
-                if self._force_scene_pull:
-                    self._force_scene_pull = False
-                elif self.force_speech_pulls > 0:
-                    self.force_speech_pulls -= 1
-                elif self._pause_idle_for_voice(eff_q):
-                    # Segment 1 Drama 3 prefill (~150 ms) is in flight: let existing idle frames
-                    # drain cleanly instead of pulling another 3-frame idle slice on top!
-                    self._pull_wake.clear()
-                    try:
-                        await asyncio.wait_for(self._pull_wake.wait(), timeout=0.02)
-                    except asyncio.TimeoutError:
-                        pass
-                    continue
-                elif not self.speaking_hint and eff_q >= self._idle_low_water():
-                    # Idle hysteresis: don't hammer Glitter with idle pulls while cushion is healthy
-                    self._pull_wake.clear()
-                    try:
-                        await asyncio.wait_for(self._pull_wake.wait(), timeout=0.04)
-                    except asyncio.TimeoutError:
-                        pass
-                    continue
-                elif eff_q >= target_q:
-                    self._pull_wake.clear()
-                    try:
-                        await asyncio.wait_for(self._pull_wake.wait(), timeout=0.04)
-                    except asyncio.TimeoutError:
-                        pass
-                    continue
-                # Snapshot ALL generation counters BEFORE awaiting Glitter's HTTP response so any
-                # barge-in or flush that fires while `next_chunk` is in flight drops stale chunks!
-                speak_gen = self._speak_gen
-                scene_gen = self._scene_gen
-                barge_gen = self._barge_gen
-                flush_gen = self._flush_gen
-                reported_buf_q = (
-                    sum(1 for f in self.frame_q if f.is_speaking)
-                    if self._drop_silent_on_next_speech
-                    else eff_q
-                )
-                buf_qs = f"?buffered_frames={reported_buf_q}"
-                if self._detail:
-                    buf_qs += "&upscale=2&progressive=1"
-                # Always. A reply can be committed while this request is on its way.
-                buf_qs += f"&idle={self._spare_idle()}"
-                if (hold := round((self._voice_due - time.monotonic()) * 1000)) > 0:
-                    buf_qs += f"&hold={hold}"
-                if not self.speaking_hint and target_q > eff_q:
-                    buf_qs += f"&want={target_q - eff_q}"
-                if self._live_world_mode:
-                    buf_qs += f"&pictures={sum(map(self._pictured, self.frame_q))}"
-                if self._unshown:
-                    buf_qs += f"&dropped={self._unshown}"
-                    self._unshown = 0
-                resp = await self._http.get(f"{self.engine_url}/v1/live/next_chunk{buf_qs}")
+                if asked is None:
+                    if not await self._room_for_more():
+                        if not self.has_active_viewers():
+                            generation = None  # the next call begins anew
+                        continue
+                    asked = ask(self._ahead())
+                (speak_gen, scene_gen, barge_gen, flush_gen), request = asked
+                asked = None
+                resp = await request
                 if resp.status != 200:
                     await asyncio.sleep(0.10)
                     continue
@@ -2106,8 +2162,12 @@ class GlitterMediaHub:
                     continue
                 if self._flush_gen != flush_gen:
                     continue
+                n_frames = rgb_len // frame_bytes
+                silenced = is_speaking and n_frames > 0 and self._finishing > 0 and self._barge_gen != barge_gen
+                if silenced:
+                    n_frames, is_speaking, barge_gen = self._still_plays(n_frames), False, self._barge_gen
                 # Drop any stale pre-barge-in talking chunk that was already in flight across barge-in!
-                if self._cut_in_flight(barge_gen, is_speaking, rgb_len // frame_bytes):
+                if self._cut_in_flight(barge_gen, is_speaking, n_frames):
                     continue
                 # Drop a stale silent chunk that was already in flight when a scene switch occurred
                 if not is_speaking and scene_gen != self._scene_gen and not scene_changed_on_engine:
@@ -2161,13 +2221,11 @@ class GlitterMediaHub:
                 onset_carry = None
                 check_delayed = False
                 frames_rgb = None
-                n_frames = CHUNK_FRAMES
                 if rgb_len % frame_bytes or pcm_len % 2:
                     raise ValueError("Incomplete RGB frame or audio sample")
                 if rgb_len == 0:
                     n_frames = -(-pcm_len // (2 * PCM44_SAMPLES_PER_FRAME))
                 if rgb_len > 0:
-                    n_frames = rgb_len // frame_bytes
                     self.detail_ms += detail_ms
                     self.detail_kernel_ms += kernel_ms
                     self.detail_read_ms += read_ms
@@ -2237,7 +2295,7 @@ class GlitterMediaHub:
                 off = 0 if progressive else rgb_len
                 p44 = (
                     np.frombuffer(blob, dtype=np.int16, count=pcm_len // 2, offset=off).copy()
-                    if pcm_len > 0
+                    if pcm_len > 0 and not silenced
                     else np.zeros(0, dtype=np.int16)
                 )
                 need_jpeg = bool(self.ws_clients) or not self.last_jpeg
@@ -2284,14 +2342,17 @@ class GlitterMediaHub:
                         # Keep this response open until the tail is drained. Never
                         # admit pre-interruption frames back into the new call.
                         prior_tail = frames_rgb[-1] if studio and self._legacy_handoff else None
-                        for i in range(first_n, n_frames, 4):
+                        i = first_n
+                        # The next block takes nearly as long to make as this one plays, so it is asked for right away.
+                        ahead = self._ahead() + n_frames - i
+                        if self.force_speech_pulls > 0 or ahead < self._speak_target_frames():
+                            self.force_speech_pulls = max(0, self.force_speech_pulls - 1)
+                            asked = ask(ahead)
+                        while i < n_frames:
                             count = min(4, n_frames - i)
                             started = time.monotonic()
                             raw = await resp.content.readexactly(count * frame_bytes)
                             self.detail_read_ms += (time.monotonic() - started) * 1000
-                            if stamp != (self._barge_gen, self._flush_gen):
-                                self._cut_in_flight(barge_gen, True, n_frames - i)
-                                break
                             part = np.frombuffer(raw, np.uint8).reshape(count, side, side, 3)
                             if motion is not None:
                                 part, motion = await loop.run_in_executor(
@@ -2311,12 +2372,17 @@ class GlitterMediaHub:
                             batch = await loop.run_in_executor(
                                 self._encode_pool, prepare_frame_slice, part,
                                 p44[i * PCM44_SAMPLES_PER_FRAME:],
-                                p48_all[i * 2 * OPUS_SAMPLES_PER_PKT:], 0, count, True,
+                                p48_all[i * 2 * OPUS_SAMPLES_PER_PKT:], 0, count, is_speaking,
                                 need_jpeg, need_webrtc, max(0, keep_rgb_until - i)
                             )
-                            if stamp != (self._barge_gen, self._flush_gen):
+                            if self._flush_gen != flush_gen or self._barge_gen != barge_gen and not self._finishing:
                                 self._cut_in_flight(barge_gen, True, n_frames - i)
                                 break
+                            if self._barge_gen != barge_gen:
+                                n_frames, is_speaking, barge_gen = i + self._still_plays(n_frames - i), False, self._barge_gen
+                                p44, p48_all = p44[:0], p48_all[:0]
+                                self._mute(batch)
+                                del batch[n_frames - i:]
                             self.frame_q.extend(batch)
                             self._broadcast_wake.set()
                             if studio and self._legacy_handoff and i + count == n_frames:
@@ -2324,6 +2390,7 @@ class GlitterMediaHub:
                                 previous = (part[-2] if count >= 2 else prior_tail).copy() if enabled else None
                                 speech_end = part[-1].copy()
                             prior_tail = part[-1]
+                            i += count
                     elif first_n < n_frames:
                         self._pending_tail_frames = n_frames - first_n
                         self._tail_speaking = is_speaking
@@ -2347,6 +2414,8 @@ class GlitterMediaHub:
                 if self._tail_task is not None:
                     self._tail_task.cancel()
                     self._tail_task = None
+                if asked is not None:
+                    asked[1].cancel()
                 raise
             except Exception as exc:
                 idle_end = speech_end = correction = generation = previous = motion = last_clip = None
@@ -2439,6 +2508,11 @@ if ENABLE_WEBRTC:
             super().stop()
 
         async def recv(self):
+            if not self._pts:  # a call opens on a live picture. Until then the page shows the portrait
+                for _ in range(100):
+                    if self.q or self.hub.has_live_rgb:
+                        break
+                    await asyncio.sleep(.02)
             await _keep_time(self, VIDEO_FPS, 1)
             await _wait_for_pair(self.q)
             arr = self.q.popleft() if self.q else self.hub.last_rgb
