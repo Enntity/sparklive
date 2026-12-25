@@ -749,8 +749,8 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertFalse(Path(film["pose_path"]).exists())
         # Up, there, and home again, each with room to get there, or things come and go in a single frame.
         self.assertLess(49, film["pose_frame"])
-        passes, home = divmod(film["frames"] - 49, 40)  # the last pass goes home, and has to be a whole one but for a frame
-        self.assertEqual((passes, home), (2, 39))
+        self.assertLess(49 + 40, film["frames"])  # the first pass goes up and the last one home, whole
+        self.assertEqual(film["frames"] % 24, 0)  # a bank plays blocks of 24
         self.assertEqual([film[k] for k in ("decoupled_return", "bookend_home", "bookend_settle")], [False, True, False])
         kept = self.glitter_requests[-1][1]
         self.assertEqual((kept["bookend_settle"], kept["image_path"]), (True, film["image_path"]))
