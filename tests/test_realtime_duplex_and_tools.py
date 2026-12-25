@@ -77,6 +77,23 @@ class TurnEngineUnitTests(unittest.TestCase):
         self.assertEqual([e.kind for e in more], ["turn_resumed", "eager_end", "turn_end"])
         self.assertGreater(len(more[-1].pcm_bytes), len(tone) * 9)
 
+    def test_an_utterance_starts_with_its_first_sound(self):
+        wait, make_it = make_sine(220, .16, amp=.35), make_sine(330, .3, amp=.35)
+        for quiet_since in (False, True):  # the avatar may fall silent at the first word
+            for gap in (.3, .5):
+                vad = HybridFastVAD(adaptive_floor=False)
+                vad.push_pcm(make_silence(1), playing=True)
+                heard = vad.push_pcm(wait + make_silence(gap), playing=True)
+                self.assertNotIn("speech_start", [e.kind for e in heard])
+                heard = vad.push_pcm(make_it, playing=not quiet_since)
+                self.assertIn("speech_start", [e.kind for e in heard])
+                self.assertIn(wait, vad.sound())
+                self.assertLess(len(vad.sound()), len(wait + make_silence(gap) + make_it) + 32 * 300)
+        vad = HybridFastVAD(adaptive_floor=False)  # long ago is another matter
+        vad.push_pcm(wait + make_silence(1), playing=True)
+        vad.push_pcm(make_it, playing=True)
+        self.assertNotIn(wait, vad.sound())
+
     def test_hybrid_vad_tolerates_backchannel_during_playback_but_allows_sustained_barge_in(self):
         vad = HybridFastVAD(
             rms_threshold=300.0,
@@ -129,10 +146,12 @@ class TurnEngineUnitTests(unittest.TestCase):
         e2 = vad.push_pcm(make_silence(0.16), playing=False)
         self.assertEqual([e.kind for e in e2], ["eager_end"])
         self.assertTrue(vad.eager_pending)
+        self.assertAlmostEqual(vad.ends_in(), .12)
 
         e3 = vad.push_pcm(make_sine(220.0, 0.12, amp=0.25), playing=False)
         self.assertEqual([e.kind for e in e3], ["turn_resumed"])
         self.assertFalse(vad.eager_pending)
+        self.assertEqual(vad.ends_in(), 0)
 
         e4 = vad.push_pcm(make_silence(0.32), playing=False)
         self.assertEqual([e.kind for e in e4], ["eager_end", "turn_end"])
@@ -183,6 +202,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.stage_calls: list[dict] = []
         self.commit_staged_calls: list[dict] = []
         self.cancel_staged_calls: list[dict] = []
+        self.keep_staged_calls: list[dict] = []
         self.active_staged: dict | None = None
         self.barge_count: int = 0
         self.voice_warm_calls: int = 0
@@ -232,8 +252,9 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         async def m_turn_reset(_req):
             return web.json_response({"ok": True})
 
-        async def m_transcribe(_req):
+        async def m_transcribe(req):
             self.stt_calls += 1
+            self.stt_heard = await req.read()
             txt = self.stt_text_queue.pop(0) if self.stt_text_queue else "Check Denver weather please."
             return web.json_response({"ok": True, "text": txt, "prosody": {"rms_db": -18.0, "words_per_sec": 3.0}})
 
@@ -362,6 +383,10 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
                 )
             return web.json_response({"ok": True, "committed": False, "reason": "not_staged"})
 
+        async def m_keep_staged(req):
+            self.keep_staged_calls.append(await req.json())
+            return web.json_response({"ok": True})
+
         async def m_cancel_staged(req):
             if not self.staged_enabled:
                 return web.json_response({"ok": False, "error": "not found"}, status=404)
@@ -412,6 +437,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         mock_app.router.add_post("/v1/live/stage_speak", m_stage_speak)
         mock_app.router.add_post("/v1/live/commit_staged", m_commit_staged)
         mock_app.router.add_post("/v1/live/cancel_staged", m_cancel_staged)
+        mock_app.router.add_post("/v1/live/keep_staged", m_keep_staged)
         mock_app.router.add_post("/v1/live/barge_in", m_barge)
         mock_app.router.add_post("/v1/live/warm_voice_registers", m_warm_voice)
         mock_app.router.add_post("/v1/systemone", m_systemone)
@@ -493,6 +519,25 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertEqual(len(self.warm_requests), 1)
         self.assertEqual(self.warm_requests[0]["body"]["kv_bank"], 0)
 
+    async def test_the_next_turn_is_read_ahead_while_the_last_reply_is_still_heard(self):
+        read = []
+
+        async def warm_prefix(**kw):
+            read.append([m["content"] for m in kw["history"]])
+            await asyncio.sleep(5)  # the engine is still making the voice
+        self.bridge.adapter.warm_prefix = warm_prefix
+        self.chat_script = [{"text_chunks": ["It is going well. "]}] * 2
+        with patch.object(self.bridge, "_is_assistant_playing", lambda: True):
+            await self.bridge.run_turn(text="How is it going?")
+            await asyncio.sleep(0)
+            self.assertEqual(read, [["How is it going?", "It is going well."]])
+            ahead = self.bridge._reading_ahead
+            await self.bridge._launch_turn(text="And you?")
+            self.assertTrue(ahead.cancelled())
+            await self.bridge.barge_in(reason="test")
+            await asyncio.sleep(0)
+            self.assertEqual(len(read), 3)
+
     async def test_a_request_whose_draft_failed_is_asked_again(self):
         from bridge.adapters import BotEvent
         self.stt_text_queue = ["Make me a picture."]
@@ -529,9 +574,9 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         await asyncio.sleep(0.10)
         self.assertEqual(len(self.spoken_calls), 0)
 
-        # User resumes speaking -> draft cancelled silently, ZERO TTS leaked!
+        # User resumes speaking -> the draft waits for what they add, ZERO TTS leaked!
         await self.bridge.ingest_mic_pcm16k(make_sine(240.0, 0.16, amp=0.25))
-        self.assertIsNone(self.bridge._spec_draft)
+        self.assertFalse(self.bridge._spec_draft.paused.is_set())
         self.assertEqual(len(self.spoken_calls), 0)
 
         # Now user finishes -> new utterance committed cleanly
@@ -818,10 +863,20 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         await self.bridge.dream("nova", "me", "In a library.")
         self.assertEqual(told, ["coming", "failed"])
         # Where she is still counts then: a gesture is made for the place she never left.
+        read = []
+        self.bridge._fire_kv_warm = lambda: read.append(self.bridge._scene_words())
         asked = asyncio.create_task(self.bridge.dream("nova", "me", "On the moon."))
         await asyncio.sleep(0.05)
-        self.bridge.hub.telemetry["active_scene"] = self.dreams[-1][1]["scene"]
+        self.bridge.hub.telemetry["active_scene"] = moon = self.dreams[-1][1]["scene"]
         await asked
+        # The next turn is read ahead with the place in it, there and at home again.
+        asked = asyncio.create_task(self.bridge.dream("nova", "home"))
+        await asyncio.sleep(0.05)
+        self.assertEqual(read, ["On the moon."])
+        self.bridge.hub.telemetry["active_scene"] = "studio"
+        await asked
+        self.assertEqual(read, ["On the moon.", ""])
+        self.bridge.hub.telemetry["active_scene"] = moon
         await self.bridge.dream("nova", "scene", "A comet.")
         made.clear()
         await self.bridge.perform("nova", "bow")
@@ -1257,7 +1312,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             await asyncio.sleep(.01)
         self.assertEqual(len(self.stage_calls), 1)
         # The prefill budget elapsed before the caller finished speaking.
-        self.bridge._spec_draft.stage_started_at -= 1
+        self.bridge._spec_draft.stage.started_at -= 1
         await self.bridge.ingest_mic_pcm16k(make_silence(.22))
         try:
             result = await asyncio.wait_for(self.bridge._turn_task, .65)
@@ -1272,8 +1327,8 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.stt_text_queue = ["How did it go?"]
         self.chat_script = [{"text_chunks": ["It went better than I expected. "]}]
         await self.bridge.ingest_mic_pcm16k(make_sine(220.0, 0.20, amp=0.25) + make_silence(0.14))
-        await asyncio.wait_for(self.bridge._spec_draft.stage_ack.wait(), timeout=0.75)
-        self.assertFalse(self.bridge._spec_draft.stage_task.done())
+        await asyncio.wait_for(self.bridge._spec_draft.stage.ack.wait(), timeout=0.75)
+        self.assertFalse(self.bridge._spec_draft.stage.task.done())
         await self.bridge.ingest_mic_pcm16k(make_silence(0.22))
         result = await asyncio.wait_for(self.bridge._turn_task, timeout=0.75)
         self.assertTrue(self.promoted.is_set())
@@ -1286,14 +1341,12 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         await self.bridge.run_turn(text="What a day!")
         await asyncio.sleep(0.02)
         self.assertEqual(self.systemone_calls, 0)
-        self.assertEqual(self.warm_requests, [])
         self.bridge.hub.speaking_hint = False
         for _ in range(100):
-            if self.warm_requests:
+            if self.systemone_calls:
                 break
             await asyncio.sleep(0.01)
         self.assertEqual(self.systemone_calls, 1)
-        self.assertEqual(len(self.warm_requests), 1)
 
     def _enable_autonomic_lite(self):
         self.staged_enabled = True
@@ -1305,12 +1358,13 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.caller_hints = []
         self.text_ready = asyncio.Event()
 
-        async def spoken(_text, *, commit_event, system_hint, **kwargs):
+        async def spoken(_text, *, commit_event=None, system_hint, **kwargs):
             self.caller_hints.append(system_hint)
             await self.text_ready.wait()
             yield BotEvent(kind="text_delta", text="Good call, that'll help")
             yield BotEvent(kind="speech_complete")
-            await commit_event.wait()
+            if commit_event:
+                await commit_event.wait()
             yield BotEvent(kind="turn_end")
 
         self.bridge.adapter.stream_turn = spoken
@@ -1357,6 +1411,28 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             self.bridge._consider_pause()
         self.assertEqual(len(self.requests), 2)
 
+    async def test_the_first_phrase_is_short_enough_to_be_ready_in_time(self):
+        self._enable_pauses()
+        sp = self.bridge._sentence_splitter()
+        self.assertEqual(sp.push("Oh, a cabin in the snow? I would "), ["Oh, a cabin in the snow?"])
+        sp = self.bridge._sentence_splitter()
+        self.assertEqual(sp.push("Hmm. That would "), [])  # too little to fill the time the rest takes
+
+    async def test_work_is_not_waited_for_in_silence(self):
+        self._enable_pauses()
+        b, waited = self.bridge, []
+        b._manner, b._pause_cooldown, b._call_job_id = {"pause": .8}, 2, "job"
+        consider = b._consider_pause
+        b._consider_pause = lambda *a, **kw: (waited.append(kw), consider(*a, **kw))
+        b._consider_pause()
+        await b._pause_task
+        await b._turn_task
+        self.assertEqual(self.requests, [("pause", ""), ("pause_spoken", "candidate")])
+        self.assertEqual(waited, [{}, {"after": 1.6}])  # and later again, each time after longer
+        b._call_job_id, b._answers = "", ["job"]  # what it was about goes first
+        await b._pause_task
+        self.assertEqual(len(self.requests), 2)
+
     async def test_a_gesture_that_would_not_work_is_owned_up_to(self):
         self._enable_pauses()
         self.bridge._manner, self.bridge._pause_cooldown = {"pause": 60}, 2  # neither holds this up
@@ -1393,10 +1469,10 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
     async def test_pause_respects_owner_caller_and_tool_boundaries(self):
         ws = self._enable_pauses()
         b = self.bridge
-        b._call_job_id = "active"
+        b._answers = ["job"]
         b._consider_pause()
         self.assertIsNone(b._pause_task)
-        b._call_job_id = ""
+        b._answers = []
         b.adapter.info = {"features": []}
         b._consider_pause()
         self.assertIsNone(b._pause_task)
@@ -1448,7 +1524,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             "name": "nod", "description": "Nod."}}]}]
         await self.bridge.run_turn(text="Nod for me.")
         for _ in range(100):
-            if warmed:
+            if warmed and self.motion_calls:
                 break
             await asyncio.sleep(0.02)
         self.assertEqual((self.spoken_calls, self.motion_calls, warmed), ([], ["nod"], [1]))
@@ -1520,6 +1596,28 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertEqual(len(self.motion_calls), before)
         self.assertEqual(self.dropped_moves, [last])  # what has not begun yet would come too late
 
+    async def test_an_answer_never_waits_for_hands_nobody_asked_to_see(self):
+        ws = self._enable_phone_clips()
+        self.score_choice = self.active_clip = "lookup-note"
+        self.text_ready.set()
+        await self.bridge._call_job(ws, dict(stage="progress", id="a", name="background", label="Running"))
+        await asyncio.sleep(.25)
+        self.assertFalse(self.bridge._staging.done())
+        began = time.monotonic()
+        await self.bridge.run_turn(text="How is it going?")
+        self.assertTrue(self.spoken_calls)
+        self.assertLess(time.monotonic() - began, 1)
+        # One the caller asked for is what they are looking at.
+        self.active_clip = "nod"
+        await self.bridge.perform("nova", "nod")
+        spoken = len(self.spoken_calls)
+        answer = asyncio.create_task(self.bridge.run_turn(text="How is it going?"))
+        await asyncio.sleep(.6)
+        self.assertEqual(len(self.spoken_calls), spoken)
+        self.active_clip = "idle-warm"
+        await answer
+        self.assertGreater(len(self.spoken_calls), spoken)
+
     async def test_a_result_waits_until_the_work_is_put_down(self):
         ws = self._enable_phone_clips()
         self.score_choice, self.active_clip = "lookup-note", "idle-warm"
@@ -1547,18 +1645,13 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         ws, b = self._enable_phone_clips(), self.bridge
         b.config["entity"] = "nova"
         b.config["presentation"]["avatar"].update(
-            displayName="Nova", persona="You sing sea shanties.", gestures=["nod", "stylus", "air-guitar"],
-            learned=["stylus", "air-guitar"], working={"stylus": "taps a stylus"}, learnsGestures=True)
+            gestures=["nod", "stylus", "air-guitar"], learned=["stylus", "air-guitar"], working={"stylus": "taps a stylus"})
         b._manner = {"like": "a retired pirate", "surprises": 100}
-        self.filmed, self.told, self.thought, self.home = [], [], [], {"active_scene": "studio"}
-        b.hub, b.scenes = SimpleNamespace(telemetry=self.home, speaking_hint=False), {"dream-1": "a beach"}
-        self.idea, self.films = ("air-guitar", ""), True
-        b.learn_gesture = lambda *what: self.filmed.append(what[1:4]) or self.films
-        b.think_of_gesture = lambda *what: self.thought.append(what) or self.idea
-
-        async def hear(event):
-            self.told.append(event)
-        b.broadcast = hear
+        self.filmed = []
+        b.hub = SimpleNamespace(telemetry={"active_scene": "studio"}, speaking_hint=False)
+        b.scenes = {"dream-1": "a beach"}
+        b.learn_gesture = lambda *what: self.filmed.append(what[1:4]) or True
+        self.score_choice = self.active_clip = "air-guitar"
         return ws
 
     async def _line_over(self, ws, said="Caller: We were a terrible band.\nJust said: I bet you were loud."):
@@ -1570,19 +1663,15 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
 
     async def test_a_playful_moment_gets_a_gesture_nobody_asked_for_once_in_a_while(self):
         ws, b = self._enable_surprises(), self.bridge
-        self.score_choice, self.active_clip = "none", "air-guitar"
         b._surprise_at = time.monotonic() + 30
-        self.assertEqual((await self._line_over(ws, "Caller: Hi!"), self.thought), ([], []))  # not as soon as somebody says hello
+        self.assertEqual(await self._line_over(ws, "Caller: Hi!"), [])  # not as soon as somebody says hello
         b._surprise_at, self.playful = 0, .4
-        self.assertEqual((await self._line_over(ws, "Caller: What time is it?"), self.thought), ([], []))
-        self.assertIn("Caller: Hi!\nCaller: What time is it?", self.score_request["state"] + "\n" + "\n".join(b._lately))
+        self.assertEqual(await self._line_over(ws, "Caller: What time is it?"), [])
         self.playful = .6
         self.assertEqual(await self._line_over(ws, "Caller: The dog ate it!"), ["air-guitar"])
         self.assertNotIn("Caller: Hi!", self.score_request["state"])  # what fits now is a matter of the last words
-        # Its own mind says which, from who it is, what they talked about and what it can do besides its work. A name
-        # it hears last may be that of a dog that died.
-        self.assertEqual(self.thought, [("You are Nova, a retired pirate. You sing sea shanties.",
-                                         "Caller: Hi!\nCaller: What time is it?\nCaller: The dog ate it!", ["nod", "air-guitar"])])
+        # One it learned before, and not one of its work. Nothing is filmed for it while they talk.
+        self.assertEqual(set(self.score_request["questions"]["gesture"]["criteria"]), {"none", "air-guitar"})
         self.assertEqual(b._learned, {})  # not seen yet
         await asyncio.sleep(.25)
         self.assertFalse(b._staging.done())  # the hands are still up when they ask what that was
@@ -1592,74 +1681,28 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.active_clip = "idle-warm"
         await b._staging  # her next line does not cut it off
         self.assertEqual(self.filmed, [("air-guitar", "", None)])  # played, so not the first to be forgotten
-        self.assertEqual(self.told, [])  # nobody is told but the mind
         self.assertAlmostEqual(b._surprise_at, time.monotonic() + 100, delta=3)  # the pack says how often
-        self.assertEqual((await self._line_over(ws), len(self.thought)), ([], 1))
+        self.assertEqual(await self._line_over(ws), [])
         b._surprise_at = 0
-        await self._line_over(ws)
-        self.assertEqual(self.thought[1][2], ["nod"])  # not the same twice on a call
+        self.assertEqual(await self._line_over(ws), [])  # not the same twice on a call
 
     async def test_an_avatar_that_never_plays_or_cannot_has_no_surprises(self):
         ws, b = self._enable_surprises(), self.bridge
-        self.score_choice, self.idea, think = "none", None, b.think_of_gesture
-        for bad in ({"_manner": {"surprises": 0}}, {"_learning": {("nova", "bow")}},  # somebody waits for one already
-                    {"hub": SimpleNamespace(telemetry={"active_scene": "dream-1"}, speaking_hint=False)}, {"think_of_gesture": None}):
+        avatar = b.config["presentation"]["avatar"]
+        for bad in ({"_manner": {"surprises": 0}}, {"hub": SimpleNamespace(telemetry={"active_scene": "dream-1"}, speaking_hint=False)}):
             with patch.multiple(b, **bad):
-                await self._line_over(ws)
-            self.assertEqual(self.thought, [], bad)
-        b.config["presentation"]["avatar"]["learnsGestures"] = False
-        await self._line_over(ws)
-        b.config["presentation"]["avatar"]["learnsGestures"] = True
-        b.think_of_gesture = lambda *what: time.sleep(.2) or think(*what)
-        first = asyncio.create_task(self._line_over(ws))
-        await asyncio.sleep(.1)
-        await asyncio.gather(first, self._line_over(ws))
-        self.assertEqual((len(self.thought), self.motion_calls), (1, []))  # one at a time, and it may have no idea
+                self.assertEqual(await self._line_over(ws), [], bad)
+        with patch.dict(avatar, gestures=["stylus"], learned=["stylus"]):
+            self.assertEqual(await self._line_over(ws), [])  # nothing but its work
+        self.score_choice = "none"
+        self.assertEqual(await self._line_over(ws), [])  # none of them has to do with it
 
     async def test_the_mind_hears_only_of_what_was_seen(self):
         ws, b = self._enable_surprises(), self.bridge
-        b.gesture_arrives = .2
-        await self._line_over(ws)
+        b.gesture_arrives, self.active_clip = .2, "idle-warm"
+        self.assertEqual(await self._line_over(ws), ["air-guitar"])
         await b._staging
-        self.assertEqual((self.motion_calls, b._learned), (["air-guitar"], {}))
-
-    async def test_a_new_gesture_is_made_at_once_while_nobody_says_a_word(self):
-        ws, b = self._enable_surprises(), self.bridge
-        avatar, seen = b.config["presentation"]["avatar"], []
-        self.score_choice, self.idea = "none", ("bowing-a-tiny-violin", "The person bows it.")
-
-        def film(entity, name, words, show, scene, ready):
-            for change in since.items():
-                setattr(b, *change)
-            ready(name)
-            seen.append((entity, words, list(self.motion_calls), list(avatar["learned"])))  # before it is kept, which takes longer than a pause
-            return True
-
-        for since, made in (({"_turn_task": object()}, []),  # the talk went on, maybe to something sad
-                            ({"_call_job_id": "job-1"}, []), ({}, ["bowing-a-tiny-violin"])):
-            b._surprise_at, b._fresh, b.learn_gesture = 0, "", film
-            avatar.update(gestures=["nod"], learned=["stylus"])
-            self.assertEqual(await self._line_over(ws), made, since)
-            self.assertEqual((seen[-1], avatar["learned"]), (("nova", "The person bows it.", made, ["stylus"]), ["stylus", "bowing-a-tiny-violin"]))
-            self.assertEqual(b._fresh, "" if made else "bowing-a-tiny-violin")
-            b._turn_task, b._call_job_id = None, ""
-        self.assertEqual((self.told, b._learned), ([], {}))
-
-    async def test_a_gesture_that_was_ready_too_late_waits_until_it_fits(self):
-        ws, b = self._enable_surprises(), self.bridge
-        self.score_choice, self.idea = "none", ("tiny-violin", "The person bows.")
-        self.assertEqual(await self._line_over(ws), [])
-        self.assertEqual((self.filmed, b._fresh), ([("tiny-violin", "The person bows.", None)], "tiny-violin"))
-        self.agreed = .2
-        self.assertEqual(await self._line_over(ws), [])
-        self.agreed = .8
-        self.assertEqual(await self._line_over(ws), ["tiny-violin"])
-        self.assertIn("'tiny-violin'", self.score_request["questions"]["gesture"]["instructions"])
-        self.assertEqual((b._fresh, len(self.thought), await self._line_over(ws)), ("", 1, []))
-        # One that did not come out is gone without a word.
-        b._surprise_at, self.films, self.idea = 0, False, ("drum-roll", "The person drums.")
-        self.assertEqual((await self._line_over(ws), b._fresh, self.told, b._learned), ([], "", [], {}))
-        self.assertNotIn("drum-roll", b.config["presentation"]["avatar"]["learned"])
+        self.assertEqual((b._learned, self.filmed), ({}, []))
 
     async def test_autonomic_reactions_have_a_per_call_rotation(self):
         ws = self._enable_phone_clips()
@@ -1696,6 +1739,23 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         # What it printed is shown after that, and is no work in hand.
         await self.bridge._call_job(ws, dict(stage="display", id="c", artifacts=[]))
         self.assertEqual(self.bridge._call_job_id, "")
+
+    async def test_the_next_turn_is_read_ahead_once_a_job_is_over_and_told(self):
+        ws, events = self._enable_phone_clips(), []
+        self.bridge._fire_kv_warm = lambda: events.append("read")
+
+        async def speak(text, **_):
+            events.append("said")
+            return True
+
+        async def control(op, data):
+            events.append(op)
+        self.bridge._speak_proactive_text, self.bridge.adapter.control_job = speak, control
+        job = dict(id="a", name="research", label="Reading")
+        await self.bridge._call_job(ws, dict(job, stage="progress"))
+        self.assertEqual(events, [])
+        await self.bridge._call_job(ws, dict(job, stage="done", message="Sunny."))
+        self.assertEqual(events, ["read", "said", "spoken", "read"])
 
     async def test_a_page_shown_on_the_way_does_not_end_the_work(self):
         ws = self._enable_phone_clips()
@@ -1743,7 +1803,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.bridge.adapter.stream_turn = shell
         await self.bridge.ingest_mic_pcm16k(make_sine(220, .2) + make_silence(.14))
         draft = self.bridge._spec_draft
-        await asyncio.wait_for(draft.stage_ack.wait(), 1)
+        await asyncio.wait_for(draft.stage.ack.wait(), 1)
         await asyncio.sleep(.08)
         self.assertEqual(self.motion_calls, [])
         self.bridge._cancel_speculative_draft(reason="test")
@@ -1764,6 +1824,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             await self.bridge.ingest_mic_pcm16k(make_sine(220, .10), owner=ws)
             await self.bridge._partial_task
             self.assertEqual(seen, [{"type": "user.partial", "text": "I might have to get him a little raincoat."}])
+            self.assertTrue(self.stt_heard.endswith(bytes(6400)))  # it tells the last word by the quiet after it
             self.assertFalse(self.bridge.history)
             self.assertFalse(self.caller_hints or self.stage_calls)
             # Losing ownership while transcription is in flight discards the result.
@@ -1774,6 +1835,210 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             self.assertEqual(len(seen), 1)
         finally:
             self.bridge._call_owner = None
+
+    def _listen_closely(self, *heard):
+        """A call in which the caller is heard to say more and more."""
+        self._enable_autonomic_lite()
+        self.early_headers = True
+        self.text_ready.set()
+        self.stt_text_queue = list(heard)
+        self.bridge.config["_registration"] = object()
+        self.bridge._partial_enabled = True
+        self.bridge._call_owner = SimpleNamespace(closed=False, send_json=self._ignore_job)
+        self.addCleanup(setattr, self.bridge, "_call_owner", None)
+        self.asked, answer = [], self.bridge.adapter.stream_turn
+
+        def stream_turn(text, **kwargs):
+            self.asked.append(text)
+            return answer(text, **kwargs)
+
+        self.bridge.adapter.stream_turn = stream_turn
+
+    async def _say(self, seconds):
+        for part in (seconds - .04, .04):
+            self.bridge._partial_started = math.inf if part != .04 else 0
+            await self.bridge.ingest_mic_pcm16k(make_sine(220, part), owner=self.bridge._call_owner)
+        await self.bridge._partial_task
+
+    async def test_a_reply_and_its_voice_are_under_way_before_the_caller_stops(self):
+        self._listen_closely("I might have to get him", "I might have to get him a little raincoat",
+                             "I might have to get him a little raincoat.", "I might have to get him a little raincoat.")
+        for _ in range(3):
+            await self._say(.12)
+        await asyncio.sleep(.05)
+        self.assertEqual(self.asked, ["I might have to get him", "I might have to get him a little raincoat"])
+        # The longer one begins the same, so the voice of the first will do.
+        self.assertEqual(len(self.stage_calls), 1)
+        self.assertEqual([call["stage_id"] for call in self.keep_staged_calls], [self.stage_calls[0]["stage_id"]])
+        self.assertFalse(self.commit_staged_calls or self.cancel_staged_calls)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
+        await asyncio.wait_for(self.bridge._spec_draft.stage.ack.wait(), 1)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.58), owner=self.bridge._call_owner)
+        res = await asyncio.wait_for(self.bridge._turn_task, 2)
+        self.assertTrue(res["staged_tts_hit"])
+        self.assertEqual((len(self.asked), len(self.stage_calls)), (2, 1))
+
+    async def test_a_reply_that_begins_another_way_gets_another_voice(self):
+        self._listen_closely("I might have to get him", *["I might have to get him a raincoat."] * 2)
+
+        async def reply(text, *, commit_event=None, **kwargs):
+            yield BotEvent(kind="text_delta", text="A raincoat? Do it." if "raincoat" in text else "Get him what?")
+            yield BotEvent(kind="speech_complete")
+            if commit_event:
+                await commit_event.wait()
+            yield BotEvent(kind="turn_end")
+
+        self.bridge.adapter.stream_turn = reply
+        self._stage()
+        await self._say(.2)
+        await asyncio.wait_for(self.bridge._spec_draft.stage.ack.wait(), 1)
+        await self._say(.2)
+        await asyncio.wait_for(self.bridge._spec_draft.stage.ack.wait(), 1)
+        self.assertEqual([call["text"] for call in self.stage_calls], ["Get him what?", "A raincoat?"])
+        await self.bridge.ingest_mic_pcm16k(make_silence(.72), owner=self.bridge._call_owner)
+        self.assertTrue((await asyncio.wait_for(self.bridge._turn_task, 2))["staged_tts_hit"])
+        self.assertEqual([call["text"] for call in self.commit_staged_calls], ["A raincoat?"])
+        self.assertEqual([call["text"] for call in self.spoken_calls], ["Do it."])
+
+    async def test_words_heard_once_are_not_unheard(self):
+        self._listen_closely("It was about money.", "It was about", "It was about mon", "It was about mo ney")
+        for _ in range(3):
+            await self._say(.2)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.72), owner=self.bridge._call_owner)
+        res = await asyncio.wait_for(self.bridge._turn_task, 2)
+        self.assertEqual((self.asked, len(self.stage_calls)), (["It was about money."], 1))
+        self.assertTrue(res["staged_tts_hit"])
+
+    async def test_a_reply_to_fewer_words_is_never_heard(self):
+        self._listen_closely("I might have to get him", "I might have to get him a raincoat.")
+        await self._say(.2)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
+        await asyncio.sleep(.05)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.58), owner=self.bridge._call_owner)
+        res = await asyncio.wait_for(self.bridge._turn_task, 2)
+        self.assertEqual(self.asked, ["I might have to get him", "I might have to get him a raincoat."])
+        self.assertEqual(res["user_text"], self.asked[1])
+        self.assertEqual(len(self.stage_calls), 1)
+
+    async def test_more_words_found_after_the_turn_was_over_are_answered_too(self):
+        self._listen_closely("I might have to get him", "I might have to get him a raincoat.")
+        await self._say(.2)
+        hear, gate = self.bridge._transcribe, asyncio.Event()
+
+        async def slow(*args):
+            await gate.wait()
+            return await hear(*args)
+
+        self.bridge._transcribe = slow
+        await self.bridge.ingest_mic_pcm16k(make_silence(.72), owner=self.bridge._call_owner)
+        gate.set()
+        res = await asyncio.wait_for(self.bridge._turn_task, 2)
+        self.assertEqual((res["user_text"], self.asked[-1]), ("I might have to get him a raincoat.",) * 2)
+
+    async def test_the_last_look_before_the_pause_counts(self):
+        self._listen_closely("I might have to get him")
+        await self._say(.2)
+        hear, looks = self.bridge._transcribe, [asyncio.get_running_loop().create_future() for _ in range(2)]
+        left = iter(looks)
+
+        async def slow(*args):
+            return {"text": await next(left)}
+
+        self.bridge._transcribe = slow
+        self.bridge._partial_started = 0
+        await self.bridge.ingest_mic_pcm16k(make_sine(220, .04), owner=self.bridge._call_owner)
+        await asyncio.sleep(0)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
+        await asyncio.sleep(0)
+        looks[0].set_result("I might have to get him a raincoat")
+        await asyncio.sleep(.05)
+        self.assertEqual(self.asked, ["I might have to get him", "I might have to get him a raincoat"])
+        self.assertFalse(self.bridge._spec_draft.paused.is_set())  # the look at the whole of it decides
+        looks[1].set_result("I might have to get him a raincoat.")
+        await asyncio.sleep(.05)
+        self.assertTrue(self.bridge._spec_draft.paused.is_set())
+        self.bridge._transcribe = hear
+        await self.bridge.ingest_mic_pcm16k(make_silence(.58), owner=self.bridge._call_owner)
+        res = await asyncio.wait_for(self.bridge._turn_task, 2)
+        self.assertEqual((res["user_text"], len(self.asked)), ("I might have to get him a raincoat.", 2))
+
+    async def test_a_breath_does_not_start_the_reply_over(self):
+        self._listen_closely("I might have to get", "I might have to get him a raincoat",
+                             "I might have to get him a raincoat", "I might have to get him a raincoat.")
+        self.text_ready.clear()
+        kept_free = self.bridge._reserve = Mock()
+        await self._say(.2)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
+        kept_free.assert_called_with(True)
+        await asyncio.sleep(.05)
+        self.bridge._partial_started = math.inf
+        await self.bridge.ingest_mic_pcm16k(make_sine(220, .06), owner=self.bridge._call_owner)
+        kept_free.assert_called_with(False)  # while they talk is the time for other work
+        await self._say(.14)
+        self.assertFalse(self.bridge._spec_draft.paused.is_set())
+        await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
+        await asyncio.sleep(.05)
+        self.assertTrue(self.bridge._spec_draft.paused.is_set())
+        self.assertEqual(self.asked, ["I might have to get", "I might have to get him a raincoat"])
+
+    def _stage(self):
+        seen = self.stage = []
+        self.bridge.hub = SimpleNamespace(
+            speaking_hint=False, voice_frames=0, voice_frames_due=lambda: 0, telemetry={},
+            **{name: lambda *args, name=name: seen.append(name) for name in (
+                "hold_voice", "release_voice", "trim_idle_for_speech_onset", "silence_audio_queues")})
+
+    async def test_a_line_is_made_in_the_pause_and_shown_when_the_turn_is_over(self):
+        self._listen_closely(*["I might have to get him a raincoat."] * 2)
+        self._stage()
+        await self._say(.2)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
+        await asyncio.wait_for(self.bridge._spec_draft.stage.ack.wait(), 1)
+        await self.bridge._ahead
+        self.assertEqual((len(self.commit_staged_calls), self.stage), (1, ["hold_voice", "trim_idle_for_speech_onset"]))
+        await self.bridge.ingest_mic_pcm16k(make_silence(.58), owner=self.bridge._call_owner)
+        self.assertTrue((await asyncio.wait_for(self.bridge._turn_task, 2))["staged_tts_hit"])
+        self.assertEqual((len(self.commit_staged_calls), self.stage[2:]), (1, ["release_voice"]))
+        self.assertFalse(self.spoken_calls)
+
+    async def test_a_line_made_too_early_is_taken_back_unheard(self):
+        self._listen_closely("I might have to get him a raincoat.", "I might have to get him a raincoat.",
+                             *["I might have to get him a raincoat and boots."] * 2)
+        self._stage()
+        await self._say(.2)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
+        await asyncio.wait_for(self.bridge._spec_draft.stage.ack.wait(), 1)
+        await self._say(.2)
+        await self.bridge._taking_back
+        self.assertEqual((self.stage[2:], self.barge_count), (["silence_audio_queues"], 1))
+        self.assertEqual(self.asked, ["I might have to get him a raincoat.", "I might have to get him a raincoat and boots."])
+        await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
+        await asyncio.wait_for(self.bridge._spec_draft.stage.ack.wait(), 1)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.58), owner=self.bridge._call_owner)
+        res = await asyncio.wait_for(self.bridge._turn_task, 2)
+        self.assertEqual((res["user_text"], res["staged_tts_hit"]), ("I might have to get him a raincoat and boots.", True))
+        self.assertEqual(len(self.commit_staged_calls), 2)
+
+    async def test_a_line_taken_back_is_ready_again_when_there_were_no_more_words(self):
+        self._listen_closely(*["I might have to get him a raincoat."] * 4)
+        self._stage()
+        await self._say(.2)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
+        first = self.bridge._spec_draft.stage
+        await asyncio.wait_for(first.ack.wait(), 1)
+        await self._say(.1)  # the end of a word, or a breath
+        await self.bridge._taking_back
+        await asyncio.sleep(.05)
+        self.assertIsNot(self.bridge._spec_draft.stage, first)
+        self.assertEqual((self.stage[2:], self.barge_count), (["silence_audio_queues"], 1))
+        self.assertEqual(len(self.commit_staged_calls), 1)  # they may go on
+        await self.bridge.ingest_mic_pcm16k(make_silence(.72), owner=self.bridge._call_owner)
+        res = await asyncio.wait_for(self.bridge._turn_task, 2)
+        self.assertTrue(res["staged_tts_hit"])
+        self.assertEqual(self.asked, ["I might have to get him a raincoat."])
+        self.assertEqual(len({call["stage_id"] for call in self.stage_calls}), 2)
+        self.assertEqual(len({call["text"] for call in self.stage_calls}), 1)
+        self.assertEqual(self.commit_staged_calls[-1]["stage_id"], self.stage_calls[-1]["stage_id"])
 
     async def test_the_mood_comes_from_what_she_says_and_only_concern_carries_over(self):
         self._enable_autonomic_lite()
@@ -1808,6 +2073,12 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             self.assertEqual(vote.freeze(), expected)
             self.assertLess(time.monotonic() - began, .4)
             self.bridge._heard = "soft"
+        # A mind that says how it means its replies is not asked about one it says nothing of.
+        await self.bridge._read_reply("Hi.", "", DraftTone(backend="mind"), "Hey!")
+        calls, began = self.systemone_calls, time.monotonic()
+        await self.bridge._read_reply("She fell.", "", vote := DraftTone(prior="soft"), "Oh no.")
+        self.assertEqual((vote.freeze(), self.systemone_calls), ("soft", calls))
+        self.assertLess(time.monotonic() - began, .1)
         self.score_busy = 0
         self.bridge._heard = "soft"
         await self.bridge._handle_turn_events([TurnEvent(kind="speech_start", source="hybrid_vad")])
@@ -1845,7 +2116,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         draft = self.bridge._spec_draft
         await asyncio.wait_for(draft.ready_evt.wait(), timeout=1)
         self.text_ready.set()
-        await asyncio.wait_for(draft.stage_ack.wait(), timeout=1)
+        await asyncio.wait_for(draft.stage.ack.wait(), timeout=1)
         self.assertFalse(self.spoken_calls or self.commit_staged_calls)
         self.assertEqual(self.stage_calls[0]["text"], first)
         more.set()
@@ -1862,7 +2133,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         await asyncio.wait_for(draft.ready_evt.wait(), timeout=1)
         self.assertEqual((len(self.caller_hints), self.systemone_calls), (1, 0))
         self.text_ready.set()
-        await asyncio.wait_for(draft.stage_ack.wait(), timeout=1)
+        await asyncio.wait_for(draft.stage.ack.wait(), timeout=1)
         self.assertEqual(self.score_request["model"], "qwen4-bank2")
         self.assertEqual(self.score_request["priority"], "interactive")
         self.assertEqual(len(self.stage_calls), 1)
@@ -1880,10 +2151,38 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.bridge.embodiment.reset()
         self.assertEqual(self.bridge.embodiment.last_delivery[0], "")
 
+    async def _reply_in(self, tone):
+        self._enable_autonomic_lite()
+        self.score_choice = "amused"
+
+        async def reply(_text, *, commit_event=None, **kwargs):
+            yield BotEvent(kind="text_delta", text="Good call, ", tone=tone)
+            yield BotEvent(kind="text_delta", text="that'll help", tone=tone)
+            yield BotEvent(kind="speech_complete")
+            if commit_event:
+                await commit_event.wait()
+            yield BotEvent(kind="turn_end")
+
+        self.bridge.adapter.stream_turn = reply
+        await self.bridge.ingest_mic_pcm16k(make_sine(220, 0.2) + make_silence(0.14))
+        await asyncio.wait_for(self.bridge._spec_draft.stage.ack.wait(), timeout=1)
+        votes = self.systemone_calls
+        await self.bridge.ingest_mic_pcm16k(make_silence(0.58))
+        res = await asyncio.wait_for(self.bridge._turn_task, timeout=2)
+        self.assertTrue(res["staged_tts_hit"])
+        self.assertEqual([call["text"] for call in self.stage_calls], [self.commit_staged_calls[0]["text"]])
+        return votes, self.stage_calls[0]["text"]
+
+    async def test_a_tone_the_mind_writes_needs_no_vote(self):
+        self.assertEqual(await self._reply_in("soft"), (0, "[softly] Good call, that'll help"))
+
+    async def test_a_tone_nobody_knows_is_left_to_the_vote(self):
+        self.assertEqual(await self._reply_in("bored"), (1, "[smiling] Good call, that'll help"))
+
     async def test_one_followup_with_a_pending_classifier_reuses_staged_plan(self):
         self._enable_autonomic_lite()
         self.bridge.adapter.expressive_registers = {"playful"}
-        text = "She brought her own trophy. Pure genius."
+        text = "She brought her own trophy."
         calls = []
 
         async def stalled(*args, **kwargs):
@@ -1906,7 +2205,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.bridge.embodiment.remember_delivery("nova", "playful")
         await self.bridge.ingest_mic_pcm16k(make_sine(220, 0.2) + make_silence(0.14))
         draft = self.bridge._spec_draft
-        await asyncio.wait_for(draft.stage_ack.wait(), timeout=1)
+        await asyncio.wait_for(draft.stage.ack.wait(), timeout=1)
         self.assertEqual(calls, ["playful"])
         self.assertEqual(draft.delivery.status, "late")
         self.assertEqual(self.stage_calls[0]["voice_register"], "warm")
@@ -1959,7 +2258,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         draft = self.bridge._spec_draft
         await asyncio.wait_for(draft.ready_evt.wait(), timeout=1)
         self.text_ready.set()
-        await asyncio.wait_for(draft.stage_ack.wait(), timeout=1)
+        await asyncio.wait_for(draft.stage.ack.wait(), timeout=1)
         self.assertFalse(self.spoken_calls or self.commit_staged_calls)
         await self.bridge.ingest_mic_pcm16k(make_silence(0.58))
         res = await asyncio.wait_for(self.bridge._turn_task, timeout=2)
@@ -2066,12 +2365,9 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         staged_id = self.stage_calls[0]["stage_id"]
         self.assertEqual(len(self.spoken_calls), 0)
 
-        # User resumes speaking -> turn_resumed cancels staged TTS remotely with zero commits/leaks!
+        # User resumes speaking -> the staged TTS waits with zero commits/leaks!
         await self.bridge.ingest_mic_pcm16k(make_sine(240.0, 0.16, amp=0.25))
         await asyncio.sleep(0.05)
-        self.assertEqual(len(self.cancel_staged_calls), 1)
-        self.assertEqual(self.cancel_staged_calls[0]["stage_id"], staged_id)
-        self.assertIsNone(self.active_staged)
         self.assertEqual(len(self.commit_staged_calls), 0)
         self.assertEqual(len(self.spoken_calls), 0)
 
@@ -2081,6 +2377,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         res = await asyncio.wait_for(self.bridge._turn_task, timeout=2.0)
         self.assertTrue(res["ok"])
         self.assertIn("Tuesday", res["reply_text"])
+        self.assertNotIn(staged_id, [call["stage_id"] for call in self.commit_staged_calls])
 
     async def test_anchored_voice_consistency_continuations_barge_in_and_whisper_isolation(self):
         self.bridge.config["voice_consistency_mode"] = "anchored"

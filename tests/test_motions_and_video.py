@@ -601,31 +601,6 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertTrue(await learn("smile"))
         self.assertEqual((shown, filmed()), (["smile"], []))
 
-    async def test_a_gesture_is_thought_up_from_what_was_just_said(self):
-        from studio.api import MOTION_MANAGER_KEY
-
-        await self._build_nova_bank()
-        manager, who = self.app[MOTION_MANAGER_KEY], "You are Nova, a retired {pirate}."
-        self.chat_preempted = 2  # somebody talks: it asks again
-        with patch.object(manager, "learn"):
-            for said, idea in (("The person wiggles all ten fingers.", None), ("", None), ("Nothing", None),
-                               ("Petting a tiny cow | The person holds up one small cow.", None),  # our example, not an idea
-                               ("**Face palm.**", ("face-palm", "")), ("face palm | The person covers the face.", ("face-palm", "")),  # it has that
-                               ("**Strumming a tiny guitar** | The person holds up one red guitar with mock bravado.\n",
-                                ("strumming-a-tiny-guitar", "The person holds up one red guitar with mock bravado."))):
-                for sorrow, left in (("Yes.", None), ("No", idea)):
-                    self.ideas = [sorrow, said]
-                    self.glitter_requests.clear()
-                    self.assertEqual(await asyncio.to_thread(manager.think_of, who, "Caller: I found my old {guitar}.", ["nod", "face-palm"]), left)
-            manager.learn.assert_not_called()
-        (_, asked), (path, body) = self.glitter_requests
-        self.assertIn("I found my old {guitar}.", asked["messages"][0]["content"])
-        self.assertEqual(path, "/v1/chat/completions")
-        for part in (who, "I found my old {guitar}.", "nod, face palm"):
-            self.assertIn(part, body["messages"][0]["content"])
-        # It never takes the place of the conversation, nor makes a reply wait.
-        self.assertEqual((self.chat_headers["x-sparklive-bank"], self.chat_headers["x-lloom-request-class"]), ("2", "background"))
-
     async def test_a_pack_says_how_its_avatar_comes_across(self):
         from bridge.call_contract import Registry
         from gateway.pack_sync import compute_pack_digest
@@ -674,33 +649,23 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertEqual(await asyncio.to_thread(manager.find_manner, "nova", " ", {}), mine)
         self.assertEqual((await asyncio.to_thread(manager.find_manner, "nova", "You are a cook now.", {}))["like"], "a shy nurse")
 
-    async def test_a_gesture_nobody_waits_for_gives_way_and_is_filmed_once(self):
+    async def test_a_gesture_asked_for_twice_is_filmed_once(self):
         from studio import motions
         from studio.api import MOTION_MANAGER_KEY
 
         await self._build_nova_bank()
-        manager, shown, offered = self.app[MOTION_MANAGER_KEY], [], []
+        manager, shown = self.app[MOTION_MANAGER_KEY], []
         self.glitter_requests.clear()
-        kept = lambda: any(b.get("keep_take") for _, b in self.glitter_requests)
-        # Somebody asks for it while it is made: they see that one.
-        quiet = asyncio.create_task(asyncio.to_thread(manager.learn, "nova", "Strumming a toy guitar", "The person strums it.", None, "",
-                                                       lambda clip: offered.append((clip, kept()))))
+        first = asyncio.create_task(asyncio.to_thread(manager.learn, "nova", "Strumming a toy guitar", "The person strums it.", shown.append))
         await asyncio.sleep(.02)
-        asked = asyncio.create_task(asyncio.to_thread(manager.learn, "nova", "strumming a toy guitar", "Strum.", shown.append))
-        self.assertEqual(await asyncio.gather(quiet, asked), [True, True])
-        self.assertEqual(shown, ["strumming-a-toy-guitar"])
-        self.assertEqual((offered, kept()), ([("strumming-a-toy-guitar", False)], True))  # a pause is over before it is kept
-        # What it holds must be there, once. Told what the person does with it, the engine would just agree.
-        looks = [b["questions"]["shows"] for p, b in self.glitter_requests if p == "/v1/systemone"]
-        self.assertEqual({q["instructions"] for q in looks}, {"How many of these can be seen in the picture: toy guitar?"})
+        again = asyncio.create_task(asyncio.to_thread(manager.learn, "nova", "strumming a toy guitar", "Strum.", shown.append))
+        self.assertEqual(await asyncio.gather(first, again), [True, True])
+        self.assertEqual(shown, ["strumming-a-toy-guitar"] * 2)
         self.assertEqual(len([1 for p, b in self.glitter_requests if p == "/v1/live/forge_gesture" and b.get("live_take") and not b.get("keep_take")]), 1)
-        made = [b["now"] for p, b in self.glitter_requests if p == "/v1/images/edits" or "live_take" in b and "keep_take" not in b]
-        self.assertEqual(made, [False, False])  # neither the picture nor the film holds up an answer
         # Without a look at it, only somebody who waits for it gets to see it.
         with patch.object(motions, "_ask", side_effect=RuntimeError("HTTP 503: fg_busy")) as look:
-            for name, show, made in (("Ringing a toy bell", None, False), ("Ring a toy bell", shown.append, True)):
-                self.assertEqual(await asyncio.to_thread(manager.learn, "nova", name, "The person rings it.", show, "", offered.append), made)
-                self.assertEqual(len(offered), 2 if made else 1)
+            for name, show, work, made in (("Ringing a toy bell", None, "rings a bell", False), ("Ring a toy bell", shown.append, "", True)):
+                self.assertEqual(await asyncio.to_thread(manager._film_for_call, "nova", motions.canon_motion_id(name), "The person rings it.", show, work=work), made)
                 self.assertEqual({c.args[2] for c in look.call_args_list}, {2.0 if show else 20.0})
                 look.reset_mock()
 

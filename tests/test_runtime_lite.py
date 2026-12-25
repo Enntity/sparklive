@@ -118,7 +118,12 @@ class LiteStdio(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(answers, ["Answer.", "Answer. New thought 2"])
                 self.assertEqual(len(decisions), 2)
                 # Reading ahead goes before a second thought, but not before the word on what did not work.
+                # The latest one counts.
+                before = asyncio.create_task(adapter.warm_prefix())
+                await asyncio.wait_for(reading.wait(), 2)
+                reading.clear()
                 ahead = asyncio.create_task(adapter.warm_prefix())
+                self.assertFalse(await asyncio.wait_for(before, 1))
                 await asyncio.wait_for(reading.wait(), 2)
                 self.assertEqual(await adapter.pause_request("pause"), {})
                 self.assertEqual((await adapter.pause_request("pause", failed="bow"))["line"], "New thought 3")
@@ -130,13 +135,18 @@ class LiteStdio(unittest.IsolatedAsyncioTestCase):
         from aiohttp import web
         from aiohttp.test_utils import TestServer
 
-        judged = []
+        judged, read = [], []
 
         async def respond(request):
-            asked = (await request.json())["messages"][-1]["content"]
+            read.append((await request.json())["messages"])
+            asked = read[-1][-1]["content"]
             reply = json.dumps({"note": "I like tea."}) if asked.startswith("You keep notes") else "Noted."
             data = json.dumps({"choices": [{"delta": {"content": reply}}]})
             return web.Response(text="data: " + data + "\n\ndata: [DONE]\n\n", content_type="text/event-stream")
+
+        async def warm(request):
+            read.append((await request.json())["messages"])
+            return web.json_response({})
 
         async def score(request):
             judged.append((await request.json())["state"])
@@ -144,6 +154,7 @@ class LiteStdio(unittest.IsolatedAsyncioTestCase):
 
         app = web.Application()
         app.router.add_post("/v1/chat/completions", respond)
+        app.router.add_post("/v1/chat/warm", warm)
         app.router.add_post("/v1/systemone", score)
         server = TestServer(app)
         await server.start_server()
@@ -158,6 +169,7 @@ class LiteStdio(unittest.IsolatedAsyncioTestCase):
             adapter = create_adapter_from_config(adapter_config_for(mind, store), engine_url=str(server.make_url("/")))
             try:
                 await adapter._ready()
+                self.assertTrue(await adapter.warm_prefix(profile="a"*64))
                 async def run(text, gate, cancel):
                     return [e async for e in adapter.stream_turn(text, profile="a"*64, commit_event=gate, cancel_event=cancel)]
                 gate, cancel = asyncio.Event(), asyncio.Event()
@@ -166,6 +178,9 @@ class LiteStdio(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(task.done())
                 cancel.set()
                 self.assertNotIn("turn_end", [e.kind for e in await asyncio.wait_for(task, 2)])
+                # Only what the caller said was still to be read.
+                self.assertEqual(read[0][:-1], read[1][:-1])
+                self.assertEqual(read[1][-1]["content"], read[0][-1]["content"] + " Remember that I like coffee.")
                 gate, cancel = asyncio.Event(), asyncio.Event()
                 task = asyncio.create_task(run("Remember that I like tea.", gate, cancel))
                 await asyncio.sleep(.08)

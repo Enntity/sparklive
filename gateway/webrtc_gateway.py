@@ -157,8 +157,40 @@ def _answer_in_real_time(receiver) -> None:
         receiver.time = SimpleNamespace(**{**vars(time), "monotonic": _media_time})
 
 
+class PromptSound:
+    """The caller's packets in their order, each as soon as it is there. Nobody plays them, so nothing is gained by
+    holding some back: aiortc keeps four, 80 ms of every answer, and after a lost one waits for sixteen."""
+
+    WAITS_FOR = 3  # that many later ones, then a missing packet counts as lost
+
+    def __init__(self) -> None:
+        self._next, self._kept = None, {}
+
+    def add(self, packet, **_) -> tuple[bool, list]:
+        def ahead(number: int) -> int:
+            return (number - self._next + 0x8000) % 0x10000 - 0x8000
+
+        if self._next is None or ahead(packet.sequence_number) < -100:  # the first, or the browser started over
+            self._next, self._kept = packet.sequence_number, {}
+        if ahead(packet.sequence_number) >= 0:
+            self._kept[packet.sequence_number] = packet
+        out = []
+        while self._kept and (self._next in self._kept or len(self._kept) > self.WAITS_FOR):
+            self._next = min(self._kept, key=ahead)
+            sound = self._kept.pop(self._next)
+            self._next = (self._next + 1) % 0x10000
+            out.append(SimpleNamespace(data=sound._data, timestamp=sound.timestamp))
+        return False, out
+
+
+def _hear_at_once(receiver) -> None:
+    stock = receiver.JitterBuffer
+    receiver.JitterBuffer = lambda **kw: stock(**kw) if kw.get("is_video") else PromptSound()
+
+
 if ENABLE_WEBRTC:
     _answer_in_real_time(aiortc_rtcrtpreceiver)
+    _hear_at_once(aiortc_rtcrtpreceiver)
 
 VIDEO_FPS = 25
 VIDEO_W = 512
@@ -513,6 +545,14 @@ async def _keep_time(track, rate: int, step: int) -> None:
         track._pts += round(late * rate / step) * step
 
 
+async def _wait_for_pair(queue) -> None:
+    """The hub's clock can be a few ms behind a track's. A packet that late is not heard, silence within a word is."""
+    for _ in range(4):
+        if queue:
+            return
+        await asyncio.sleep(.005)
+
+
 def _pair_report_clocks(video_sender, audio_sender):
     """Use one sample clock for both WebRTC sender reports on a slewing VM.
 
@@ -718,6 +758,7 @@ class GlitterMediaHub:
         self.force_speech_pulls = 0
         self.frame_seq = 0
         self._barge_gen = 0
+        self._voice_due = 0.0  # until then a line is not shown, nor before its turn has come
         self._voice_level = self._voice_goes_to = 1.0
         self._unshown = 0  # frames the engine sent that an interruption threw away
         self._tail_speaking = False
@@ -1074,7 +1115,7 @@ class GlitterMediaHub:
         if not self.frame_q or self._has_overlay_media() or self._live_world_mode:
             return 0.0
         frame = self.frame_q[0]
-        if not (frame.is_speaking and frame.jpeg and frame.pcm44 and self._paired_clock()):
+        if self._voice_due or not (frame.is_speaking and frame.jpeg and frame.pcm44 and self._paired_clock()):
             return 0.0
         if self._trans_pending_cut or self._trans_pending_barge or self._force_scene_pull:
             return 0.0
@@ -1116,16 +1157,25 @@ class GlitterMediaHub:
         a face, they are pictures its voice can play over."""
         if not self._keeps_motion() and not self._live_world_mode:
             return 0
-        n = 0
+        n = 0 if self._tail_speaking else self._pending_tail_frames
         for pair in reversed(self.frame_q):
             if pair.is_speaking or pair.pcm44 or pair.transition_ms or pair.clear_overlay_on_show:
                 break
             n += 1
         return n
 
+    def hold_voice(self, seconds: float) -> None:
+        """A line is on its way before its turn, which is expected in that time. Until `release_voice` none of it is
+        shown, and `silence_audio_queues` takes it back."""
+        self._voice_due = time.monotonic() + seconds
+
+    def release_voice(self) -> None:
+        self._voice_due = 0.0
+        self._broadcast_wake.set()
+
     def voice_frames_due(self) -> int:
-        """Pairs of voice sent so far, once those already queued have gone too."""
-        return self.voice_frames + sum(pair.is_speaking for pair in self.frame_q)
+        """Pairs of voice sent so far, once those already queued for an earlier line have gone too."""
+        return self.voice_frames + (0 if self._voice_due else sum(pair.is_speaking for pair in self.frame_q))
 
     def _voice_ahead(self) -> int:
         """Pairs until the queued voice ends."""
@@ -1316,6 +1366,7 @@ class GlitterMediaHub:
         self._end_speech_playout()
 
     def _end_speech_playout(self):
+        self._voice_due = 0.0
         self._voice_level = self._voice_goes_to = 1.0
         self.speaking_hint = False
         self._speech_prefilling = False
@@ -1350,6 +1401,7 @@ class GlitterMediaHub:
 
     def flush_media_queues(self):
         """Instant clean cut on entity switch."""
+        self._voice_due = 0.0
         self._reset_ws_playout()
         self._flush_gen += 1
         if self._tail_task is not None and not self._tail_task.done():
@@ -1710,6 +1762,7 @@ class GlitterMediaHub:
         v_idx = 0
         generation = (self._flush_gen, self._barge_gen)
         zero48 = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
+        quiet = 0
         while True:
             if not self.has_active_viewers():
                 self._empty_after_speech = 0
@@ -1733,6 +1786,10 @@ class GlitterMediaHub:
                 t0 = now - v_idx / VIDEO_FPS
                 delay = 0.0
             wait = delay - ahead + self._speech_grace()
+            tracks = [q for q, _ in self._webrtc_av_pairs.values()]
+            if wait <= 0 and not ahead and tracks and all(len(q) > 1 and quiet > q.maxlen for q in tracks):
+                t0 += 1 / VIDEO_FPS  # nothing in there is said, and her next line would wait behind it
+                continue
             if wait > 0:
                 self._broadcast_wake.clear()
                 wake = asyncio.get_running_loop().call_later(wait, self._broadcast_wake.set)
@@ -1742,7 +1799,7 @@ class GlitterMediaHub:
                     wake.cancel()
                 continue
 
-            frame = self.frame_q.popleft() if self.frame_q else None
+            frame = self.frame_q.popleft() if self.frame_q and not (self._voice_due and self.frame_q[0].is_speaking) else None
             if frame is None and self._drop_silent_on_next_speech:
                 self._idle_holds += 1
             self._observe_speech_gap(frame)
@@ -1831,6 +1888,7 @@ class GlitterMediaHub:
                 aq.append(pkts48[0])
                 aq.append(pkts48[1])
             # Keep paired WebRTC audio/video queues strictly phase-locked (<= 40 ms skew)
+            quiet = 0 if is_spk else quiet + 1
             for vq, aq in list(self._webrtc_av_pairs.values()):
                 _bound_av_skew(vq, aq)
 
@@ -1975,6 +2033,8 @@ class GlitterMediaHub:
                     buf_qs += "&upscale=2&progressive=1"
                 # Always. A reply can be committed while this request is on its way.
                 buf_qs += f"&idle={self._spare_idle()}"
+                if (hold := round((self._voice_due - time.monotonic()) * 1000)) > 0:
+                    buf_qs += f"&hold={hold}"
                 if not self.speaking_hint and target_q > eff_q:
                     buf_qs += f"&want={target_q - eff_q}"
                 if self._live_world_mode:
@@ -1999,8 +2059,10 @@ class GlitterMediaHub:
                 hdr_live_world = resp.headers.get("x-sparklive-live-world", "")
                 hdr_trans_ms = int(resp.headers.get("x-sparklive-transition-ms", "0") or 0)
                 hdr_barge_aborted = resp.headers.get("x-sparklive-barge-aborted", "0") == "1"
-                # Before any await. The sender must not run past the new seam.
-                self._idle_trimmed += self._drop_idle(int(resp.headers.get("x-sparklive-drop-idle", 0)))
+                # Before any other await. The sender must not run past the new seam.
+                if (joined := int(resp.headers.get("x-sparklive-drop-idle", 0))) and self._pending_tail_frames:
+                    await asyncio.wait({self._tail_task})
+                self._idle_trimmed += self._drop_idle(joined)
                 if hdr_barge_aborted:
                     self.pull_chunks_total += 1
                     continue
@@ -2013,7 +2075,7 @@ class GlitterMediaHub:
                             pcm_len > 64 * PCM44_SAMPLES_PER_FRAME * 2):
                         raise ValueError("Invalid progressive speech header")
                     # One audio resample for the entire block, just as with SAL1.
-                    blob = await resp.content.readexactly(pcm_len + FIRST_BATCH_FRAMES * frame_bytes)
+                    blob = await resp.content.readexactly(pcm_len + frame_bytes)
                 elif header[:4] == b"SAL1":
                     blob = await resp.read()
                     if len(blob) != rgb_len + pcm_len:
@@ -2111,7 +2173,7 @@ class GlitterMediaHub:
                     self.detail_read_ms += read_ms
                     self.detail_frames += n_frames
                     self.detail_profiled_frames += int(resp.headers.get("x-glitter-detail-frames", 0))
-                    received = FIRST_BATCH_FRAMES if progressive else n_frames
+                    received = 1 if progressive else n_frames
                     arr = np.frombuffer(blob, dtype=np.uint8, count=received * frame_bytes,
                                         offset=pcm_len if progressive else 0)
                     frames_rgb = arr.reshape(received, side, side, 3)
@@ -2186,8 +2248,8 @@ class GlitterMediaHub:
                     if (p44.size > 0 and (need_webrtc or any(not c.paired and c.pcm_rate != SRC_SR for c in self.ws_clients.values())))
                     else np.zeros(0, dtype=np.int16)
                 )
-                first_n = min(FIRST_BATCH_FRAMES, n_frames)
-                # Micro-batch first 3 frames (~6 ms) so Frame 0 hits the wire immediately, then
+                first_n = 1 if progressive else min(FIRST_BATCH_FRAMES, n_frames)
+                # Micro-batch the first (~6 ms) so Frame 0 hits the wire immediately, then
                 # overlap encoding the remaining frames IN PARALLEL with Glitter's next GPU chunk!
                 head = await loop.run_in_executor(
                     self._encode_pool,
@@ -2378,6 +2440,7 @@ if ENABLE_WEBRTC:
 
         async def recv(self):
             await _keep_time(self, VIDEO_FPS, 1)
+            await _wait_for_pair(self.q)
             arr = self.q.popleft() if self.q else self.hub.last_rgb
             frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
             side = VIDEO_W * (2 if self.hub._detail else 1)
@@ -2406,6 +2469,7 @@ if ENABLE_WEBRTC:
 
         async def recv(self):
             await _keep_time(self, OPUS_SR, OPUS_SAMPLES_PER_PKT)
+            await _wait_for_pair(self.q)
             pcm = self.q.popleft() if self.q else np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
             frame = av.AudioFrame.from_ndarray(pcm.reshape(1, -1), format="s16", layout="mono")
             frame.sample_rate = OPUS_SR
@@ -3631,7 +3695,6 @@ def create_app(
         if motion_manager_key is not None and motion_manager_key in app:
             bridge.motions_for = app[motion_manager_key].inspect_entity_motions
             bridge.learn_gesture = app[motion_manager_key].learn
-            bridge.think_of_gesture = app[motion_manager_key].think_of
             bridge.find_manner = app[motion_manager_key].find_manner
             bridge.voice_profiles = app[DELIVERY_KEY]
     except Exception as exc:

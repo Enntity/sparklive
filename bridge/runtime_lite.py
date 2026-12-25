@@ -7,6 +7,7 @@ import os
 import shlex
 from typing import Any
 
+from .adapters import READ_AHEAD_S
 from .call_contract import CONTRACT
 from .enntity_runtime import EnntityRuntimeAdapter
 
@@ -87,12 +88,14 @@ class LiteAdapter(EnntityRuntimeAdapter):
         if not self.connected or "callPause" not in self.info.get("features", ()):
             return {}
         params = {"sessionId": self._session_id, "id": token, **({"failed": failed} if failed else {})}
-        return await asyncio.wait_for(await self._rpc("session/" + op, params), 4.2 if failed else 1.6)
+        return await asyncio.wait_for(await self._rpc("session/" + op, params), 4.2)
 
     async def warm_prefix(self, **kwargs: Any) -> bool:
         try:
             await self._ready()
-            result = await asyncio.wait_for(await self._rpc("session/warm", {"sessionId": self._session_id}), 3)
+            result = await asyncio.wait_for(await self._rpc("session/warm", {
+                "sessionId": self._session_id, "_meta": {
+                    key: kwargs[name] for key, name in (("enntity/profile", "profile"), ("sparklive/scene", "scene")) if kwargs.get(name)}}), READ_AHEAD_S)
             return bool(result.get("ok"))
         except Exception:
             return False

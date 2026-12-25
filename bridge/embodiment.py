@@ -118,6 +118,18 @@ REGISTER_PROFILES["whisper"] = {
     "cfg_gamma": 1.0,
 }
 
+# How an avatar can sound answering somebody, and when. A mind that knows them writes one in front of its
+# reply, and the scorer picks one for a mind that does not.
+REPLY_TONES: dict[str, str] = {
+    "warm": "at ease: a greeting, small talk, a plain question, thanks, goodbye",
+    "playful": "amused: something funny, silly or embarrassing happened",
+    "excited": "thrilled: they have great news",
+    "soft": "concerned: they are sad, hurt, worried or lost someone",
+    "thoughtful": "pondering: a hard choice or a big question",
+    "curious": "intrigued: a story is starting",
+    "whisper": "caller asks you to whisper",
+}
+
 TONE_TO_DIRECTIVE: dict[str, dict[str, str]] = {
     "warm": {"voice_register": "warm", "cue": "", "followup_cue": ""},
     "smile": {"voice_register": "warm", "cue": "[warm]", "followup_cue": ""},

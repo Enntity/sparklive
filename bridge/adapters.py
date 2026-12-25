@@ -27,6 +27,8 @@ try:
 except ImportError:  # pragma: no cover - allows zero-dep stdlib usage of embodiment & MCP server
     aiohttp = None  # type: ignore[assignment]
 
+READ_AHEAD_S = 60  # an engine reads the next turn ahead once the voice of the last one is made
+
 DEFAULT_VOICE_SYSTEM_PROMPT = (
     "You are speaking live face-to-face in a real-time voice and video conversation. "
     "Keep replies natural, warm, concise, and spoken (usually 1-3 short sentences, no markdown, "
@@ -81,6 +83,8 @@ class BotAdapter:
         history: list[dict[str, str]] | None = None,
         tools: list[dict[str, Any]] | None = None,
         kv_bank: int = 0,
+        profile: str | None = None,
+        scene: str = "",
     ) -> bool:
         return False
 
@@ -237,6 +241,8 @@ class OpenAISSEAdapter(BotAdapter):
         history: list[dict[str, str]] | None = None,
         tools: list[dict[str, Any]] | None = None,
         kv_bank: int = 0,
+        profile: str | None = None,
+        scene: str = "",
     ) -> bool:
         if not self.is_local_glitter:
             return False
@@ -261,7 +267,7 @@ class OpenAISSEAdapter(BotAdapter):
                 self._warm_endpoint(),
                 json=payload,
                 headers=headers,
-                timeout=aiohttp.ClientTimeout(total=3.0),
+                timeout=aiohttp.ClientTimeout(total=READ_AHEAD_S),
             ) as resp:
                 return resp.status == 200
         except Exception:

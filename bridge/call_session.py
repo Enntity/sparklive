@@ -58,6 +58,7 @@ from .embodiment import (
     StreamingSentenceSplitter,
     VISION_ATTENTION_CRITERIA,
     VISION_EMOTION_CRITERIA,
+    REPLY_TONES,
     TONE_TO_DIRECTIVE,
     VOICE_TONE_CRITERIA,
 )
@@ -175,6 +176,14 @@ class DraftTone:
     prior: str = ""
     until: float = 0.0  # when to go without
 
+    def write(self, tone: str) -> bool:
+        """The mind says itself how it means the reply, which needs no vote."""
+        if tone not in REPLY_TONES:
+            return False
+        if self.selected is None:
+            self.status, self.choice, self.confidence, self.backend = "ready", tone, 1.0, "mind"
+        return True
+
     def freeze(self) -> str:
         if self.selected is None:
             self.selected = ""
@@ -208,6 +217,8 @@ _MEANT = {"on": "listens on: a sound of agreement, interest or amusement",
 _MANNER_WAITS = (10.0, 60.0, 300.0)  # before the engine is asked again for a manner it had no time to write
 MOVES_ASKED = 6  # The engine turns down a longer question. With these, 240 characters of talk fit
 
+FOLLOW_EVERY_S = 2.0  # how often the face follows them. A reply waits for the look that takes
+LISTEN_EVERY_S = .06  # how often the caller's words so far are looked at
 SCENE_ARRIVES = 12.0  # seconds a painted scene has before its story is told without it
 
 
@@ -243,6 +254,11 @@ def plain_words(text: str) -> list[str]:
     return re.findall(r"\w+", re.sub(r"['’-]", "", text.lower()))
 
 
+def letters(text: str) -> str:
+    """Its words without the spaces, where hearing the same twice may differ."""
+    return "".join(plain_words(text))
+
+
 @dataclass
 class Reply:
     """What the avatar has been given to say to one turn, and how much voice had been sent before it."""
@@ -274,6 +290,23 @@ class Reply:
 
 
 @dataclass
+class Stage:
+    """A first phrase that is given its voice before anybody may hear it."""
+    id: str = ""  # none, not begun
+    phrase: str = ""  # as the mind wrote it
+    text: str = ""
+    register: str = ""
+    payload: dict | None = None
+    direction: tuple[tuple[str, str, str], SpeechSegmentPlan] | None = None
+    delivery: DraftTone | None = None
+    ack: asyncio.Event = field(default_factory=asyncio.Event)
+    outcome: str = "not_started"
+    started_at: float = 0.0
+    task: asyncio.Task[Any] | None = None
+    commit: asyncio.Task[Any] | None = None  # it goes to the live queue
+
+
+@dataclass
 class SpeculativeDraft:
     """In-flight eager turn draft: runs STT + tone + LLM streaming while holding TTS & tools."""
 
@@ -282,6 +315,9 @@ class SpeculativeDraft:
     ready_evt: asyncio.Event = field(default_factory=asyncio.Event)
     queue: asyncio.Queue[BotEvent | None] = field(default_factory=asyncio.Queue)
     task: asyncio.Task[Any] | None = None
+    check: asyncio.Task[Any] | None = None  # whether these are all the words, asked when the caller pauses
+    paused: asyncio.Event = field(default_factory=asyncio.Event)  # they are, so far
+    successor: SpeculativeDraft | None = None  # answers the rest of them too
     tone_task: asyncio.Task[str] | None = None
     delivery: DraftTone | None = None
     user_text: str = ""
@@ -301,19 +337,16 @@ class SpeculativeDraft:
     preview_state: str = "none"
     preview_turn_id: str = ""
     missing_at_commit: str = ""
-    stage_id: str = ""
-    staged_text: str = ""
-    staged_register: str = ""
-    staged_payload: dict | None = None
-    staged_direction: tuple[tuple[str, str, str], SpeechSegmentPlan] | None = None
+    stage: Stage = field(default_factory=lambda: Stage())  # the voice of its first phrase
+    before: Stage | None = None  # that of the draft it replaces, in case it begins the same
     recent_tone: str = ""
     entity: str = ""
     promoted: bool = False
-    stage_ack: asyncio.Event = field(default_factory=asyncio.Event)
-    stage_outcome: str = "not_started"
-    stage_started_at: float = 0.0
-    staged_started: bool = False
-    stage_task: asyncio.Task[Any] | None = None
+
+    def hear(self, stt: dict[str, Any]) -> None:
+        self.user_text = stt["text"]
+        if isinstance(stt.get("prosody"), dict):
+            self.prosody_raw = dict(stt["prosody"])
 
 
 def local_session_owner(req: web.Request) -> bool:
@@ -386,8 +419,7 @@ class VoiceCallBridge:
         self._recent_reactions: deque[str] = deque(maxlen=2)
         self._surprise_at = 0.0  # when the next gesture nobody asked for may come
         self._shown: set[str] = set()  # those that came on this call
-        self._fresh = ""  # one that was filmed when its moment had passed
-        self._lately: deque[str] = deque(maxlen=12)  # the last exchanges, while a call is on
+        self._lately: deque[str] = deque(maxlen=2)  # the last exchanges, while a call is on
         self._call_profile: str | None = None
         self._call_owner: web.WebSocketResponse | None = None
         self._http_active = False
@@ -410,7 +442,9 @@ class VoiceCallBridge:
         )
         self._partial_enabled = os.getenv("SPARKLIVE_INTERIM_STT", "1") == "1"
         self._partial_started = 0.
+        self._listened_at = 0.
         self._heard = ""  # the mood the caller's words have so far
+        self._tone_from: Any = None  # the mind that says how it means its replies
         self._said = ""  # the last thing the avatar said
         self._partial_task = None
         self._audible_at = 0.0  # when the assistant's voice last went out
@@ -430,9 +464,12 @@ class VoiceCallBridge:
         self._turn_task: asyncio.Task[Any] | None = None
         self._gestured: asyncio.Task[Any] | None = None  # the last turn that made a gesture
         self._staging: asyncio.Task[Any] | None = None  # until the last one that must not be cut off has been on screen
+        self._asked_to_see: asyncio.Task[Any] | None = None  # the last of those, which an answer waits for as well
         self.gesture_arrives = 2.5  # seconds. A line or an idle clip ends before it
         self._cancel_event: asyncio.Event | None = None
         self._spec_draft: SpeculativeDraft | None = None
+        self._ahead: asyncio.Task[Any] | None = None  # the last voice that was made before its turn
+        self._taking_back: asyncio.Task[Any] | None = None  # one that was not wanted after all
         self._stage_counter: int = 0
         self._barge_epoch: int = 0
         self._speaking_live: bool = False
@@ -451,7 +488,6 @@ class VoiceCallBridge:
         self.voice_profiles: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
         self.motions_for: Any = None  # slug -> motion inventory (studio), set by the gateway
         self.learn_gesture: Any = None  # slug, name, description -> clip to play (studio), set by the gateway
-        self.think_of_gesture: Any = None  # who, what was just said, gestures it has -> (name, description), or None
         self.find_manner: Any = None  # slug, persona -> how it comes across on a call (studio), set by the gateway
         self._learning: set[tuple[str, str]] = set()
         self._moves: list[str] | None = None  # the gestures of an avatar that can learn others
@@ -464,6 +500,7 @@ class VoiceCallBridge:
         self._dreamt: dict[str, str] = {}  # which kind each one is
         self._reply: Reply | None = None  # the one being spoken
         self._weighing: asyncio.Task[bool] | None = None  # was that sound an interruption?
+        self._reading_ahead: asyncio.Task[bool] | None = None
         # The last one it set out to learn in this call, and whether it did (None: still at it), until the mind has been told.
         self._learned: dict[str, Any] = {}
         self._times_told = 0
@@ -736,13 +773,14 @@ class VoiceCallBridge:
             pass
         return "default"
 
-    async def _cancel_staged_remote(self, stage_id: str) -> None:
+    async def _tell_stage(self, what: str, stage_id: str) -> None:
+        """`cancel` it, or `keep` it: its voice goes before the rest of the reply, which is still being written."""
         if not stage_id:
             return
         try:
             http = await self._session()
             async with http.post(
-                f"{self.engine_url}/v1/live/cancel_staged",
+                f"{self.engine_url}/v1/live/{what}_staged",
                 json={"stage_id": stage_id},
                 timeout=aiohttp.ClientTimeout(total=2.0),
             ):
@@ -755,20 +793,136 @@ class VoiceCallBridge:
         self._spec_draft = None
         if draft is None:
             return
-        if self._reserve_for_preview() and hasattr(self.hub, "reserve_draft_window"):
-            self.hub.reserve_draft_window(False)
+        self._reserve(False)
+        self._drop_draft(draft)
+        _ = reason
+
+    def _drop_draft(self, draft: SpeculativeDraft) -> None:
         draft.cancel_event.set()
+        if draft.check is not None and draft.check is not asyncio.current_task():
+            draft.check.cancel()
         if draft.preview_turn_id:
             self._track_aux(self.adapter.cancel_preview(draft.preview_turn_id))
-        if draft.stage_task and not draft.stage_task.done():
-            draft.stage_task.cancel()
-        if draft.staged_started and draft.stage_id:
-            self._track_aux(self._cancel_staged_remote(draft.stage_id))
+        for stage in (draft.stage, draft.before):
+            self._drop_stage(stage)
         if draft.task and not draft.task.done():
             draft.task.cancel()
         if draft.tone_task and not draft.tone_task.done():
             draft.tone_task.cancel()
-        _ = reason
+
+    def _drop_stage(self, stage: Stage | None) -> None:
+        if stage is None or stage.outcome == "committed":
+            return
+        if stage.task and not stage.task.done():
+            stage.task.cancel()
+        if stage.commit is not None:
+            self._taking_back = self._track_aux(self._take_back(stage.commit))
+        elif stage.id:
+            self._track_aux(self._tell_stage("cancel", stage.id))
+
+    def _begins_the_same(self, draft: SpeculativeDraft, phrase: str, tone: str, role: str) -> bool:
+        """A reply to a few words more often begins like the one before it, whose voice is there already."""
+        stage, draft.before = draft.before, None
+        if stage is None or stage.phrase != phrase or stage.outcome not in ("in_flight", "ready"):
+            if stage and stage.task:
+                stage.task.cancel()  # the engine puts the next one in its place
+            return False
+        draft.stage, draft.delivery = stage, stage.delivery
+        if stage.direction:
+            stage.direction = ((phrase, tone, role), stage.direction[1])
+        self._track_aux(self._tell_stage("keep", stage.id))
+        self._speak_ahead(draft)
+        return True
+
+    async def _commit_stage(self, draft: SpeculativeDraft, mood: str) -> dict[str, Any]:
+        async with (await self._session()).post(
+            f"{self.engine_url}/v1/live/commit_staged",
+            json={"stage_id": draft.stage.id, "text": draft.stage.text, "mood": mood},
+            timeout=aiohttp.ClientTimeout(total=5.0),
+        ) as response:
+            if response.status != 200:
+                raise RuntimeError("Unknown speech commit status")
+            data = await response.json()
+        if not isinstance(data.get("committed"), bool):
+            raise RuntimeError("Missing speech commit status")
+        if data["committed"] and hasattr(self.hub, "trim_idle_for_speech_onset"):
+            self.hub.trim_idle_for_speech_onset()
+        return data
+
+    def _give_voice(self, stage: Stage) -> None:
+        self._stage_counter += 1
+        stage.id = f"stg_{self._stage_counter}_{int(time.monotonic() * 1000)}"
+        stage.started_at = time.monotonic()
+        stage.outcome = "in_flight"
+
+        async def _post() -> None:
+            try:
+                async with (await self._session()).post(
+                    f"{self.engine_url}/v1/live/stage_speak",
+                    json={**stage.payload, "stage_id": stage.id, "notify_prefill": True},
+                    timeout=aiohttp.ClientTimeout(total=10.0),
+                ) as response:
+                    # New engines acknowledge prefill before generating the full
+                    # first chunk. Older engines only return the final JSON.
+                    if (stage.outcome == "in_flight" and response.status == 200
+                            and response.headers.get("X-SparkLive-Stage") == "ready"):
+                        stage.outcome = "ready"
+                        if self._spec_draft is not None and self._spec_draft.stage is stage:
+                            self._speak_ahead(self._spec_draft)
+                        stage.ack.set()
+                    data = await response.json() if response.status == 200 else {}
+                    if stage.outcome != "in_flight":
+                        return
+                    if data.get("staged"):
+                        stage.outcome = "ready"
+                    else:
+                        stage.outcome = data.get("reason") or f"http_{response.status}"
+            except Exception:
+                if stage.outcome == "in_flight":
+                    stage.outcome = "stage_error"
+            finally:
+                stage.ack.set()
+
+        stage.task = self._track_aux(_post())
+
+    async def _not_yet(self, draft: SpeculativeDraft) -> None:
+        """The caller is not done, and the line was on its way out. It may still be the answer: have it ready again."""
+        spent, draft.stage = draft.stage, Stage()
+        self._drop_stage(spent)
+        await asyncio.wait({self._taking_back})
+        if not (draft.stage.id or draft.promoted or draft.cancel_event.is_set()):
+            draft.stage = replace(spent, ack=asyncio.Event(), commit=None)
+            self._give_voice(draft.stage)
+
+    def _speak_ahead(self, draft: SpeculativeDraft) -> None:
+        """Voice and face take most of a second to make, more than the pause that ends a turn. They are made during
+        it, and the hub shows none of them before the turn is over."""
+        due = self.fast_vad.ends_in()
+        if (draft is not self._spec_draft or not due or not draft.paused.is_set() or draft.stage.outcome != "ready"
+                or draft.stage.commit is not None or not hasattr(self.hub, "hold_voice")):
+            return
+        self.hub.hold_voice(due)
+        draft.stage.commit = self._ahead = self._track_aux(self._commit_stage(draft, draft.stage.payload.get("mood", "")))
+
+        async def _give_up() -> None:
+            await asyncio.sleep(due + 1)
+            if draft is self._spec_draft:  # the microphone went silent, and nobody will say that it is over
+                self._cancel_speculative_draft(reason="no_end")
+
+        self._track_aux(_give_up())
+
+    async def _take_back(self, commit: asyncio.Task[Any]) -> None:
+        """Nobody has heard the line. The avatar goes on as if it had never been about to speak."""
+        await asyncio.wait({commit})
+        self.hub.silence_audio_queues()
+        await self._silence_engine()
+
+    async def _silence_engine(self) -> None:
+        try:
+            await (await self._session()).post(
+                f"{self.engine_url}/v1/live/barge_in", json={"keep_history": True}, timeout=aiohttp.ClientTimeout(total=2.0))
+        except Exception:
+            pass
 
     async def barge_in(self, *, reason: str = "user_interrupt") -> None:
         """Stop foreground speech & cancel active reply WITHOUT killing background tool tasks.
@@ -810,15 +964,10 @@ class VoiceCallBridge:
                     self.history[-2:] = []
                 self.history += [turn for turn in ({"role": "user", "content": reply.user_text}, reply.answer(heard))
                                  if turn["content"] or turn.get("did")]
-        try:
-            http = await self._session()
-            await http.post(
-                f"{self.engine_url}/v1/live/barge_in",
-                json={"keep_history": True},
-                timeout=aiohttp.ClientTimeout(total=2.0),
-            )
-        except Exception:
-            pass
+        if self._ahead is not None and not self._ahead.done():
+            await asyncio.wait({self._ahead}, timeout=.12)  # its voice must not start after this
+        await self._silence_engine()
+        self._fire_kv_warm()  # there is time while they talk
         print(
             f"[call] barge_in reason={reason} keep_history=1 has_hist={int(self._drama_has_history)}",
             flush=True,
@@ -996,13 +1145,7 @@ class VoiceCallBridge:
                 "questions": {"voiceTone": {
                     "type": "choice",
                     "instructions": f"How would {self._like()} look and sound answering this?",
-                    "criteria": {"warm": "at ease: a greeting, small talk, a plain question, thanks, goodbye",
-                                 "playful": "amused: something funny, silly or embarrassing happened",
-                                 "excited": "thrilled: they have great news",
-                                 "soft": "concerned: they are sad, hurt, worried or lost someone",
-                                 "thoughtful": "pondering: a hard choice or a big question",
-                                 "curious": "intrigued: a story is starting",
-                                 "whisper": "caller asks you to whisper"},
+                    "criteria": REPLY_TONES,
                 }},
             }
             async with http.post(f"{self.engine_url}/v1/systemone", json=payload,
@@ -1029,8 +1172,12 @@ class VoiceCallBridge:
 
     async def _read_reply(self, user_text: str, hint: str, delivery: DraftTone, line: str) -> None:
         """What the avatar is about to say tells best how to look and sound saying it. A mind still writing
-        the rest of it holds up the vote, so it is asked again, for no longer than anybody would notice."""
-        delivery.until = delivery.until or time.monotonic() + .22
+        the rest of it holds up the vote, so it is asked again, for no longer than anybody would notice.
+        A mind that says so itself leaves no question open when it does not."""
+        if delivery.backend == "mind":
+            self._tone_from = self.adapter
+            return
+        delivery.until = delivery.until or time.monotonic() + (0 if self._tone_from is self.adapter else .22)
         while delivery.selected is None and (left := delivery.until - time.monotonic()) > 0:
             try:
                 await asyncio.wait_for(self._classify_draft(user_text, hint, delivery, reply=line), left)
@@ -1076,9 +1223,9 @@ class VoiceCallBridge:
             if self._feature("shortSpokenTurns"):
                 minimum, clause = 64, 88
             elif self._direct_delivery():
-                # Use the same breath boundary for staging and live synthesis.
-                # Keep a trailing fragment with the clause that precedes it.
-                minimum, clause, tail = 32, 42, 12
+                # The first phrase gets its voice while the caller still speaks, so it has to be short to be
+                # ready in time. The rest is made while that is heard. Staging and live synthesis split alike.
+                minimum, clause, tail = 10, 28, 12
             return StreamingSentenceSplitter(first_min_chars=minimum, first_clause_chars=max(clause, limit),
                                              min_clause_tail=tail, join_short=True)
         if policy(self.adapter).get("preview") == "draft" and limit:
@@ -1218,15 +1365,7 @@ class VoiceCallBridge:
                 warmed_voice = r.status == 200
         except Exception:
             pass
-        if self.config.get("enable_kv_warm", True) and getattr(self.adapter, "supports_warm", False):
-            identity = str(self.config.get("identity") or "") if self.adapter is self.agent_ws else ""
-            tools_snap = self._tools()
-            warmed_kv = await self.adapter.warm_prefix(
-                system_hint=identity,
-                history=list(self.history),
-                tools=tools_snap or None,
-                kv_bank=0,
-            )
+        warmed_kv = await self._read_ahead()
         if ((self._can_direct_draft(entity) or self._runtime_classifier() == "qwen4-bank2")
                 and not self._is_user_speaking() and not self._is_assistant_playing()
                 and self._spec_draft is None):
@@ -1235,47 +1374,89 @@ class VoiceCallBridge:
             self._track_aux(self._classify_draft("Hello.", "", DraftTone()))
         return {"ok": True, "entity": entity, "warmed_voice": warmed_voice, "warmed_kv": warmed_kv}
 
-    def _start_speculative_draft(self, wav_bytes: bytes) -> None:
-        """Kick off STT + tone + LLM streaming speculatively at `eager_end`, holding TTS & tools."""
+    async def _transcribe(self, wav: bytes, timeout: float) -> dict[str, Any]:
+        async with (await self._session()).post(
+            f"{self.engine_url}/v1/audio/transcriptions", data=wav, headers={"Content-Type": "audio/wav"},
+            timeout=aiohttp.ClientTimeout(total=timeout),
+        ) as response:
+            if response.status != 200:
+                raise RuntimeError(f"stt_http_{response.status}")
+            stt = await response.json()
+        return {**stt, "text": str(stt.get("text") or "").strip()}
+
+    async def _words_so_far(self, pcm: bytes, timeout: float) -> dict[str, Any]:
+        """The recognizer tells a last word by the silence after it, so it is given some without waiting for it."""
+        return await self._transcribe(pcm16k_to_wav(pcm + bytes(32 * 400), 16000), timeout)
+
+    def _reserve(self, on: bool) -> None:
+        """Keep the GPU free for a reply, or no longer."""
+        if self._reserve_for_preview() and hasattr(self.hub, "reserve_draft_window"):
+            self.hub.reserve_draft_window(on)
+
+    def _new_draft(self) -> SpeculativeDraft:
+        before = None
+        if (old := self._spec_draft) is not None and old.stage.commit is None:
+            if old.stage.id:
+                before, old.stage = old.stage, Stage()
+            else:
+                before, old.before = old.before, None
         self._cancel_speculative_draft(reason="superseded")
+        self._stop_reading_ahead()
+        self._spec_draft = SpeculativeDraft(cancel_event=asyncio.Event(), before=before)
+        return self._spec_draft
+
+    def _start_speculative_draft(self, wav_bytes: bytes) -> None:
+        """The caller pauses, maybe for good. A reply to just what they said may be under way already, and can now
+        be given a voice. Tools still wait for the end of the turn."""
         if not self.config.get("enable_eager_drafting", True):
             return
-        cancel_ev = asyncio.Event()
-        draft = SpeculativeDraft(cancel_event=cancel_ev)
-        self._spec_draft = draft
-        if self._reserve_for_preview() and hasattr(self.hub, "reserve_draft_window"):
-            self.hub.reserve_draft_window(True)
+        draft = self._spec_draft or self._new_draft()
+        self._reserve(True)
+        draft.check = self._track_aux(self._hear_out(draft, wav_bytes))
+
+    async def _hear_out(self, draft: SpeculativeDraft, wav_bytes: bytes) -> None:
+        try:
+            stt = await self._transcribe(wav_bytes, 15.0)
+            stt["text"] = await self._by_name(stt["text"])
+            draft = draft.successor or draft
+        except Exception as exc:
+            draft.stt_error = str(exc) or type(exc).__name__
+            draft.ready_evt.set()
+            await draft.queue.put(None)
+            return
+        if draft.cancel_event.is_set():
+            return
+        if draft.task is not None and letters(stt["text"]) != letters(draft.user_text):
+            heard, promoted = draft, draft.promoted
+            draft = heard.successor = SpeculativeDraft(cancel_event=asyncio.Event()) if promoted else self._new_draft()
+            if promoted:  # the turn is over already
+                self._drop_draft(heard)
+                draft.promoted = True
+                draft.confirmed.set()
+            else:
+                self._reserve(True)
+        draft.stt_done_at = time.monotonic()
+        draft.stt_engine_ms = stt.get("total_ms")
+        if draft.task is None:
+            self._think(draft, stt)
+        else:
+            draft.hear(stt)
+        draft.paused.set()
+        self._speak_ahead(draft)
+
+    def _think(self, draft: SpeculativeDraft, stt: dict[str, Any]) -> None:
+        """Have the mind write a reply to these words. Its voice waits for a pause, its tools for the turn's end."""
+        cancel_ev = draft.cancel_event
+        draft.hear(stt)
 
         async def _run_draft() -> None:
             try:
                 http = await self._session()
-                async with http.post(
-                    f"{self.engine_url}/v1/audio/transcriptions",
-                    data=wav_bytes,
-                    headers={"Content-Type": "audio/wav"},
-                    timeout=aiohttp.ClientTimeout(total=15.0),
-                ) as r:
-                    if r.status != 200:
-                        draft.stt_error = f"stt_http_{r.status}"
-                        draft.ready_evt.set()
-                        await draft.queue.put(None)
-                        return
-                    stt = await r.json()
-                if cancel_ev.is_set():
-                    draft.ready_evt.set()
-                    await draft.queue.put(None)
-                    return
-                draft.stt_done_at = time.monotonic()
-                draft.stt_engine_ms = stt.get("total_ms")
-                draft.user_text = await self._by_name(str(stt.get("text") or "").strip())
-                if isinstance(stt.get("prosody"), dict):
-                    draft.prosody_raw = dict(stt["prosody"])
+                if draft.prosody_raw is not None:
                     draft.prosody_obs = self.embodiment.prosody.observe(
                         draft.prosody_raw, text=draft.user_text, update_baseline=False
                     )
                 if not draft.user_text:
-                    draft.ready_evt.set()
-                    await draft.queue.put(None)
                     return
 
                 draft.delivery_hint = self.embodiment.format_delivery_hint(draft.prosody_obs)
@@ -1326,7 +1507,8 @@ class VoiceCallBridge:
                     if draft.promoted:
                         return
                     if (
-                        draft.staged_started
+                        draft.stage.id
+                        or self._begins_the_same(draft, seg0, stage_explicit_tone, stage_role)
                         or cancel_ev.is_set()
                         or self._barge_epoch != stage_barge_epoch
                         or not seg0.strip()
@@ -1359,51 +1541,21 @@ class VoiceCallBridge:
                     if stage_role and draft.delivery is not None:
                         # Q4 and the caller snapshot are frozen for this draft. Keep
                         # the decision separate from mutable voice and history policy.
-                        draft.staged_direction = ((seg0, stage_explicit_tone, stage_role), plan0)
+                        draft.stage.direction = ((seg0, stage_explicit_tone, stage_role), plan0)
                         plan0 = replace(plan0)
                     plan0 = self._finalize_speech_plan(plan0, entity=entity)
                     if not plan0.text:
                         return
-                    self._stage_counter += 1
-                    stage_id = f"stg_{self._stage_counter}_{int(time.monotonic() * 1000)}"
-                    draft.stage_id = stage_id
-                    draft.staged_text = plan0.text
-                    draft.staged_register = plan0.voice_register
-                    draft.stage_started_at = time.monotonic()
-                    draft.stage_outcome = "in_flight"
-                    draft.staged_started = True
-                    payload0 = plan0.to_speak_payload(entity, queue=False)
-                    draft.staged_payload = payload0.copy()
-                    payload0["stage_id"] = stage_id
-                    payload0["notify_prefill"] = True
-
-                    async def _post_stage() -> None:
-                        try:
-                            async with http.post(
-                                f"{self.engine_url}/v1/live/stage_speak",
-                                json=payload0,
-                                timeout=aiohttp.ClientTimeout(total=10.0),
-                            ) as response:
-                                # New engines acknowledge prefill before generating the full
-                                # first chunk. Older engines only return the final JSON.
-                                if (draft.stage_outcome == "in_flight" and response.status == 200
-                                        and response.headers.get("X-SparkLive-Stage") == "ready"):
-                                    draft.stage_outcome = "ready"
-                                    draft.stage_ack.set()
-                                data = await response.json() if response.status == 200 else {}
-                                if draft.stage_outcome != "in_flight":
-                                    return
-                                if data.get("staged"):
-                                    draft.stage_outcome = "ready"
-                                else:
-                                    draft.stage_outcome = data.get("reason") or f"http_{response.status}"
-                        except Exception:
-                            if draft.stage_outcome == "in_flight":
-                                draft.stage_outcome = "stage_error"
-                        finally:
-                            draft.stage_ack.set()
-
-                    draft.stage_task = self._track_aux(_post_stage())
+                    if self._taking_back is not None:
+                        await asyncio.wait({self._taking_back})
+                    if draft.promoted or cancel_ev.is_set() or self._barge_epoch != stage_barge_epoch:
+                        return
+                    stage = draft.stage
+                    stage.phrase, stage.delivery = seg0, draft.delivery
+                    stage.text = plan0.text
+                    stage.register = plan0.voice_register
+                    stage.payload = plan0.to_speak_payload(entity, queue=False)
+                    self._give_voice(stage)
 
                 if policy(self.adapter).get("disconnect") == "detach":
                     # Only a capability-gated, read-only projection may run before
@@ -1453,10 +1605,10 @@ class VoiceCallBridge:
                     if draft.first_token_at <= 0.0 and ev.kind in ("text_delta", "tool_call"):
                         draft.first_token_at = time.monotonic()
                     await draft.queue.put(ev)
-                    if ev.kind == "text_delta" and ev.text and not draft.staged_started and not stage_aborted_for_tool:
+                    if ev.kind == "text_delta" and ev.text and not draft.stage.id and not stage_aborted_for_tool:
                         if stage_role and ev.meta.get("opening"):
                             stage_role = ev.meta["opening"]
-                        if ev.tone:
+                        if ev.tone and not (draft.delivery and self._direct_delivery() and draft.delivery.write(ev.tone)):
                             stage_explicit_tone = ev.tone
                         parts = stage_splitter.push(ev.text)
                         # Q4 can send the punctuation one decode before EOS.
@@ -1468,14 +1620,14 @@ class VoiceCallBridge:
                         if parts:
                             await _maybe_stage_seg0(parts[0])
                     elif ev.kind == "tool_call":
-                        if not draft.staged_started:
+                        if not draft.stage.id:
                             for seg0 in stage_splitter.flush():
                                 await _maybe_stage_seg0(seg0)
                                 break
                         stage_aborted_for_tool = True
                     elif ev.kind in ("speech_complete", "turn_end"):
                         # Speech can be fully drafted before the user confirms a short turn.
-                        if not draft.staged_started and not stage_aborted_for_tool:
+                        if not draft.stage.id and not stage_aborted_for_tool:
                             for seg0 in stage_splitter.flush():
                                 await _maybe_stage_seg0(seg0)
                                 break
@@ -1495,9 +1647,8 @@ class VoiceCallBridge:
 
     async def _handle_turn_events(self, events: list[TurnEvent]) -> None:
         for ev in events:
-            if ev.kind in ("speech_start", "turn_end", "eager_end"):
-                if ev.kind != "eager_end":  # a breath must not postpone the next caption
-                    self._partial_started = time.monotonic()
+            if ev.kind in ("speech_start", "turn_end"):
+                self._partial_started = time.monotonic()
                 if self._partial_task is not None:
                     self._partial_task.cancel()
                     self._partial_task = None
@@ -1513,6 +1664,7 @@ class VoiceCallBridge:
                 self._drop_pause()
                 self._heard = ""
                 self._cancel_speculative_draft(reason="speech_start")
+                self._listened_at = time.monotonic()
                 if self._is_assistant_playing() or (self._turn_task and not self._turn_task.done()):
                     await self.barge_in(reason="mic_barge_in")
                 else:
@@ -1532,7 +1684,16 @@ class VoiceCallBridge:
                         pcm += bytes(32 * max(0, 240 - max(0, silence)))
                     self._start_speculative_draft(pcm16k_to_wav(pcm, 16000))
             elif ev.kind == "turn_resumed":
-                self._cancel_speculative_draft(reason="turn_resumed")
+                draft = self._spec_draft
+                if draft is not None and draft.task is not None:
+                    draft.paused.clear()  # a breath: what is written may still answer it
+                    self._reserve(False)
+                    if draft.check is not None:
+                        draft.check.cancel()
+                    if draft.stage.commit is not None:
+                        self._track_aux(self._not_yet(draft))
+                else:
+                    self._cancel_speculative_draft(reason="turn_resumed")
                 await self.broadcast({"type": "turn.resumed", "source": ev.source, **ev.meta})
             elif ev.kind == "turn_end":
                 draft = self._spec_draft
@@ -1540,8 +1701,8 @@ class VoiceCallBridge:
                     self._spec_draft = None
                     draft.promoted = True
                     draft.confirmed.set()
-                    if not draft.staged_started:
-                        draft.stage_outcome = "no_lead"
+                    if not draft.stage.id:
+                        draft.stage.outcome = "no_lead"
                         draft.missing_at_commit = (
                             "transcript" if not draft.stt_done_at else
                             "preview_" + draft.preview_state if draft.preview_state != "none" else
@@ -1558,15 +1719,10 @@ class VoiceCallBridge:
                         )
 
     async def _overheard(self) -> str | None:
-        """The words so far of a sound made over the avatar's voice, None if nobody can tell. The silence after it
-        is what the recognizer needs to tell a short one."""
+        """The words so far of a sound made over the avatar's voice, None if nobody can tell."""
         try:
-            async with (await self._session()).post(
-                f"{self.engine_url}/v1/audio/transcriptions", data=pcm16k_to_wav(self.fast_vad.sound() + bytes(32 * 400), 16000),
-                headers={"Content-Type": "audio/wav"}, timeout=aiohttp.ClientTimeout(total=.3),
-            ) as response:
-                return str((await response.json()).get("text") or "").strip() if response.status == 200 else None
-        except (asyncio.TimeoutError, aiohttp.ClientError, ValueError):
+            return (await self._words_so_far(self.fast_vad.sound(), .3))["text"]
+        except (asyncio.TimeoutError, aiohttp.ClientError, ValueError, RuntimeError):
             return None
 
     async def _weigh(self, ev: TurnEvent) -> bool:
@@ -1650,32 +1806,43 @@ class VoiceCallBridge:
         events = self.fast_vad.push_pcm(pcm_bytes, playing=playing)
         await self._handle_turn_events(events)
         if (self._partial_enabled and self._direct_delivery() and self._call_owner is not None
-                and not playing and self._spec_draft is None and self.fast_vad.in_turn
-                and time.monotonic() - self._partial_started >= .46
+                and not playing and self.fast_vad.in_turn
+                and time.monotonic() - self._partial_started >= LISTEN_EVERY_S
                 and (self._partial_task is None or self._partial_task.done())):
             sample = self.fast_vad.partial_audio()
             if sample:
                 self._partial_started = time.monotonic()
-                self._partial_task = self._track_aux(self._caption_partial(self._call_owner, sample))
+                self._partial_task = self._track_aux(self._keep_up(self._call_owner, sample))
 
-    async def _caption_partial(self, ws, sample):
-        """Temporary local captions only. Never send partial words to the mind or transcript."""
+    async def _keep_up(self, ws, sample):
+        """What the caller has said so far: they see it, and a reply to it is begun, because they often say no more.
+        Nobody else hears of either."""
         try:
-            http = await self._session()
-            async with http.post(
-                f"{self.engine_url}/v1/audio/transcriptions", data=pcm16k_to_wav(sample, 16000),
-                headers={"Content-Type": "audio/wav"}, timeout=aiohttp.ClientTimeout(total=.24),
-            ) as response:
-                if response.status != 200:
-                    return
-                text = str((await response.json()).get("text") or "").strip()
-            if (text and ws is self._call_owner and not ws.closed and self.fast_vad.in_turn
-                    and not self.fast_vad.eager_pending and self._partial_task is asyncio.current_task()):
-                await ws.send_json(wire_event(ws, {"type": "user.partial", "text": text}))
-                entity = await self._resolve_entity()
-                if len(text.split()) >= 4 and self._can_direct_draft(entity):
-                    self._track_aux(self._listen_along(text, entity))
-        except (asyncio.TimeoutError, aiohttp.ClientError, ConnectionError, ValueError):
+            stt = await self._words_so_far(sample, .24)
+            text = stt["text"] = await self._by_name(stt["text"])
+            draft, pause = self._spec_draft, self.fast_vad.eager_pending
+            if not (text and ws is self._call_owner and not ws.closed and self.fast_vad.in_turn
+                    and self._partial_task is asyncio.current_task()
+                    and not (pause and (draft is None or draft.check is None or draft.check.done()))):
+                return
+            if draft is not None and letters(draft.user_text).startswith(letters(text)):
+                return  # nothing new. Fewer words were only heard worse: nobody can unsay one
+            if self._early_call() and policy(self.adapter).get("preview") == "draft":
+                # The caller may have paused meanwhile. Whether these are all the words is still being checked.
+                check = draft.check if pause else None
+                if check:
+                    draft.check = None
+                new = self._new_draft()
+                if check:
+                    draft.successor, new.check = new, check
+                    self._reserve(True)
+                self._think(new, stt)
+            await ws.send_json(wire_event(ws, {"type": "user.partial", "text": text}))
+            entity = await self._resolve_entity()
+            if time.monotonic() - self._listened_at >= FOLLOW_EVERY_S and len(text.split()) >= 4 and self._can_direct_draft(entity):
+                self._listened_at = time.monotonic()
+                self._track_aux(self._listen_along(text, entity))
+        except (asyncio.TimeoutError, aiohttp.ClientError, ConnectionError, ValueError, RuntimeError):
             pass
 
     def _on_external_agent_event(self, msg: dict[str, Any]) -> None:
@@ -1713,14 +1880,15 @@ class VoiceCallBridge:
                     if self.hub:
                         self.hub.begin_scene_transition(live_world=False, engine_scene_gen=int((await r.json()).get("scene_gen") or 0))
                     await self.broadcast({"type": "call.scene", "show": show, "stage": "home"})
-                    return
-            if self.hub:
-                self.hub.note_async_scene_staging()
+                elif self.hub:
+                    self.hub.note_async_scene_staging()
             until = time.monotonic() + self.dream_seconds
-            while self.hub and self._dream == name and self._active_scene() != name:
+            while self.hub and self._dream == wanted and (self._scene_words() if home else self._active_scene() != name):
                 if time.monotonic() > until:
                     raise RuntimeError("it never appeared")
                 await asyncio.sleep(0.1)
+            if call is self._call_owner and self._dream == wanted:
+                self._fire_kv_warm()  # what they see now is part of the next turn
         except Exception as exc:
             print(f"[call] dream: {exc}", flush=True)
             if call is self._call_owner and self._dream == wanted:
@@ -1759,7 +1927,7 @@ class VoiceCallBridge:
             await self._direct(gesture=clip, asked=True, mood="warm")  # whatever was sad is over
             if hasattr(self.hub, "trim_idle_for_gesture"):
                 self.hub.trim_idle_for_gesture()
-            self._staging = self._track_aux(self._watch(clip))
+            self._staging = self._asked_to_see = self._track_aux(self._watch(clip))
             if waited:
                 self._learned = {"name": gesture, "learned": True}
                 await self.broadcast({"type": "call.gesture", "name": gesture, "stage": "ready"})
@@ -1916,57 +2084,28 @@ class VoiceCallBridge:
             await self._choose_motion(ws, said)
 
     async def _surprise(self, ws: web.WebSocketResponse) -> bool:
-        """Once in a while the moment can take a gesture nobody expects. The avatar's mind then says what it would
-        do, beside the conversation: something it can do already, or something new, which is filmed while they go on
-        and waits until it fits. The conversation itself hears of it when it is seen. It would announce it, and slower."""
+        """Once in a while the moment can take a gesture nobody expects, one the avatar learned before. A new one is
+        only filmed when somebody asks for it: the chip that films is the one that listens, thinks and talks."""
         avatar, gap, now = self._avatar(), self._surprise_gap(), time.monotonic()
-        if (not gap or not self.think_of_gesture or not avatar.get("learnsGestures") or self._learning or self._scene_words()
-                or now < self._surprise_at and not self._fresh):
+        choices = {g: g.replace("-", " ") for g in avatar.get("learned") or ()
+                   if g not in (avatar.get("working") or {}) and g not in self._shown}
+        if not gap or not choices or now < self._surprise_at or self._scene_words():
             return False
-        said, current = "\n".join([*self._lately][-2:]), self._moment(ws)
-        entity, loop = await self._resolve_entity(), asyncio.get_running_loop()
-        if now < self._surprise_at:  # one was ready too late
-            votes = await self._vote(said, {"no": "no, they have moved on, or it is a serious moment", "yes": "yes, it is still what they talk about"},
-                                     f"Does a prank with the hands, '{self._fresh}', fit what was said last?")
-            return votes.get("yes", 0) > .5 and current() and await self._by_itself(ws, self._fresh)
+        said, current = "\n".join(self._lately), self._moment(ws)
         if (await self._vote(said, _PLAYFUL, "What fits this moment on a video call?")).get("play", 0) <= .5:
             return False
-        self._surprise_at, self._fresh, seen = now + gap, "", False
-
-        async def ready(clip: str) -> None:
-            nonlocal seen
-            seen = current() and not self._is_assistant_playing() and await self._by_itself(ws, clip)
-
-        self._learning.add(own := (entity, ""))
-        try:
-            who = " ".join(filter(None, (f"You are {avatar.get('displayName') or entity}, {self._like()}.", avatar.get("persona"))))
-            has = [g for g in avatar.get("gestures") or () if g not in (avatar.get("working") or {}) and g not in self._shown]
-            idea, words = await loop.run_in_executor(None, self.think_of_gesture, who, "\n".join(self._lately), has) or ("", "")
-            if idea and not words:
-                await ready(idea)
-            elif idea and ws is self._call_owner and await loop.run_in_executor(
-                    None, self.learn_gesture, entity, idea, words, None, "",
-                    lambda clip: asyncio.run_coroutine_threadsafe(ready(clip), loop).result(10)):
-                if await self._resolve_entity() == entity:
-                    known = self._add_gesture(idea)
-                    if not seen and ws is self._call_owner:
-                        self._fresh = known
-        except Exception as exc:
-            print(f"[call] no gesture of its own: {exc}", flush=True)
-        finally:
-            self._learning.discard(own)
+        self._surprise_at = now + gap
+        choices = {"none": "none of them has to do with it", **dict(random.sample(list(choices.items()), min(MOVES_ASKED, len(choices))))}
+        votes = await self._vote(said, choices, "Which prank with the hands is just right for what was said last?")
+        gesture = max(votes, key=votes.get) if votes else "none"
+        if gesture == "none" or not current() or self._is_assistant_playing() or not await self._move(gesture):
+            return False
+        self._shown.add(gesture)
+        self._staging = self._track_aux(self._own_up(ws, gesture))
         return True
 
     def _surprise_gap(self) -> float:
         return float(self._manner.get("surprises", 120))
-
-    async def _by_itself(self, ws: web.WebSocketResponse, gesture: str) -> bool:
-        if not await self._move(gesture):
-            return False
-        self._surprise_at, self._fresh = time.monotonic() + self._surprise_gap(), ""
-        self._shown.add(gesture)
-        self._staging = self._track_aux(self._own_up(ws, gesture))
-        return True
 
     async def _own_up(self, ws: web.WebSocketResponse, gesture: str) -> None:
         """The hands make a gesture by themselves. The mind hears of it as they do: "what was that?" comes at once."""
@@ -1974,8 +2113,7 @@ class VoiceCallBridge:
             if ws is self._call_owner:
                 self._learned = self._learned or {"name": gesture.replace("-", " "), "learned": True, "unasked": True}
 
-        # One it has keeps when it was last made. A new one may still be on its way into the pack.
-        if await self._watch(gesture, begun=begun) and self.learn_gesture and gesture in self._avatar().get("learned", ()):
+        if await self._watch(gesture, begun=begun) and self.learn_gesture:  # which keeps when each was last made
             await asyncio.get_running_loop().run_in_executor(
                 None, self.learn_gesture, await self._resolve_entity(), gesture, "", None)
 
@@ -2005,6 +2143,8 @@ class VoiceCallBridge:
             self._worked_with = ""
         if first and self._direct_delivery():
             self._track_aux(self._look_busy(ws, f"On a video call, busy with: {job.get('label', '')}", jid))
+        if stage in ("done", "error", "cancelled"):
+            self._fire_kv_warm()  # there are other tools again
         if stage not in ("done", "error") or not job.get("message"):
             return
         self._answers.append(jid)
@@ -2015,6 +2155,7 @@ class VoiceCallBridge:
             if spoken and waiting():
                 self._answers.remove(jid)
                 await self.adapter.control_job("spoken", {"id": jid})
+                self._fire_kv_warm()
 
         quiet, tries = time.monotonic(), 0
         # Overlap the director with the existing playout drain, never await it.
@@ -2267,16 +2408,17 @@ class VoiceCallBridge:
             self._pause_task.cancel()
         self._pause_task = None
 
-    def _consider_pause(self, failed: str = "") -> None:
+    def _consider_pause(self, failed: str = "", *, after: float | None = None) -> None:
         # Only a negotiated, live session can offer a second thought. Never
-        # schedule from a job, proactive message, detached mind or HTTP prompt.
+        # schedule from a proactive message, detached mind or HTTP prompt.
+        # While the avatar works on something, nobody has to wait for it in silence.
         ws, adapter, owner = self._call_owner, self.adapter, self._turn_task
-        after = float(self._manner.get("pause", 2.5))
-        if (ws is None or ws.closed or after <= 0 or self._call_job_id or self._answers
+        after = float(self._manner.get("pause", 2.5)) if after is None else after
+        if (ws is None or ws.closed or after <= 0 or self._answers
                 or not self._feature("callPause") or not self._direct_delivery()
                 or not hasattr(adapter, "pause_request")):
             return
-        if self._pause_cooldown and not failed:
+        if self._pause_cooldown and not failed and not self._call_job_id:
             self._pause_cooldown -= 1
             return
         epoch = self._barge_epoch
@@ -2284,7 +2426,7 @@ class VoiceCallBridge:
         def valid():
             return (ws is self._call_owner and not ws.closed and self.adapter is adapter
                     and self._turn_task is owner and epoch == self._barge_epoch
-                    and not self._call_job_id and not self._answers and not self._is_user_speaking()
+                    and not self._answers and not self._is_user_speaking()
                     and self._spec_draft is None)
 
         def playing():
@@ -2328,10 +2470,11 @@ class VoiceCallBridge:
                             if failed:
                                 self._learned = {}
                             receipt = await adapter.pause_request("pause_spoken", token)
-                            # Accepted speech extended the session prefix. Refresh it
-                            # after playout, without scheduling another continuation.
+                            if self._call_job_id:
+                                self._consider_pause(after=2 * after)
+                            # Accepted speech extended the session prefix.
                             if receipt.get("ok") and ws is self._call_owner and self.adapter is adapter:
-                                self._track_aux(self._on_playback_drained("", "", False))
+                                self._fire_kv_warm()
                     except (aiohttp.ClientError, TimeoutError, ConnectionError, RuntimeError):
                         return
 
@@ -2368,30 +2511,31 @@ class VoiceCallBridge:
             self._track_aux(self._idle_hands(self._call_owner, f"Caller: {user_text[-130:]}\nJust said: {reply[-110:]}"))
         if score:
             await self._ask_sparkscore_voice_tone(user_text, delivery_hint)
-        if epoch == self._barge_epoch and owner is self._turn_task:
-            self._fire_kv_warm()
-            if reply and free:
-                self._consider_pause()
+        if epoch == self._barge_epoch and owner is self._turn_task and reply and free:
+            self._consider_pause()
+
+    async def _read_ahead(self) -> bool:
+        """Have the mind read all that the next turn starts with, so that only the caller's words are left."""
+        if not (self.config.get("enable_kv_warm", True) and getattr(self.adapter, "supports_warm", False)):
+            return False
+        return await self.adapter.warm_prefix(
+            system_hint=str(self.config.get("identity") or "") if self.adapter is self.agent_ws else "",
+            history=list(self.history),
+            tools=self._tools() or None,
+            kv_bank=0,
+            profile=self._call_profile,
+            scene=self._scene_words(),
+        )
+
+    def _stop_reading_ahead(self) -> None:
+        if self._reading_ahead is not None:
+            self._reading_ahead.cancel()
 
     def _fire_kv_warm(self) -> None:
-        if not self.config.get("enable_kv_warm", True):
-            return
-        if not getattr(self.adapter, "supports_warm", False):
-            return
-        if self._is_user_speaking() or self._is_assistant_playing() or any(name for _, name in self._learning):
-            return  # what somebody waits to see goes first
-        history_snap = list(self.history)
-        tools_snap = self._tools()
-        # Keep warmed Bank-0 prefix strictly aligned with the static system prompt + history + tools!
-        identity = str(self.config.get("identity") or "") if self.adapter is self.agent_ws else ""
-        self._track_aux(
-            self.adapter.warm_prefix(
-                system_hint=identity,
-                history=history_snap,
-                tools=tools_snap or None,
-                kv_bank=0,
-            )
-        )
+        """The engine does it once the voice of the last reply is made, long before that has been heard."""
+        self._stop_reading_ahead()
+        if not any(name for _, name in self._learning):  # what somebody waits to see goes first
+            self._reading_ahead = self._track_aux(self._read_ahead())
 
     def _fresh_camera_b64(self, max_age_s: float = 15.0) -> str | None:
         if not self._camera_active or not self._latest_cam_b64:
@@ -2565,6 +2709,7 @@ class VoiceCallBridge:
         speculative_draft: SpeculativeDraft | None = None,
     ) -> asyncio.Task[Any]:
         self._drop_pause()
+        self._stop_reading_ahead()
         if self._cancel_event is not None:
             self._cancel_event.set()
         if self._turn_task and not self._turn_task.done():
@@ -2619,6 +2764,9 @@ class VoiceCallBridge:
 
             if speculative_draft is not None:
                 # Link foreground cancel_ev to the promoted speculative draft so barge-in stops it
+                if speculative_draft.check is not None:
+                    await asyncio.wait({speculative_draft.check})
+                speculative_draft = speculative_draft.successor or speculative_draft
                 await speculative_draft.ready_evt.wait()
                 if speculative_draft.stt_error:
                     await self.broadcast({"type": "call.error", "error": f"STT failed: {speculative_draft.stt_error[:160]}"})
@@ -2664,11 +2812,7 @@ class VoiceCallBridge:
 
             if not user_text or cancel_ev.is_set():
                 if speculative_draft is not None:
-                    speculative_draft.cancel_event.set()
-                    if speculative_draft.stage_task and not speculative_draft.stage_task.done():
-                        speculative_draft.stage_task.cancel()
-                    if speculative_draft.staged_started and speculative_draft.stage_id:
-                        self._track_aux(self._cancel_staged_remote(speculative_draft.stage_id))
+                    self._drop_draft(speculative_draft)
                 return {"ok": True, "skipped": "empty_or_cancelled"}
 
             entity = await self._resolve_entity()
@@ -2719,16 +2863,19 @@ class VoiceCallBridge:
             async def _speak_segment(seg_text: str, *, tone_override: str = "") -> None:
                 nonlocal seg_idx, knee_tone, said, t_first_seg_ms, t_first_speak_ack_ms
                 nonlocal staged_tts_hit, staged_pcm_ms, staged_frames
-                nonlocal role, after_opening, next_direction, recent, arriving
+                nonlocal role, after_opening, next_direction, recent, arriving, delivery
                 if arriving is not None:  # its story is told over it, and painting it is quick while nobody talks
                     await asyncio.wait({arriving}, timeout=SCENE_ARRIVES)
                     arriving = None
-                if seg_idx == 0 and self._staging is not None:
-                    await asyncio.wait({self._staging})
+                if seg_idx == 0 and self._asked_to_see is not None:
+                    await asyncio.wait({self._asked_to_see})
                 if cancel_ev.is_set() or self._barge_epoch != turn_barge_epoch or not seg_text.strip():
                     return
                 if seg_idx == 0 and t_first_seg_ms is None:
                     t_first_seg_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                if (seg_idx == 0 and speculative_draft is not None and not speculative_draft.stage.id
+                        and self._begins_the_same(speculative_draft, seg_text, tone_override, role)):
+                    delivery = speculative_draft.delivery
                 if seg_idx == 0 and delivery is not None:
                     # Reuse the exact decision that produced the staged audio.
                     # A late classifier must never invalidate a ready utterance.
@@ -2741,7 +2888,7 @@ class VoiceCallBridge:
                         knee_tone = await asyncio.wait_for(tone_task, timeout=wait_s)
                     except Exception:
                         knee_tone = ""
-                staged = speculative_draft.staged_direction if speculative_draft and seg_idx == 0 else None
+                staged = speculative_draft.stage.direction if speculative_draft and seg_idx == 0 else None
                 if staged and same_avatar and staged[0] == (seg_text, tone_override, role):
                     # Reuse the exact first decision and reapply current pack policy below.
                     plan = staged[1]
@@ -2784,69 +2931,61 @@ class VoiceCallBridge:
                         seg_idx == 0
                         and speculative_draft is not None
                         and same_avatar
-                        and speculative_draft.stage_id
-                        and plan.text == speculative_draft.staged_text
-                        and plan.voice_register == speculative_draft.staged_register
-                        and (speculative_draft.staged_payload is None
-                             or speculative_draft.staged_payload == plan.to_speak_payload(entity, queue=False))
+                        and speculative_draft.stage.id
+                        and plan.text == speculative_draft.stage.text
+                        and plan.voice_register == speculative_draft.stage.register
+                        and (speculative_draft.stage.payload is None
+                             or speculative_draft.stage.payload == plan.to_speak_payload(entity, queue=False))
                     )
-                    if matching_stage and not speculative_draft.stage_ack.is_set():
+                    if matching_stage and not speculative_draft.stage.ack.is_set():
                         # Only an exact match can finish the prefill already underway.
                         # Bound it from launch, never add a fresh timeout at confirmation.
-                        remaining = speculative_draft.stage_started_at + 0.230 - time.monotonic()
+                        remaining = speculative_draft.stage.started_at + 0.230 - time.monotonic()
                         try:
-                            await asyncio.wait_for(speculative_draft.stage_ack.wait(), timeout=max(0., remaining))
+                            await asyncio.wait_for(speculative_draft.stage.ack.wait(), timeout=max(0., remaining))
                         except asyncio.TimeoutError:
-                            speculative_draft.stage_outcome = "stage_timeout"
+                            speculative_draft.stage.outcome = "stage_timeout"
                         if cancel_ev.is_set() or self._barge_epoch != turn_barge_epoch:
                             return
-                    if matching_stage and speculative_draft.stage_outcome == "ready":
+                    if matching_stage and speculative_draft.stage.outcome == "ready":
                         try:
-                            async with http.post(
-                                f"{self.engine_url}/v1/live/commit_staged",
-                                json={
-                                    "stage_id": speculative_draft.stage_id,
-                                    "text": plan.text,
-                                    "mood": plan.mood,
-                                },
-                                timeout=aiohttp.ClientTimeout(total=5.0),
-                            ) as cr:
-                                if cr.status != 200:
-                                    raise RuntimeError("Unknown speech commit status")
-                                cdata = await cr.json()
-                                if not isinstance(cdata.get("committed"), bool):
-                                    raise RuntimeError("Missing speech commit status")
-                                if cdata.get("committed"):
-                                    speculative_draft.stage_outcome = "committed"
-                                    committed_staged = True
-                                    accepted = True
-                                    staged_tts_hit = True
-                                    cache_hit = cdata.get("prefix_cache_hit")
-                                    voice_key = cdata.get("voice_key", "")
-                                    staged_frames = int(cdata.get("staged_frames") or 0)
-                                    staged_pcm_ms = round(float(cdata.get("staged_pcm_ms") or 0.0), 1)
-                                    self._note_drama_spoken(entity, plan)
-                                    if t_first_speak_ack_ms is None:
-                                        t_first_speak_ack_ms = round((time.monotonic() - t0) * 1000.0, 1)
-                                    if self.hub is not None and hasattr(self.hub, "trim_idle_for_speech_onset"):
-                                        self.hub.trim_idle_for_speech_onset()
+                            speculative_draft.stage.commit = speculative_draft.stage.commit or self._track_aux(
+                                self._commit_stage(speculative_draft, plan.mood))
+                            cdata = await asyncio.shield(speculative_draft.stage.commit)
+                            if cdata["committed"]:
+                                speculative_draft.stage.outcome = "committed"
+                                committed_staged = True
+                                accepted = True
+                                staged_tts_hit = True
+                                cache_hit = cdata.get("prefix_cache_hit")
+                                voice_key = cdata.get("voice_key", "")
+                                staged_frames = int(cdata.get("staged_frames") or 0)
+                                staged_pcm_ms = round(float(cdata.get("staged_pcm_ms") or 0.0), 1)
+                                self._note_drama_spoken(entity, plan)
+                                if t_first_speak_ack_ms is None:
+                                    t_first_speak_ack_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                                if hasattr(self.hub, "release_voice"):
+                                    self.hub.release_voice()
                         except Exception:
                             if policy(self.adapter).get("disconnect") == "detach":
                                 # The device may already be playing. Never replay on a lost ACK.
-                                speculative_draft.stage_outcome = "commit_unknown"
-                                self._track_aux(self._cancel_staged_remote(speculative_draft.stage_id))
+                                speculative_draft.stage.outcome = "commit_unknown"
+                                self._track_aux(self._tell_stage("cancel", speculative_draft.stage.id))
                                 return
                             committed_staged = False
                         if not committed_staged:
-                            speculative_draft.stage_outcome = "commit_failed"
+                            speculative_draft.stage.outcome = "commit_failed"
 
                     if not committed_staged:
-                        if seg_idx == 0 and speculative_draft and speculative_draft.stage_id:
-                            if speculative_draft.stage_outcome in ("ready", "in_flight"):
-                                speculative_draft.stage_outcome = "plan_changed"
-                            if speculative_draft.stage_task and not speculative_draft.stage_task.done():
-                                speculative_draft.stage_task.cancel()
-                            await self._cancel_staged_remote(speculative_draft.stage_id)
+                        if seg_idx == 0 and speculative_draft and speculative_draft.stage.id:
+                            if speculative_draft.stage.outcome in ("ready", "in_flight"):
+                                speculative_draft.stage.outcome = "plan_changed"
+                            if speculative_draft.stage.task and not speculative_draft.stage.task.done():
+                                speculative_draft.stage.task.cancel()
+                            if speculative_draft.stage.commit is not None:
+                                await self._take_back(speculative_draft.stage.commit)
+                            else:
+                                await self._tell_stage("cancel", speculative_draft.stage.id)
                         if cancel_ev.is_set() or self._barge_epoch != turn_barge_epoch:
                             return
                         async with http.post(
@@ -2939,7 +3078,7 @@ class VoiceCallBridge:
                         full_reply_parts.append(ev.text)
                         if role and ev.meta.get("opening"):
                             role = ev.meta["opening"]
-                        if ev.tone:
+                        if ev.tone and not (delivery and self._direct_delivery() and delivery.write(ev.tone)):
                             explicit_tone = ev.tone
                         await self.broadcast({"type": "assistant.text_delta", "text": ev.text})
                         for seg in splitter.push(ev.text):
@@ -3027,15 +3166,15 @@ class VoiceCallBridge:
             except asyncio.CancelledError:
                 if speculative_draft is not None:
                     speculative_draft.cancel_event.set()
-                    if speculative_draft.stage_task and not speculative_draft.stage_task.done():
-                        speculative_draft.stage_task.cancel()
-                    if speculative_draft.staged_started and speculative_draft.stage_id:
-                        self._track_aux(self._cancel_staged_remote(speculative_draft.stage_id))
+                    for stage in (speculative_draft.stage, speculative_draft.before):
+                        self._drop_stage(stage)
                     if speculative_draft.task and not speculative_draft.task.done():
                         speculative_draft.task.cancel()
                 return {"ok": True, "cancelled": True}
             finally:
                 self._speaking_live = False
+                if speculative_draft is not None:
+                    self._drop_stage(speculative_draft.before)  # nothing was said that began like it
                 if tone_task is not None and not tone_task.done():
                     tone_task.cancel()
 
@@ -3054,8 +3193,8 @@ class VoiceCallBridge:
                 "directed": self._direction_enabled(entity),
             }
             stage_lead_ms = (
-                round((t0 - speculative_draft.stage_started_at) * 1000, 1)
-                if speculative_draft and speculative_draft.stage_started_at else None
+                round((t0 - speculative_draft.stage.started_at) * 1000, 1)
+                if speculative_draft and speculative_draft.stage.started_at else None
             )
             if not cancel_ev.is_set():
                 if included_pending_ids:
@@ -3078,7 +3217,7 @@ class VoiceCallBridge:
                         "first_segment_ms": t_first_seg_ms,
                         "first_speak_ack_ms": t_first_speak_ack_ms,
                         "speculative_headstart_ms": speculative_headstart_ms,
-                        "stage_outcome": speculative_draft.stage_outcome if speculative_draft else "no_draft",
+                        "stage_outcome": speculative_draft.stage.outcome if speculative_draft else "no_draft",
                         "stage_lead_ms": stage_lead_ms,
                         **draft_timing,
                         "stt_engine_ms": speculative_draft.stt_engine_ms if speculative_draft else None,
@@ -3107,7 +3246,9 @@ class VoiceCallBridge:
                         flush=True,
                     )
                 score = self._should_run_sparkscore_post_turn() and tone_task is None
-                if score or ((reply_text or moved) and (self.config.get("enable_kv_warm", True) or self._feature("callPause"))):
+                if reply_text or moved:
+                    self._fire_kv_warm()
+                if score or reply_text or moved:
                     self._track_aux(self._on_playback_drained(user_text, delivery_hint, score, reply_text))
 
             timing_out = {
@@ -3116,7 +3257,7 @@ class VoiceCallBridge:
                 "first_segment_ms": t_first_seg_ms,
                 "first_speak_ack_ms": t_first_speak_ack_ms,
                 "speculative_headstart_ms": speculative_headstart_ms,
-                "stage_outcome": speculative_draft.stage_outcome if speculative_draft else "no_draft",
+                "stage_outcome": speculative_draft.stage.outcome if speculative_draft else "no_draft",
                 "stage_lead_ms": stage_lead_ms,
                 **draft_timing,
                 "stt_engine_ms": speculative_draft.stt_engine_ms if speculative_draft else None,
@@ -3278,7 +3419,6 @@ def mount_bridge_routes(
             bridge._recent_reactions.clear()
             bridge._pause_cooldown = 0
             bridge._surprise_at = time.monotonic() + bridge._surprise_gap() / 4  # not as soon as somebody says hello
-            bridge._fresh = ""
             bridge._shown.clear()
             bridge._lately.clear()
         try:
@@ -3326,6 +3466,7 @@ def mount_bridge_routes(
                         key = data.get("key")
                         if isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key):
                             bridge._call_profile = key
+                            bridge._fire_kv_warm()  # what is known about them
                         allow_profile = False
                     elif tools_enabled and mtype in ("call.cancel", "call.upload", "call.displayed"):
                         op = mtype.split(".")[1] if mtype != "call.cancel" else "cancel_job"

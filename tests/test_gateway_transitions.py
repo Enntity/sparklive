@@ -579,13 +579,14 @@ def test_an_idle_pull_asks_for_all_the_frames_it_is_short_of(monkeypatch):
     import asyncio
     from types import SimpleNamespace
 
-    async def asked(hint, queued=12, gesture=False):
+    async def asked(hint, queued=12, gesture=False, unpacking=0):
         monkeypatch.setenv("SPARKLIVE_HANDOFF_FRAMES", "36")
         hub = GlitterMediaHub("http://127.0.0.1:1")
         hub._active_chunk_frames = 24
         hub.video_subscribers[1] = []
         hub.last_jpeg = b"ready"
         hub.speaking_hint = hint
+        hub._pending_tail_frames = unpacking
         hub.frame_q.extend(SimpleNamespace(is_speaking=False, pcm44=b"", transition_ms=0, clear_overlay_on_show=False)
                            for _ in range(queued))
         if gesture:
@@ -609,6 +610,8 @@ def test_an_idle_pull_asks_for_all_the_frames_it_is_short_of(monkeypatch):
     # Nor does a gesture that is ready wait for a queue that is full: it takes the place of what is in it.
     assert "&idle=40" in asyncio.run(asked(False, queued=40, gesture=True))
     assert "want=" not in asyncio.run(asked(True))  # the voice must not wait behind them
+    # A reply can also take the place of those that arrived and are not in the queue yet.
+    assert "&idle=24" in asyncio.run(asked(True, unpacking=12))
 
 
 def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(monkeypatch):
@@ -643,8 +646,8 @@ def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(mon
             async def readexactly(self, n):
                 if n == 16:
                     return struct.pack("<4sIII", b"SAL2", 1, size * count, audio.nbytes)
-                if self.i == 3:
-                    assert len(hub.frame_q) == 3
+                if self.i == 1:
+                    assert len(hub.frame_q) == 1  # the first picture does not wait for others
                     if interrupt:
                         hub._barge_gen += 1
                 result = audio.tobytes() if self.i == 0 else b""
@@ -668,7 +671,7 @@ def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(mon
         task = asyncio.create_task(hub._pull_loop())
         try:
             await asyncio.wait_for(drained.wait(), timeout=5)
-            n = 3 if interrupt else count
+            n = 1 if interrupt else count
             await asyncio.sleep(0)
             assert (f"&dropped={count - n}" in urls[-1]) == interrupt
             assert [f.rgb[0, 0, 0] for f in hub.frame_q] == list(range(n))
@@ -1098,6 +1101,45 @@ def test_a_late_picture_or_sound_carries_the_time_it_was_sent(monkeypatch):
             track._pts += step
         assert track._t0 == begun
 
+def test_the_callers_sound_is_passed_on_as_it_arrives():
+    from types import SimpleNamespace
+    from gateway.webrtc_gateway import PromptSound, _hear_at_once
+
+    def heard(*numbers):
+        sound = PromptSound()
+        return [[f.timestamp // 960 for f in sound.add(SimpleNamespace(sequence_number=n % 65536, timestamp=960 * n, _data=b""))[1]]
+                for n in numbers]
+
+    assert heard(65534, 65535, 65536, 65537) == [[65534], [65535], [65536], [65537]]
+    assert heard(5, 7, 6, 8) == [[5], [], [6, 7], [8]]
+    assert heard(5, 7, 8, 9, 10, 11) == [[5], [], [], [], [7, 8, 9, 10], [11]]  # one was lost
+    assert heard(5, 6, 5, 7) == [[5], [6], [], [7]]  # one came twice
+    assert heard(5000, 5001, 7, 8) == [[5000], [5001], [7], [8]]  # the browser started over
+    module = SimpleNamespace(JitterBuffer=lambda **kw: kw)
+    _hear_at_once(module)
+    assert isinstance(module.JitterBuffer(capacity=16, prefetch=4), PromptSound)
+    assert module.JitterBuffer(capacity=512, is_video=True) == {"capacity": 512, "is_video": True}
+
+
+def test_a_track_waits_a_moment_for_a_late_pair(monkeypatch):
+    import asyncio
+    from gateway import webrtc_gateway as gateway
+
+    slept, queue = [], []
+
+    async def sleep(seconds):
+        slept.append(seconds)
+        if len(slept) == 2:
+            queue.append("pair")
+
+    monkeypatch.setattr(gateway.asyncio, "sleep", sleep)
+    asyncio.run(gateway._wait_for_pair(queue))
+    asyncio.run(gateway._wait_for_pair(queue))
+    assert slept == [.005, .005]
+    asyncio.run(gateway._wait_for_pair([]))
+    assert sum(slept) <= .031  # then a silent one goes out in time
+
+
 def test_gateway_native_resolution_opt_out(monkeypatch):
     monkeypatch.setenv("SPARKLIVE_GLITTER_SCALE", "1")
     hub = GlitterMediaHub("http://127.0.0.1:1")
@@ -1124,6 +1166,57 @@ def test_reply_replaces_only_trailing_silent_pairs():
     hub._live_world_mode = True
     assert hub._drop_idle(1) == 0
     hub._encode_pool.shutdown()
+
+
+def test_a_line_made_before_its_turn_waits_for_it():
+    import asyncio
+    from collections import deque
+
+    async def scenario():
+        hub = _studio_hub(0)
+        hub.hold_voice(.42)
+        zero = np.zeros(OPUS_SAMPLES_PER_PKT, np.int16)
+        hub.frame_q.extend(PreparedFrame(_solid_rgb(i, 0, 0), b"", b"\x01\x00" * i, (zero, zero), bool(i)) for i in range(2))
+        assert hub.voice_frames_due() == 0
+        hub.video_subscribers[1] = deque()
+        task = asyncio.create_task(hub._broadcast_loop())
+        await asyncio.sleep(.15)
+        assert [f.is_speaking for f in hub.frame_q] == [True] and not hub._last_broadcast_was_speaking
+        hub.release_voice()
+        await asyncio.sleep(.1)
+        assert not hub.frame_q and hub.voice_frames == 1
+        hub.hold_voice(.4)
+        hub.silence_audio_queues()
+        assert not hub._voice_due
+        task.cancel()
+        hub._encode_pool.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_her_next_line_does_not_wait_behind_quiet_pictures():
+    import asyncio
+    from collections import deque
+    from gateway.webrtc_gateway import VIDEO_FPS
+
+    async def scenario(spoken):
+        hub = _studio_hub(24 if spoken else 0, silent_first=0 if spoken else 24)
+        pictures, sound = deque(range(3), maxlen=6), deque(range(6), maxlen=12)
+        hub.video_subscribers[1], hub.audio_subscribers[1] = pictures, sound
+        hub._webrtc_av_pairs[1] = (pictures, sound)
+        task, shown = asyncio.create_task(hub._broadcast_loop()), []
+        for _ in range(16):  # a browser that takes a pair whenever one is due
+            await asyncio.sleep(1 / VIDEO_FPS)
+            shown.append(pictures.popleft())
+            sound.popleft(), sound.popleft()
+        task.cancel()
+        hub._encode_pool.shutdown()
+        reds = [int(np.asarray(p).flat[0]) for p in shown[3:]]
+        assert reds == list(range(reds[0], reds[0] + len(reds)))  # none is skipped, and none shown twice
+        return len(pictures)
+
+    assert asyncio.run(scenario(False)) <= 1
+    assert asyncio.run(scenario(True)) >= 2
 
 
 def _studio_hub(spoken, silent_first=0, silent_last=0):

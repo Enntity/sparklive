@@ -100,11 +100,12 @@ class HybridFastVAD:
         self.noise_floor_ratio = noise_floor_ratio
 
         self._residual = bytearray()
-        self._normal_pre_roll = max(pre_roll_frames, self.barge_in_onset_frames + 4)
-        # During playback a short first word and a pause may precede the
-        # sustained speech required to interrupt. Retain that already-filtered
-        # audio for STT without waiting any longer to trigger speech_start.
-        self._pre_roll: deque[bytes] = deque(maxlen=max(self._normal_pre_roll, 700 // frame_ms))
+        self._lead = max(pre_roll_frames, self.barge_in_onset_frames + 4) - self.onset_frames
+        # A short first word and a pause ("Wait, make it a cat") may come before what is taken for
+        # speech. An utterance starts with its first sound, and a little before that.
+        self._pre_roll: deque[bytes] = deque(maxlen=2000 // frame_ms)
+        self._sound_frames = 0  # since the first of the sounds that belong together
+        self._still_frames = 0  # since the last of them
         self._recent: deque[bool] = deque(maxlen=600 // frame_ms)
         self._noise_floor: float = 0.0
         self._active = False
@@ -129,13 +130,26 @@ class HybridFastVAD:
             return b"".join(self._utt_frames[-500:])
         return b""
 
+    def _ends_after(self) -> int:
+        # A pause after a long clause can sound like the end of a request. Let STT and the speculative
+        # reply start as usual, but give the caller time to add the question or constraints.
+        spoken = (len(self._utt_frames) - self._silence_run) * self.frame_ms
+        return max(self.commit_hangover_frames, self.clause_pause_frames if spoken >= 2200 else 0)
+
+    def ends_in(self) -> float:
+        """How many more seconds of silence end the utterance. 0 while there is no pause."""
+        return (self._ends_after() - self._silence_run) * self.frame_ms / 1000 if self._eager_pending else 0.0
+
     @property
     def noise_floor(self) -> float:
         return self._noise_floor
 
     def sound(self) -> bytes:
         """What was just heard, or the utterance so far."""
-        return b"".join(self._utt_frames if self._active else self._pre_roll)
+        return b"".join(self._utt_frames if self._active else self._from_first_sound())
+
+    def _from_first_sound(self) -> list[bytes]:
+        return list(self._pre_roll)[-(self._lead + self._sound_frames):]
 
     def begin(self) -> None:
         """An utterance starts with the last sounds heard."""
@@ -146,7 +160,8 @@ class HybridFastVAD:
         self._silence_run = 0
         self._resume_run = 0
         self._barge_in_burst_frames = 0
-        self._utt_frames = list(self._pre_roll)
+        self._utt_frames = self._from_first_sound()
+        self._sound_frames = 0
 
     def dismiss(self) -> None:
         """That was no utterance. Listen again, and keep the sound in case it starts one."""
@@ -154,12 +169,14 @@ class HybridFastVAD:
         self._speech_run = 0
         self._pre_roll.clear()
         self._pre_roll.extend(self._utt_frames)
+        self._sound_frames, self._still_frames = len(self._utt_frames), 0
         self._utt_frames.clear()
 
     def reset(self) -> None:
         self._residual.clear()
         self._pre_roll.clear()
         self._recent.clear()
+        self._sound_frames = 0
         self._active = False
         self._eager_pending = False
         self._speech_since_eager = False
@@ -204,6 +221,11 @@ class HybridFastVAD:
             if not self._active:
                 self._pre_roll.append(frame)
                 self._recent.append(playing and voiced)
+                self._still_frames = 0 if voiced else self._still_frames + 1
+                if self._still_frames > self._recent.maxlen:
+                    self._sound_frames = 0
+                elif voiced or self._sound_frames:
+                    self._sound_frames += 1
                 if not voiced and not playing and self.adaptive_floor:
                     # Track ambient room noise slowly when clearly quiet. Not during playback, where a
                     # voice too low to interrupt yet would count as noise and raise its own threshold.
@@ -221,8 +243,6 @@ class HybridFastVAD:
                     # heard from one solid stretch, or from a little more in pieces.
                     if self._speech_run >= needed or sum(self._recent) >= needed * 1.3:
                         self.begin()
-                        if not playing:
-                            self._utt_frames = self._utt_frames[-self._normal_pre_roll:]
                         events.append(
                             TurnEvent(
                                 kind="speech_start",
@@ -279,13 +299,7 @@ class HybridFastVAD:
                             )
                         )
 
-                # A pause after a long clause can sound like the end of a
-                # request. Let STT and the speculative reply start as usual,
-                # but give the caller time to add the question or constraints.
-                commit_after = self.commit_hangover_frames
-                if (len(self._utt_frames) - self._silence_run) * self.frame_ms >= 2200:
-                    commit_after = max(commit_after, self.clause_pause_frames)
-                if self._silence_run >= commit_after or len(self._utt_frames) >= self.max_frames:
+                if self._silence_run >= self._ends_after() or len(self._utt_frames) >= self.max_frames:
                     raw = b"".join(self._utt_frames)
                     same_as_eager = self._eager_pending and not self._speech_since_eager
                     self._active = False

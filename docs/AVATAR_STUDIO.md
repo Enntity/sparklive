@@ -162,12 +162,10 @@ Any avatar with a portrait and a bank can be asked for a gesture it does not hav
 
 An avatar keeps 24 learned gestures (`SPARKLIVE_GESTURES_KEPT`). Past that, the one played longest ago is dropped. Standard moves and the clips an avatar came with are never dropped.
 
-**Surprises.** Once in a while an avatar makes a gesture nobody asked for. When a line is over, the bridge asks the engine's autonomic question whether the moment can take a playful gesture. Mostly it cannot. When it can, a learned gesture that is just what they talk about is made at once. Otherwise its mind thinks up, in character, something to hold up or do that belongs to what the caller told, and Studio films it while the conversation goes on. If it is still quiet when the film is ready, the avatar makes the gesture then. If not, it keeps it for the next lull and asks first whether it still fits what they talk about. A film that does not show exactly one of the thing is thrown away and nobody hears of it.
+**Surprises.** Once in a while an avatar makes a gesture nobody asked for. When a line is over, the bridge asks the engine's autonomic question whether the moment can take a playful gesture. Mostly it cannot. When it can, a learned gesture that is just right for what they talk about is made at once. A new one is only filmed when somebody asks for it, because the chip that films is the one that listens, thinks and talks.
 
-- What it is comes from the avatar's mind. SparkLive has no list of things to make and none to avoid. If yours should stay away from something, say so in its persona.
 - `surprises` in the avatar's `manner` is how many seconds pass between two of them (120 if it says nothing). The first may come after a quarter of that. Zero turns them off.
-- There are none while somebody is sad or for a minute after, while a job runs, or in a dream.
-- The film stands still from the caller's last word until the avatar's voice is heard, so an answer comes as fast as without it.
+- There are none while somebody is sad, while a job runs, or in a dream.
 - The mind is not asked. It is told what the hands did once the caller has seen it, so it can answer when they bring it up.
 
 ### Manner

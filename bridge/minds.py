@@ -24,6 +24,7 @@ from typing import Any
 from aiohttp import web
 
 from .adapters import DEFAULT_VOICE_SYSTEM_PROMPT, LOCAL_KINDS, create_adapter_from_config
+from .embodiment import REPLY_TONES
 from .enntity_runtime import TOKEN_ENV, runtime_command_from_env
 
 try:
@@ -317,6 +318,7 @@ def presentation_for(mind: dict[str, Any], motions: dict[str, Any] | None = None
             "working": {c["id"]: c["work"] for c in clips if c.get("work")},  # what it does while a job runs
             "learnsGestures": bool((motions or {}).get("learns")),  # any other is filmed when it is asked for
             "learned": list((motions or {}).get("learned") or ()),
+            "tones": REPLY_TONES,  # one word in front of a reply says how it is meant
             "manner": dict((motions or {}).get("manner") or {}),  # how it comes across, as its pack says
         },
     }
