@@ -15,8 +15,9 @@
 const PAIRED_AUDIO_LEAD_S = 2 / 25 + 0.008;
 
 export class SparkLiveClient extends EventTarget {
-  constructor({ url = "", entity = "", mic = false, camera = false, pairedAhead = true, autoGainControl = true } = {}) {
+  constructor({ url = "", entity = "", mic = false, camera = false, pairedAhead = true, autoGainControl = true, canvas = null } = {}) {
     super();
+    this.canvas = canvas; // an EntityCanvas, see canvas.js
     this.url = String(url || globalThis.location?.origin || "http://127.0.0.1:8790").replace(/\/+$/, "");
     this.entity = String(entity || "").trim();
     this.pairedAhead = Boolean(pairedAhead);
@@ -672,8 +673,9 @@ export class SparkLiveClient extends EventTarget {
       clearTimeout(this._callWsReconnectTimer);
       this._callWsReconnectTimer = null;
     }
-    const ws = new WebSocket(this._wsUrl("/ws/call?call_protocol=1"));
+    const ws = new WebSocket(this._wsUrl("/ws/call?call_protocol=1" + (this.canvas ? "&canvas=1" : "")));
     this.callWs = ws;
+    if (this.canvas) this.canvas.onstate = (state) => ws.readyState === 1 && ws.send(JSON.stringify({ type: "call.canvas", canvas: state }));
     ws.onmessage = (ev) => {
       if (typeof ev.data !== "string") return;
       try {
@@ -706,7 +708,9 @@ export class SparkLiveClient extends EventTarget {
         } else if (msg.type === "assistant.speak_segment") {
           this._wsDropSpeakingUntilIdle = false;
         }
+        if (msg.type === "call.canvas") this.canvas?.take(msg.canvas);
         if (msg.type === "bridge.hello") {
+          this.canvas?.clear(); // what is up now comes next
           this.callProtocol = "sessionTools" in msg;
           msg.sessionTools ??= !!msg.lite_tools;
         }

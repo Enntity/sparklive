@@ -125,9 +125,11 @@ asyncio.run(agent.run_forever())
 - **Bridge → Bot:**
   - `{"type": "user.speech_start"}` — user started talking; cancel current generation immediately.
   - `{"type": "user.turn", "turn_id": "...", "text": "...", "social_hint": "...", "snapshot_b64": "..."}`
+  - `{"type": "user.canvas", "canvas": {"id": "plan", "state": "shown"}}`: or `failed` with a `reason`, or `closed` by the user
 - **Bot → Bridge:**
   - `{"type": "assistant.text_delta", "turn_id": "...", "text": "...", "tone": ""}`
   - `{"type": "assistant.direct", "mood": "smile", "gesture": "nod"}`
+  - `{"type": "assistant.canvas", "canvas": {"op": "show", "id": "plan", "kind": "markdown", "text": "..."}}`, also between turns: something beside the avatar or in its picture, see [CANVAS.md](CANVAS.md)
   - `{"type": "assistant.overlay", "image_b64": "...", "caption": "..."}`
   - `{"type": "assistant.clear_overlay"}`
   - `{"type": "assistant.turn_end", "turn_id": "..."}`
@@ -152,7 +154,7 @@ For terminal coding agents that only want to speak notifications, react visually
 }
 ```
 
-Tools exposed: `avatar_speak`, `avatar_direct`, `avatar_overlay`, `avatar_clear_overlay`, `avatar_status`.
+Tools exposed: `avatar_speak`, `avatar_direct`, `avatar_canvas`, `avatar_overlay`, `avatar_clear_overlay`, `avatar_status`.
 
 ---
 

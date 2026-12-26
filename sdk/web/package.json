@@ -9,6 +9,10 @@
     ".": {
       "import": "./spark-live.js",
       "types": "./spark-live.d.ts"
+    },
+    "./canvas": {
+      "import": "./canvas.js",
+      "types": "./canvas.d.ts"
     }
   },
   "license": "Apache-2.0"

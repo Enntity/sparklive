@@ -6,6 +6,8 @@ export interface SparkLiveOptions {
   mic?: boolean;
   camera?: boolean;
   autoGainControl?: boolean;
+  /** What the entity shows beside its picture. Without one it is told that nobody can see it. */
+  canvas?: import("./canvas.js").EntityCanvas | null;
 }
 
 export interface DirectOptions {

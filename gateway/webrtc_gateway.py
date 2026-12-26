@@ -278,36 +278,19 @@ def encode_jpeg_rgb(arr: np.ndarray, quality: int = 88, subsampling: int = 2) ->
     return buf.getvalue()
 
 
-def decode_overlay_image(raw_bytes: bytes, fit: str = "contain") -> tuple[np.ndarray, bytes]:
-    """Decode PNG/JPEG/WebP bytes to a 512x512 RGB array + pre-encoded crisp 4:4:4 JPEG."""
+def decode_overlay_image(raw_bytes: bytes, fit: str = "contain", side: int = VIDEO_W) -> tuple[np.ndarray, bytes]:
+    """Decode PNG/JPEG/WebP bytes to a square RGB array + pre-encoded crisp 4:4:4 JPEG."""
     with Image.open(io.BytesIO(raw_bytes)) as img:
-        img = ImageOps.exif_transpose(img).convert("RGB")
-        if fit == "cover":
-            canvas = ImageOps.fit(img, (VIDEO_W, VIDEO_H), method=Image.Resampling.LANCZOS)
-        else:
-            img.thumbnail((VIDEO_W, VIDEO_H), Image.Resampling.LANCZOS)
-            canvas = Image.new("RGB", (VIDEO_W, VIDEO_H), (13, 15, 20))
-            ox = (VIDEO_W - img.width) // 2
-            oy = (VIDEO_H - img.height) // 2
-            canvas.paste(img, (ox, oy))
-    rgb = np.asarray(canvas, dtype=np.uint8).copy()
-    jpg = encode_jpeg_rgb(rgb, quality=93, subsampling=0)
-    return rgb, jpg
+        rgb = _fit_pil_frame(ImageOps.exif_transpose(img), fit, side)
+    return rgb, encode_jpeg_rgb(rgb, quality=93, subsampling=0)
 
 
-def _fit_pil_frame(img: Image.Image, fit: str = "cover") -> np.ndarray:
-    img = img.convert("RGB")
-    if img.width == VIDEO_W and img.height == VIDEO_H:
-        return np.asarray(img, dtype=np.uint8).copy()
-    if fit == "cover":
-        canvas = ImageOps.fit(img, (VIDEO_W, VIDEO_H), method=Image.Resampling.LANCZOS)
-    else:
-        img.thumbnail((VIDEO_W, VIDEO_H), Image.Resampling.LANCZOS)
-        canvas = Image.new("RGB", (VIDEO_W, VIDEO_H), (13, 15, 20))
-        ox = (VIDEO_W - img.width) // 2
-        oy = (VIDEO_H - img.height) // 2
-        canvas.paste(img, (ox, oy))
-    return np.asarray(canvas, dtype=np.uint8).copy()
+def _fit_pil_frame(img: Image.Image, fit: str = "cover", side: int = VIDEO_W) -> np.ndarray:
+    img, square = img.convert("RGB"), (side, side)
+    if img.size != square:
+        img = (ImageOps.fit(img, square, method=Image.Resampling.LANCZOS) if fit == "cover" else
+               ImageOps.pad(img, square, method=Image.Resampling.LANCZOS, color=(13, 15, 20)))
+    return np.asarray(img, dtype=np.uint8).copy()
 
 
 def _at_level(pcm44: bytes, pkts48: tuple[np.ndarray, np.ndarray], start: float, end: float):
@@ -365,8 +348,9 @@ def decode_overlay_video(
     target_fps: int = VIDEO_FPS,
     include_audio: bool = True,
     max_frames: int = 1500,
+    side: int = VIDEO_W,
 ) -> dict:
-    """Decode MP4/WebM/MOV bytes into 25 fps 512x512 JPEGs + optional 44.1k/48k PCM per frame.
+    """Decode MP4/WebM/MOV bytes into 25 fps square JPEGs + optional 44.1k/48k PCM per frame.
 
     Stores compact JPEGs (~25-40 KB/frame) instead of uncompressed RGB arrays so even 30-60 s
     in-call videos use < 50 MB RAM while playing at exact 25.0 fps over WS & WebRTC.
@@ -399,7 +383,7 @@ def decode_overlay_video(
                 first_pts_s = ts
             rel_t = max(0.0, ts - first_pts_s)
             pil_img = frame.to_image()
-            rgb = _fit_pil_frame(pil_img, fit=fit)
+            rgb = _fit_pil_frame(pil_img, fit, side)
             raw_jpegs_with_t.append((rel_t, encode_jpeg_rgb(rgb, quality=91, subsampling=0)))
             frame_counter += 1
             if rel_t >= (max_frames / float(target_fps)) + 0.5 or len(raw_jpegs_with_t) >= max_frames * 3:
@@ -3261,7 +3245,7 @@ def create_app(
             fit = "cover" if str(req.query.get("fit") or "contain").lower() == "cover" else "contain"
         try:
             loop = asyncio.get_running_loop()
-            rgb, jpg = await loop.run_in_executor(hub._encode_pool, decode_overlay_image, raw_bytes, fit)
+            rgb, jpg = await loop.run_in_executor(hub._encode_pool, decode_overlay_image, raw_bytes, fit, hub.output_side)
         except Exception as exc:
             return web.json_response({"ok": False, "error": f"invalid_image: {exc}"}, status=400)
         hub.set_overlay(rgb, jpg, caption=caption, fade_ms=fade_ms, duration_sec=duration_sec)
@@ -3307,7 +3291,7 @@ def create_app(
             loop = asyncio.get_running_loop()
             decoded = await loop.run_in_executor(
                 hub._encode_pool,
-                lambda: decode_overlay_video(raw_bytes, fit=fit, target_fps=VIDEO_FPS, include_audio=include_audio),
+                lambda: decode_overlay_video(raw_bytes, fit=fit, include_audio=include_audio, side=hub.output_side),
             )
         except Exception as exc:
             return web.json_response({"ok": False, "error": f"invalid_video: {exc}"}, status=400)
@@ -3512,7 +3496,7 @@ def create_app(
         # changes something.
         site, origin = req.headers.get("Sec-Fetch-Site"), req.headers.get("Origin")
         elsewhere = site == "cross-site" or (site is None and origin is not None and urlsplit(origin).netloc != req.host)
-        if elsewhere and req.method not in ("GET", "HEAD") and req.path.startswith(("/v1/mind/", "/v1/studio/")):
+        if elsewhere and req.method not in ("GET", "HEAD") and req.path.startswith(("/v1/mind/", "/v1/studio/", "/v1/live/canvas")):
             return web.json_response({"ok": False, "error": "Only this box's own page may change it."}, status=403)
         if req.method == "OPTIONS":
             return web.Response(
@@ -3769,6 +3753,7 @@ def create_app(
         if motion_manager_key is not None and motion_manager_key in app:
             bridge.motions_for = app[motion_manager_key].inspect_entity_motions
             bridge.learn_gesture = app[motion_manager_key].learn
+            bridge.rest_in = app[motion_manager_key].rest_in
             bridge.find_manner = app[motion_manager_key].find_manner
             bridge.voice_profiles = app[DELIVERY_KEY]
     except Exception as exc:

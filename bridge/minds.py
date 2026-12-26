@@ -23,6 +23,7 @@ from typing import Any
 
 from aiohttp import web
 
+from . import canvas
 from .adapters import DEFAULT_VOICE_SYSTEM_PROMPT, LOCAL_KINDS, create_adapter_from_config
 from .embodiment import REPLY_TONES
 from .enntity_runtime import TOKEN_ENV, runtime_command_from_env
@@ -305,6 +306,7 @@ def presentation_for(mind: dict[str, Any], motions: dict[str, Any] | None = None
         "version": 1,
         "client": "sparklive",
         "surface": "voice_chat",
+        "canvas": canvas.offer(),
         "avatar": {
             "packId": mind["slug"],
             "dreams": list((motions or {}).get("dreams") or ()),  # "me": itself elsewhere, "scene": anything, painted live

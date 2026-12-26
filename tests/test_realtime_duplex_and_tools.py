@@ -807,7 +807,8 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.bridge._dreams = ["me", "scene"]
         self.bridge.hub = SimpleNamespace(telemetry={"active_scene": "studio"}, note_async_scene_staging=lambda: None,
                                           begin_scene_transition=lambda **_: None)
-        told = []
+        told, rests = [], []
+        self.bridge.rest_in = lambda *where: rests.append(where)
 
         async def hear(event):
             if event["type"] == "call.scene":
@@ -836,6 +837,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         await self.bridge.run_turn(text="How is it there?")
         self.assertIn("silver hair in a long braid", self.chat_requests[-1]["body"]["messages"][-1]["content"])
         self.assertEqual((await ask("me", body["prompt"]))[1]["scene"], body["scene"])
+        there = {("nova", body["scene"])}
         # A gesture there is made for the dream, and is not one she knows at home. A painted scene has no one to make it.
         made = []
         self.bridge.learn_gesture = lambda *what: made.append((what[1], what[4])) or True
@@ -847,6 +849,8 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.bridge.hub.telemetry["active_scene"] = body["scene"]
         await self.bridge.perform("nova", "bow")
         self.assertEqual((len(made), self.bridge._learned), (1, {"name": "bow", "learned": False}))
+        await asyncio.sleep(0.15)
+        self.assertEqual(set(rests), there)  # and nobody to rest in it
         self.assertEqual(await ask("home"), ("wake", {}))
 
         # The call that dreamt it ends at home, whoever hangs up and however.

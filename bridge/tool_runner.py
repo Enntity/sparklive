@@ -25,6 +25,8 @@ import json
 import time
 from typing import Any, Awaitable, Callable
 
+from .canvas import CONTRACT as CANVAS
+
 VOICE_BACKGROUND_TOOLS_HINT = (
     "You have background tools that run asynchronously while you keep talking. "
     "When you decide to invoke a tool, first speak a brief, natural one-sentence acknowledgment "
@@ -95,6 +97,30 @@ def dream_tool(kinds: list[str]) -> dict[str, Any]:
         description=_words(500, "What the camera sees, in one vivid sentence under 30 words. For me: where you are, what you wear, "
                            "your hair, the light. For scene: the place, who or what is in it and how it moves. Empty for home"),
     )
+
+
+def canvas_tool() -> dict[str, Any]:
+    """The tool a mind that has no canvas of its own to speak of puts something on this one with."""
+    limits = CANVAS["limits"]
+    return ToolSpec(
+        "canvas",
+        "Your canvas: a surface beside your picture that the caller sees. Show them anything you can write, change it "
+        "while you talk, and take it away when you are done with it. It stays until you do.",
+        {"type": "object", "properties": {
+            "op": {"type": "string", "enum": CANVAS["ops"]},
+            "id": _words(40, "A short name you give it, such as plan. The same name again changes that one. hide without a name clears all"),
+            "kind": {"type": "string", "enum": [k for k, v in CANVAS["kinds"].items() if "text" in v["takes"] or k == "link"],
+                     "description": "markdown for notes, lists and tables. html for a drawing, diagram, chart, slide or small game: one page "
+                                    "with its own SVG, CSS and scripts, no network. link is a card for a web page"},
+            "title": _words(limits["title"], "One line above it"),
+            "text": _words(limits["text"], "What is in it"),
+            "append": {"type": "boolean", "description": "Add the text to what is there"},
+            "url": _words(2000, "Only for a link: https"),
+            "place": {"type": "string", "enum": [p for p in CANVAS["places"] if p != "video"],
+                      "description": "beside: next to you. full: it has the stage, and you are small in the corner"},
+            "seconds": {"type": "number", "description": "Only for something that is to go by itself"},
+        }, "required": ["op"]},
+        handler=lambda _: None).to_openai_schema()
 
 
 @dataclass

@@ -19,6 +19,7 @@ import uuid
 from .call_contract import HELLO, CONTRACT
 from typing import Any, AsyncIterator
 
+from .canvas import CONTRACT as CANVAS
 from .adapters import BotAdapter, BotEvent
 
 try:
@@ -130,6 +131,9 @@ class EnntityRuntimeAdapter(BotAdapter):
         if isinstance(job, dict):
             if self.on_job and job.get("stage") and (job.get("id") or update.get("sessionUpdate") == "lite_job"):
                 self.on_job(job)
+            return
+        if meta.get(CANVAS["meta"]) and self.on_canvas:
+            self.on_canvas(meta[CANVAS["meta"]])
             return
         if self._turn_id and (self.registration or self.policy["preview"] == "draft") and meta.get(CONTRACT["turn"]) != self._turn_id:
             return
@@ -369,6 +373,8 @@ class EnntityRuntimeAdapter(BotAdapter):
                 meta["sparklive/delivery"] = system_hint
             if kwargs.get("scene"):
                 meta["sparklive/scene"] = kwargs["scene"][:400]
+            if kwargs.get("canvas"):
+                meta[CANVAS["meta"]] = kwargs["canvas"]
             if kwargs.get("gesture"):
                 meta["sparklive/gesture"] = kwargs["gesture"]
             done = await self._rpc("session/prompt", {"sessionId": self._session_id, "prompt": prompt, "_meta": meta})

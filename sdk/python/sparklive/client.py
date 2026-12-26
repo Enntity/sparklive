@@ -95,6 +95,10 @@ class SparkLiveClient:
     def clear_overlay(self, *, fade_ms: int = 450) -> dict[str, Any]:
         return self._req("POST", "/v1/live/overlay/clear", {"fade_ms": fade_ms})
 
+    def canvas(self, op: str = "show", **command: Any) -> dict[str, Any]:
+        """Show something beside the avatar or in its picture, change it or hide it. See docs/CANVAS.md."""
+        return self._req("POST", "/v1/live/canvas", {"op": op, **command})
+
     def snapshot(self) -> dict[str, Any]:
         return self._req("GET", "/v1/live/snapshot")
 

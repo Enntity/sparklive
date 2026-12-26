@@ -183,6 +183,7 @@ _LEANS = (
 )
 LEAN_FRAME = 40
 LEAN_TRIES = 6  # a second and a half each
+SCENE_RESTS = 3  # poses to rest in, in a dream
 # As `FACE_DRIFT`: less is the portrait again, more is too far to go in a film of a few seconds.
 LEAN_DRIFT = (0.4, 2.0)
 # A film zooms as far as the painting it goes through.
@@ -1459,6 +1460,23 @@ class MotionForgeManager:
             painted = base64.b64decode(res["data"][0]["b64_json"])
             if _face_drift(portrait.read_bytes(), painted) <= FACE_DRIFT:
                 yield painted
+
+    def rest_in(self, slug: str, scene: str) -> None:
+        """In a dream of itself an avatar rests as it does at home: it leans a little, stays a while and comes back. The
+        engine takes it there, to a painting of it a moment later."""
+        stage = f"{self._base()}/v1/live/stage"
+        clips = self._clips_dir(slug)
+        try:
+            clips.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".rest-", dir=clips) as tmp:
+                home, pose = Path(tmp) / "home.png", Path(tmp) / "pose.png"
+                home.write_bytes(base64.b64decode(_http_json(stage, timeout=10.0)["image_b64"]))
+                seen, painted = (_engine_visible_avatar_path(p, self.packs_root) for p in (home, pose))
+                for lean in range(SCENE_RESTS):
+                    if self._paint_lean(seen, home, lean, "warm", pose):
+                        _http_json(stage, {"scene": scene, "pose_path": painted}, timeout=60.0)
+        except Exception as exc:
+            print(f"[studio] {slug} rests in {scene} without a pose: {exc}", flush=True)
 
     def _paint_lean(self, image_path: str, home: Path, which: int, mood: str, pose: Path) -> bool:
         """Paint the portrait a moment later, in this mood, for a film to go through. Not every figure leans every way."""

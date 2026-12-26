@@ -147,23 +147,17 @@ class FirstRun(unittest.TestCase):
         self.assertIn(".making { position: sticky;", PAGE)  # the line stays in view wherever the list is scrolled
 
     def test_a_result_stays_on_screen_until_the_next_one_can_be_seen(self):
-        show = PAGE[PAGE.index("async function showJob("):PAGE.index("// The avatar dreams when it wants to")]
-        self.assertLess(show.index("preview ||= await previewOf("), show.index("card.replaceChildren("))
-        self.assertNotIn("hideResult();", show)  # nothing is cleared to make room
-        # the words that follow a picture already shown must not take its place while it loads
-        self.assertLess(show.index("if (!job.sources?.length && !job.artifacts?.length) return"), show.index("++showing"))
-        preview = PAGE[PAGE.index("async function previewOf("):PAGE.index("let showing")]
-        for kind in ("image\\/(png|jpeg|webp)", '"video/mp4"', "text\\/"):
-            self.assertIn(kind, preview)
-        self.assertIn("text.textContent =", preview)  # never markup
+        canvas = (REPO / "sdk" / "web" / "canvas.js").read_text(encoding="utf-8")
+        show = canvas[canvas.index("async _show("):canvas.index("_save(id) {")]
+        self.assertLess(show.index("await tile.ready;"), show.index("one.remove()"))
+        self.assertNotIn("innerHTML", canvas)  # what an entity writes is never markup of the page
 
     def test_the_stage_says_whether_the_avatar_is_dreaming(self):
         self.assertIn('S.client.dream("scene", prompt);', PAGE)
         # with the picture: the engine is already in the next scene while the last one still plays
         self.assertIn('!["", "studio", "home"].includes(t.shown_scene ?? t.active_scene ?? "")', PAGE)
         self.assertRegex(PAGE, r"body\.live-dream #figure \{ --open: 1; \}")
-        # The stage is the scene's: a result from before it steps aside, one that came since stays.
-        self.assertIn('if (state === "here" && showing === before) hideResult();', PAGE)
+        self.assertNotIn("canvas.clear", PAGE[PAGE.index("function setDream(state)"):PAGE.index('$("wake").onclick')])  # its avatar decides
         # in the header, where no shared result can cover it
         self.assertIn('id="wake"', PAGE[PAGE.index('<div id="topRight">'):PAGE.index("</header>")])
         self.assertNotIn("/v1/live/world", PAGE)  # one way in, whoever asks

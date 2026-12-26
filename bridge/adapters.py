@@ -58,6 +58,10 @@ class BotAdapter:
     supports_tools: bool = False
     supports_warm: bool = False
     supports_turn_context: bool = False
+    on_canvas: Any = None  # callable(command) for what a mind of its own puts on its canvas, also between turns
+
+    async def canvas_state(self, state: dict[str, Any]) -> None:
+        """What became of something on the canvas."""
 
     async def stream_turn(
         self,
@@ -84,7 +88,7 @@ class BotAdapter:
         tools: list[dict[str, Any]] | None = None,
         kv_bank: int = 0,
         profile: str | None = None,
-        scene: str = "",
+        **_known: Any,
     ) -> bool:
         return False
 
@@ -242,7 +246,7 @@ class OpenAISSEAdapter(BotAdapter):
         tools: list[dict[str, Any]] | None = None,
         kv_bank: int = 0,
         profile: str | None = None,
-        scene: str = "",
+        **_known: Any,
     ) -> bool:
         if not self.is_local_glitter:
             return False
@@ -855,11 +859,13 @@ class AgentWSAdapter(BotAdapter):
       Bridge -> Bot:
         {"type": "user.speech_start"}
         {"type": "user.turn", "turn_id": "...", "text": "...", "social_hint": "...", "snapshot_b64": "...", "avatar": "..."}
+        {"type": "user.canvas", "canvas": {"id": "...", "state": "shown"}}
       Bot -> Bridge:
         {"type": "assistant.text_delta", "turn_id": "...", "text": "...", "tone": "..."}
         {"type": "assistant.direct", "mood": "smile", "gesture": "nod"}
         {"type": "assistant.overlay", "image_b64": "...", "caption": "..."}
         {"type": "assistant.clear_overlay"}
+        {"type": "assistant.canvas", "canvas": {"op": "show", ...}}   (docs/CANVAS.md, also between turns)
         {"type": "assistant.turn_end", "turn_id": "..."}
     """
 
@@ -895,6 +901,10 @@ class AgentWSAdapter(BotAdapter):
         if mtype == "agent.hello":
             self.agent_info.update({k: v for k, v in msg.items() if k != "type"})
             return
+        if mtype == "assistant.canvas":
+            if callable(self.on_canvas):
+                self.on_canvas(msg.get("canvas"))
+            return
         if mtype in ("assistant.proactive", "tool.started", "tool.progress", "tool.completed", "tool.failed", "tool.cancelled"):
             if callable(self.on_agent_event):
                 self.on_agent_event(msg)
@@ -919,6 +929,10 @@ class AgentWSAdapter(BotAdapter):
             target_q.put_nowait(BotEvent(kind="turn_end"))
         elif mtype == "assistant.error":
             target_q.put_nowait(BotEvent(kind="error", error=str(msg.get("error") or "agent_error")))
+
+    async def canvas_state(self, state: dict[str, Any]) -> None:
+        if self.connected:
+            await self._ws.send_json({"type": "user.canvas", "canvas": state})
 
     async def notify_barge_in(self) -> None:
         if self.connected:

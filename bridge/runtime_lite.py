@@ -95,7 +95,8 @@ class LiteAdapter(EnntityRuntimeAdapter):
             await self._ready()
             result = await asyncio.wait_for(await self._rpc("session/warm", {
                 "sessionId": self._session_id, "_meta": {
-                    key: kwargs[name] for key, name in (("enntity/profile", "profile"), ("sparklive/scene", "scene")) if kwargs.get(name)}}), READ_AHEAD_S)
+                    key: kwargs[name] for key, name in (
+                        ("enntity/profile", "profile"), ("sparklive/scene", "scene"), ("enntity/canvas", "canvas")) if kwargs.get(name)}}), READ_AHEAD_S)
             return bool(result.get("ok"))
         except Exception:
             return False

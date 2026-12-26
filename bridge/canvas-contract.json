@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "meta": "enntity/canvas",
+  "ops": ["show", "hide"],
+  "kinds": {
+    "markdown": { "takes": ["text"] },
+    "html": { "takes": ["text"] },
+    "text": { "takes": ["text"] },
+    "image": { "takes": ["url", "data"], "mimes": ["image/png", "image/jpeg", "image/webp", "image/gif"] },
+    "video": { "takes": ["url", "data"], "mimes": ["video/mp4", "video/webm"] },
+    "pdf": { "takes": ["url", "data"], "mimes": ["application/pdf"] },
+    "link": { "takes": ["url"], "may": ["text", "data"], "mimes": ["image/png", "image/jpeg", "image/webp", "image/gif"] }
+  },
+  "places": ["beside", "full", "video"],
+  "states": ["shown", "failed", "closed"],
+  "limits": { "items": 4, "links": 4, "title": 120, "text": 200000, "bytes": 3900000, "seconds": 3600, "reason": 200 }
+}

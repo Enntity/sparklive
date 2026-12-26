@@ -3,6 +3,7 @@
 
 import argparse
 import json
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -596,6 +597,37 @@ def test_a_film_goes_through_a_second_pose_in_the_same_framing(tmp_path):
     asked, takes = film([leaned], ["held its framing"] * 3, posed_cut=True)
     assert len(set(asked)) == len(takes) == 4 and all(take["adaptive_cut"] and take["pose_path"] for take in takes)
     assert film([leaned])[0] == []  # an engine from before
+
+
+def test_in_a_dream_an_avatar_rests_on_paintings_of_it_there(tmp_path):
+    import base64
+
+    from studio.motions import MotionForgeManager
+
+    studio, taken = MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks"), []
+
+    def paint(seen, home, which, mood, pose):
+        assert home.read_bytes() == b"there" and seen == str(home)
+        pose.write_bytes(b"leaned %d" % which)
+        return which != 1  # nothing came of this one
+
+    def request(url, payload=None, timeout=None):
+        if payload is None:
+            return {"image_b64": base64.b64encode(b"there").decode()}
+        if over:
+            raise RuntimeError("that scene is over")
+        taken.append((payload["scene"], Path(payload["pose_path"]).read_bytes()))
+        return {"ok": True}
+
+    with patch("studio.motions._http_json", side_effect=request), patch.object(studio, "_paint_lean", side_effect=paint) as painted:
+        over = False
+        studio.rest_in("nova", "dream-1")
+        assert taken == [("dream-1", b"leaned 0"), ("dream-1", b"leaned 2")]
+        over = True
+        painted.reset_mock()
+        studio.rest_in("nova", "dream-1")
+        assert painted.call_count == 1 and len(taken) == 2  # nobody is there to see the others
+    assert not list(tmp_path.rglob("*.png"))
 
 
 def test_browser_compiles_the_reviewed_frames(tmp_path):

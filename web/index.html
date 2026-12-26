@@ -272,7 +272,7 @@ body.drawer #pip { right: calc(min(400px, 94vw) + 48px); }
 #dock, #say { transition: left .9s var(--ease), opacity .3s; }
 body.drawer #dock, body.drawer #say { left: 37vw; }
 body.rest #dock { opacity: 0; }
-body.rest:not(.with-result) #caption { bottom: 6vh; }
+body.rest:not(.beside, .full) #caption { bottom: 6vh; }
 body:is(.rest, .waking) #dock { pointer-events: none; }
 
 #drawer { position: fixed; top: 88px; right: 24px; bottom: 24px; width: min(400px, 94vw); display: flex; flex-direction: column;
@@ -349,41 +349,28 @@ body.dragging #veil { display: grid; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
-body[data-scene=call].with-result:not(.drawer) { --fx:-23vw; }
-@media(min-width:741px){
- body[data-scene=call].with-result:not(.drawer) #caption {
-   left:25vw; max-width:43vw; font-size:clamp(16px,1.6vw,22px);
- }
+/* The canvas has its own feed beside the avatar's: next to it, or on the stage with the avatar small in the corner. */
+body[data-scene=call].beside:not(.drawer) { --fx: -23vw; }
+body[data-scene=call].full:not(.drawer) { --fs: .34; --fx: calc(-50vw + 19vh); }
+#canvas { position: fixed; z-index: 6; right: 4vw; top: 9vh; bottom: 17vh; width: min(46vw, 79vh); --canvas-font: var(--font); }
+#canvas:not([data-items="1"]) { width: 50vw; }
+body.full #canvas { width: auto; left: 38vh; --canvas-tile: 420px; }
+@media (min-width: 741px) {
+  body[data-scene=call].beside:not(.drawer) #caption { left: 25vw; max-width: 43vw; font-size: clamp(16px, 1.6vw, 22px); }
+  body[data-scene=call].full:not(.drawer) #caption { left: 19vh; bottom: 36vh; max-width: 34vh; font-size: 16px; }
 }
-#job, #result { position:fixed; right:4vw; z-index:6; color:#edf9f9; background:#102129;
-  border:1px solid #ffffff23; box-shadow:0 18px 60px #0004; }
-#job { top:9vh; display:flex; align-items:center; gap:12px; padding:10px 18px; font-size:14px; border-radius:30px; }
-#job i { width:9px; height:9px; background:#64e4cb; border-radius:50%; animation:breathe 1.3s ease infinite alternate; }
-@keyframes resultEnter { from { opacity:0; transform:translate(22%,-50%); } to { opacity:1; transform:translate(0,-50%); } }
-@media(min-width:741px) and (prefers-reduced-motion:no-preference) {
- #result { animation:resultEnter .65s var(--ease) both; }
-}
-#result { top:47%; transform:translateY(-50%); width:min(46vw,79vh); overflow:auto; max-height:74vh; border-radius:22px; }
-#result img, #result video { display:block; width:100%; max-height:57vh; object-fit:contain; }
-#result pre { margin:0; padding:22px 6%; max-height:57vh; overflow:auto; font:13px/1.55 ui-monospace,Menlo,monospace; color:#dff3f0; white-space:pre-wrap; }
-#result article { padding:18px 6% 20px; }
-#result article:first-of-type:nth-child(2) { padding-top:34px; }
-#result article h3 { margin:0 0 6px; font-size:20px; line-height:1.25; }
-#result article p { margin:0; font-size:14px; line-height:1.5; color:#bcd0d6; }
-#result nav { display:flex; gap:14px; flex-wrap:wrap; padding:16px 6%; border-top:1px solid #ffffff17; }
-#result a { text-decoration:none; color:#aec3d0; font-size:13px; font-weight:550; }
-#result a:hover { text-decoration:underline; }
-#result a[download] { color:#72e8d1; }
-#result button { position:absolute; right:12px; top:10px; background:#142933cd; border-radius:50%; width:30px; height:30px; }
-#job button, #result button { font-size:20px; }
-#job button { line-height:1; }
-body.drawer #result, body.drawer #job { display:none; }
-@media(max-width:740px){
- body[data-scene=call].with-result:not(.drawer){--fx:0vw;--fs:.78;--fy:-37vh}
- body[data-scene=call].with-result:not(.drawer) #caption { bottom:57vh; font-size:16px; }
- #result { width:92vw; max-height:43vh; top:auto; bottom:13vh; transform:none; }
- #result img, #result video, #result pre { max-height:32vh; }
- #result nav { gap:9px; padding:8px 14px; }
+#job { position: fixed; right: 4vw; top: 3vh; z-index: 7; display: flex; align-items: center; gap: 12px; padding: 10px 18px;
+  color: #edf9f9; background: #102129; border: 1px solid #ffffff23; border-radius: 30px; box-shadow: 0 18px 60px #0004; font-size: 14px; }
+#job i { width: 9px; height: 9px; background: #64e4cb; border-radius: 50%; animation: breathe 1.3s ease infinite alternate; }
+#job button { font-size: 20px; line-height: 1; }
+body.drawer :is(#canvas, #job) { display: none; }
+@media (max-width: 740px) {
+  body[data-scene=call].beside:not(.drawer) { --fx: 0vw; --fs: .78; --fy: -37vh; }
+  body[data-scene=call].full:not(.drawer) { --fs: .3; --fx: -32vw; --fy: -66vh; }
+  body[data-scene=call]:is(.beside, .full):not(.drawer) #caption { bottom: 57vh; font-size: 16px; }
+  body[data-scene=call].full:not(.drawer) #caption { bottom: 72vh; left: 62vw; max-width: 60vw; }
+  body #canvas, body.full #canvas, body #canvas:not([data-items="1"]) { left: 4vw; right: 4vw; width: auto; top: auto; bottom: 13vh; height: 43vh; }
+  body.full #canvas { height: 51vh; }
 }
 </style>
 </head>
@@ -463,7 +450,7 @@ body.drawer #result, body.drawer #job { display:none; }
   <div id="pip" hidden><video id="selfCam" playsinline autoplay muted></video></div>
   <input id="say" autocomplete="off" maxlength="2000" placeholder="Write to them" aria-label="Write a message" />
   <div id="job" role="status" hidden><i></i><span id="jobLabel"></span><button id="jobStop" aria-label="Cancel work">×</button></div>
-  <aside id="result" aria-label="Shared result" hidden></aside>
+  <aside id="canvas" aria-label="Canvas" hidden></aside>
   <input id="upload" type="file" accept=".txt,.md,.csv,.js,.py,.json,.png,.jpg,.jpeg,.pdf" hidden>
   <div id="dock">
     <button class="db" id="bUpload" aria-label="Add project file" title="Add project file" hidden>＋</button>
@@ -512,6 +499,7 @@ body.drawer #result, body.drawer #job { display:none; }
 
 <script type="module">
 import { SparkLiveClient, callReview } from "/sdk/web/spark-live.js";
+import { EntityCanvas } from "/sdk/web/canvas.js";
 
 const ORIGIN = window.location.origin;
 const $ = (id) => document.getElementById(id);
@@ -1436,87 +1424,17 @@ function showPalette(colors) {
   clearTimeout(paletteTimer);
   paletteTimer = setTimeout(() => { el.hidden = true; }, 8500);
 }
-function hideResult() {
-  showing++;
-  $("result").hidden = true;
-  $("result").replaceChildren();
-  document.body.classList.remove("with-result");
-}
-function resetJobs() {
-  hideResult();
-  $("job").hidden = $("bUpload").hidden = true;
-}
-// What a result looks like beside the avatar: a picture, a clip that plays round and round, or the text itself.
-async function previewOf(item, href) {
-  if (/^(image\/(png|jpeg|webp))$/.test(item.mime)) {
-    const picture = new Image(); picture.src = href; picture.alt = item.name;
-    await picture.decode();
-    return picture;
-  }
-  if (item.mime === "video/mp4") {
-    const film = document.createElement("video");
-    film.muted = film.loop = film.autoplay = film.playsInline = true;
-    film.src = href;
-    await new Promise((resolve, reject) => { film.oncanplay = resolve; film.onerror = reject; });
-    return film;
-  }
-  if (!/^(text\/|application\/json)/.test(item.mime)) return null;
-  const text = document.createElement("pre");
-  text.textContent = new TextDecoder().decode(Uint8Array.from(atob(item.b64), (c) => c.charCodeAt(0))).slice(0, 8000);
-  return text;
-}
-let showing = 0;
-async function showJob(client, job) {
-  if (job.stage !== "display" || !job.sources) $("job").hidden = job.stage !== "progress"; // it goes on past a page it reads
-  if (job.stage === "progress") {
-    $("jobLabel").textContent = job.label;
-    return;
-  }
-  if (!["done", "display"].includes(job.stage)) return;
-  if (!job.sources?.length && !job.artifacts?.length) return job.stage === "display" ? hideResult() : undefined;
-  const card = $("result");
-  // An answer comes to the page it was read from.
-  if (job.stage === "done" && !job.artifacts?.length && card.dataset.job === job.id && !card.hidden) return;
-  const turn = ++showing, links = document.createElement("nav");
-  for (const source of job.sources || []) {
-    const url = new URL(source.url);
-    if (!["https:", "http:"].includes(url.protocol)) continue;
-    const link = document.createElement("a");
-    link.href = url.href; link.rel = "noopener noreferrer"; link.target = "_blank";
-    link.textContent = (source.title || url.hostname).slice(0, 36) + " ↗";
-    links.append(link);
-  }
-  let preview;
-  for (const item of job.artifacts || []) {
-    if (!/^(image\/(png|jpeg|webp)|video\/mp4|text\/(csv|plain)|application\/(json|pdf))$/.test(item.mime)) continue;
-    const link = document.createElement("a");
-    link.href = "data:" + item.mime + ";base64," + item.b64;
-    link.download = item.name; link.textContent = item.name + " ↓"; links.append(link);
-    preview ||= await previewOf(item, link.href);
-  }
-  // What is there stays until its successor is ready to be seen.
-  if (!links.childElementCount || turn !== showing) return;
-  const close = document.createElement("button"), page = document.createElement("article");
-  close.textContent = "×"; close.ariaLabel = "Close result"; close.onclick = hideResult;
-  const read = job.sources?.find((source) => source.about);
-  if (read) for (const [tag, words] of [["h3", read.title], ["p", read.about]])
-    page.appendChild(document.createElement(tag)).textContent = words;
-  card.dataset.job = job.id;
-  card.replaceChildren(close, ...(preview ? [preview] : []), ...(read ? [page] : []), links);
-  card.hidden = false;
-  if (job.artifacts?.[0]?.name === "terminal.txt") preview.scrollTop = preview.scrollHeight; // as a terminal does
-  document.body.classList.add("with-result");
-  requestAnimationFrame(() => {
-    if (card.contains(close) && !card.hidden && card.getClientRects().length)
-      client.sendCallAction("displayed", { id:job.id});
-  });
+const canvas = new EntityCanvas($("canvas"), {
+  onplace(place) { for (const one of ["beside", "full"]) document.body.classList.toggle(one, one === place); },
+});
+function showJob({ stage, label, sources }) {
+  if (stage !== "display" || !sources) $("job").hidden = stage !== "progress"; // it goes on past a page it reads
+  if (stage === "progress") $("jobLabel").textContent = label;
 }
 // The avatar dreams when it wants to, or the caller starts one here. What is on the stage says which: "", "coming" or "here".
-let dream = "", canDream = false, before = 0;  // before: the result that was up when it was asked for
+let dream = "", canDream = false;
 function setDream(state) {
   dream = state;
-  if (state === "coming") before = showing;
-  if (state === "here" && showing === before) hideResult();
   $("wake").hidden = !state;
   $("wake").textContent = state === "coming" ? "Preparing dream · Cancel" : "Wake up";
   document.body.classList.toggle("live-dream", state === "here");
@@ -1592,7 +1510,7 @@ function wire(client) {
     else if (ev.type === "assistant.text_delta" && ev.text && !inStep) { said += ev.text; setCaption(spoken(said)); }
     else if (ev.type === "assistant.turn_end" && !inStep) { if (ev.text) setCaption(spoken(ev.text), { fade: 7000 }); said = ""; }
     else if (ev.type === "bridge.hello") $("bUpload").hidden = !ev.sessionTools;
-    else if (ev.type === "call.job") showJob(client, ev.job).catch(() => toast("Couldn’t display result"));
+    else if (ev.type === "call.job") showJob(ev.job);
     else if (ev.type === "call.receipt" && ev.op === "upload") toast(ev.ok ? "Added " + ev.path : "Couldn’t add file");
     else if (ev.type === "assistant.proactive" && !inStep) setCaption(spoken(ev.text), {fade:7000});
     else if (ev.type === "call.tool" && ev.tool?.ok && Array.isArray(ev.tool.colors)) showPalette(ev.tool.colors);
@@ -1655,7 +1573,7 @@ async function startCall(slug) {
   drawTag();
   setLive("busy", "Connecting");
   setCaption("");
-  const client = (S.client = new SparkLiveClient({ url: ORIGIN, entity: slug, autoGainControl: false }));
+  const client = (S.client = new SparkLiveClient({ url: ORIGIN, entity: slug, autoGainControl: false, canvas }));
   wire(client);
   const show = () => { video.classList.add("on"); setLive("ok", "Live"); countFrames(video); };
   let reached = true;
@@ -1709,7 +1627,8 @@ async function endCall() {
   setCaption("");
   document.body.classList.remove("speaking");
   $("live").classList.remove("on");
-  resetJobs();
+  canvas.clear();
+  $("job").hidden = $("bUpload").hidden = true;
   await client?.disconnect().catch(() => {});
   $("live").srcObject = null;
   S.slug = "";

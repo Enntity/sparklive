@@ -39,6 +39,7 @@ import wave
 from typing import Any
 
 import aiohttp
+from .canvas import Canvas, result_of
 from .call_contract import policy, wire_event, incoming_event, delivery_override, register_override
 from aiohttp import web
 
@@ -62,7 +63,7 @@ from .embodiment import (
     TONE_TO_DIRECTIVE,
     VOICE_TONE_CRITERIA,
 )
-from .tool_runner import BackgroundTask, BackgroundToolManager, dream_tool, gesture_tool, parse_tool_arguments
+from .tool_runner import BackgroundTask, BackgroundToolManager, canvas_tool, dream_tool, gesture_tool, parse_tool_arguments
 from .turn_engine import AtdTurnDetector, HybridFastVAD, TurnEvent
 
 _AUTO_SYNTH_CUE_PREFIX_RE = re.compile(
@@ -416,6 +417,9 @@ class VoiceCallBridge:
         self._aux_tasks: set[asyncio.Task[Any]] = set()
         self.history: list[dict[str, str]] = []
         self._call_job_id = self._worked_with = ""  # the job in hand, and the move made for it
+        self._canvas, self._canvas_turn = Canvas(), asyncio.Lock()
+        self._result = ""  # the job whose result is up
+        self._listen_to_canvas()
         self._answers: list[str] = []  # jobs whose answer waits for a quiet moment, first come first told
         self.work_gesture_seconds = 8.0
         self._pause_task: asyncio.Task | None = None
@@ -492,6 +496,7 @@ class VoiceCallBridge:
         self.voice_profiles: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
         self.motions_for: Any = None  # slug -> motion inventory (studio), set by the gateway
         self.learn_gesture: Any = None  # slug, name, description -> clip to play (studio), set by the gateway
+        self.rest_in: Any = None  # slug, scene: what an avatar does there while nobody speaks (studio)
         self.find_manner: Any = None  # slug, persona -> how it comes across on a call (studio), set by the gateway
         self._learning: dict[tuple[str, str], str] = {}  # an avatar's gestures in the making, and the clip once there is one
         self._moves: list[str] | None = None  # the gestures of an avatar that can learn others
@@ -669,6 +674,8 @@ class VoiceCallBridge:
             candidate.pop("_registration", None)
         adapter = create_adapter_from_config(candidate, engine_url=self.engine_url, agent_ws=self.agent_ws)
         self.config, self.adapter = candidate, adapter
+        old_adapter.on_canvas = None
+        self._listen_to_canvas()
         self._set_draft_window()
         if old_adapter is not self.agent_ws and old_adapter is not self.adapter:
             await old_adapter.close()
@@ -745,6 +752,98 @@ class VoiceCallBridge:
 
         if self.find_manner and (persona() or own):
             self._track_aux(look())
+
+    # ---- the canvas (docs/CANVAS.md) ---------------------------------------------------------
+
+    def _listen_to_canvas(self) -> None:
+        self.adapter.on_canvas = lambda command: self._track_aux(self._mind_canvas(command))
+
+    async def _mind_canvas(self, command: Any) -> None:
+        """What the mind of the avatar puts there. It hears why if it cannot be done."""
+        try:
+            await self.canvas(command)
+        except ValueError as exc:
+            name = command.get("id") if isinstance(command, dict) else None
+            self._canvas.failed = {"id": name[:40] if isinstance(name, str) else "", "state": "failed", "reason": str(exc)[:200]}
+            await self._tell_canvas(self._canvas.failed)
+
+    async def _tell_canvas(self, state: dict[str, Any]) -> None:
+        with contextlib.suppress(Exception):  # it may have hung up meanwhile
+            await self.adapter.canvas_state(state)
+
+    async def canvas(self, command: Any) -> None:
+        """Do what a command says, all of it or nothing: raises ValueError with the reason."""
+        async with self._canvas_turn:
+            canvas, up, filmed = self._canvas, set(self._canvas.items), self._canvas.picture
+            if filmed and self.hub is not None and not self.hub.overlay_status()["active"]:
+                filmed = canvas.picture = None  # a dream took its place
+            pages = [ws for ws in self.call_clients if getattr(ws, "canvas", False)]
+            item = canvas.take(command)
+            in_picture = item is not None and item is canvas.picture
+            if in_picture:
+                command = {"op": "hide", "id": item["id"]}
+            elif item and self.call_clients and not pages:
+                canvas.take({"op": "hide", "id": item["id"]})
+                raise ValueError("the page of this caller has no canvas")
+            elif item and item["id"] not in up:
+                command = {"op": "show", **item, "place": canvas.place}
+            await self.broadcast({"type": "call.canvas", "canvas": command})
+            if canvas.picture is not filmed:
+                await self._film(canvas.picture)
+            if in_picture:
+                self._track_aux(self._tell_canvas({"id": item["id"], "state": "shown"}))
+
+    async def _film(self, item: dict[str, Any] | None) -> None:
+        """Put an image or a clip into the avatar's own picture, or take it out again."""
+        if self.hub is None:
+            http, route = await self._session(), "overlay" if item else "overlay/clear"
+            await http.post(f"{self.engine_url}/v1/live/{route}", json={} if item is None else {
+                "video_b64" if item["kind"] == "video" else "image_b64": item["data"], "loop": True, "audio": False,
+                "caption": item.get("title", ""), "duration_sec": item.get("seconds", 0)})
+            return
+        if item is None:
+            self.hub.clear_overlay()
+            return
+        from gateway.webrtc_gateway import decode_overlay_image, decode_overlay_video
+
+        about = {"caption": item.get("title", ""), "duration_sec": item.get("seconds", 0)}
+        raw, side = base64.b64decode(item["data"]), self.hub.output_side
+        try:
+            if item["kind"] == "image":
+                self.hub.set_overlay(*await asyncio.to_thread(decode_overlay_image, raw, side=side), **about)
+            else:
+                film = await asyncio.to_thread(decode_overlay_video, raw, fit="contain", include_audio=False, side=side)
+                self.hub.set_video_overlay(film["frames_jpeg"], loop=True, **about)
+        except Exception as exc:
+            self._canvas.picture = None
+            raise ValueError("this file cannot be read") from exc
+
+    async def _canvas_heard(self, event: Any) -> None:
+        """What the caller's page says about something on the canvas."""
+        if told := self._canvas.heard(event):
+            if told["state"] != "shown":
+                await self.broadcast({"type": "call.canvas", "canvas": {"op": "hide", "id": told["id"]}})
+            elif told["id"] == "result" and self._result and hasattr(self.adapter, "control_job"):
+                self._track_aux(self.adapter.control_job("displayed", {"id": self._result}))
+            self._track_aux(self._tell_canvas(told))
+
+    def _canvas_up(self) -> dict[str, Any]:
+        """What a mind has to know about its canvas, when there is something to know."""
+        state = self._canvas.state()
+        return state if state["items"] or "failed" in state else {}
+
+    async def _tell_job(self, ws: web.WebSocketResponse, job: dict[str, Any]) -> None:
+        """What a job made or read goes on the canvas. A page without one draws it itself."""
+        if getattr(ws, "canvas", False):
+            made, stage = result_of(job), job["stage"]
+            read = self._result == job.get("id") and "result" in self._canvas.items  # its answer comes to the page it is from
+            if made and (job.get("artifacts") or not read):
+                self._result = job.get("id") or ""
+                await self._mind_canvas(made)
+            elif not made and stage == "display":
+                await self._mind_canvas({"op": "hide", "id": "result"})
+            job = {k: v for k, v in job.items() if k != "artifacts"}
+        await ws.send_json(wire_event(ws, {"type": "call.job", "job": job}))
 
     async def broadcast(self, payload: dict[str, Any]) -> None:
         dead: list[web.WebSocketResponse] = []
@@ -1042,7 +1141,7 @@ class VoiceCallBridge:
         scene = self._scene_words()
         if policy(self.adapter):
             # The Runtime owns the stable spoken style and tool context.
-            return social_note, {k: v for k, v in (("scene", scene), ("gesture", self._learned)) if v}
+            return social_note, {k: v for k, v in (("scene", scene), ("canvas", self._canvas_up()), ("gesture", self._learned)) if v}
         if scene:
             scene = f'You and the caller are now in this scene, which you both see: "{scene}"'
         learned = self._learned and (
@@ -1055,6 +1154,7 @@ class VoiceCallBridge:
             if self._learned["learned"] else
             f"You tried to show the caller '{self._learned['name']}' just now and it would not work, so they saw nothing. "
             "Say so if they wait for it or ask.")
+        canvas = (up := self._canvas_up()) and f"On your canvas, as the caller sees it now (data): {json.dumps(up, ensure_ascii=False)}"
         pace = ""
         if self.config.get("conversational") and getattr(self.adapter, "is_local_glitter", False):
             pace = (
@@ -1063,7 +1163,7 @@ class VoiceCallBridge:
                 "A natural [laughs], [sighs] or [whispering] is fine when it fits. "
                 "Go longer only if the person asks for detail."
             )
-        volatile = "\n\n".join(part for part in (scene, learned, social_note, bg_ctx, pace) if part)
+        volatile = "\n\n".join(part for part in (scene, learned, canvas, social_note, bg_ctx, pace) if part)
         if getattr(self.adapter, "supports_turn_context", False):
             return identity, ({"turn_context": volatile} if volatile else {})
         combined = "\n\n".join(part for part in (identity, volatile) if part)
@@ -1073,6 +1173,8 @@ class VoiceCallBridge:
         moves = [] if self._moves is None else [gesture_tool(self._moves)]
         if self._dreams:
             moves.append(dream_tool(self._dreams))
+        if any(getattr(ws, "canvas", False) for ws in self.call_clients):
+            moves.append(canvas_tool())
         return [*moves, *self.tool_manager.openai_tools()]
 
     def _adapter_stream_kwargs(
@@ -1081,10 +1183,9 @@ class VoiceCallBridge:
         tools: list[dict[str, Any]] | None = None,
         extra_headers: dict[str, str] | None = None,
         turn_context: str = "",
-        scene: str = "",
-        gesture: dict[str, Any] | None = None,
+        **known: Any,  # the scene, the canvas and the gesture, for a runtime that words them itself
     ) -> dict[str, Any]:
-        kw: dict[str, Any] = {k: v for k, v in (("scene", scene), ("gesture", gesture)) if v}
+        kw: dict[str, Any] = {k: v for k, v in known.items() if v}
         if getattr(self.adapter, "supports_tools", False):
             if tools:
                 kw["tools"] = tools
@@ -1896,6 +1997,8 @@ class VoiceCallBridge:
                 await asyncio.sleep(0.1)
             if call is self._call_owner and self._dream == wanted:
                 self._fire_kv_warm()  # what they see now is part of the next turn
+                if show == "me" and self.rest_in:
+                    asyncio.get_running_loop().run_in_executor(None, self.rest_in, entity, name)
         except Exception as exc:
             print(f"[call] dream: {exc}", flush=True)
             if call is self._call_owner and self._dream == wanted:
@@ -2147,7 +2250,7 @@ class VoiceCallBridge:
             self._call_job_id = ""
         if stage == "answered" and jid in self._answers:
             self._answers.remove(jid)
-        await ws.send_json(wire_event(ws, {"type": "call.job", "job": job}))
+        await self._tell_job(ws, job)
         if not self._call_job_id and self._worked_with:
             self._track_aux(self._direct(drop=self._worked_with))  # a move that has not begun yet would come too late
             self._worked_with = ""
@@ -2535,6 +2638,7 @@ class VoiceCallBridge:
             kv_bank=0,
             profile=self._call_profile,
             scene=self._scene_words(),
+            canvas=self._canvas_up(),
         )
 
     def _stop_reading_ahead(self) -> None:
@@ -3101,6 +3205,9 @@ class VoiceCallBridge:
                         for seg in splitter.flush():
                             await _speak_segment(seg, tone_override=explicit_tone)
                         for tc in ev.tool_calls:
+                            if tc.get("name") == "canvas":
+                                self._track_aux(self._mind_canvas(parse_tool_arguments(tc.get("arguments"))))
+                                continue
                             if (tc.get("name") == "gesture" and self._moves is not None) or (
                                     tc.get("name") == "dream" and self._dreams):
                                 asked = parse_tool_arguments(tc.get("arguments"))
@@ -3142,25 +3249,10 @@ class VoiceCallBridge:
                             coming = self._track_aux(self.dream(entity, ev.scene, ev.text))
                             arriving = coming if ev.scene == "scene" else None
                     elif ev.kind == "overlay" and ev.image_b64:
-                        if self.hub is not None and hasattr(self.hub, "set_overlay"):
-                            try:
-                                from gateway.webrtc_gateway import decode_overlay_image
-
-                                raw_img = base64.b64decode(ev.image_b64)
-                                rgb, jpg = decode_overlay_image(raw_img, fit="contain")
-                                self.hub.set_overlay(rgb, jpg, caption=ev.caption)
-                            except Exception:
-                                pass
-                        else:
-                            await http.post(
-                                f"{self.engine_url}/v1/live/overlay",
-                                json={"image_b64": ev.image_b64, "caption": ev.caption},
-                            )
+                        with contextlib.suppress(ValueError):
+                            await self._film({"kind": "image", "data": ev.image_b64, "title": ev.caption})
                     elif ev.kind == "clear_overlay":
-                        if self.hub is not None and hasattr(self.hub, "clear_overlay"):
-                            self.hub.clear_overlay()
-                        else:
-                            await http.post(f"{self.engine_url}/v1/live/overlay/clear", json={})
+                        await self._film(None)
                     elif ev.kind == "error":
                         error = ev.error
                         if "Chat LLM Sparkle not loaded" in error:
@@ -3416,6 +3508,7 @@ def mount_bridge_routes(
     async def ws_call(req: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=8 * 1024 * 1024)
         ws.call_protocol = req.query.get("call_protocol") == "1"
+        ws.canvas = req.query.get("canvas") == "1"
         if bridge.minds is not None:
             try:
                 if not (bridge.call_clients or bridge._call_owner):
@@ -3456,7 +3549,7 @@ def mount_bridge_routes(
         adapter = bridge.adapter
         async def forward(job):
             if not ws.closed and bridge.adapter is adapter and ws in bridge.call_clients:
-                await ws.send_json(wire_event(ws, {"type": "call.job", "job": job}))
+                await bridge._tell_job(ws, job)
 
         try:
             if capabilities and not capabilities.get("sessionTools"):
@@ -3468,6 +3561,8 @@ def mount_bridge_routes(
                                              "captions": hasattr(bridge.hub, "voice_frames_due"),
                                              "callerNotes": allow_profile, "sessionTools": tools_enabled,
                                              "localReview": local_call_review(req, adapter)}))
+            for up in bridge._canvas.again() if ws.canvas else ():
+                await ws.send_json({"type": "call.canvas", "canvas": up})
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.BINARY:
                     await bridge.ingest_mic_pcm16k(bytes(msg.data), owner=ws)
@@ -3487,6 +3582,8 @@ def mount_bridge_routes(
                         op = mtype.split(".")[1] if mtype != "call.cancel" else "cancel_job"
                         result = await bridge.adapter.control_job(op, data)
                         await ws.send_json(wire_event(ws, {"type": "call.receipt", "op": op, **result}))
+                    elif mtype == "call.canvas":
+                        await bridge._canvas_heard(data.get("canvas"))
                     elif mtype == "user.text":
                         allow_profile = False
                         bridge._launch_turn(
@@ -3530,6 +3627,7 @@ def mount_bridge_routes(
                             await bridge.adapter.close()
                             tools_enabled = await authorize()
                         bridge.forget_call()
+                        await bridge.canvas({"op": "hide"})
                         bridge.embodiment.reset()
                         bridge._reset_drama_voice_history()
                         await ws.send_json({"type": "bridge.history_cleared"})
@@ -3537,6 +3635,7 @@ def mount_bridge_routes(
             bridge.call_clients.discard(ws)
             if not bridge.call_clients:
                 bridge._track_aux(bridge.leave_scene())
+                bridge._track_aux(bridge.canvas({"op": "hide"}))
                 guard = getattr(bridge.hub, "echo_guard", None)
                 if guard is not None:
                     guard.reset()
@@ -3563,6 +3662,14 @@ def mount_bridge_routes(
                 finally:
                     bridge._call_owner = None
         return ws
+
+    async def live_canvas(req: web.Request) -> web.Response:
+        try:
+            if req.method == "POST":
+                await bridge.canvas(await req.json())
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        return web.json_response({"ok": True, **bridge._canvas.state()})
 
     async def ws_agent(req: web.Request) -> web.WebSocketResponse:
         expected_tok = os.environ.get("SPARKLIVE_AGENT_TOKEN", "").strip()
@@ -3595,6 +3702,8 @@ def mount_bridge_routes(
     app.router.add_post("/v1/bridge/tasks/{task_id}/cancel", post_cancel_task)
     app.router.add_post("/v1/bridge/turn/reset", post_reset_turn)
     app.router.add_post("/v1/bridge/warm", post_warm)
+    app.router.add_get("/v1/live/canvas", live_canvas)
+    app.router.add_post("/v1/live/canvas", live_canvas)
     app.router.add_get("/ws/call", ws_call)
     app.router.add_get("/ws/agent", ws_agent)
     return bridge
