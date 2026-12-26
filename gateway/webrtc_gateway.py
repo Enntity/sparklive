@@ -1109,10 +1109,11 @@ class GlitterMediaHub:
 
     def _ahead_seconds(self) -> float:
         # Never advance an idle frame, video overlay or scene change.
-        if not self.frame_q or self._has_overlay_media() or self._live_world_mode:
+        if not self.frame_q or self._has_overlay_media():
             return 0.0
         frame = self.frame_q[0]
-        if self._voice_held or not (frame.is_speaking and frame.jpeg and frame.pcm44 and self._paired_clock()):
+        if self._voice_held or not (frame.is_speaking and frame.pcm44 and self._paired_clock()
+                                    and (frame.jpeg or self._live_world_mode)):
             return 0.0
         if self._trans_pending_cut or self._trans_pending_barge or self._force_scene_pull:
             return 0.0
@@ -1801,7 +1802,8 @@ class GlitterMediaHub:
         # A stall may emit consecutive sequence numbers with invented silent
         # pairs. Count them only if more real speech follows before any idle
         # render. Genuine silence inside a speaking frame is part of the voice.
-        if frame is None:
+        # Over a place the voice waits for no picture, so one without it is a gap too.
+        if frame is None or (self._live_world_mode and not frame.is_speaking and self._voice_ahead()):
             if self._last_broadcast_was_speaking or self._empty_after_speech:
                 self._empty_after_speech += 1
             return
@@ -2371,7 +2373,7 @@ class GlitterMediaHub:
                                 p44, p48_all = p44[:0], p48_all[:0]
                                 self._mute(batch)
                                 del batch[n_frames - i:]
-                            self.frame_q.extend(batch)
+                            self._enqueue(batch)
                             self._broadcast_wake.set()
                             if studio and self._legacy_handoff and i + count == n_frames:
                                 # A 3 + 5*4 + 1 delivery still has a penultimate frame.

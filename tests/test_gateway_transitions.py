@@ -342,7 +342,7 @@ def test_unconnected_peer_cancels_blocked_microphone_and_ignores_late_tracks():
     asyncio.run(scenario())
 
 
-def test_empty_queue_gaps_count_only_between_speaking_frames():
+def test_gaps_count_only_between_speaking_frames():
     from types import SimpleNamespace
 
     hub = GlitterMediaHub("http://127.0.0.1:1")
@@ -359,6 +359,13 @@ def test_empty_queue_gaps_count_only_between_speaking_frames():
     hub.flush_media_queues()
     deliver(True)
     assert hub.speech_gap_frames_total == 2
+    # Over a place the voice waits for no picture. One that shows without it is a gap if more of it is queued.
+    hub.note_engine_chunk_frames(32, live_world=True)
+    for queued, flag in [(True, True), (True, False), (True, False), (True, True), (False, False), (True, True)]:
+        hub.frame_q.clear()
+        hub.frame_q.append(SimpleNamespace(is_speaking=queued))
+        deliver(flag)
+    assert hub.speech_gap_frames_total == 4
 
 
 def test_early_pairs_wait_for_all_viewers_and_stop_at_scene_boundaries():
@@ -374,6 +381,11 @@ def test_early_pairs_wait_for_all_viewers_and_stop_at_scene_boundaries():
     assert hub._ahead_seconds() == 0
     assert not hub.frame_q.popleft().is_speaking
     assert hub._ahead_seconds() == .2
+    line.jpeg = b""
+    assert hub._ahead_seconds() == 0  # a face has no words without its picture
+    hub._live_world_mode = True  # over a place the voice often runs ahead of the pictures
+    assert hub._ahead_seconds() == .2
+    hub._live_world_mode, line.jpeg = False, b"jpeg"
     hub.ws_clients[2] = SimpleNamespace(paired=True, ahead=False)
     assert hub._ahead_seconds() == 0
     del hub.ws_clients[2]
@@ -614,15 +626,19 @@ def test_an_idle_pull_asks_for_all_the_frames_it_is_short_of(monkeypatch):
 def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(monkeypatch):
     import struct
     from types import SimpleNamespace
-    from gateway.webrtc_gateway import CUT_OFF_FRAMES, PCM44_SAMPLES_PER_FRAME, resample_i16_44k_to_48k
+    from gateway.webrtc_gateway import CUT_OFF_FRAMES, PCM44_SAMPLES_PER_FRAME, _SILENCE, resample_i16_44k_to_48k
 
     monkeypatch.delenv("SPARKLIVE_GLITTER_SCALE", raising=False)
 
-    async def run(interrupt=False, home=False, seen=False):
+    async def run(interrupt=False, home=False, seen=False, place=0):
         hub = GlitterMediaHub("http://127.0.0.1:1")
         hub.video_subscribers[1] = []
         hub.last_jpeg = b"ready"
         hub._engine_scene_gen = 4
+        if place:  # its silent pictures are queued, and the voice goes over them
+            hub.note_engine_chunk_frames(32, live_world=True)
+            hub.frame_q.extend(PreparedFrame(np.full((1, 1, 3), 90 + i, np.uint8), b"", b"", (_SILENCE, _SILENCE), False)
+                               for i in range(place))
         count = 12
         size = 1024 * 1024 * 3
         audio = np.arange(PCM44_SAMPLES_PER_FRAME * count, dtype=np.int16)
@@ -644,7 +660,7 @@ def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(mon
                 if n == 16:
                     return struct.pack("<4sIII", b"SAL2", 1, size * count, audio.nbytes)
                 if self.i == 1:
-                    assert len(hub.frame_q) == 1  # the first picture does not wait for others
+                    assert len(hub.frame_q) == place + 1  # the first picture does not wait for others
                     await asyncio.sleep(0)
                     # Nor does the next block, which takes nearly as long to make as this one plays.
                     assert len(urls) == 2 and f"buffered_frames={count}&" in urls[1]
@@ -680,13 +696,14 @@ def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(mon
             for _ in range(9):
                 await asyncio.sleep(0)
             assert (f"&dropped={count - n}" in urls[-1]) == interrupt
-            assert [f.rgb[0, 0, 0] for f in hub.frame_q] == list(range(n))
+            assert [f.rgb[0, 0, 0] for f in hub.frame_q] == [90 + i for i in range(place)] + list(range(n))
+            assert [f.is_speaking for f in hub.frame_q] == [i < n and not interrupt for i in range(place + n)]
             if interrupt:
                 assert not any(f.is_speaking or f.pcm44 or np.any(f.pcm48_pkts) for f in hub.frame_q)
                 return
             assert (hub.frame_q[0].transition_ms, hub.frame_q[0].new_scene) == ((DREAM_FADE_MS, True) if home else (0, False))
             assert b"".join(f.pcm44 for f in hub.frame_q) == audio[:n*PCM44_SAMPLES_PER_FRAME].tobytes()
-            opus = np.concatenate([pkt for f in hub.frame_q for pkt in f.pcm48_pkts])
+            opus = np.concatenate([pkt for f in hub.frame_q if f.is_speaking for pkt in f.pcm48_pkts])
             assert np.array_equal(opus, resample_i16_44k_to_48k(audio)[:n*2*OPUS_SAMPLES_PER_PKT])
         finally:
             task.cancel()
@@ -697,6 +714,7 @@ def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(mon
     asyncio.run(run(interrupt=True))
     asyncio.run(run(interrupt=True, seen=True))
     asyncio.run(run(home=True))
+    asyncio.run(run(place=5))
 
 
 def test_viewers_hear_of_a_scene_with_its_first_picture():
