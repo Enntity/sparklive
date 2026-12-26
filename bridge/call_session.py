@@ -579,7 +579,7 @@ class VoiceCallBridge:
     def _set_draft_window(self) -> None:
         if "SPARKLIVE_VAD_EAGER_MS" not in os.environ:
             self.fast_vad.eager_hangover_frames = (
-                min(1 if self._direct_delivery() else 4, self._initial_eager_frames) if self._early_call() else self._initial_eager_frames
+                min(1, self._initial_eager_frames) if self._early_call() else self._initial_eager_frames
             )
 
     async def _use_atd(self) -> bool:
@@ -1562,6 +1562,7 @@ class VoiceCallBridge:
         """Have the mind write a reply to these words. Its voice waits for a pause, its tools for the turn's end."""
         cancel_ev = draft.cancel_event
         draft.hear(stt)
+        asked = draft.user_text  # what is heard later says the same, perhaps with a full stop
 
         async def _run_draft() -> None:
             try:
@@ -1682,7 +1683,7 @@ class VoiceCallBridge:
                             draft.preview_turn_id = uuid.uuid4().hex
                             extra_kw["preview_turn_id"] = draft.preview_turn_id
                             opts["turn_id"] = extra_kw["preview_turn_id"]
-                        prediction = asyncio.create_task(preview(draft.user_text, **ctx_kw, **opts))
+                        prediction = asyncio.create_task(preview(asked, **ctx_kw, **opts))
                         confirmation = asyncio.create_task(draft.confirmed.wait())
                         try:
                             await asyncio.wait((prediction, confirmation), return_when=asyncio.FIRST_COMPLETED)
@@ -1707,7 +1708,7 @@ class VoiceCallBridge:
                         return
                 snap_b64 = self._fresh_camera_b64()
                 async for ev in self.adapter.stream_turn(
-                    draft.user_text,
+                    asked,
                     system_hint=sys_hint,
                     history=self.history,
                     snapshot_b64=snap_b64,
@@ -1919,7 +1920,7 @@ class VoiceCallBridge:
 
         events = self.fast_vad.push_pcm(pcm_bytes, playing=playing)
         await self._handle_turn_events(events)
-        if (self._partial_enabled and self._direct_delivery() and self._call_owner is not None
+        if (self._partial_enabled and (self._direct_delivery() or self._early_call()) and self._call_owner is not None
                 and not playing and self.fast_vad.in_turn
                 and time.monotonic() - self._partial_started >= LISTEN_EVERY_S
                 and (self._partial_task is None or self._partial_task.done())):
@@ -1941,7 +1942,7 @@ class VoiceCallBridge:
                 return
             if draft is not None and letters(draft.user_text).startswith(letters(text)):
                 return  # nothing new. Fewer words were only heard worse: nobody can unsay one
-            if self._early_call() and policy(self.adapter).get("preview") == "draft":
+            if self._early_call():
                 # The caller may have paused meanwhile. Whether these are all the words is still being checked.
                 check = draft.check if pause else None
                 if check:

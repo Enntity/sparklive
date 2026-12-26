@@ -35,7 +35,7 @@ def _make_pack_tar(files: dict[str, bytes], *, gzipped: bool = True) -> bytes:
     return buf.getvalue()
 
 
-async def _start_mock_engine() -> tuple[web.AppRunner, str, dict]:
+async def _start_mock_engine(extra=()) -> tuple[web.AppRunner, str, dict]:
     state = {
         "entity": "default",
         "available_entities": ["default"],
@@ -132,7 +132,9 @@ async def _start_mock_engine() -> tuple[web.AppRunner, str, dict]:
     for op in ("stage_speak", "commit_staged", "cancel_staged"):
         app.router.add_post("/v1/live/" + op, staged)
 
-    runner = web.AppRunner(app)
+    for path, handler in dict(extra).items():
+        app.router.add_post(path, handler)
+    runner = web.AppRunner(app, handler_cancellation=True)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
@@ -366,6 +368,29 @@ class TestSessionAuthAndPackSync(unittest.IsolatedAsyncioTestCase):
                             break
                         await asyncio.sleep(0.05)
                     self.assertEqual(state["entity"], "default")  # the page finds its own avatar again
+            finally:
+                await gw.cleanup()
+                await engine.cleanup()
+
+    async def test_an_answer_nobody_waits_for_is_not_made(self) -> None:
+        begun, dropped = asyncio.Event(), asyncio.Event()
+
+        async def think(_req):
+            begun.set()
+            try:
+                await asyncio.sleep(10)
+            finally:
+                dropped.set()
+
+        engine, eng_url, _ = await _start_mock_engine(extra={"/v1/chat/warm": think})
+        with tempfile.TemporaryDirectory() as td:
+            gw, page = await _start_gateway(eng_url, Path(td))
+            try:
+                async with aiohttp.ClientSession() as client:
+                    asked = asyncio.create_task(client.post(page + "/v1/chat/warm", json={"messages": []}))
+                    await asyncio.wait_for(begun.wait(), 2)
+                    asked.cancel()
+                    await asyncio.wait_for(dropped.wait(), 2)
             finally:
                 await gw.cleanup()
                 await engine.cleanup()

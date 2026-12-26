@@ -1913,6 +1913,32 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertTrue(res["staged_tts_hit"])
         self.assertEqual((len(self.asked), len(self.stage_calls)), (2, 1))
 
+    async def test_a_mind_that_only_looks_ahead_is_asked_while_the_caller_speaks(self):
+        """It hears the words it was asked about, so that it can go on with what it had begun."""
+        self._listen_closely("I might have to get him a raincoat", *["I might have to get him a raincoat."] * 3)
+        adapter = self.bridge.adapter
+        adapter.casual = adapter.autonomic = False
+        looked = []
+
+        async def preview(text, *, turn_id="", **kwargs):
+            looked.append((text, turn_id))
+            return {"text": "Good call, that'll help", "tone": ""}
+
+        async def cancel(turn_id):
+            looked.append(("dropped", turn_id))
+
+        adapter.preview, adapter.cancel_preview, adapter.registration = preview, cancel, object()
+        with patch("bridge.call_session.policy", return_value={"disconnect": "detach", "preview": "readonly"}):
+            await self._say(.2)
+            await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
+            await asyncio.wait_for(self.bridge._spec_draft.stage.ack.wait(), 1)
+            self.assertFalse(self.asked)
+            await self.bridge.ingest_mic_pcm16k(make_silence(.58), owner=self.bridge._call_owner)
+            res = await asyncio.wait_for(self.bridge._turn_task, 2)
+        self.assertEqual([text for text, _ in looked], ["I might have to get him a raincoat"])
+        self.assertEqual(self.asked, ["I might have to get him a raincoat"])
+        self.assertTrue(res["staged_tts_hit"])
+
     async def test_a_reply_that_begins_another_way_gets_another_voice(self):
         self._listen_closely("I might have to get him", *["I might have to get him a raincoat."] * 2)
 

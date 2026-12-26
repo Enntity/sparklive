@@ -144,7 +144,7 @@ class CallScheduling(unittest.IsolatedAsyncioTestCase):
                 bridge.config["_registration"] = object()
                 bridge.adapter = SimpleNamespace(policy=CONTRACT["policy"][owner])
                 bridge._set_draft_window()
-                self.assertEqual(bridge.fast_vad.eager_hangover_frames, 4)
+                self.assertEqual(bridge.fast_vad.eager_hangover_frames, 1)
                 self.assertEqual(bridge.fast_vad.commit_hangover_frames, 25)
                 self.assertFalse(await bridge._use_atd())
                 self.assertTrue(bridge._reserve_for_preview())

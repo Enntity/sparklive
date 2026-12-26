@@ -3723,8 +3723,21 @@ def create_app(
         ("/v1/live/entity", "/v1/live/entity"),
         ("/v1/live/mode", "/v1/live/mode"),
     ]
+    async def proxy_thought(req: web.Request, target_path: str):
+        """An answer the asker has given up on is not made: reading its prompt would put the call's own out of the way."""
+        answer = asyncio.ensure_future(proxy_post(req, target_path))
+        try:
+            while not answer.done():
+                if req.transport is None or req.transport.is_closing():
+                    answer.cancel()
+                await asyncio.wait((answer,), timeout=0.05)
+        finally:
+            answer.cancel()
+        return web.Response(status=499) if answer.cancelled() else answer.result()
+
     for src, dst in routes:
-        app.router.add_post(src, lambda req, d=dst: proxy_post(req, d))
+        forward = proxy_thought if dst.startswith("/v1/chat/") else proxy_post
+        app.router.add_post(src, lambda req, d=dst, f=forward: f(req, d))
     app.router.add_post("/v1/images/generations", lambda req: proxy_images(req, "/v1/images/generations"))
     app.router.add_post("/v1/images/edits", lambda req: proxy_images(req, "/v1/images/edits"))
 
