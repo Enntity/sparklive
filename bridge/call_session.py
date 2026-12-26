@@ -2146,7 +2146,7 @@ class VoiceCallBridge:
 
     async def _vote(self, state: str, criteria: dict[str, str], instructions: str, priority: str = "interactive") -> dict[str, float]:
         """How much each choice suits the moment, asked beside the conversation. Nothing without a quick answer,
-        nor while the avatar speaks, unless the question is `over_speech`."""
+        nor while the avatar writes or speaks, unless the question is `over_speech`."""
         try:
             async with (await self._session()).post(
                 f"{self.engine_url}/v1/systemone", timeout=aiohttp.ClientTimeout(total=0.45), json={
@@ -2167,7 +2167,7 @@ class VoiceCallBridge:
         if word:
             votes = await self._vote(f"Said on the phone: {text}", {
                 "no": "no, it is somebody or something they mention", "yes": "yes, it is who they speak to"},
-                f"Do they call the person on the other end '{word}'?")
+                f"Do they call the person on the other end '{word}'?", "over_speech")
             if votes.get("yes", 0) > .5:
                 return re.sub(rf"\b{word}\b", own, text)
         return text

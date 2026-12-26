@@ -1247,6 +1247,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.bridge.config["presentation"] = {"avatar": {"displayName": "Vela"}}
         self.assertEqual(await self.bridge._by_name("Hola Vila, ¿qué tal?"), "Hola Vela, ¿qué tal?")
         self.assertEqual(self.score_request["state"], "Said on the phone: Hola Vila, ¿qué tal?")
+        self.assertEqual(self.score_request["priority"], "over_speech")  # a reply is being written already
         for self.agreed in (.2, None):
             self.assertEqual(await self.bridge._by_name("My aunt Viola called."), "My aunt Viola called.")
         asked = self.systemone_calls
