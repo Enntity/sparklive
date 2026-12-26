@@ -184,6 +184,29 @@ def test_automatic_reference_only_for_new_motion_sources(tmp_path, case):
     np.testing.assert_array_equal(seen[-1], np.asarray(Image.open(job / "input" / saved["home"])))
 
 
+@pytest.mark.parametrize("strays", [1, 9])
+def test_a_take_that_strays_is_filmed_again(tmp_path, strays):
+    from studio.guided.reference import TAKES, film_reference
+
+    image, seeds = pattern(), []
+    source = tmp_path / "input.png"
+    Image.fromarray(image).save(source)
+
+    class Manager:
+        def film_source_motion(self, home, path, seed, **kwargs):
+            seeds.append(seed)
+            write_movie(path, [255 - image if len(seeds) <= strays else image + 3] * 48)
+            return {"free_frames": 33, "seed": seed}
+
+    find = lambda: film_reference(Manager(), tmp_path / "take", source, image[:, :, ::-1], 7)
+    if strays < TAKES:
+        assert find()[1]["seed"] == 8 and seeds == [7, 8]
+    else:
+        with pytest.raises(ValueError, match="No sharp interior frame"):
+            find()
+        assert seeds == [7, 8, 9]
+
+
 @pytest.mark.parametrize("mouths", [["closed"], ["open", "open", "closed"]])
 def test_browser_uses_selected_pixels_on_shared_mount(tmp_path, monkeypatch, mouths):
     from studio.builder import build_avatar_pack

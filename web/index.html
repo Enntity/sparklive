@@ -778,11 +778,12 @@ function renderThumbs() {
   $("thumbs").innerHTML = d.portraits.map((p, i) => p
     ? `<button class="thumb${i === d.pick ? " sel" : ""}" data-i="${i}" aria-label="Face ${i + 1}"><img src="${p}" alt="" /></button>`
     : `<span class="thumb wait"></span>`).join("");
-  $("faceNext").hidden = d.pick < 0 || d.editingBackdrop;
+  $("faceNext").hidden = d.pick < 0 || d.editing;
   $("backdropHint").hidden = d.pick >= 0;
   $("backdropColor").hidden = $("tryBackdrop").hidden = $("makeReal").hidden = d.pick < 0;
   $("photoLink").disabled = $("backdropColor").disabled = $("tryBackdrop").disabled = $("makeReal").disabled = d.busyFace;
-  $("tryBackdrop").textContent = d.editingBackdrop ? "Editing…" : "Try backdrop";
+  $("tryBackdrop").textContent = d.editing === "tryBackdrop" ? "Editing…" : "Try backdrop";
+  $("makeReal").textContent = d.editing === "makeReal" ? "Painting…" : "Make it real";
   $("ask").classList.toggle("busy", d.busyFace);
   $("askGo").disabled = d.busyFace;
 }
@@ -820,17 +821,19 @@ $("ask").addEventListener("submit", async (e) => {
   motes.stop();
   renderThumbs();
 });
-async function editFace(how) {
+async function editFace(button, how) {
   const d = S.draft;
   if (!d || d.busyFace || !d.portraits[d.pick]) return;
   const original = d.portraits[d.pick];
-  d.editingBackdrop = d.busyFace = true;
+  d.editing = button;
+  d.busyFace = true;
   renderThumbs();
   const result = await send("/v1/studio/backdrop", {
     portrait_b64: original, ...how,
   });
   if (S.draft !== d) return;
-  d.editingBackdrop = d.busyFace = false;
+  d.editing = "";
+  d.busyFace = false;
   if (!result.ok || !result.image_b64) {
     renderThumbs();
     return toast(result.error || "Could not edit this portrait.");
@@ -839,8 +842,8 @@ async function editFace(how) {
   if (S.scene === "face" && d.portraits[d.pick] === original) pickFace(d.portraits.length - 1, true);
   else renderThumbs();
 }
-$("tryBackdrop").addEventListener("click", () => editFace({ color: $("backdropColor").value }));
-$("makeReal").addEventListener("click", () => editFace({ real: true }));
+$("tryBackdrop").addEventListener("click", () => editFace("tryBackdrop", { color: $("backdropColor").value }));
+$("makeReal").addEventListener("click", () => editFace("makeReal", { real: true }));
 function usePhoto(file) {
   if (!S.draft || S.draft.busyFace || !file || !file.type.startsWith("image/")) return;
   const r = new FileReader();

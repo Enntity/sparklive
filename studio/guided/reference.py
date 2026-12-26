@@ -67,6 +67,9 @@ def select_frame(video, portrait, *, free_frames=None):
     return best[1], best[2]
 
 
+TAKES = 3  # to find a home frame in: one that strays from the portrait all along has none
+
+
 def film_reference(manager, folder, image, crop, seed):
     """Film one calibration take from the source crop. Never feed a return back into LTX."""
     import cv2 as cv
@@ -77,12 +80,19 @@ def film_reference(manager, folder, image, crop, seed):
     raw = folder / "portrait.png"
     if not cv.imwrite(str(raw), pixels):
         raise ValueError("Cannot write calibration portrait")
-    video = folder / "idle-warm.mp4"
-    info = manager.film_source_motion(raw, video, seed, reference_only=True)
-    free = info["free_frames"]
-    if type(free) is not int or free < 21:
-        raise ValueError("Cannot isolate a listening performance for the reference")
-    rgb, stats = select_frame(video, cv.cvtColor(portrait, cv.COLOR_BGR2RGB), free_frames=free)
+    for take in range(TAKES):
+        video = folder / str(take) / "idle-warm.mp4"
+        video.parent.mkdir()
+        info = manager.film_source_motion(raw, video, seed + take, reference_only=True)
+        free = info["free_frames"]
+        if type(free) is not int or free < 21:
+            raise ValueError("Cannot isolate a listening performance for the reference")
+        try:
+            rgb, stats = select_frame(video, cv.cvtColor(portrait, cv.COLOR_BGR2RGB), free_frames=free)
+            break
+        except ValueError:
+            if take == TAKES - 1:
+                raise
     receipt = {
         "version": 1, "method": "video", "portrait_sha256": digest(image),
         "video_sha256": digest(video), **info, **stats,
