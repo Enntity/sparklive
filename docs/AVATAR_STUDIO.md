@@ -21,7 +21,15 @@ python bin/sparklive portrait-edit --glitter-url "$ENGINE" --image slate.png --s
   --prompt "Add small polished silver circuit traces at the temples." --output detail.png
 ```
 
-The backdrop colors are charcoal, pearl, slate, stone, teal and green. Both commands default to seed 42. Backdrop checks for remaining texture on both sides of the frame. The guided workflow warns about busy source portraits. Its clip reports include `backdrop_detail` and `backdrop_drift`, measured in grayscale levels across the quieter side above shoulder height. They can miss central objects and single-sided motion. Review the actual clips before shipping. A changed portrait needs a new set of matching motion clips.
+The backdrop colors are charcoal, pearl, slate, stone, teal and green. Without `--seed` each run picks a new one. Backdrop checks for remaining texture on both sides of the frame. The guided workflow warns about busy source portraits. Its clip reports include `backdrop_detail` and `backdrop_drift`, measured in grayscale levels across the quieter side above shoulder height. They can miss central objects and single-sided motion. Review the actual clips before shipping. A changed portrait needs a new set of matching motion clips.
+
+## Make it real
+
+**Make it real**, on the same step, turns a rendered or drawn portrait into a photograph of the same character: real skin, hair and cloth, with its face, colors and markings kept. It is painted at 1024 pixels in 16 steps, about 20 seconds on a DGX Spark, and is added as a separate candidate. An engine that stops at 8 steps leaves the skin smoother. Try another seed if a detail was lost.
+
+```bash
+python bin/sparklive portrait-real --glitter-url "$ENGINE" --image home.png --output real.png
+```
 
 ## Tier 0 — Face and voice (100% local)
 

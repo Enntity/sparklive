@@ -17,6 +17,23 @@ COLORS = {
     "teal": "muted dark teal",
 }
 
+# Naming what is fake and what takes its place is what works: asked for "a photograph", the editor hardly
+# changes a rendered face. Words for age (lines, spots) make a drawn face old.
+REAL = (
+    "RAW candid photograph, unretouched, 85mm f/4, ISO 400, film grain. "
+    "Replace smooth rendered or drawn skin with real skin: visible pores, natural sheen, peach fuzz. "
+    "Replace rendered hair or fur with real strands: loose flyaways, no glow. "
+    "Replace glossy rendered clothes with real cloth: visible weave and wrinkles. "
+    "Keep the exact face, expression, age, pose, framing, hair color and haircut, clothes and background. "
+    "Markings and lights on the skin stay where they are, as bright as they are."
+)
+
+
+def make_real(engine: str, portrait: bytes, seed: int = 0):
+    """The same character as a photograph. The live painter's eight steps leave skin smooth, sixteen do not,
+    and from about thirty it turns rough."""
+    return edit_reference(engine, portrait, REAL, seed, size=1024, steps=16, same_face=True)
+
 
 def edit_portrait(engine: str, portrait: bytes, color: str, seed: int = 0):
     if color not in COLORS:
@@ -48,7 +65,7 @@ def edit_portrait(engine: str, portrait: bytes, color: str, seed: int = 0):
     return raw, seed
 
 
-def edit_reference(engine: str, portrait: bytes, prompt: str, seed: int = 0):
+def edit_reference(engine: str, portrait: bytes, prompt: str, seed: int = 0, *, size: int = 0, **options):
     from PIL import Image
 
     if not prompt.strip() or not 0 <= seed < 2**31:
@@ -60,7 +77,7 @@ def edit_reference(engine: str, portrait: bytes, prompt: str, seed: int = 0):
     with source as im:
         if im.width != im.height or im.width < 256:
             raise ValueError("Use a square head-and-shoulders portrait at least 256 pixels wide")
-        size = min(1024, max(512, round(im.width / 32) * 32))
+        size = size or min(1024, max(512, round(im.width / 32) * 32))
         im.verify()
     seed = seed or random.SystemRandom().randint(1, 2**31 - 1)
     result = _http_json(
@@ -72,6 +89,7 @@ def edit_reference(engine: str, portrait: bytes, prompt: str, seed: int = 0):
             height=size,
             seed=seed,
             response_format="b64_json",
+            **options,
         ),
         timeout=240.0,
     )
@@ -88,12 +106,12 @@ def edit_reference(engine: str, portrait: bytes, prompt: str, seed: int = 0):
     return raw, seed
 
 
-def configure(parser, *, custom=False):
+def configure(parser, *, custom=False, real=False):
     parser.add_argument("--image", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     if custom:
         parser.add_argument("--prompt", required=True)
-    else:
+    elif not real:
         parser.add_argument("--color", choices=COLORS, default="charcoal")
     parser.add_argument("--seed", type=int, default=0, help="0 picks a new one")
     parser.add_argument("--glitter-url", default="http://127.0.0.1:8791")
@@ -103,10 +121,13 @@ def configure(parser, *, custom=False):
 def run(args):
     if args.output.exists() or args.output.suffix.lower() != ".png":
         raise ValueError("Choose a new PNG filename for the candidate")
+    portrait = args.image.read_bytes()
     if hasattr(args, "prompt"):
-        raw, seed = edit_reference(args.glitter_url, args.image.read_bytes(), args.prompt, args.seed)
+        raw, seed = edit_reference(args.glitter_url, portrait, args.prompt, args.seed)
+    elif hasattr(args, "color"):
+        raw, seed = edit_portrait(args.glitter_url, portrait, args.color, args.seed)
     else:
-        raw, seed = edit_portrait(args.glitter_url, args.image.read_bytes(), args.color, args.seed)
+        raw, seed = make_real(args.glitter_url, portrait, args.seed)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("xb") as f:
         f.write(raw)

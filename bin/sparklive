@@ -414,6 +414,7 @@ def main() -> int:
     from studio.backdrop import configure as configure_backdrop
     configure_backdrop(sub.add_parser("backdrop", help="Preview a plain backdrop on an existing Studio portrait"))
     configure_backdrop(sub.add_parser("portrait-edit", help="Create a new portrait candidate from a reference image"), custom=True)
+    configure_backdrop(sub.add_parser("portrait-real", help="Turn a rendered or drawn portrait into a photograph"), real=True)
     from studio.guided import configure as configure_guided
     configure_guided(sub.add_parser("guided", help="Render, review and compile a local motion pack"))
 

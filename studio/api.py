@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 from aiohttp import web
 
-from .backdrop import edit_portrait
+from .backdrop import edit_portrait, make_real
 from .builder import (
     adopt_shipped_avatars,
     can_clone_voice,
@@ -242,9 +242,11 @@ def mount_studio_routes(
             if not isinstance(body, dict) or not body.get("portrait_b64"):
                 raise ValueError("Select a portrait first")
             raw = _decode_b64_payload(body["portrait_b64"])
-            color = str(body.get("color", "charcoal"))
             seed = int(body.get("seed") or 0)
-            edited, seed = await asyncio.to_thread(edit_portrait, engine_url, raw, color, seed)
+            if body.get("real"):
+                edited, seed = await asyncio.to_thread(make_real, engine_url, raw, seed)
+            else:
+                edited, seed = await asyncio.to_thread(edit_portrait, engine_url, raw, str(body.get("color", "charcoal")), seed)
         except (ValueError, TypeError) as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
         except Exception:

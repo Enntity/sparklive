@@ -14,7 +14,7 @@ from aiohttp.test_utils import AioHTTPTestCase
 from PIL import Image
 
 from studio.api import mount_studio_routes
-from studio.backdrop import edit_portrait, edit_reference
+from studio.backdrop import edit_portrait, edit_reference, make_real
 from studio.motion_review import backdrop_detail, backdrop_drift
 
 
@@ -45,6 +45,19 @@ def test_green_screen_uses_reference_and_rejects_unchanged_or_wrong_color():
         # An edit that starts from the noise its picture was made of barely changes it.
         call.return_value = {"data": [{"b64_json": base64.b64encode(edited).decode()}]}
         assert edit_portrait("http://engine", reference, "green")[1] != edit_portrait("http://engine", reference, "green")[1]
+
+
+def test_a_real_portrait_is_painted_large_and_in_more_steps():
+    real = io.BytesIO()
+    Image.new("RGB", (1024, 1024), "white").save(real, format="PNG")
+    with patch("studio.backdrop._http_json") as call:
+        call.return_value = {"data": [{"b64_json": base64.b64encode(real.getvalue()).decode()}]}
+        assert make_real("http://engine", png("white"), 42) == (real.getvalue(), 42)
+        body = call.call_args.args[1]
+        assert (body["width"], body["height"], body["steps"], body["same_face"]) == (1024, 1024, 16, True)
+        call.return_value = {"data": [{"b64_json": base64.b64encode(png("green")).decode()}]}
+        edit_reference("http://engine", png("white"), "silver earrings", 7)
+        assert "steps" not in call.call_args.args[1]  # an engine keeps its own number
 
 
 def test_bad_inputs_never_reach_engine():
@@ -93,3 +106,9 @@ class StudioBackdrop(AioHTTPTestCase):
             self.busy = True
             self.assertEqual((await self.client.post("/v1/studio/backdrop", json=body)).status, 409)
             edit.assert_called_once_with("http://engine", b"abc", "pearl", 0)
+
+    async def test_make_it_real(self):
+        with patch("studio.api.make_real", return_value=(b"candidate", 42)) as edit:
+            request = await self.client.post("/v1/studio/backdrop", json={"portrait_b64": "YWJj", "real": True})
+            self.assertEqual((await request.json())["seed"], 42)
+            edit.assert_called_once_with("http://engine", b"abc", 0)
