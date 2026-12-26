@@ -320,7 +320,11 @@ class TestSessionAuthAndPackSync(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(r.status, 200)
 
                     # The call itself. The avatar's own Runtime is reached through the app that calls.
-                    async with client.ws_connect(door + "/ws/call?call_protocol=1&canvas=1&entity=nova&token=" + token) as talk:
+                    with patch.dict("os.environ", {"SPARKLIVE_REVIEW_AVATAR": "vela"}):
+                        talk = await client.ws_connect(door + "/ws/call?call_protocol=1&canvas=1&entity=nova&token=" + token)
+                        hello = await talk.receive_json()
+                    self.assertFalse(hello["localReview"])
+                    async with talk:
                         asked, said = {}, ""
 
                         async def tell(**frame):

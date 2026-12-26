@@ -95,6 +95,8 @@ class Caller:
     there, and the avatar answered its call. The door they came in by knows the app and the avatar, so this
     stands in for a Binding with no key, and for the socket to the Runtime as well."""
 
+    kind = "full"
+
     def __init__(self, pack, tell):
         self.pack, self._tell, self.closed = pack, tell, True
 
