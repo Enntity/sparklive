@@ -234,6 +234,8 @@ class EnntityRuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(avatar_action_to_event({"action": "gesture", "name": "wave"}).gesture, "wave")
         dream = avatar_action_to_event({"action": "dream", "name": "me", "description": "On the moon."})
         self.assertEqual((dream.scene, dream.text), ("me", "On the moon."))
+        forgotten = avatar_action_to_event({"action": "forget", "name": "bow"})
+        self.assertEqual((forgotten.kind, forgotten.gesture), ("forget", "bow"))
         self.assertIsNone(avatar_action_to_event({"action": "none", "name": "x"}))
         self.assertIsNone(avatar_action_to_event({"action": "message", "name": "hello-clip"}))
         self.assertIsNone(avatar_action_to_event("nod"))

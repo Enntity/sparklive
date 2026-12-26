@@ -40,7 +40,7 @@ DEFAULT_VOICE_SYSTEM_PROMPT = (
 
 @dataclass
 class BotEvent:
-    kind: str  # "text_delta" | "tool_call" | "direct" | "overlay" | "clear_overlay" | "turn_end" | "error"
+    kind: str  # "text_delta" | "tool_call" | "direct" | "forget" | "overlay" | "clear_overlay" | "turn_end" | "error"
     text: str = ""
     tone: str = ""
     mood: str = ""

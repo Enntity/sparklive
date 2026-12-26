@@ -609,6 +609,33 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertTrue(await learn("smile"))
         self.assertEqual((shown, filmed()), (["smile"], []))
 
+    async def test_an_avatar_loses_a_gesture_that_is_not_like_it(self):
+        from studio.api import MOTION_MANAGER_KEY
+
+        _, manifest = await self._build_nova_bank()
+        await self._film("nod")
+        manager, shown = self.app[MOTION_MANAGER_KEY], []
+        learn = lambda name, scene="": asyncio.to_thread(manager.learn, "nova", name, "Do it.", shown.append, scene)
+        forget = lambda name: asyncio.to_thread(manager.forget, "nova", name)
+        has = lambda: [c["id"] for c in json.loads(manifest.read_text())["clips"]]
+        filmed = lambda: [b["id"] for path, b in self.glitter_requests if path == "/v1/live/forge_gesture" and b.get("live_take")]
+        # "That is not me", said while it is still being filmed: it is not kept.
+        made = asyncio.create_task(learn("Bow"))
+        await asyncio.sleep(.02)
+        self.assertTrue(await forget("bow"))
+        self.assertTrue(await made)
+        self.assertEqual((shown, has()), (["bow"], ["nod"]))
+        self.assertFalse((self.packs_dir / "nova-avatar" / "clips" / "bow.mp4").exists())
+        self.assertFalse(await forget("nod"))  # it came with this one
+        self.assertEqual(has(), ["nod"])
+        self.assertTrue(await forget("never made"))
+        # Nor does a dream play its own film of it again.
+        await learn("bow", "dream-0a1")
+        self.assertTrue(await forget("bow"))
+        self.glitter_requests.clear()
+        await learn("bow", "dream-0a1")
+        self.assertEqual(filmed(), ["dream-0a1-bow"])
+
     async def test_an_avatar_keeps_the_dreams_it_goes_back_to(self):
         from studio import motions
 

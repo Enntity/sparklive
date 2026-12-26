@@ -50,6 +50,8 @@ def avatar_action_to_event(action: Any) -> BotEvent | None:
         # In its own words, for a gesture the avatar is still to learn.
         return BotEvent(kind="direct", gesture=name, text=str(action.get("description") or "")[:600],
                         meta={"avatarAction": action})
+    if kind == "forget":
+        return BotEvent(kind="forget", gesture=name, meta={"avatarAction": action})
     if kind == "dream":
         return BotEvent(kind="direct", scene=name, text=str(action.get("description") or "")[:600], meta={"avatarAction": action})
     if kind in ("emotion", "idle"):

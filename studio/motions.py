@@ -1010,8 +1010,7 @@ class MotionForgeManager:
         if cid in ("", "none") or cid.startswith("idle-"):
             return False
         if scene:
-            known = (_http_json(f"{self._base()}/v1/live/motion_clips", timeout=8.0).get("dynamic") or {}).get("clips") or []
-            if (there := f"{scene}-{cid}") not in {c.get("id") for c in known} - self._deleted.get(slug, set()):
+            if (there := f"{scene}-{cid}") not in self._engine_films() - self._deleted.get(slug, set()):
                 return self._film_for_call(slug, cid, words, show, scene)
             show(there)
             return True
@@ -1024,6 +1023,24 @@ class MotionForgeManager:
         if show:
             show(cid)
         return True
+
+    def forget(self, slug: str, name: str) -> bool:
+        """Lose a gesture that an avatar learned and says is not like it, also as filmed in its dreams. True when it
+        no longer has it: one it came with stays."""
+        cid = canon_motion_id(name[:60])
+        with self._filming:  # which may be of this one
+            dreamt = {film for film in self._engine_films() if re.fullmatch(rf"dream-[0-9a-f]+-{re.escape(cid)}", film)}
+            if learned := bool(bank_gestures(self.banks_dir, slug).get(cid)) and cid not in self._work(slug):
+                with self._changing(slug):
+                    self._take_out(slug, cid)
+            self._deleted.setdefault(slug, set()).update(dreamt)
+        self._show_new_bank(slug, [{"compiled": learned}])
+        return cid not in bank_gestures(self.banks_dir, slug)
+
+    def _engine_films(self) -> set[str]:
+        """The films the engine holds besides the avatars' banks."""
+        held = _http_json(f"{self._base()}/v1/live/motion_clips", timeout=8.0).get("dynamic") or {}
+        return {str(clip.get("id")) for clip in held.get("clips") or []}
 
     def _work(self, slug: str) -> dict[str, str]:
         """What this avatar has to do while a job runs, by clip."""

@@ -191,7 +191,7 @@ When a pack has no manner, the engine's mind writes one from the persona, once, 
 
 ### Who can ask for a gesture
 
-Every kind of mind can ask: the built-in one and cloud models with a `gesture` tool, a Runtime or agent with `assistant.direct`. This needs LTX-2.5 on the engine. Without it, the avatar only has the gestures in its pack.
+Every kind of mind can ask: the built-in one and cloud models with a `gesture` tool, a Runtime or agent with `assistant.direct`. An avatar with a Runtime can also say on the call that a gesture it learned is not like it, and it is deleted, even while it is still being filmed. This needs LTX-2.5 on the engine. Without it, the avatar only has the gestures in its pack.
 
 ## Tier 1 — Local Motion Upgrade (~3–5 minutes, 100% local)
 

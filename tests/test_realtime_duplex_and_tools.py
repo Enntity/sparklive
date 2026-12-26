@@ -754,6 +754,32 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             self.assertIn("'curtsy' just now and it would not work", self.chat_requests[-1]["body"]["messages"][-1]["content"])
             self.assertNotIn("curtsy", self.bridge._moves)
 
+    async def test_an_avatar_can_say_that_a_gesture_is_not_it(self):
+        b, asked = self.bridge, []
+        own = {"gestures": ["nod"], "learned": []}
+        b.config["presentation"], b._moves = {"avatar": own}, ["nod"]
+        making = threading.Event()
+
+        def learn(entity, name, description, show, scene=""):
+            show(name)
+            return making.wait(5)
+        b.learn_gesture, b.forget_gesture = learn, lambda *what: asked.append(what) or what[1] != "nod"
+        made = asyncio.create_task(b.perform("nova", "bow"))
+        await asyncio.sleep(.05)
+        gone = asyncio.create_task(b.forget("nova", "bow"))  # as it sees it, before it is kept
+        await asyncio.sleep(.05)
+        making.set()
+        await asyncio.gather(made, gone)
+        self.assertEqual((asked, own, b._moves), ([("nova", "bow")], {"gestures": ["nod"], "learned": []}, ["nod"]))
+        self.assertEqual(b._learned, {"name": "bow", "learned": False, "forgotten": True})
+        self.assertIn("'bow' is gone", str(b._split_prompt_context(identity="", social_note="", bg_ctx="")))
+        await b.forget("nova", "nod")
+        self.assertEqual((own["gestures"], b._learned), (["nod"], {"name": "nod", "learned": True, "forgotten": False}))
+        self.assertIn("'nod' came with you", str(b._split_prompt_context(identity="", social_note="", bg_ctx="")))
+        b.forget_gesture = None  # a client without a studio keeps what it has
+        await b.forget("nova", "nod")
+        self.assertFalse(b._learned["forgotten"])
+
     async def test_a_gesture_made_without_a_word_is_remembered_as_done(self):
         # Asked for and not answered, it is made again whatever is said next: a thumbs up for a death in the family.
         self.bridge._moves = ["thumbs-up"]

@@ -1,7 +1,7 @@
 {
   "name": "@enntity/runtime-core",
   "version": "0.3.0",
-  "sha256": "7d0288166577181ea31dbe58bfaa92a8f0f12d7c9fc42a272263f00078c1e1e9",
+  "sha256": "28967d534550d43bcb51c165480d4a1e26ce3963735501e8464ec4e256b5ea4d",
   "files": {
     "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
     "package.json": "a832f859649c9dd6190553b2edb8f46b06e539383112c4c76a5866eb738a62f0",
@@ -10,6 +10,6 @@
     "turn.js": "068fe32d2a3a25c541d67e593c96876e9b2e9b11b904a2db472b2ee3468d62e3",
     "providers.js": "a772df1ac0f84d7cdc3d3fa1bd51b5aa8834b015bc0ad55854d7234c658eb002",
     "tools.js": "5f19bfbd6ac2a5b4bb5d87213d4d6ebf462f95d127fd4c58dba4219aa8c675ff",
-    "avatar.js": "dd1de5b6e04b5ab25792a19a3dbaeb8197db733322094baeec2a90cda4702ec4"
+    "avatar.js": "0709ddf59ac1e18610d16929837e140676d7372fd32edeef46c73d98789467ad"
   }
 }

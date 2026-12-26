@@ -496,6 +496,7 @@ class VoiceCallBridge:
         self.voice_profiles: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
         self.motions_for: Any = None  # slug -> motion inventory (studio), set by the gateway
         self.learn_gesture: Any = None  # slug, name, description -> clip to play (studio), set by the gateway
+        self.forget_gesture: Any = None  # slug, name -> whether the avatar no longer has it (studio)
         self.dreamt: Any = None  # slug, scene: it is on camera now (studio)
         self.rest_in: Any = None  # slug, scene: what an avatar does there while nobody speaks (studio)
         self.find_manner: Any = None  # slug, persona -> how it comes across on a call (studio), set by the gateway
@@ -1148,6 +1149,8 @@ class VoiceCallBridge:
         if scene:
             scene = f'You and the caller are now in this scene, which you both see: "{scene}"'
         learned = self._learned and (
+            f"The gesture '{self._learned['name']}' {'is gone: you no longer make it' if self._learned['forgotten'] else 'came with you, so it stays'}."
+            if "forgotten" in self._learned else
             f"You are still working out how to make the gesture '{self._learned['name']}'. The caller has not seen it yet: "
             "it comes by itself in a moment, so do not ask for it again." if self._learned["learned"] is None else
             f"While you were quiet you did this with your hands, for fun: {self._learned['name']}. The caller saw it. "
@@ -2088,6 +2091,21 @@ class VoiceCallBridge:
             self._learning.pop(asked, None)
             if waited:
                 self._fire_kv_warm()  # which waited too, and the tool may name it now
+
+    async def forget(self, entity: str, gesture: str) -> None:
+        """Lose a gesture that the avatar says is not like it. It is told whether it did: one it came with stays."""
+        while (entity, gesture) in self._learning:  # it can say so while it sees it
+            await asyncio.sleep(0.1)
+        gone = False
+        try:
+            gone = bool(self.forget_gesture and await asyncio.get_running_loop().run_in_executor(None, self.forget_gesture, entity, gesture))
+        except Exception as exc:
+            print(f"[call] gesture '{gesture}' stays: {exc}", flush=True)
+        if gone:
+            for its in (self._moves, self._avatar().get("gestures"), self._avatar().get("learned")):
+                if its and gesture in its:
+                    its.remove(gesture)
+        self._learned = {"name": gesture, "learned": not gone, "forgotten": gone}
 
     def _avatar(self) -> dict[str, Any]:
         return (self.config.get("presentation") or {}).get("avatar") or {}
@@ -3254,6 +3272,8 @@ class VoiceCallBridge:
                             await _speak_segment(seg, tone_override=explicit_tone)
                     elif ev.kind == "call_tool":
                         await self.broadcast({"type": "call.tool", "tool": ev.meta})
+                    elif ev.kind == "forget":
+                        self._track_aux(self.forget(entity, ev.gesture))
                     elif ev.kind == "direct":
                         if ev.mood:
                             await http.post(f"{self.engine_url}/v1/live/direct", json={"source": "bot", "mood": ev.mood})
