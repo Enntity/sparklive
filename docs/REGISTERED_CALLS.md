@@ -267,7 +267,10 @@ In an exclusive live call with direct delivery, a Lite runtime advertising
 waits for queued speech to drain, then waits for quiet. The model can
 choose silence. A new turn cancels the pending decision. After a spoken
 continuation the bridge skips the next two eligible replies. A continuation
-cannot trigger another one. Tool jobs have their own completion path.
+cannot trigger another one. Tool jobs have their own completion path. One that
+says it takes `long` begins with a single sentence to pass the time, before the
+avatar's hands get to work. What is found soon is not talked over: an answer
+cannot be written while the avatar speaks.
 
 How long the quiet lasts belongs to the avatar: `pause` in the `manner` of its
 pack (2.5 seconds if it says nothing, minimum 0.8, and 0 for one who never goes on). Generation,

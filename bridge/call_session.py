@@ -2258,6 +2258,8 @@ class VoiceCallBridge:
     async def _look_busy(self, ws: web.WebSocketResponse, state: str, jid: str) -> None:
         """A job can take a minute. The avatar works on it for as long, between the things it says."""
         self._worked_with = ""
+        if self._pause_task is not None:  # a word to pass the time comes first: it could not be said with the hands up
+            await asyncio.wait({self._pause_task})
         while ws is self._call_owner and not ws.closed and self._call_job_id == jid:
             if not self._worked_with or not self._is_assistant_playing():
                 await self._choose_motion(ws, state, job=jid)
@@ -2279,6 +2281,8 @@ class VoiceCallBridge:
         if not self._call_job_id and self._worked_with:
             self._track_aux(self._direct(drop=self._worked_with))  # a move that has not begun yet would come too late
             self._worked_with = ""
+        if first and job.get("long"):
+            self._consider_pause(after=.8)
         if first and self._moves_itself():
             self._track_aux(self._look_busy(ws, f"On a video call, busy with: {job.get('label') or job.get('name', '')}", jid))
         if stage in ("done", "error", "cancelled"):
@@ -2559,21 +2563,21 @@ class VoiceCallBridge:
     def _consider_pause(self, failed: str = "", *, after: float | None = None) -> None:
         # Only a negotiated, live session can offer a second thought. Never
         # schedule from a proactive message, detached mind or HTTP prompt.
-        # While the avatar works on something, nobody has to wait for it in silence.
-        ws, adapter, owner = self._call_owner, self.adapter, self._turn_task
+        # While the avatar works on something that takes long, it says one thing to pass the time.
+        ws, adapter, owner, job = self._call_owner, self.adapter, self._turn_task, self._call_job_id
         after = float(self._manner.get("pause", 2.5)) if after is None else after
         if (ws is None or ws.closed or after <= 0 or self._answers
                 or not self._feature("callPause") or not self._direct_delivery()
                 or not hasattr(adapter, "pause_request")):
             return
-        if self._pause_cooldown and not failed and not self._call_job_id:
+        if self._pause_cooldown and not failed and not job:
             self._pause_cooldown -= 1
             return
         epoch = self._barge_epoch
 
         def valid():
             return (ws is self._call_owner and not ws.closed and self.adapter is adapter
-                    and self._turn_task is owner and epoch == self._barge_epoch
+                    and self._turn_task is owner and epoch == self._barge_epoch and job == self._call_job_id
                     and not self._answers and not self._is_user_speaking()
                     and self._spec_draft is None)
 
@@ -2594,6 +2598,8 @@ class VoiceCallBridge:
                 else:
                     return
                 await asyncio.sleep(.8 if failed else max(.8, after))
+                if self._staging is not None:
+                    await asyncio.wait({self._staging})
                 if not valid() or playing() or self._turn_lock.locked():
                     return
                 attempted = True
@@ -2618,8 +2624,6 @@ class VoiceCallBridge:
                             if failed:
                                 self._learned = {}
                             receipt = await adapter.pause_request("pause_spoken", token)
-                            if self._call_job_id:
-                                self._consider_pause(after=2 * after)
                             # Accepted speech extended the session prefix.
                             if receipt.get("ok") and ws is self._call_owner and self.adapter is adapter:
                                 self._fire_kv_warm()
@@ -2659,7 +2663,7 @@ class VoiceCallBridge:
             self._track_aux(self._idle_hands(self._call_owner, f"Caller: {user_text[-130:]}\nJust said: {reply[-110:]}"))
         if score:
             await self._ask_sparkscore_voice_tone(user_text, delivery_hint)
-        if epoch == self._barge_epoch and owner is self._turn_task and reply and free:
+        if epoch == self._barge_epoch and owner is self._turn_task and reply and free and not self._call_job_id:
             self._consider_pause()
 
     async def _read_ahead(self) -> bool:

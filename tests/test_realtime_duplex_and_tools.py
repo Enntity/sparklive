@@ -1456,20 +1456,58 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         sp = self.bridge._sentence_splitter()
         self.assertEqual(sp.push("Hmm. That would "), [])  # too little to fill the time the rest takes
 
-    async def test_work_is_not_waited_for_in_silence(self):
-        self._enable_pauses()
-        b, waited = self.bridge, []
-        b._manner, b._pause_cooldown, b._call_job_id = {"pause": .8}, 2, "job"
-        consider = b._consider_pause
-        b._consider_pause = lambda *a, **kw: (waited.append(kw), consider(*a, **kw))
-        b._consider_pause()
+    async def test_long_work_begins_with_a_word_and_then_the_hands(self):
+        ws = self._enable_pauses()
+        b, self.score_choice = self.bridge, "lookup-note"
+        b._pause_cooldown, b.work_gesture_seconds = 2, 60
+        await b._call_job(ws, dict(stage="progress", id="a", name="draw", label="Drawing", long=True))
+        await asyncio.sleep(.3)
+        self.assertEqual((self.requests, self.motion_calls), ([], []))  # hands in the air would hold the line up
+        await b._on_playback_drained("Draw me a boat", "", False, "One boat.")  # the reply before it adds none
         await b._pause_task
         await b._turn_task
         self.assertEqual(self.requests, [("pause", ""), ("pause_spoken", "candidate")])
-        self.assertEqual(waited, [{}, {"after": 1.6}])  # and later again, each time after longer
-        b._call_job_id, b._answers = "", ["job"]  # what it was about goes first
+        await asyncio.sleep(.1)
+        self.assertEqual((self.motion_calls, len(self.spoken_calls)), (["lookup-note"], 1))
+        await asyncio.sleep(1)
+        self.assertEqual(len(self.requests), 2)  # once is enough
+
+    async def test_what_is_found_soon_is_not_talked_away(self):
+        ws = self._enable_pauses()
+        b, self.score_choice = self.bridge, "lookup-note"
+        b._manner = {"pause": .8}
+        await b._call_job(ws, dict(stage="progress", id="a", name="research", label="Searching"))
+        await b._on_playback_drained("What is in the news?", "", False, "Let me see.")
+        await asyncio.sleep(1)
+        self.assertEqual((self.requests, self.spoken_calls), ([], []))
+        self.assertEqual(self.motion_calls, ["lookup-note"])
+
+    async def test_a_word_to_pass_the_time_is_dropped_when_the_time_is_over(self):
+        ws = self._enable_pauses()
+        b = self.bridge
+        answer = b.adapter.pause_request
+
+        async def slow(op, token="", failed=""):
+            if op == "pause":  # on screen before the line is written
+                await b._call_job(ws, dict(stage="display", id="a", name="draw"))
+            return await answer(op, token, failed)
+        b.adapter.pause_request = slow
+        await b._call_job(ws, dict(stage="progress", id="a", name="draw", label="Drawing", long=True))
         await b._pause_task
-        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(self.requests, [("pause", ""), ("discard_pause", "")])
+        self.assertEqual(self.spoken_calls, [])
+
+    async def test_an_afterthought_is_asked_for_when_the_hands_are_down(self):
+        self._enable_pauses()
+        b, down = self.bridge, asyncio.Event()
+        b._manner, b._staging = {"pause": .8}, asyncio.create_task(down.wait())
+        b._consider_pause()
+        await asyncio.sleep(1)
+        self.assertEqual(self.requests, [])  # what it was about may be over by then
+        down.set()
+        await b._pause_task
+        await b._turn_task
+        self.assertEqual(len(self.spoken_calls), 1)
 
     async def test_a_gesture_that_would_not_work_is_owned_up_to(self):
         self._enable_pauses()
