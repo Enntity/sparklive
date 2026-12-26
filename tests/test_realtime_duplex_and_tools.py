@@ -8,6 +8,7 @@ import asyncio
 import json
 import math
 import struct
+import tempfile
 import threading
 import time
 import unittest
@@ -18,8 +19,10 @@ from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase, TestServer
 
 from bridge.adapters import BotEvent, OpenAISSEAdapter
+from bridge.call_contract import Caller
 from bridge.call_session import VOICE_BRIDGE_KEY, DraftTone, Reply, mount_bridge_routes
 from bridge.embodiment import StreamingSentenceSplitter
+from bridge.minds import MindStore
 from bridge.tool_runner import BackgroundToolManager
 from bridge.turn_engine import (
     ATD_CHUNK_SAMPLES,
@@ -254,7 +257,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
 
         async def m_transcribe(req):
             self.stt_calls += 1
-            self.stt_heard = await req.read()
+            self.stt_heard, self.stt_words = await req.read(), req.query.get("words")
             txt = self.stt_text_queue.pop(0) if self.stt_text_queue else "Check Denver weather please."
             return web.json_response({"ok": True, "text": txt, "prosody": {"rms_db": -18.0, "words_per_sec": 3.0}})
 
@@ -1226,6 +1229,19 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         ):
             with self.subTest(heard):
                 self.assertEqual(misheard(name, heard), word)
+
+    async def test_the_recognizer_is_told_the_names_it_may_hear(self):
+        with tempfile.TemporaryDirectory() as state:
+            self.bridge.minds = MindStore(state)
+            for mind, words in (({"name": "vela"}, "Vela"), ({"name": "Mary Ann", "words": "Enntity,  Mary\nSørensen"}, "Mary,Ann,Enntity,Sørensen"),
+                                ({"words": ""}, "Mary,Ann")):
+                self.bridge.minds.put("vela", mind)
+                await self.bridge._sync_mind("vela")
+                await self.bridge._transcribe(b"RIFF", 1.0)
+                self.assertEqual(self.stt_words, words)
+            await self.bridge._sync_mind("pixel", Caller("pixel", AsyncMock()))  # somebody else's: what this one was told stays here
+            await self.bridge._transcribe(b"RIFF", 1.0)
+            self.assertEqual(self.stt_words, "Pixel")
 
     async def test_whoever_they_speak_to_is_called_by_its_name(self):
         self.bridge.config["presentation"] = {"avatar": {"displayName": "Vela"}}

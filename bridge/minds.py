@@ -203,6 +203,8 @@ class MindStore:
             mind["name"] = str(patch["name"] or "").strip()[:80]
         if "persona" in patch:
             mind["persona"] = str(patch["persona"] or "").strip()[:4000]
+        if "words" in patch:  # names and the like it should know when it hears them
+            mind["words"] = str(patch["words"] or "").strip()[:1000]
         brain = dict(mind.get("brain") or {})
         incoming = patch.get("brain") or {}
         if not isinstance(incoming, dict):

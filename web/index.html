@@ -1039,6 +1039,7 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
       <label class="field">Name<input class="f-name" maxlength="40" placeholder="Nova" value="${esc(m.name)}" /></label>
       ${direct ? `<label class="field">How do they come across?<textarea class="f-persona" rows="3" maxlength="4000"
         placeholder="Warm, curious, quick to laugh. Speaks plainly.">${esc(m.persona)}</textarea></label>` : ""}
+      <label class="field">Names to listen for<input class="f-words" maxlength="1000" placeholder="People, places, products you will mention" value="${esc(m.words || "")}" /></label>
       <div class="field" style="margin-bottom:0">Brain</div>
       <div class="seg"><button data-mode="direct" class="${direct ? "on" : ""}">Direct model</button><button data-mode="runtime" class="${direct ? "" : "on"}">Enntity Runtime</button></div>
       ${direct ? `
@@ -1084,6 +1085,7 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
   function read() {
     m.name = q(".f-name")?.value ?? m.name;
     m.persona = q(".f-persona")?.value ?? m.persona;
+    m.words = q(".f-words")?.value ?? m.words;
     if (q(".f-base")) b.base_url = q(".f-base").value.trim();
     if (q("input.f-model") || q(".f-model")?.value) b.model = q(".f-model").value.trim();
     if (q(".f-rt")) b.runtime_url = q(".f-rt").value.trim();
@@ -1271,7 +1273,7 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
   return { read, redraw: () => { read(); draw(); } };
 }
 async function saveMind(slug, mind) {
-  const r = await send(`/v1/mind/${encodeURIComponent(slug)}`, { name: mind.name.trim(), persona: mind.persona, brain: mind.brain }, "PUT");
+  const r = await send(`/v1/mind/${encodeURIComponent(slug)}`, { name: mind.name.trim(), persona: mind.persona, words: mind.words, brain: mind.brain }, "PUT");
   if (!r.ok) throw new Error(r.error || "Could not save.");
   S.minds[slug] = r.mind;
   return r.mind;

@@ -499,6 +499,7 @@ class VoiceCallBridge:
         self.forget_gesture: Any = None  # slug, name -> whether the avatar no longer has it (studio)
         self.dreamt: Any = None  # slug, scene: it is on camera now (studio)
         self.rest_in: Any = None  # slug, scene: what an avatar does there while nobody speaks (studio)
+        self._words = ""  # names the recognizer should know: the avatar's own, and those its mind was given
         self.find_manner: Any = None  # slug, persona -> how it comes across on a call (studio), set by the gateway
         self._learning: dict[tuple[str, str], str] = {}  # an avatar's gestures in the making, and the clip once there is one
         self._moves: list[str] | None = None  # the gestures of an avatar that can learn others
@@ -698,6 +699,9 @@ class VoiceCallBridge:
             raise ValueError("End the active call before changing registered identity")
         self.agent_ws.avatar = entity
         mind = None if caller else self.minds.get(entity)
+        name = (mind or {}).get("name") or entity
+        self._words = ",".join(dict.fromkeys(re.findall(
+            r"[^\s,]+", f"{name.title() if name.islower() else name} {(mind or {}).get('words', '')}")))
         sig = (entity, caller or (mind and mind.get("updated_at")), self.minds.keys_version)
         if sig == self._mind_sig:
             return
@@ -1492,7 +1496,7 @@ class VoiceCallBridge:
 
     async def _transcribe(self, wav: bytes, timeout: float) -> dict[str, Any]:
         async with (await self._session()).post(
-            f"{self.engine_url}/v1/audio/transcriptions", data=wav, headers={"Content-Type": "audio/wav"},
+            f"{self.engine_url}/v1/audio/transcriptions", params={"words": self._words}, data=wav, headers={"Content-Type": "audio/wav"},
             timeout=aiohttp.ClientTimeout(total=timeout),
         ) as response:
             if response.status != 200:
@@ -2944,19 +2948,9 @@ class VoiceCallBridge:
             elif audio_wav and not user_text:
                 try:
                     t_stt0 = time.monotonic()
-                    async with http.post(
-                        f"{self.engine_url}/v1/audio/transcriptions",
-                        data=audio_wav,
-                        headers={"Content-Type": "audio/wav"},
-                        timeout=aiohttp.ClientTimeout(total=15.0),
-                    ) as r:
-                        if r.status != 200:
-                            err = await r.text()
-                            await self.broadcast({"type": "call.error", "error": f"STT failed: {err[:160]}"})
-                            return {"ok": False, "error": f"stt_http_{r.status}"}
-                        stt = await r.json()
+                    stt = await self._transcribe(audio_wav, 15.0)
                     t_stt_ms = round((time.monotonic() - t_stt0) * 1000.0, 1)
-                    user_text = await self._by_name(str(stt.get("text") or "").strip())
+                    user_text = await self._by_name(stt["text"])
                     if isinstance(stt.get("prosody"), dict):
                         prosody_obs = self.embodiment.prosody.observe(stt["prosody"], text=user_text, update_baseline=True)
                 except Exception as exc:
