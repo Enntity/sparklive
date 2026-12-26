@@ -1558,6 +1558,26 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertEqual(self.motion_calls, ["heart-hands", "nod"])
         b._drop_pause()
 
+    async def test_a_mind_that_keeps_its_own_memory_has_the_same_body(self):
+        b, self.score_choice = self.bridge, "nod"
+        self._enable_pauses()
+        with patch("bridge.call_session.policy", return_value={"disconnect": "detach", "preview": "readonly"}):
+            await b._on_playback_drained("Hi", "", False, "Hello there.")
+            await asyncio.sleep(.1)
+        self.assertEqual(self.motion_calls, ["nod"])
+        self.assertIsNone(b._pause_task)  # it speaks up when it wants to
+
+    async def test_what_a_mind_says_unasked_waits_for_the_line_before_it(self):
+        b = self.bridge
+        with patch.object(b, "_is_assistant_playing", side_effect=[True, True] + [False] * 50), \
+                patch.object(b, "_speak_proactive_text", AsyncMock(return_value=True)) as spoken:
+            b._listen_to_mind()
+            b.adapter.on_unprompted("Look, snow!", "excited")
+            await asyncio.sleep(.05)
+            spoken.assert_not_awaited()
+            await asyncio.sleep(.2)
+            spoken.assert_awaited_once_with("Look, snow!", tone="excited", requested=False)
+
     async def test_motion_only_on_current_pack_vote(self):
         ws = self._enable_phone_clips()
         self.score_choice = "lookup-note"

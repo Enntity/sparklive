@@ -59,6 +59,7 @@ class BotAdapter:
     supports_warm: bool = False
     supports_turn_context: bool = False
     on_canvas: Any = None  # callable(command) for what a mind of its own puts on its canvas, also between turns
+    on_unprompted: Any = None  # callable(text, tone) for what it says of its own accord
 
     async def canvas_state(self, state: dict[str, Any]) -> None:
         """What became of something on the canvas."""

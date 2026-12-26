@@ -312,6 +312,7 @@ def presentation_for(mind: dict[str, Any], motions: dict[str, Any] | None = None
             "dreams": list((motions or {}).get("dreams") or ()),  # "me": itself elsewhere, "scene": anything, painted live
             "displayName": mind.get("name") or mind["slug"],
             "continuousPresence": True,
+            "movesItself": True,  # moods, nods and what the hands do meanwhile are not for the mind to direct
             "idleMoods": list(MOODS),
             "talkMoods": list(MOODS),
             "audioEmotions": list(MOODS),

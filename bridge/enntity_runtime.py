@@ -135,6 +135,11 @@ class EnntityRuntimeAdapter(BotAdapter):
         if meta.get(CANVAS["meta"]) and self.on_canvas:
             self.on_canvas(meta[CANVAS["meta"]])
             return
+        aside = meta.get("enntity/unprompted")
+        if isinstance(aside, dict):
+            if self.on_unprompted and (text := str(aside.get("text") or "").strip()):
+                self.on_unprompted(text, str(aside.get("tone") or ""))
+            return
         if self._turn_id and (self.registration or self.policy["preview"] == "draft") and meta.get(CONTRACT["turn"]) != self._turn_id:
             return
         if self._updates is not None:
@@ -293,14 +298,19 @@ class EnntityRuntimeAdapter(BotAdapter):
 
     # ---- turns -------------------------------------------------------------------------------
 
-    async def preview(self, text: str, *, turn_id: str = "") -> dict:
+    @staticmethod
+    def _there(scene="", canvas=None, gesture=None, **_) -> dict:
+        """What the caller has in front of them, for a mind that is about to answer them."""
+        return {k: v for k, v in (("sparklive/scene", (scene or "")[:400]), (CANVAS["meta"], canvas), ("sparklive/gesture", gesture)) if v}
+
+    async def preview(self, text: str, *, turn_id: str = "", **there) -> dict:
         """A private projection, never a prompt. Old runtimes stay commit-only."""
         await self._connect()
         if self.policy["preview"] != "readonly" or "voicePreview" not in self.info.get("features", ()):
             return {}
         response = await asyncio.wait_for(await self._rpc(
             CONTRACT["preview"], {"sessionId": self._session_id, "text": text,
-                                  **({"_meta": {CONTRACT["turn"]: turn_id}} if turn_id else {})}), timeout=1.6)
+                                  "_meta": {**({CONTRACT["turn"]: turn_id} if turn_id else {}), **self._there(**there)}}), timeout=1.6)
         return response.get("opening") or {}
 
     async def _ready(self):
@@ -373,12 +383,7 @@ class EnntityRuntimeAdapter(BotAdapter):
                 meta["enntity/profile"] = profile
             if system_hint:
                 meta["sparklive/delivery"] = system_hint
-            if kwargs.get("scene"):
-                meta["sparklive/scene"] = kwargs["scene"][:400]
-            if kwargs.get("canvas"):
-                meta[CANVAS["meta"]] = kwargs["canvas"]
-            if kwargs.get("gesture"):
-                meta["sparklive/gesture"] = kwargs["gesture"]
+            meta.update(self._there(**kwargs))
             done = await self._rpc("session/prompt", {"sessionId": self._session_id, "prompt": prompt, "_meta": meta})
             done.add_done_callback(lambda _: updates.put_nowait(None))
             if draft:

@@ -419,7 +419,7 @@ class VoiceCallBridge:
         self._call_job_id = self._worked_with = ""  # the job in hand, and the move made for it
         self._canvas, self._canvas_turn = Canvas(), asyncio.Lock()
         self._result = ""  # the job whose result is up
-        self._listen_to_canvas()
+        self._listen_to_mind()
         self._answers: list[str] = []  # jobs whose answer waits for a quiet moment, first come first told
         self.work_gesture_seconds = 8.0
         self._pause_task: asyncio.Task | None = None
@@ -674,8 +674,8 @@ class VoiceCallBridge:
             candidate.pop("_registration", None)
         adapter = create_adapter_from_config(candidate, engine_url=self.engine_url, agent_ws=self.agent_ws)
         self.config, self.adapter = candidate, adapter
-        old_adapter.on_canvas = None
-        self._listen_to_canvas()
+        old_adapter.on_canvas = old_adapter.on_unprompted = None
+        self._listen_to_mind()
         self._set_draft_window()
         if old_adapter is not self.agent_ws and old_adapter is not self.adapter:
             await old_adapter.close()
@@ -756,8 +756,9 @@ class VoiceCallBridge:
 
     # ---- the canvas (docs/CANVAS.md) ---------------------------------------------------------
 
-    def _listen_to_canvas(self) -> None:
+    def _listen_to_mind(self) -> None:
         self.adapter.on_canvas = lambda command: self._track_aux(self._mind_canvas(command))
+        self.adapter.on_unprompted = lambda text, tone: self._track_aux(self._speak_up(text, tone))
 
     async def _mind_canvas(self, command: Any) -> None:
         """What the mind of the avatar puts there. It hears why if it cannot be done."""
@@ -1207,6 +1208,10 @@ class VoiceCallBridge:
 
     def _direct_delivery(self) -> bool:
         return self._casual_delivery() and getattr(self.adapter, "autonomic", False) is True
+
+    def _moves_itself(self) -> bool:
+        """The body nods, plays and works by itself. A bot that is not one of ours is left to move it."""
+        return self._direct_delivery() or policy(self.adapter).get("disconnect") == "detach"
 
     def _feature(self, key: str) -> bool:
         info = getattr(self.adapter, "info", None)
@@ -1677,7 +1682,7 @@ class VoiceCallBridge:
                             draft.preview_turn_id = uuid.uuid4().hex
                             extra_kw["preview_turn_id"] = draft.preview_turn_id
                             opts["turn_id"] = extra_kw["preview_turn_id"]
-                        prediction = asyncio.create_task(preview(draft.user_text, **opts))
+                        prediction = asyncio.create_task(preview(draft.user_text, **ctx_kw, **opts))
                         confirmation = asyncio.create_task(draft.confirmed.wait())
                         try:
                             await asyncio.wait((prediction, confirmation), return_when=asyncio.FIRST_COMPLETED)
@@ -2255,8 +2260,8 @@ class VoiceCallBridge:
         if not self._call_job_id and self._worked_with:
             self._track_aux(self._direct(drop=self._worked_with))  # a move that has not begun yet would come too late
             self._worked_with = ""
-        if first and self._direct_delivery():
-            self._track_aux(self._look_busy(ws, f"On a video call, busy with: {job.get('label', '')}", jid))
+        if first and self._moves_itself():
+            self._track_aux(self._look_busy(ws, f"On a video call, busy with: {job.get('label') or job.get('name', '')}", jid))
         if stage in ("done", "error", "cancelled"):
             self._fire_kv_warm()  # there are other tools again
         if stage not in ("done", "error") or not job.get("message"):
@@ -2312,6 +2317,16 @@ class VoiceCallBridge:
             if last and (turn is None or turn.done()):
                 return
             await asyncio.sleep(.1)
+
+    async def _speak_up(self, text: str, tone: str) -> None:
+        """What the mind says of its own accord, a hello or a thought, once the line before it is over."""
+        delivery = DraftTone()
+        if not tone:
+            await self._classify_draft("", "", delivery, reply=text)
+        until = time.monotonic() + 8
+        while self._is_assistant_playing() and time.monotonic() < until:
+            await asyncio.sleep(.05)
+        await self._speak_proactive_text(text, tone=tone or delivery.freeze(), requested=not tone)
 
     async def _speak_proactive_text(self, text: str, *, tone: str = "", requested: bool = False, followup: bool = False) -> bool:
         if self._staging is not None:
@@ -2621,7 +2636,7 @@ class VoiceCallBridge:
             return
         # A gesture somebody asked for has the stage to itself: no nod with it, and no afterthought to cut it off.
         free = owner is None or owner is not self._gestured
-        if reply and free and self._call_owner is not None and not self._call_job_id and self._direct_delivery():
+        if reply and free and self._call_owner is not None and not self._call_job_id and self._moves_itself():
             self._track_aux(self._idle_hands(self._call_owner, f"Caller: {user_text[-130:]}\nJust said: {reply[-110:]}"))
         if score:
             await self._ask_sparkscore_voice_tone(user_text, delivery_hint)

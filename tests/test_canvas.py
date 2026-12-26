@@ -163,7 +163,7 @@ class OnACall(AioHTTPTestCase):
         app = web.Application()
         self.bridge = mount_bridge_routes(app, engine_url="http://127.0.0.1:1", initial_config={"entity": "nova"}, hub=Hub())
         self.mind = self.bridge.adapter = Mind()
-        self.bridge._listen_to_canvas()
+        self.bridge._listen_to_mind()
         return app
 
     async def page(self, query="?call_protocol=1&canvas=1"):

@@ -138,10 +138,28 @@ class EnntityRuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.rt.script.write_text(FAKE_AGENT.replace('"voiceTransport": True', '"voiceTransport": True, "voicePreview": True'))
         adapter = EnntityRuntimeAdapter(command=self.rt.command, token="tok-1")
         try:
-            self.assertEqual(await adapter.preview("Hi!"), {"text": "Hello."})
+            up = {"place": "beside", "items": [{"id": "tea", "kind": "markdown"}]}
+            self.assertEqual(await adapter.preview("Hi!", turn_id="t1", canvas=up, scene="a beach"), {"text": "Hello."})
+            asked = next(m for m in self.rt.received() if m.get("method") == "enntity/voice/preview")
+            # What it sees now is what it is told with the turn, or its reply would have to be made again.
+            self.assertEqual(asked["params"]["_meta"], {"enntity/turnId": "t1", "sparklive/scene": "a beach", "enntity/canvas": up})
             self.assertFalse(any(m.get("method") == "session/prompt" for m in self.rt.received()))
         finally:
             await adapter.close()
+
+    async def test_what_the_mind_says_of_its_own_accord_is_not_part_of_a_turn(self):
+        aside = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": ""},
+                 "_meta": {"enntity/unprompted": {"version": 1, "text": " Look, snow! ", "tone": "excited"}}}
+        thought = 'update({"sessionUpdate": "agent_thought_chunk"'
+        self.rt.script.write_text(FAKE_AGENT.replace(thought, f"update({aside!r}); {thought}"))
+        adapter, said = EnntityRuntimeAdapter(command=self.rt.command, token="tok-1"), []
+        adapter.on_unprompted = lambda *what: said.append(what)
+        try:
+            events = await self._turn(adapter, "hello")
+        finally:
+            await adapter.close()
+        self.assertEqual(said, [("Look, snow!", "excited")])
+        self.assertNotIn("snow", str(events))
 
     async def test_one_connection_serves_many_turns(self):
         adapter = EnntityRuntimeAdapter(command=self.rt.command, token="tok-1")
