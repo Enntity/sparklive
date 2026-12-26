@@ -496,6 +496,7 @@ class VoiceCallBridge:
         self.voice_profiles: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
         self.motions_for: Any = None  # slug -> motion inventory (studio), set by the gateway
         self.learn_gesture: Any = None  # slug, name, description -> clip to play (studio), set by the gateway
+        self.dreamt: Any = None  # slug, scene: it is on camera now (studio)
         self.rest_in: Any = None  # slug, scene: what an avatar does there while nobody speaks (studio)
         self.find_manner: Any = None  # slug, persona -> how it comes across on a call (studio), set by the gateway
         self._learning: dict[tuple[str, str], str] = {}  # an avatar's gestures in the making, and the clip once there is one
@@ -2002,8 +2003,9 @@ class VoiceCallBridge:
                 await asyncio.sleep(0.1)
             if call is self._call_owner and self._dream == wanted:
                 self._fire_kv_warm()  # what they see now is part of the next turn
-                if show == "me" and self.rest_in:
-                    asyncio.get_running_loop().run_in_executor(None, self.rest_in, entity, name)
+                for told in (self.dreamt if not home else None, self.rest_in if show == "me" else None):
+                    if told:
+                        asyncio.get_running_loop().run_in_executor(None, told, entity, name)
         except Exception as exc:
             print(f"[call] dream: {exc}", flush=True)
             if call is self._call_owner and self._dream == wanted:

@@ -19,6 +19,7 @@ from __future__ import annotations
 import array
 import base64
 import difflib
+import glob
 import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -1668,10 +1669,25 @@ def build_avatar_pack(
     )
 
 
-def filmed_clips_dir(slug: str) -> Path | None:
-    """Where the engine keeps an avatar's clips as filmed, when this process can see the engine's files."""
+def scene_cache_dir() -> Path | None:
+    """Where the engine keeps the scenes it painted, when this process can see the engine's files."""
     assets_dir = os.environ.get("SPARKLIVE_ASSETS_DIR", "").strip()
-    return Path(assets_dir) / "scene_cache" / "dynamic_pack" / slug if assets_dir else None
+    return Path(assets_dir) / "scene_cache" if assets_dir else None
+
+
+def filmed_clips_dir(slug: str) -> Path | None:
+    """Where the engine keeps an avatar's clips as filmed."""
+    scenes = scene_cache_dir()
+    return scenes / "dynamic_pack" / slug if scenes else None
+
+
+def forget_dreams(slug: str, keep: int = 0) -> None:
+    """Delete what the engine painted for an avatar's dreams, but for the `keep` it used last."""
+    scenes = scene_cache_dir()
+    painted = scenes.glob(f"{glob.escape(slug)}_dream-*.png") if scenes else ()
+    for picture in sorted(painted, key=lambda path: path.stat().st_mtime, reverse=True)[keep:]:
+        for file in (picture, picture.with_name(f"{picture.name}.prompt")):
+            file.unlink(missing_ok=True)
 
 
 def studio_made(pack_dir: Path, banks_dir: Path, slug: str) -> bool:
@@ -1704,8 +1720,8 @@ def removed_avatars(packs_root: Path, banks_dir: Path) -> set[str]:
 
 
 def remove_avatar(packs_root: Path, banks_dir: Path, slug: str) -> None:
-    """Delete what an avatar keeps on this box: its folder, its compiled bank and voice, and the clips
-    the engine kept as filmed. Each file is named: another avatar's name may begin with this one's."""
+    """Delete what an avatar keeps on this box: its folder, its compiled bank and voice, the clips the
+    engine kept as filmed, and its dreams. Each file is named: another avatar's name may begin with this one's."""
     if not slug:
         raise ValueError("an avatar has a name")
     home = packs_root / f"{slug}-avatar"
@@ -1716,6 +1732,7 @@ def remove_avatar(packs_root: Path, banks_dir: Path, slug: str) -> None:
             shutil.rmtree(folder, ignore_errors=True)
     for file in (*_bank_files(banks_dir, slug), banks_dir / f"{slug}_voice_ref.json"):
         file.unlink(missing_ok=True)
+    forget_dreams(slug)
     removed = sorted(removed_avatars(packs_root, banks_dir) | {slug})
     tmp = packs_root / ".removed.json.tmp"
     tmp.write_text(json.dumps(removed), encoding="utf-8")

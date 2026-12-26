@@ -807,8 +807,9 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.bridge._dreams = ["me", "scene"]
         self.bridge.hub = SimpleNamespace(telemetry={"active_scene": "studio"}, note_async_scene_staging=lambda: None,
                                           begin_scene_transition=lambda **_: None)
-        told, rests = [], []
+        told, rests, dreamt = [], [], []
         self.bridge.rest_in = lambda *where: rests.append(where)
+        self.bridge.dreamt = lambda *what: dreamt.append(what)
 
         async def hear(event):
             if event["type"] == "call.scene":
@@ -851,6 +852,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertEqual((len(made), self.bridge._learned), (1, {"name": "bow", "learned": False}))
         await asyncio.sleep(0.15)
         self.assertEqual(set(rests), there)  # and nobody to rest in it
+        self.assertEqual(set(dreamt), {*there, ("nova", body["scene"])})  # both kinds are kept, and age
         self.assertEqual(await ask("home"), ("wake", {}))
 
         # The call that dreamt it ends at home, whoever hangs up and however.

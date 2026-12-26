@@ -3788,6 +3788,7 @@ def create_app(
         if motion_manager_key is not None and motion_manager_key in app:
             bridge.motions_for = app[motion_manager_key].inspect_entity_motions
             bridge.learn_gesture = app[motion_manager_key].learn
+            bridge.dreamt = app[motion_manager_key].dreamt
             bridge.rest_in = app[motion_manager_key].rest_in
             bridge.find_manner = app[motion_manager_key].find_manner
             bridge.voice_profiles = app[DELIVERY_KEY]

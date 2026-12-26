@@ -45,9 +45,11 @@ from .builder import (
     bank_takes_clips,
     copy_bank_to_pack,
     filmed_clips_dir,
+    forget_dreams,
     register_avatar_live,
     remove_avatar,
     remove_bank_clip,
+    scene_cache_dir,
     studio_made,
 )
 
@@ -100,6 +102,8 @@ WORK_KEPT = 3
 SCENE_WAIT_S = 2.0  # between tries at a take while a scene is showing
 # How many gestures of its own an avatar keeps, besides the standard moves and those it came with.
 GESTURES_KEPT = max(1, int(os.environ.get("SPARKLIVE_GESTURES_KEPT") or 24))
+# And how many of its dreams, so that one it goes back to is there at once.
+DREAMS_KEPT = 24
 # Keep the same 87-frame return and full model context. On repeated
 # excursions, hand off earlier while the subject is still listening.
 REST_FREE_FRAMES = (33, 57, 33, 57)
@@ -1461,6 +1465,13 @@ class MotionForgeManager:
             if _face_drift(portrait.read_bytes(), painted) <= FACE_DRIFT:
                 yield painted
 
+    def dreamt(self, slug: str, scene: str) -> None:
+        """An avatar is in this dream now. The ones it was in longest ago are forgotten."""
+        picture = (scene_cache_dir() or Path()) / f"{slug}_{scene}.png"
+        if picture.is_file():
+            os.utime(picture)
+        forget_dreams(slug, keep=DREAMS_KEPT)
+
     def rest_in(self, slug: str, scene: str) -> None:
         """In a dream of itself an avatar rests as it does at home: it leans a little, stays a while and comes back. The
         engine takes it there, to a painting of it a moment later."""
@@ -2265,8 +2276,7 @@ def render_avatar_video_sync(
         if scene_img_b64 and not payload.get("scene_image_path"):
             raw = _decode_data_uri_or_b64(scene_img_b64)
             if raw:
-                assets_dir = os.environ.get("SPARKLIVE_ASSETS_DIR", "").strip()
-                shared_dir = (Path(assets_dir) / "scene_cache") if assets_dir else None
+                shared_dir = scene_cache_dir()
                 if shared_dir is not None and shared_dir.is_dir():
                     tf_dir = shared_dir
                 else:
