@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import hashlib
 import hmac
@@ -14,9 +15,13 @@ import stat
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
+
+import aiohttp
 
 CONTRACT = json.loads(Path(__file__).with_name("call-contract.json").read_text())
 HELLO = CONTRACT["hello"]
+PRIVATE_CALL = "sparklive_private_call"  # on a request that came in by the private door: whether it may go on
 
 
 def _check(value):
@@ -76,10 +81,52 @@ class Binding:
             _check(hello.get(k) == offer[k])
         _check(hmac.compare_digest(self.proof("runtime", offer["nonce"], offer["issued"]),
                                    str(hello.get("proof", ""))))
-        policy = CONTRACT["policy"]["session" if self.kind == "lite" else "persistent"]
-        _check(hello.get("preview") in (policy["preview"], "none"))
-        for k in ("exclusive", "callerNotes", "sessionTools", "disconnect", "retainTranscript"):
-            _check(hello.get(k) == policy[k])
+        _keeps(hello, CONTRACT["policy"]["session" if self.kind == "lite" else "persistent"])
+
+
+def _keeps(hello, policy):
+    _check(hello.get("preview") in (policy["preview"], "none"))
+    for k in ("exclusive", "callerNotes", "sessionTools", "disconnect", "retainTranscript"):
+        _check(hello.get(k) == policy[k])
+
+
+class Caller:
+    """The avatar's own Runtime, reached through the app of whoever is calling it: the app is signed in
+    there, and the avatar answered its call. The door they came in by knows the app and the avatar, so this
+    stands in for a Binding with no key, and for the socket to the Runtime as well."""
+
+    def __init__(self, pack, tell):
+        self.pack, self._tell, self.closed = pack, tell, True
+
+    def route_check(self, *_):
+        pass
+
+    def offer(self):
+        return {"version": CONTRACT["version"]}
+
+    def verify(self, offer, meta):
+        hello = meta.get(HELLO)
+        _check(isinstance(hello, dict) and hello.get("version") == offer["version"])
+        _keeps(hello, CONTRACT["policy"]["persistent"])
+
+    def join(self):
+        self._frames, self.closed = asyncio.Queue(), False
+        return self
+
+    def heard(self, frame):
+        if not self.closed and isinstance(frame, dict):
+            self._frames.put_nowait(json.dumps(frame))
+
+    async def send_str(self, line):
+        await self._tell(line)
+
+    async def close(self):
+        self.closed = True
+        self._frames.put_nowait(None)
+
+    async def __aiter__(self):
+        while (line := await self._frames.get()) is not None:
+            yield SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=line)
 
 
 def route_digest(url, command):

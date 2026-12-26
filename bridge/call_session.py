@@ -40,7 +40,7 @@ from typing import Any
 
 import aiohttp
 from .canvas import Canvas, result_of
-from .call_contract import policy, wire_event, incoming_event, delivery_override, register_override
+from .call_contract import PRIVATE_CALL, Caller, policy, wire_event, incoming_event, delivery_override, register_override
 from aiohttp import web
 
 from .adapters import (
@@ -685,17 +685,18 @@ class VoiceCallBridge:
         self.history.clear()
         self._learned, self._times_told = {}, 0
 
-    async def _sync_mind(self, entity: str) -> None:
-        """Think as the avatar on the call. An avatar with no saved mind leaves the bridge as configured."""
-        if self.minds is None:
-            return
+    async def _sync_mind(self, entity: str, caller: Caller | None = None) -> None:
+        """Think as the avatar on the call. An avatar with no saved mind leaves the bridge as configured.
+        One that a private caller has brought along stays until they hang up."""
         prior = self.config.get("_registration")
+        if self.minds is None or (self._call_owner is not None and caller is None and isinstance(prior, Caller)):
+            return
         if self._mind_sig and self._mind_sig[0] != entity and (
                 prior or entity in self.minds.registry.bound) and (self.call_clients or self._call_owner):
             raise ValueError("End the active call before changing registered identity")
         self.agent_ws.avatar = entity
-        mind = self.minds.get(entity)
-        sig = (entity, mind and mind.get("updated_at"), self.minds.keys_version)
+        mind = None if caller else self.minds.get(entity)
+        sig = (entity, caller or (mind and mind.get("updated_at")), self.minds.keys_version)
         if sig == self._mind_sig:
             return
         if self._mind_sig is not None and self._mind_sig[0] != entity:
@@ -714,11 +715,11 @@ class VoiceCallBridge:
         avatar = presentation_for({"slug": entity}, motions)["avatar"]
         self._moves = list(avatar["gestures"]) if avatar["learnsGestures"] else None
         self._dreams, self._manner, self._manner_found = avatar["dreams"], avatar["manner"], False
-        if mind is not None:
-
+        if mind is not None or caller:
             if self._config_without_mind is None:
                 self._config_without_mind = dict(self.config)
-            await self._use_config(adapter_config_for(mind, self.minds, motions))
+            await self._use_config(adapter_config_for(mind, self.minds, motions) if mind else {
+                "kind": "enntity-runtime", "_registration": caller, "presentation": presentation_for({"slug": entity}, motions)})
         elif self._config_without_mind is not None:
             self.config = {}
             restored, self._config_without_mind = self._config_without_mind, None
@@ -3509,13 +3510,15 @@ def mount_bridge_routes(
         ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=8 * 1024 * 1024)
         ws.call_protocol = req.query.get("call_protocol") == "1"
         ws.canvas = req.query.get("canvas") == "1"
+        still_on = req.get(PRIVATE_CALL)
+        caller = Caller(req.query.get("entity"), lambda line: ws.send_str('{"type":"call.mind","frame":' + line + "}")) if still_on else None
         if bridge.minds is not None:
             try:
                 if not (bridge.call_clients or bridge._call_owner):
                     bridge.forget_call()  # now, and not when the last one hung up: its answer may still have been under way
                     if bridge._manner_found:
                         bridge._mind_sig = bridge._mind_sig and bridge._mind_sig[:1]
-                await bridge._sync_mind(await bridge._resolve_entity())
+                await bridge._sync_mind(await bridge._resolve_entity(), caller)
             except (ValueError, OSError) as exc:
                 raise web.HTTPConflict(text="Runtime binding unavailable") from exc
         capabilities = policy(bridge.adapter)
@@ -3530,7 +3533,7 @@ def mount_bridge_routes(
             bridge._shown.clear()
             bridge._lately.clear()
         try:
-            if bridge.config.get("_registration"):
+            if bridge.config.get("_registration") and not caller:
                 await bridge.adapter._ready()
                 capabilities = policy(bridge.adapter)
                 bridge._set_draft_window()
@@ -3547,6 +3550,21 @@ def mount_bridge_routes(
             return False
 
         adapter = bridge.adapter
+        async def warm():
+            if caller:
+                await adapter._ready()  # it answers over this very socket
+                bridge._set_draft_window()
+            if not bridge._session_warmed:
+                await bridge.warm_call_session()
+
+        async def watch():
+            while not ws.closed:
+                await asyncio.sleep(1)
+                if not still_on():
+                    await ws.close(code=1008)
+
+        watching = bridge._track_aux(watch()) if caller else None
+
         async def forward(job):
             if not ws.closed and bridge.adapter is adapter and ws in bridge.call_clients:
                 await bridge._tell_job(ws, job)
@@ -3555,8 +3573,7 @@ def mount_bridge_routes(
             if capabilities and not capabilities.get("sessionTools"):
                 adapter.on_job = lambda job: bridge._track_aux(forward(job))
             tools_enabled = await authorize()
-            if not bridge._session_warmed:
-                bridge._track_aux(bridge.warm_call_session())
+            bridge._track_aux(warm())
             await ws.send_json(wire_event(ws, {"type": "bridge.hello", "config": bridge.public_config(),
                                              "captions": hasattr(bridge.hub, "voice_frames_due"),
                                              "callerNotes": allow_profile, "sessionTools": tools_enabled,
@@ -3582,6 +3599,8 @@ def mount_bridge_routes(
                         op = mtype.split(".")[1] if mtype != "call.cancel" else "cancel_job"
                         result = await bridge.adapter.control_job(op, data)
                         await ws.send_json(wire_event(ws, {"type": "call.receipt", "op": op, **result}))
+                    elif mtype == "call.mind" and caller:
+                        caller.heard(data.get("frame"))
                     elif mtype == "call.canvas":
                         await bridge._canvas_heard(data.get("canvas"))
                     elif mtype == "user.text":
@@ -3632,6 +3651,8 @@ def mount_bridge_routes(
                         bridge._reset_drama_voice_history()
                         await ws.send_json({"type": "bridge.history_cleared"})
         finally:
+            if watching:
+                watching.cancel()
             bridge.call_clients.discard(ws)
             if not bridge.call_clients:
                 bridge._track_aux(bridge.leave_scene())
@@ -3660,6 +3681,8 @@ def mount_bridge_routes(
                     bridge.fast_vad.reset()
                     bridge.atd.reset_local()
                 finally:
+                    if caller:
+                        bridge._mind_sig = None
                     bridge._call_owner = None
         return ws
 

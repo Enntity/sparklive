@@ -16,7 +16,7 @@ import json
 import os
 import shlex
 import uuid
-from .call_contract import HELLO, CONTRACT
+from .call_contract import HELLO, CONTRACT, Caller
 from typing import Any, AsyncIterator
 
 from .canvas import CONTRACT as CANVAS
@@ -195,7 +195,9 @@ class EnntityRuntimeAdapter(BotAdapter):
                 self.registration.route_check("runtime", self.url, self.command)
                 if (self.presentation or {}).get("avatar", {}).get("packId") != self.registration.pack:
                     raise ConnectionError("Pack registration mismatch")
-            if self.url:
+            if isinstance(self.registration, Caller):
+                self._ws = self.registration.join()
+            elif self.url:
                 self._http = aiohttp.ClientSession()
                 headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
                 self._ws = await self._http.ws_connect(self.url, headers=headers, heartbeat=20.0, max_msg_size=32 * 1024 * 1024)

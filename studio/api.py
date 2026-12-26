@@ -83,6 +83,7 @@ def mount_studio_routes(
     banks_dir: Path | None = None,
     is_live_active: Callable[[], bool] | None = None,
     registry=None,
+    hidden=(),
 ) -> None:
     repo_root = Path(__file__).resolve().parent.parent
     eff_packs = Path(packs_root or os.environ.get("SPARKLIVE_PACKS_DIR") or (repo_root / "avatars")).resolve()
@@ -208,7 +209,7 @@ def mount_studio_routes(
             adopt_avatars()
             avatars = list_studio_avatars(eff_packs, eff_banks)
             register_forgotten_avatars(engine_url.rstrip("/"), avatars, eff_banks)
-            return avatars, can_clone_voice(engine_url)
+            return [avatar for avatar in avatars if avatar["slug"] not in hidden], can_clone_voice(engine_url)
 
         # copying a starter avatar's files and registering it can take seconds: not on the loop that carries live calls
         avatars, can_record = await asyncio.get_running_loop().run_in_executor(None, avatars_here)

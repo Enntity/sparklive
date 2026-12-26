@@ -1055,7 +1055,11 @@ def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http:/
 
         return LiteAdapter(cfg["presentation"], engine_url, registration=cfg.get("_registration"))
     if kind in ("enntity-runtime", "enntity_runtime", "enntity"):
+        from .call_contract import Caller
         from .enntity_runtime import TOKEN_ENV, EnntityRuntimeAdapter, runtime_command_from_env
+
+        if isinstance(cfg.get("_registration"), Caller):  # nothing of this machine's goes to a caller
+            return EnntityRuntimeAdapter(registration=cfg["_registration"], presentation=cfg["presentation"])
 
         return EnntityRuntimeAdapter(
             command=runtime_command_from_env(), registration=cfg.get("_registration"),

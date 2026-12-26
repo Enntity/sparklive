@@ -30,6 +30,7 @@ import itertools
 import mimetypes
 import operator
 import re
+import secrets
 import io
 import json
 import math
@@ -818,9 +819,7 @@ class GlitterMediaHub:
         for c in list(self.ws_clients.values()):
             if c.writer_task:
                 c.writer_task.cancel()
-        await asyncio.gather(*(self._stop_peer_tasks(pc) for pc in list(self._peer_tasks)))
-        await asyncio.gather(*(pc.close() for pc in list(self.pcs)), return_exceptions=True)
-        await asyncio.gather(*(ws.close() for ws in list(self.ws_clients)), return_exceptions=True)
+        await self.clear_viewers()
         if self._http:
             await self._http.close()
         self._encode_pool.shutdown(wait=False)
@@ -842,6 +841,11 @@ class GlitterMediaHub:
             task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+
+    async def clear_viewers(self) -> None:
+        await asyncio.gather(*(self._stop_peer_tasks(pc) for pc in list(self._peer_tasks)))
+        await asyncio.gather(*(pc.close() for pc in list(self.pcs)), *(ws.close() for ws in list(self.ws_clients)),
+                             return_exceptions=True)
 
     def has_active_viewers(self) -> bool:
         return bool(self.ws_clients) or bool(self.video_subscribers) or bool(self.audio_subscribers)
@@ -2690,6 +2694,9 @@ async def serve(app: web.Application, host: str, port: int, https_port: int, tls
                 print(f"[gateway] https://{host}:{https_port} (certificate in {tls_dir})", flush=True)
             except Exception as exc:
                 print(f"[gateway] no HTTPS on port {https_port}: {exc}", flush=True)
+        if private := int(os.environ.get("SPARKLIVE_PRIVATE_PORT") or 0):
+            await web.TCPSite(runner, "127.0.0.1", private).start()
+            print(f"[gateway] private calls on 127.0.0.1:{private}", flush=True)
         await web.TCPSite(runner, host, port).start()
         print(f"[gateway] http://{host}:{port}", flush=True)
         await asyncio.Event().wait()
@@ -2712,6 +2719,7 @@ def create_app(
     from gateway.pack_sync import PACK_SYNC_KEY, mount_pack_sync_routes
     from gateway.session_auth import (
         AUTH_CTX_KEY,
+        REQ_MANAGER_KEY,
         SessionAuthManager,
         make_auth_middleware,
         mount_session_auth_routes,
@@ -2741,6 +2749,7 @@ def create_app(
         hub.echo_guard = PlaybackEchoGuard()
     engine_url = engine_url.rstrip("/")
     voice_bridge_key = None
+    from bridge.call_contract import PRIVATE_CALL
     from bridge.minds import MindStore
     # Outside optional route handling: a damaged registration must fail closed at startup.
     mind_store = MindStore(resolved_state_dir, avatars_root=resolved_avatars_root)
@@ -2754,9 +2763,11 @@ def create_app(
             return False
         if current == slug or not (current in managed or slug in managed):
             return True
-        session = app.get(voice_bridge_key) if voice_bridge_key is not None else None
-        return not (session and (session.call_clients or session._http_active or session._call_owner or session._turn_lock.locked()))
+        return not in_call()
 
+    def in_call():
+        session = app.get(voice_bridge_key) if voice_bridge_key is not None else None
+        return bool(session and (session.call_clients or session._http_active or session._call_owner or session._turn_lock.locked()))
 
     motion_manager_key = None
     avatar_restore_key: Any = "sparklive_avatar_restore"
@@ -2954,7 +2965,7 @@ def create_app(
             took = r.status == 200
         if not took:
             took = bool((await restore_avatar(app_ref, slug) or {}).get("ok"))
-        if took and key_file:
+        if took and private_keys:
             async with hub._http.get(f"{engine_url}/health") as resp:
                 took = resp.status == 200 and (await resp.json()).get("entity") == slug
         if took:
@@ -2978,19 +2989,20 @@ def create_app(
         rate = SRC_SR if req_rate == SRC_SR else OPUS_SR
         paired = req.query.get("paired", "0") in ("1", "true", "yes")
         auth_ctx = req.get(AUTH_CTX_KEY)
+        private = req.get(PRIVATE_CALL)  # chosen and checked before it got here
         bound_entity = auth_ctx.entity if (auth_ctx is not None and not auth_ctx.is_admin) else None
         req_entity = req.query.get("entity", "").strip().lower() or (bound_entity or "")
-        if not key_file and req_entity and req_entity != str(hub.telemetry.get("entity", "")).lower() and hub._http:
+        if not private and req_entity and req_entity != str(hub.telemetry.get("entity", "")).lower() and hub._http:
             try:
                 await ws_switch(req.app, {"entity": req_entity})
             except Exception:
                 pass
         session_guard = None
-        if key_file:
+        if private:
             async def check_grant():
                 while not ws.closed:
                     await asyncio.sleep(1)
-                    if auth_manager.lookup_session(auth_ctx.session.token) is None:
+                    if not private():
                         await ws.close(code=1008)
                         return
 
@@ -3013,7 +3025,7 @@ def create_app(
                     try:
                         data = json.loads(msg.data)
                         mtype = data.get("type")
-                        if key_file and data.get("entity", bound_entity) != bound_entity and mtype != "switch":
+                        if private and data.get("entity", bound_entity) != bound_entity and mtype != "switch":
                             continue
                         if mtype == "direct":
                             await hub._http.post(f"{engine_url}/v1/live/direct", json=data)
@@ -3031,7 +3043,7 @@ def create_app(
                                     "allowed_entity": bound_entity,
                                     "requested_entity": target_ent,
                                 })
-                            elif not key_file:
+                            elif not private and target_ent not in private_keys:
                                 await ws_switch(req.app, data)
                     except Exception:
                         pass
@@ -3449,8 +3461,10 @@ def create_app(
                 data["echo_suppressed_frames_total"] = hub.echo_guard.rejected_frames if hub.echo_guard else 0
                 data["auth_enabled"] = auth_manager.enabled
                 data["https_port"] = req.app[HTTPS_KEY]["port"]  # where a page on plain http can find the microphone
-                gone = req.app[avatars_gone_key]() if avatars_gone_key in req.app else ()
-                if gone:  # deleted in the studio; the engine holds an avatar until it restarts
+                gone = set(req.app[avatars_gone_key]() if avatars_gone_key in req.app else ())
+                if private_port and not req.get(REQ_MANAGER_KEY):
+                    gone |= set(private_keys)
+                if gone:  # deleted in the studio (the engine holds an avatar until it restarts), or private
                     data["available_entities"] = [e for e in data.get("available_entities") or [] if e not in gone]
                 active_ent = _sanitize_entity_slug(req.query.get("entity") or str(data.get("entity") or "default"))
                 # Only publish validated register names. Voice samples and transcripts stay local.
@@ -3598,10 +3612,17 @@ def create_app(
             return web.Response(status=499)
 
     key_file = os.environ.get("SPARKLIVE_RUNTIME_KEYS_FILE")
+    private_port = int(os.environ.get("SPARKLIVE_PRIVATE_PORT") or 0)
+    private_keys = {}
     middleware = make_auth_middleware(auth_manager)
     if key_file is not None:
-        from gateway.private_calls import private_calls
-        middleware = private_calls(auth_manager, key_file, ws_switch)
+        from gateway.private_calls import private_calls, read_keys
+        private_keys = read_keys(key_file)
+        middleware = private_calls(
+            # Beside a page nobody administers the private port, so nobody knows its token.
+            SessionAuthManager(secrets.token_urlsafe(32)) if private_port else auth_manager,
+            private_keys, ws_switch, port=private_port, page=middleware,
+            on_stage=lambda: str(hub.telemetry.get("entity") or ""), in_call=in_call, clear=hub.clear_viewers)
     app = web.Application(
         client_max_size=256 * 1024 * 1024,
         middlewares=[cors_middleware, middleware],
@@ -3734,6 +3755,7 @@ def create_app(
             web_root=Path(web_root),
             is_live_active=hub.has_active_viewers,
             registry=mind_store.registry,
+            hidden=private_keys if private_port else (),
         )
         voice_profiles = app[DELIVERY_KEY]
         for bank in resolved_avatars_root.glob("*/voice_ref.json"):

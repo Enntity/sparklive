@@ -35,6 +35,7 @@ DEFAULT_TTL_SEC = 3_600
 
 SESSION_AUTH_KEY = web.AppKey("sparklive_session_auth", object) if hasattr(web, "AppKey") else "sparklive_session_auth"
 AUTH_CTX_KEY = "sparklive_auth_ctx"
+REQ_MANAGER_KEY = "sparklive_req_auth"  # the private port keeps its own sessions
 
 
 def sanitize_slug(raw: str) -> str:
@@ -316,17 +317,18 @@ def mount_session_auth_routes(app: web.Application, manager: SessionAuthManager)
         ttl_sec = body.get("ttl_sec", DEFAULT_TTL_SEC)
         client_label = str(body.get("client") or "").strip()
         try:
-            rec = manager.mint(entity=entity, scopes=scopes, ttl_sec=ttl_sec, client_label=client_label)
+            rec = req.get(REQ_MANAGER_KEY, manager).mint(entity=entity, scopes=scopes, ttl_sec=ttl_sec, client_label=client_label)
         except ValueError as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
         return web.json_response({"ok": True, **rec.to_public_dict(include_token=True)})
 
     async def list_sessions(req: web.Request) -> web.Response:
-        return web.json_response({"ok": True, "auth_enabled": manager.enabled, "sessions": manager.list_sessions()})
+        mine = req.get(REQ_MANAGER_KEY, manager)
+        return web.json_response({"ok": True, "auth_enabled": mine.enabled, "sessions": mine.list_sessions()})
 
     async def delete_session(req: web.Request) -> web.Response:
         tok = req.match_info.get("token", "").strip()
-        revoked = manager.revoke(tok)
+        revoked = req.get(REQ_MANAGER_KEY, manager).revoke(tok)
         return web.json_response({"ok": True, "revoked": revoked})
 
     app.router.add_post("/v1/live/sessions", create_session)
