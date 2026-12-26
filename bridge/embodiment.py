@@ -279,10 +279,11 @@ class StreamingSentenceSplitter:
         self.join_short = join_short
 
     def push(self, delta: str) -> list[str]:
-        if not delta:
-            return []
-        self._buf += self._without_code(delta)
-        return self._drain(final=False)
+        out = []
+        for char in self._without_code(delta):  # the same words are the same phrases, however they arrive
+            self._buf += char
+            out += self._drain(final=False)
+        return out
 
     def _without_code(self, delta: str) -> str:
         """The part of a delta to say. What stands between ``` marks is to be read, never said."""

@@ -1334,9 +1334,7 @@ class VoiceCallBridge:
             # closes. Give a short second sentence room to arrive. The
             # speech_complete event still flushes a one-sentence Say at once.
             minimum, clause, tail = 38, 68, 18
-            if self._feature("shortSpokenTurns"):
-                minimum, clause = 64, 88
-            elif self._direct_delivery():
+            if self._direct_delivery() or self._feature("shortSpokenTurns"):
                 # The first phrase gets its voice while the caller still speaks, so it has to be short to be
                 # ready in time. The rest is made while that is heard. Staging and live synthesis split alike.
                 minimum, clause, tail = 10, 28, 12

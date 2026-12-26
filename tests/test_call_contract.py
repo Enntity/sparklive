@@ -190,13 +190,13 @@ class CallScheduling(unittest.IsolatedAsyncioTestCase):
         second = " That's a promotion in title only."
         for chunks in [[opening + second], [opening, second], list(opening + second)]:
             splitter = b._sentence_splitter()
-            self.assertEqual([line for chunk in chunks for line in splitter.push(chunk)], [])
-            self.assertEqual(splitter.flush(), [opening + second])
+            self.assertEqual([line for chunk in chunks for line in splitter.push(chunk)], [opening])
+            self.assertEqual(splitter.flush(), [second.strip()])
         splitter = b._sentence_splitter()
         splitter.push(opening)
         self.assertEqual(splitter.flush(), [opening])
         long = "That walk took us past the bakery and the playground all the way to the river."
-        self.assertEqual(b._sentence_splitter().push(long + " Then"), [long])
+        self.assertEqual(b._sentence_splitter().push(long + " Then"), [long[:33], long[34:]])
         plan = b.embodiment.plan_segment("No way!", directed=True, reply_role="reply", knee_tone="excited")
         spoken = b._finalize_speech_plan(plan, entity="sample")
         self.assertEqual(spoken.voice_register, "warm")
