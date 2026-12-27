@@ -3743,14 +3743,13 @@ def create_app(
     app.router.add_post("/v1/images/generations", lambda req: proxy_images(req, "/v1/images/generations"))
     app.router.add_post("/v1/images/edits", lambda req: proxy_images(req, "/v1/images/edits"))
 
-    # Serve embeddable zero-dep browser SDK (`/sdk/web/spark-live.js`) with no-store so reloads
+    # Serve the embeddable zero-dep browser SDK (`/sdk/web/*.js`) with no-store so reloads
     # immediately pick up A/V playback and barge-in client updates without hard-refreshing.
     sdk_web_dir = repo_root_path / "sdk" / "web"
     if sdk_web_dir.is_dir():
-        sdk_js = sdk_web_dir / "spark-live.js"
-        if sdk_js.is_file():
+        for sdk_js in sdk_web_dir.glob("*.js"):
             app.router.add_get(
-                "/sdk/web/spark-live.js",
+                f"/sdk/web/{sdk_js.name}",
                 lambda _req, p=sdk_js: web.FileResponse(
                     p,
                     headers={"Cache-Control": "no-store, no-cache, must-revalidate"},

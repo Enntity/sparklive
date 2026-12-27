@@ -300,6 +300,11 @@ class NativeClientStream(AioHTTPTestCase):
         self.assertEqual((await self.client.get("/v1/mind/vale", headers=elsewhere)).status, 200)
         self.assertNotEqual((await self.client.post("/v1/bridge/config", json={}, headers=elsewhere)).status, 403)
 
+    async def test_a_page_never_runs_with_an_older_part_of_the_sdk(self):
+        for part in ("spark-live.js", "canvas.js"):
+            r = await self.client.get(f"/sdk/web/{part}")
+            self.assertEqual((r.status, "no-store" in r.headers["Cache-Control"]), (200, True), part)
+
     async def test_a_deleted_avatar_is_not_offered_while_the_engine_still_holds_it(self):
         offered = lambda: self.client.get("/health")
         self.assertEqual((await (await offered()).json())["available_entities"], ["bundled", "vale"])
