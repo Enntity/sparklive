@@ -32,7 +32,27 @@ REAL = (
 def make_real(engine: str, portrait: bytes, seed: int = 0):
     """The same character as a photograph. The live painter's eight steps leave skin smooth, sixteen do not,
     and from about thirty it turns rough."""
-    return edit_reference(engine, portrait, REAL, seed, size=1024, steps=16, same_face=True)
+    real, seed = edit_reference(engine, portrait, REAL, seed, size=1024, steps=16, same_face=True)
+    return _in_the_colors_of(portrait, real), seed
+
+
+def _in_the_colors_of(portrait: bytes, real: bytes) -> bytes:
+    """A photograph comes out darker than what it was made from. The two show the same picture, so one gain for
+    each color, read from small copies, puts that right. Black stays black: lifted shadows look like a haze over
+    the picture, and brown eyes turn green in it."""
+    import numpy as np
+    from PIL import Image
+
+    def read(raw, side=0):
+        with Image.open(io.BytesIO(raw)) as im:
+            im = im.convert("RGB")
+            return np.asarray(im.resize((side, side), Image.BOX) if side else im, float)
+
+    was, now = read(portrait, 32), read(real, 32)
+    gain = (was.sum((0, 1)) + 1) / (now.sum((0, 1)) + 1)
+    out = io.BytesIO()
+    Image.fromarray((read(real) * gain.clip(0.8, 1.25)).clip(0, 255).round().astype("uint8")).save(out, format="PNG")
+    return out.getvalue()
 
 
 def edit_portrait(engine: str, portrait: bytes, color: str, seed: int = 0):

@@ -47,12 +47,32 @@ def test_green_screen_uses_reference_and_rejects_unchanged_or_wrong_color():
         assert edit_portrait("http://engine", reference, "green")[1] != edit_portrait("http://engine", reference, "green")[1]
 
 
+def test_a_real_portrait_keeps_the_colors_it_had():
+    y, x = np.mgrid[0:1024, 0:1024] / 1024
+    before = np.stack([90 + 120 * x, 80 + 110 * y, 200 - 90 * x], -1)
+    before[400:600, 400:600] = 0
+    pores = np.random.default_rng(1).normal(0, 6, (1024, 1024, 1))
+    def encoded(rgb, side):
+        out = io.BytesIO()
+        Image.fromarray(rgb.clip(0, 255).astype("uint8")).resize((side, side)).save(out, format="PNG")
+        return out.getvalue()
+    painted = encoded(before * (0.86, 0.9, 0.93) + pores * (before > 0), 1024)
+    with patch("studio.backdrop._http_json") as call:
+        call.return_value = {"data": [{"b64_json": base64.b64encode(painted).decode()}]}
+        raw, _ = make_real("http://engine", encoded(before, 512), 42)
+    real = np.asarray(Image.open(io.BytesIO(raw)).convert("RGB")).astype(float)
+    assert np.abs(real.mean((0, 1)) - before.mean((0, 1))).max() < 1.5
+    assert real[450:550, 450:550].max() < 3  # and black is still black
+    assert (real - before).std() > 4  # the texture is still there
+
+
 def test_a_real_portrait_is_painted_large_and_in_more_steps():
     real = io.BytesIO()
     Image.new("RGB", (1024, 1024), "white").save(real, format="PNG")
     with patch("studio.backdrop._http_json") as call:
         call.return_value = {"data": [{"b64_json": base64.b64encode(real.getvalue()).decode()}]}
-        assert make_real("http://engine", png("white"), 42) == (real.getvalue(), 42)
+        raw, seed = make_real("http://engine", png("white"), 42)
+        assert seed == 42 and Image.open(io.BytesIO(raw)).size == (1024, 1024)
         body = call.call_args.args[1]
         assert (body["width"], body["height"], body["steps"], body["same_face"]) == (1024, 1024, 16, True)
         call.return_value = {"data": [{"b64_json": base64.b64encode(png("green")).decode()}]}
