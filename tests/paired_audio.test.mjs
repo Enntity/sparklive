@@ -122,6 +122,9 @@ test("an ordered cut clears early audio and leaves the pictures", async t => {
     await client._startWsMediaFallback();
     const ws = client.streamWs;
     assert.equal(new URL(ws.url).searchParams.has("ahead"), pairedAhead);
+    const told = [];
+    client.addEventListener("telemetry", (e) => told.push(e.detail.shown_scene));
+    ws.onmessage({ data: '{"type":"telemetry","shown_scene":"dream-1"}' });
     const released = [];
     client._audioCtx = {};
     client._audioSources.add({ stop: () => released.push("audio"), disconnect() {} });
@@ -134,6 +137,7 @@ test("an ordered cut clears early audio and leaves the pictures", async t => {
     assert.deepEqual(released, pairedAhead ? ["audio"] : []);
     assert.equal(client._nextAudioTime, pairedAhead ? 0 : 1.2);
     assert.equal(client._wsSpeechActive, !pairedAhead);
+    assert.deepEqual(told, ["dream-1"], "without a direct connection the page still hears where she is");
   }
 });
 
