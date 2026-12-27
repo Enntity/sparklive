@@ -2527,8 +2527,6 @@ if ENABLE_WEBRTC:
             self.hub = hub
             self.q: deque[np.ndarray] = deque(maxlen=6)
             self._shown: np.ndarray | None = None
-            self.hub.video_subscribers[id(self.q)] = self.q
-            self.hub._pull_wake.set()
             self._pts = 0
             self._t0 = _media_time()
 
@@ -2538,8 +2536,11 @@ if ENABLE_WEBRTC:
             super().stop()
 
         async def recv(self):
-            if not self._pts:  # a call opens on a live picture. Until then the page shows the portrait
-                for _ in range(100):
+            if not self._pts and self.readyState == "live":
+                # Not before it is taken: a connection that never comes about would hold up everybody else.
+                self.hub.video_subscribers[id(self.q)] = self.q
+                self.hub._pull_wake.set()
+                for _ in range(100):  # a call opens on a live picture. Until then the page shows the portrait
                     if self.q or self.hub.has_live_rgb:
                         break
                     await asyncio.sleep(.02)
@@ -2564,7 +2565,6 @@ if ENABLE_WEBRTC:
             super().__init__()
             self.hub = hub
             self.q: deque[np.ndarray] = deque(maxlen=12)
-            self.hub.audio_subscribers[id(self.q)] = self.q
             self._pts = 0
             self._t0 = _media_time()
 
@@ -2574,6 +2574,8 @@ if ENABLE_WEBRTC:
             super().stop()
 
         async def recv(self):
+            if not self._pts and self.readyState == "live":
+                self.hub.audio_subscribers[id(self.q)] = self.q
             await _keep_time(self, OPUS_SR, OPUS_SAMPLES_PER_PKT)
             await _wait_for_pair(self.q)
             pcm = self.q.popleft() if self.q else np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)

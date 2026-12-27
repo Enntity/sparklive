@@ -52,6 +52,32 @@ def test_a_call_opens_on_a_live_picture_not_on_the_last_one_of_the_call_before()
     asyncio.run(opens())
 
 
+def test_a_direct_connection_that_never_comes_about_holds_nobody_up():
+    """The page goes on over a socket after 1.2 s. Her picture stood still for the ten seconds until the peer was given up."""
+    async def seen():
+        hub, sent = gateway.GlitterMediaHub("http://127.0.0.1:1"), []
+
+        class Page:
+            closed = False
+
+            async def send_bytes(self, pair):
+                sent.append(pair)
+
+        hub.register_ws_client(Page(), gateway.SRC_SR, True).ahead = True
+        picture, sound = gateway.GlitterVideoTrack(hub), gateway.GlitterAudioTrack(hub)
+        hub._webrtc_av_pairs[1] = picture.q, sound.q
+        zero = np.zeros(gateway.OPUS_SAMPLES_PER_PKT, np.int16)
+        hub.frame_q.extend(gateway.PreparedFrame(np.full((8, 8, 3), i, np.uint8), b"jpeg", b"", (zero, zero), False) for i in range(40))
+        loop = asyncio.create_task(hub._broadcast_loop())
+        await asyncio.sleep(1)
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)
+        hub._encode_pool.shutdown()
+        return len(sent)
+
+    assert asyncio.run(seen()) >= 22
+
+
 def test_a_picture_laid_over_her_is_seen_before_she_is():
     async def seen():
         hub = gateway.GlitterMediaHub("http://127.0.0.1:1")
