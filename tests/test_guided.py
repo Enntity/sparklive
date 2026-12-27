@@ -632,6 +632,7 @@ def test_in_a_dream_an_avatar_rests_on_films_of_it_there(tmp_path):
         studio.rest_in("nova", "dream-1")
         assert [film[:2] for film in filmed] == [(b"leaned %d" % n, SCENE_RESTS[n][1]) for n in (0, 2, 3)]
         assert len({words for *_, words in filmed}) == 2
+        first = [*filmed]
         filmed.clear()
         gives_way = SCENE_RESTS[0][1]  # to a gesture it was asked for meanwhile
         studio.rest_in("nova", "dream-1")
@@ -644,6 +645,10 @@ def test_in_a_dream_an_avatar_rests_on_films_of_it_there(tmp_path):
         studio.rest_in("nova", "dream-1")
         assert not painted.called  # nobody is there to see any
     assert not list(tmp_path.rglob("*.png"))
+    # Its directions are read when the service starts, not on a call.
+    with patch("studio.motions.ensure_ltx_prompt") as read:
+        studio.read_rests()
+    assert {asked.args[1][:20] for asked in read.call_args_list} >= {words for *_, words in first}
 
 
 def test_browser_compiles_the_reviewed_frames(tmp_path):

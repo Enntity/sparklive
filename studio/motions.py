@@ -1493,6 +1493,11 @@ class MotionForgeManager:
             os.utime(picture)
         forget_dreams(slug, keep=DREAMS_KEPT)
 
+    def read_rests(self) -> None:
+        """Have the engine read what `rest_in` films while nobody is on a call. To load what reads it holds one up."""
+        for cid, _ in SCENE_RESTS:
+            ensure_ltx_prompt(self._base(), _CATALOG_BY_ID[cid]["prompt"])
+
     def rest_in(self, slug: str, scene: str) -> None:
         """In a dream of itself an avatar rests as it does at home, on films of it there. The engine keeps them with the
         dream. They are made while the call goes on, and shown one after the other from the first on."""
@@ -1526,7 +1531,7 @@ class MotionForgeManager:
         for lean in range(which, which + LEAN_TRIES):
             res = _http_json(f"{self._base()}/v1/images/edits", {
                 "prompt": _LEAN.format(_LEANS[lean % len(_LEANS)], face), "width": 512, "height": 512, "steps": 8, "image_path": image_path,
-                "seed": random.SystemRandom().randint(1, 2_147_483_646), "scene": scene, "response_format": "b64_json"}, timeout=60.0)
+                "seed": random.SystemRandom().randint(1, 2_147_483_646), "scene": scene, "response_format": "b64_json"}, timeout=300.0)
             painted = base64.b64decode(res["data"][0]["b64_json"])
             if LEAN_DRIFT[0] <= _face_drift(home.read_bytes(), painted) <= LEAN_DRIFT[1] and zoomed(home.read_bytes(), painted) <= LEAN_ZOOM:
                 pose.write_bytes(painted)

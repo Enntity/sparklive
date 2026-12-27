@@ -588,13 +588,14 @@ def test_an_idle_pull_asks_for_all_the_frames_it_is_short_of(monkeypatch):
     # Pulled three at a time behind a film being made, frames arrive no faster than they play.
     from types import SimpleNamespace
 
-    async def asked(hint, queued=12, gesture=False, unpacking=0):
+    async def asked(hint, queued=12, gesture=False, unpacking=0, caller=False):
         monkeypatch.setenv("SPARKLIVE_HANDOFF_FRAMES", "36")
         hub = GlitterMediaHub("http://127.0.0.1:1")
         hub._active_chunk_frames = 24
         hub.video_subscribers[1] = []
         hub.last_jpeg = b"ready"
         hub.speaking_hint = hint
+        hub.caller_talks = lambda: caller
         hub._pending_tail_frames = unpacking
         hub.frame_q.extend(SimpleNamespace(is_speaking=False, pcm44=b"", transition_ms=0, clear_overlay_on_show=False)
                            for _ in range(queued))
@@ -621,6 +622,8 @@ def test_an_idle_pull_asks_for_all_the_frames_it_is_short_of(monkeypatch):
     assert "want=" not in asyncio.run(asked(True))  # the voice must not wait behind them
     # A reply can also take the place of those that arrived and are not in the queue yet.
     assert "&idle=24" in asyncio.run(asked(True, unpacking=12))
+    # The engine puts films aside while the caller talks, long before there are words to write down.
+    assert "&caller=1" in asyncio.run(asked(False, caller=True)) and "caller=" not in asyncio.run(asked(False))
 
 
 def test_progressive_av_preserves_every_packet_and_discards_interrupted_tail(monkeypatch):

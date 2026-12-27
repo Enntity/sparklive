@@ -754,6 +754,7 @@ class GlitterMediaHub:
         self._voice_held = False  # a line is not shown before its turn has come
         self._voice_level = self._voice_goes_to = 1.0
         self._unshown = 0  # frames the engine sent that an interruption threw away
+        self.caller_talks = lambda: False  # the call says so
         self._tail_speaking = False
         self._flush_gen = 0
         self._speak_gen = 0
@@ -2068,6 +2069,8 @@ class GlitterMediaHub:
             self._behind = 0.0  # the renderer counts from here
             if not self.speaking_hint and (short := self._idle_target_frames() - ahead) > 0:
                 buf_qs += f"&want={short}"
+            if self.caller_talks():
+                buf_qs += "&caller=1"
             if self._live_world_mode:
                 buf_qs += f"&pictures={sum(map(self._pictured, self.frame_q))}"
             if self._unshown:
@@ -2799,6 +2802,8 @@ def create_app(
     async def on_startup(app_ref):
         await hub.start()
         asyncio.create_task(_maybe_auto_forge(app_ref), name="sparklive-startup-auto-forge")
+        if motion_manager_key is not None and motion_manager_key in app_ref:
+            asyncio.get_running_loop().run_in_executor(None, app_ref[motion_manager_key].read_rests)
 
     async def on_cleanup(app_ref):
         if motion_manager_key is not None and motion_manager_key in app_ref:
@@ -3783,6 +3788,7 @@ def create_app(
 
         voice_bridge_key = VOICE_BRIDGE_KEY
         bridge = mount_bridge_routes(app, engine_url=engine_url, hub=hub)
+        hub.caller_talks = bridge._is_user_speaking
         from bridge.minds import mount_mind_routes
 
         mount_mind_routes(app, bridge=bridge, store=mind_store)
