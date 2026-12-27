@@ -411,7 +411,7 @@ def test_early_pairs_wait_for_all_viewers_and_stop_at_scene_boundaries():
     assert hub._speech_grace() == 0
 
 
-def test_broadcast_lead_is_bounded_and_barge_or_switch_invalidates_it(monkeypatch):
+def test_broadcast_lead_is_bounded_and_a_barge_or_switch_drops_what_was_not_sent(monkeypatch):
     import contextlib
     import struct
     from gateway import webrtc_gateway as gateway
@@ -445,6 +445,40 @@ def test_broadcast_lead_is_bounded_and_barge_or_switch_invalidates_it(monkeypatc
                 assert c.send_q.get_nowait() == (False, "info")
                 assert c.send_q.get_nowait() == (False, '{"type":"stream.flush"}')
                 assert c.send_q.empty()
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())
+
+
+def test_after_a_cut_the_next_picture_waits_for_those_sent_ahead(monkeypatch):
+    import contextlib
+    from gateway import webrtc_gateway as gateway
+
+    async def scenario():
+        clock = [0.0]
+        monkeypatch.setattr(gateway, "_media_time", lambda: clock[0])
+        hub = GlitterMediaHub("http://127.0.0.1:1")
+        ws = type("Socket", (), {"closed": False})()
+        c = hub.ws_clients[ws] = gateway.WsClient(ws, 44100, True, asyncio.Queue(), ahead=True)
+        z = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
+        hub.frame_q.extend(PreparedFrame(None, b"s", b"\1" * 3528, (z, z), True) for _ in range(6))
+        task = asyncio.create_task(hub._broadcast_loop())
+        try:
+            await asyncio.sleep(0)
+            assert c.send_q.qsize() == 6  # five of them early
+            hub.silence_audio_queues()
+            while not c.send_q.empty():
+                c.send_q.get_nowait()
+            hub.frame_q.append(PreparedFrame(None, b"i", b"", (z, z), False))
+            await asyncio.sleep(.01)
+            assert c.send_q.empty()
+            clock[0] = .24
+            hub._broadcast_wake.set()
+            await asyncio.sleep(.01)
+            assert c.send_q.qsize() == 1
         finally:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

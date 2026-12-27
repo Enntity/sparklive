@@ -236,6 +236,7 @@ export class SparkLiveClient extends EventTarget {
   }
 
   _clearWsVideoQueue() {
+    this._wsMediaEpoch += 1;
     if (this._wsFrameQueue && this._wsFrameQueue.length) {
       for (const item of this._wsFrameQueue) {
         try { item.bmp?.close?.(); } catch {}
@@ -247,7 +248,6 @@ export class SparkLiveClient extends EventTarget {
   }
 
   _flushWsAudio({ dropStaleSpeaking = false } = {}) {
-    this._wsMediaEpoch += 1;
     for (const src of this._audioSources) {
       try {
         src.stop();
@@ -257,7 +257,9 @@ export class SparkLiveClient extends EventTarget {
       }
     }
     this._audioSources.clear();
-    this._clearWsVideoQueue();
+    // The gateway goes on from the last picture it sent. Without the few on
+    // hand she would stand still and then jump. Only a long queue is dropped.
+    if (this._wsLastVideoPlayAt > this._wsNow() + .5) this._clearWsVideoQueue();
     if (this._audioCtx) {
       this._nextAudioTime = 0;
     }
@@ -267,6 +269,10 @@ export class SparkLiveClient extends EventTarget {
       this._wsDropSpeakingUntilIdle = true;
       this._wsDropGuardUntil = performance.now() + 400;
     }
+  }
+
+  _wsNow() {
+    return this._audioCtx?.state === "running" ? this._audioCtx.currentTime : performance.now() / 1000;
   }
 
   _reportPlayout(ctx, at, received, serial) {
@@ -357,7 +363,7 @@ export class SparkLiveClient extends EventTarget {
       const q = this._wsFrameQueue;
       if (q.length > 0) {
         const ctxRunning = Boolean(this._audioCtx && this._audioCtx.state === "running");
-        const now = ctxRunning ? this._audioCtx.currentTime : performance.now() / 1000;
+        const now = this._wsNow();
         // Draw the most recent frame whose AudioContext presentation timestamp has arrived
         // so video stays tightly lip-locked to the exact audio buffer playing right now!
         let drawIdx = -1;
@@ -531,24 +537,19 @@ export class SparkLiveClient extends EventTarget {
       const pcmLen = view.getUint32(6, true);
       if (10 + pcmLen > buf.byteLength) return;
 
-      // Drop any residual in-flight pre-barge-in speaking packets still draining from the TCP socket
-      if (this._wsDropSpeakingUntilIdle) {
-        if (!isSpeaking || performance.now() > this._wsDropGuardUntil) {
-          this._wsDropSpeakingUntilIdle = false;
-        } else {
-          return;
-        }
-      }
+      // After a barge-in a pair still draining from the TCP socket is only a picture.
+      const cut = this._wsDropSpeakingUntilIdle && isSpeaking && performance.now() <= this._wsDropGuardUntil;
+      this._wsDropSpeakingUntilIdle = cut;
 
       const ctx = this._audioCtx;
       const ctxRunning = Boolean(ctx && ctx.state === "running");
       if (pcmLen > 0 && ctx && ctx.state === "suspended") {
         ctx.resume?.().catch(() => {});
       }
-      const now = ctxRunning ? ctx.currentTime : performance.now() / 1000;
+      const now = this._wsNow();
       let playAt = now;
 
-      if (pcmLen > 0 && ctx && this._audioGain) {
+      if (pcmLen > 0 && !cut && ctx && this._audioGain) {
         const muted = Boolean(this._videoEl && this._videoEl.muted);
         const vol = this._videoEl && typeof this._videoEl.volume === "number" ? this._videoEl.volume : 1.0;
         this._audioGain.gain.value = muted ? 0.0 : vol;
@@ -582,12 +583,7 @@ export class SparkLiveClient extends EventTarget {
         const blob = new Blob([jpgBytes], { type: "image/jpeg" });
         createImageBitmap(blob)
           .then((bmp) => {
-            if (
-              !this._wsCtx ||
-              this.streamWs !== ws ||
-              this._wsMediaEpoch !== myEpoch ||
-              (this._wsDropSpeakingUntilIdle && isSpeaking)
-            ) {
+            if (!this._wsCtx || this.streamWs !== ws || this._wsMediaEpoch !== myEpoch) {
               bmp.close?.();
               return;
             }
