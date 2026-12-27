@@ -708,7 +708,6 @@ class GlitterMediaHub:
         self._engine_scene_gen: int = 0
         self._trans_from_rgb: np.ndarray | None = None
         self._trans_drifts = False
-        self._trans_waiting_new: bool = False
         self._trans_pending_cut: bool = False
         self._trans_pending_barge: bool = False
         self._barge_trans_ms: int = 160
@@ -762,7 +761,8 @@ class GlitterMediaHub:
         self._tail_task: asyncio.Task | None = None
         self._pending_async_scene = False
         self._scene_fade_owed = False  # a new scene's first block can be talked over before it shows
-        self._last_trans_rgb: np.ndarray | None = None
+        self._changed: tuple[np.ndarray, bytes, float] | None = None  # the picture of a change on show, and how far it is
+        self._drawing = 0
         self.pull_chunks_total = 0
         self._detail = os.getenv("SPARKLIVE_GLITTER_SCALE", "2") == "2"
         self.output_side = VIDEO_W
@@ -895,8 +895,8 @@ class GlitterMediaHub:
             self._live_world_mode = bool(live_world)
 
     def _snapshot_current_rgb(self) -> np.ndarray | None:
-        if self._last_trans_rgb is not None:
-            return self._last_trans_rgb.copy()
+        if self._changed is not None:
+            return self._changed[0].copy()
         if self.has_live_rgb and self.last_rgb is not None:
             return self.last_rgb.copy()
         if self.last_jpeg:
@@ -947,10 +947,25 @@ class GlitterMediaHub:
             snap_rgb = self._snapshot_current_rgb()
         if snap_rgb is not None:
             self._trans_from_rgb = snap_rgb
+            self._changed = snap_rgb, encode_jpeg_rgb(snap_rgb) if self.ws_clients else self.last_jpeg, -1.0
             self._trans_drifts = frame.new_scene
             self._trans_dur = max(0.08, min(1.5, float(frame.transition_ms) / 1000.0))
             self._trans_start = now_tick - (0.5 / VIDEO_FPS)
-            self._trans_waiting_new = False
+
+    def _draw_change(self, new: np.ndarray | None, jpg: bytes, t: float) -> None:
+        """Draw a picture of the change beside the show, which sends the voice too and never waits for it: a thread can
+        take a second to wake on a virtual machine. The newest one that is ready is shown."""
+        old = self._trans_from_rgb
+
+        def drawn(drawing: asyncio.Future) -> None:
+            self._drawing -= 1
+            if self._trans_from_rgb is old and t > self._changed[2] and not drawing.cancelled():
+                self._changed = *drawing.result(), t
+
+        if self._drawing < 3:
+            self._drawing += 1
+            asyncio.get_running_loop().run_in_executor(
+                None, change_over, old, new, jpg, t, self._trans_drifts).add_done_callback(drawn)
 
     def note_async_scene_staging(self) -> None:
         """Keep `_pull_loop` awake while Glitter stages an async 202 Dream/World in the background."""
@@ -977,7 +992,6 @@ class GlitterMediaHub:
         self._trans_pending_cut = True
         self._force_scene_pull = True
         self._trans_dur = max(0.08, min(1.5, float(fade_ms) / 1000.0)) if fade_ms > 0 else 0.0
-        self._trans_waiting_new = False
         self._pull_wake.set()
 
     def _standby_if_no_viewers(self) -> None:
@@ -1464,7 +1478,7 @@ class GlitterMediaHub:
         self._trans_pending_barge = False
         self._unshown = 0
         self.frame_q.clear()
-        self._still = None
+        self._still = self._trans_from_rgb = self._changed = None
         self.last_jpeg = b""
         self.has_live_frame = False
         self.has_live_rgb = False
@@ -1818,6 +1832,7 @@ class GlitterMediaHub:
         generation = (self._flush_gen, self._barge_gen)
         zero48 = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
         quiet = 0
+        raw = False  # whether the newest picture is there as it is, not only as a JPEG
         while True:
             if not self.has_active_viewers():
                 self._empty_after_speech = 0
@@ -1868,7 +1883,8 @@ class GlitterMediaHub:
                 self._pace_place(frame)
                 if frame.transition_ms > 0:
                     self._arm_frame_transition(frame, now_tick)
-                if frame.rgb is not None:
+                raw = frame.rgb is not None
+                if raw:
                     self.last_rgb = frame.rgb
                     self.has_live_rgb = True
                     self.has_live_frame = True
@@ -1899,22 +1915,13 @@ class GlitterMediaHub:
 
             disp_rgb = self.last_rgb
             disp_jpeg = self.last_jpeg
-            changing = None
-            if self._trans_from_rgb is not None and not self._trans_waiting_new and disp_jpeg:
-                if self._trans_start <= 0.0:
-                    self._trans_start = now_tick
+            if self._trans_from_rgb is not None and disp_jpeg:
                 t_tr = (now_tick - self._trans_start) / max(0.01, self._trans_dur)
                 if t_tr >= 1.0:
-                    self._trans_from_rgb = None
-                    self._trans_start = 0.0
+                    self._trans_from_rgb = self._changed = None
                 else:
-                    raw = self.has_live_rgb and disp_rgb is not None and frame is not None and frame.rgb is not None
-                    # In a thread. Under load it can take longer than a frame, and this loop sends the voice.
-                    disp_rgb, disp_jpeg = await asyncio.get_running_loop().run_in_executor(
-                        None, change_over, self._trans_from_rgb, disp_rgb if raw else None, disp_jpeg,
-                        max(0.0, t_tr), self._trans_drifts)
-                    changing = disp_rgb
-            self._last_trans_rgb = changing
+                    self._draw_change(disp_rgb if raw else None, disp_jpeg, max(0.0, t_tr))
+                    disp_rgb, disp_jpeg = self._changed[:2]
 
             out_rgb, out_jpeg, pcm44, pkts48, is_spk = self.compose_output_tick(
                 disp_rgb,
@@ -2490,6 +2497,7 @@ if ENABLE_WEBRTC:
             super().__init__()
             self.hub = hub
             self.q: deque[np.ndarray] = deque(maxlen=6)
+            self._shown: np.ndarray | None = None
             self.hub.video_subscribers[id(self.q)] = self.q
             self.hub._pull_wake.set()
             self._pts = 0
@@ -2508,7 +2516,9 @@ if ENABLE_WEBRTC:
                     await asyncio.sleep(.02)
             await _keep_time(self, VIDEO_FPS, 1)
             await _wait_for_pair(self.q)
-            arr = self.q.popleft() if self.q else self.hub.last_rgb
+            if self.q or self._shown is None:
+                self._shown = self.q.popleft() if self.q else self.hub.last_rgb
+            arr = self._shown
             frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
             side = VIDEO_W * (2 if self.hub._detail else 1)
             if frame.width < side:  # her first picture may be a still. With another size the encoder starts over
