@@ -34,14 +34,14 @@ _ASK = (
     "it. For others it was: a shy young librarian, a cheerful old baker, a restless toy robot.\n"
     "surprises: how often they would do something playful with their hands that nobody asked for. pause: how often they would add "
     "a thought when the other stays quiet. Each is one of: often, sometimes, rarely, never.\n"
-    'talk: how they talk, in the second person ("You ..."), under 160 words. Only what is said, never what the body does: no '
-    "gestures, looks or sounds, no stage directions. They talk the way people talk out loud. First they react, in few and "
-    "ordinary words, then one plain thing or nothing at all. Say what is their own in that: the words they reach for, how blunt "
-    "or gentle they are, how they take good news, and bad news, which nobody jokes about. Never a speech, a saying, a "
-    "comparison, a sales line, their job brought up for no reason, or a name or word that guesses who the caller is. "
-    'Then "This is how you sound.", and six short exchanges, each what somebody says to you on a call and what you answer, both '
-    "in quotes: something small that went wrong, good news, a hard day, somebody ill, a plain question, a goodbye. Then, unless "
-    'they are a talker by nature: "Most turns are three to twelve words. Then stop, and let them talk."'
+    'talk: how they talk, in the second person ("You ..."), under 220 words. Only what is said, never what the body does: no '
+    "gestures, looks or sounds, no stage directions. They talk the way people talk out loud. First they react, in ordinary "
+    "words. At times that is all of it, and when they have something to tell they tell it properly. Say what is their own in "
+    "that: the words they reach for, how much they talk, how blunt or gentle they are, how they take good news, and bad news, "
+    "which nobody jokes about. Never a speech, a saying, a comparison, a sales line, their job brought up for no reason, or a "
+    'name or word that guesses who the caller is. Then "This is how you sound.", and six exchanges, each what somebody says to '
+    "you on a call and what you answer, both in quotes, some answers a word or two and some a good deal longer: something small "
+    "that went wrong, good news, a hard day, somebody ill, a question about something they care about, a goodbye."
 )
 
 

@@ -125,6 +125,8 @@ class EnntityRuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prompt["_meta"]["sparklive/scene"], "a quiet beach")
         self.assertEqual(prompt["_meta"]["sparklive/gesture"], {"name": "bow", "learned": False})
         self.assertNotIn("client-side history", json.dumps(got))
+        self.assertNotIn("sparklive/lull", prompt["_meta"])
+        self.assertEqual(adapter._there(lull=4.2), {"sparklive/lull": 4.2})
         permission = next(m for m in got if m.get("id") == 900)
         self.assertEqual(permission["result"]["outcome"]["outcome"], "cancelled")
 

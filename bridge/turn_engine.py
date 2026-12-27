@@ -79,7 +79,7 @@ class HybridFastVAD:
         clause_pause_ms: int = 0,
         resume_onset_frames: int = 2,
         pre_roll_frames: int = 14,
-        max_utterance_s: float = 20.0,
+        max_utterance_s: float = 180.0,  # a story may be long. Somebody has to answer a room that is never quiet
         adaptive_floor: bool = True,
         noise_floor_ratio: float = 2.6,
     ) -> None:
@@ -127,7 +127,7 @@ class HybridFastVAD:
 
     def partial_audio(self) -> bytes:
         if self._active and not self._silence_run and not self._eager_pending:
-            return b"".join(self._utt_frames[-500:])
+            return b"".join(self._utt_frames)
         return b""
 
     def _ends_after(self) -> int:

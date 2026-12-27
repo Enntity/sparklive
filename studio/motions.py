@@ -999,7 +999,7 @@ class MotionForgeManager:
                 manifest = self._manifest(slug)
                 written = manner.clean(own)
                 if not written and persona.strip() and lacks(manifest):
-                    written = manner.parse(ask_mind(self._base(), manner.question(persona), 30.0, temperature=0.4, max_tokens=500), persona)
+                    written = manner.parse(ask_mind(self._base(), manner.question(persona), 30.0, temperature=0.4, max_tokens=700), persona)
                     if not written:
                         raise ValueError("the mind's answer holds no manner")
                 if written and manifest:

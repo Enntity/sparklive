@@ -301,9 +301,11 @@ class EnntityRuntimeAdapter(BotAdapter):
     # ---- turns -------------------------------------------------------------------------------
 
     @staticmethod
-    def _there(scene="", canvas=None, gesture=None, **_) -> dict:
-        """What the caller has in front of them, for a mind that is about to answer them."""
-        return {k: v for k, v in (("sparklive/scene", (scene or "")[:400]), (CANVAS["meta"], canvas), ("sparklive/gesture", gesture)) if v}
+    def _there(scene="", canvas=None, gesture=None, lull=0, **_) -> dict:
+        """What the caller has in front of them, for a mind that is about to answer them, or for how long nobody has
+        spoken, for one that may."""
+        return {k: v for k, v in (("sparklive/scene", (scene or "")[:400]), (CANVAS["meta"], canvas), ("sparklive/gesture", gesture),
+                                  ("sparklive/lull", lull)) if v}
 
     async def preview(self, text: str, *, turn_id: str = "", **there) -> dict:
         """A private projection, never a prompt. Old runtimes stay commit-only."""
