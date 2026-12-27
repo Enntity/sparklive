@@ -792,17 +792,21 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         # it is made, and looked at afterwards.
         self.assertEqual(steps(), ["read", "paint", "look", "film", "shown", "look", "save"])
         paint, look, film = (b for _, b in self.glitter_requests[1:4])
-        self.assertIn("salute gesture: Hand to brow. ", paint["prompt"])
+        self.assertIn("salute gesture at its height: Hand to brow. ", paint["prompt"])
         self.assertEqual((paint["image_path"], paint["now"], film["stream"]), (film["image_path"], True, True))
         self.assertFalse(Path(film["pose_path"]).exists())
         # Up, there, and home again, each with room to get there, or things come and go in a single frame.
-        self.assertLess(49, film["pose_frame"])
-        self.assertLess(49 + 40, film["frames"])  # the first pass goes up and the last one home, whole
+        # And in about three seconds, made in one pass, or the hands hang there without moving.
+        self.assertLess(film["home_frame"], film["frames"])
+        self.assertLessEqual(24, film["home_frame"] - film["pose_frame"])
+        self.assertLessEqual(24, film["pose_frame"])
+        self.assertEqual(film["frames"], 72)
+        self.assertLess(film["frames"], 8 * film["pass_latents"] - 6)
         self.assertEqual(film["frames"] % 24, 0)  # a bank plays blocks of 24
         self.assertEqual([film[k] for k in ("decoupled_return", "bookend_home", "bookend_settle")], [False, True, False])
         kept = self.glitter_requests[-1][1]
         self.assertEqual((kept["bookend_settle"], kept["image_path"]), (True, film["image_path"]))
-        self.assertIn("Salute: Hand to brow. ", self.glitter_requests[0][1]["prompt"])
+        self.assertRegex(self.glitter_requests[0][1]["prompt"], "from below.* Salute: Hand to brow. .* back down")
         self.assertNotIn("return_prompt", film)  # the same words to the end, or it can cut to another picture
         self.assertIn("salute", json.dumps(look["questions"]))
         self.assertFalse(look["remember"])
@@ -1060,7 +1064,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         films = [b for b in asked if b.get("live_take")]
         self.assertEqual(len(films), 3)  # two of the wave, one with the phone
         for film in films:
-            self.assertEqual((film["frames"], film["pose_frame"]), (CALL_FILM["frames"], CALL_FILM["pose_frame"]))
+            self.assertEqual({k: film[k] for k in CALL_FILM}, CALL_FILM)
             self.assertTrue(film["pose_path"] and film["image_path"].endswith("nova-avatar/identity/home.png"))
             self.assertFalse(film["now"] or film["stream"])  # nobody waits for it
             # Whoever is on the stage meanwhile must not take it for a gesture of theirs.

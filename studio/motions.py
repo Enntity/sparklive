@@ -66,33 +66,36 @@ PERFORMANCE_FREE_FRAMES = 73  # the performance itself, filmed with no end frame
 REST_PASS_LATENTS = 14
 # Naming a zoom, even to forbid one, makes the video model zoom: say only what the camera does.
 _CAMERA = " Static camera, same framing and lighting throughout."
-# A thing the words do not bring into the picture is simply there. Told of both hands, a film finds something to do
-# for the second. The same words stay to the end: new ones for the way down can cut to another picture.
-_HANDS_UP = ("The person looks into the camera, hands out of sight. Then the hand or hands that do it rise slowly into the "
-             "picture from below, with whatever they hold. ")
+# A thing the words do not bring into the picture is simply there, and one they do not take away fades. Told of both
+# hands, a film finds something to do for the second.
+_HANDS = ("The person looks into the camera, hands out of sight. Then the hand or hands that do it come up into the picture "
+          "from below, with whatever they hold. {name}: {words}. Then the hands, and all that they hold, sink back down out "
+          "of the picture." + _CAMERA)
 
 # Takes of one clip, judged by `clip_quality`. Motion and distance are in units of the portrait's
 # own contrast; the clips of a hand-made pack come home to about 0.08 and move at 0.012-0.022, and
 # an idle filmed here comes home to about 0.06 once it is on the portrait's tones.
 MAX_TAKES = 3
 OWN_TAKES = 6  # a move in somebody's own words: nobody has tried it on this avatar, or found how it goes best
-# The film model rarely gets a hand right from words; the image model nearly always does. So the gesture
-# at its height is painted from the portrait first, and the film goes there, stays, and goes home again. It is
-# made in passes of 49 frames, each of which shows 40 new ones, and somebody who waits for it sees each as it is done.
+# The film model rarely gets a hand right from words; the image model nearly always does. So the gesture at its height
+# is painted from the portrait first, and the film goes there and home again, in three seconds and one pass. She moves
+# on the way to the painting and holds still after it, so it comes late; but with less than 20 frames from there to the
+# portrait the hands are gone from one to the next.
 CALL_POSES = 2
-CALL_FILM = {"frames": 144, "pass_latents": 7, "pose_frame": 56}
-# Told of a person's hands, it gives a jellyfish pink ones.
-_POSE = ("Keep this exact close-up and this exact figure. The head stays the same size, in the same place. With its own arms, "
-         "made of what the rest of its body is made of, it now does the {name} gesture: {words}. The hands are held up close "
-         "to the face. The camera stays this close: the head fills the picture as before, and large things are only partly seen.")
+CALL_FILM = {"frames": 72, "pass_latents": 10, "pose_frame": 40, "home_frame": 64}
+# Told of a person's hands, it gives a jellyfish pink ones. Told of the hands, it paints both.
+_POSE = ("Keep this exact close-up and this exact figure. The head stays the same size, in the same place. This is the {name} "
+         "gesture at its height: {words}. Only the hand or hands that do it are in the picture, close to the face, made of what "
+         "the rest of the body is made of. The camera stays this close: the head fills the picture as before, and large things "
+         "are only partly seen.")
 # What an avatar does with its hands while a job runs suits who it is, so the engine's mind looks at the
 # portrait and thinks of some. A few of them film well.
 _WORK_IDEAS = (
     'This person is on a video call and says "let me look into that". Think of six different small things they would do '
     "with their hands meanwhile, that suit who they are: how they dress, their age, their world and what they would have "
-    "on them or within reach. Each is about one simple object, held at chest height, which they bring into view, look down "
-    "at, handle quietly for three seconds and take away again. Nothing mimed in empty air, no screen facing the camera, no "
-    "writing that can be read, nothing that floats or glows, and nothing put on or taken off.\n"
+    "on them or within reach. Each is about one simple object that looks nothing like the others, held at chest height, "
+    "which they bring into view, look down at, handle quietly for three seconds and take away again. Nothing mimed in empty "
+    "air, no screen facing the camera, no writing that can be read, nothing that floats or glows, and nothing put on or taken off.\n"
     "Answer with six lines and nothing else, each: a name of one to three words | what they are doing, starting with a "
     'verb and naming the object, such as "taps a blue stylus" | one plain sentence of what the camera sees, which names the object and what the hands do with '
     'it, starting with "The person looks down at"'
@@ -1128,7 +1131,7 @@ class MotionForgeManager:
         # In a dream the engine works from the picture it is living in.
         home = {} if scene else {"image_path": _engine_visible_avatar_path(self._pack_dir(slug) / "identity" / "home.png", self.packs_root)}
         # Without its name, a gesture described by the hands alone is filmed as just that.
-        prompt = f"{_HANDS_UP}{name.capitalize()}: {words}.{_CAMERA}"
+        prompt = _HANDS.format(name=name.capitalize(), words=words)
         prompt = ensure_ltx_prompt(self._base(), prompt, now=bool(show)) or prompt
         read = time.monotonic()
         pose = folder / "pose.png"
@@ -1143,10 +1146,10 @@ class MotionForgeManager:
 
         take = _forge(f"{self._base()}/v1/live/forge_gesture", {
             "id": made, "entity": slug, "prompt": prompt, "mood": spec["mood"], "one_shot": True, **home,
-            **{k: v for k, v in CALL_FILM.items() if k != "pose_frame"}, "decoupled_return": False, "bookend_home": True,
+            **CALL_FILM, "decoupled_return": False, "bookend_home": True,
             "bookend_settle": False, "match_portrait_tone": True, "stream": bool(show), "now": bool(show),
             "seed": random.SystemRandom().randint(1, 2_147_483_646), "live_take": True, "force": True,
-            **({"pose_path": _engine_visible_avatar_path(pose, self.packs_root), "pose_frame": CALL_FILM["pose_frame"]} if pose.exists() else {}),
+            **({"pose_path": _engine_visible_avatar_path(pose, self.packs_root)} if pose.exists() else {}),
         }, on_screen if show else None)
         if show and not shown:  # by an engine that cannot show it any sooner
             on_screen()

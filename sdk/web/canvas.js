@@ -27,6 +27,10 @@ export function apply(state, { op, id, place, append, ...given }) {
   return state;
 }
 
+/** Who is at the end of a text follows it as it grows. Who has gone back to read stays there, and a new text starts at its top. */
+export const follows = ({ clientHeight, scrollHeight }, at, before, now) =>
+  at + clientHeight > scrollHeight - 4 && (at > 0 || !!now?.startsWith(before));
+
 /** An address somebody can be sent to, or nothing. */
 export function address(url) {
   try {
@@ -262,7 +266,7 @@ export class EntityCanvas {
     return tile;
   }
 
-  async _show(item, { append, seconds, op, id, place, title, links, ...content }) {
+  async _show(item, { seconds, op, id, place, title, links, ...content }) {
     const tile = this.tiles.get(id) || this._tile(id);
     tile.page.dataset.kind = item.kind;
     tile.page.setAttribute("aria-label", (tile.name.textContent = item.title || ""));
@@ -278,8 +282,8 @@ export class EntityCanvas {
         // What is there stays until what comes next is ready to be seen.
         const [made, ready] = DRAW[item.kind](item), old = tile.body.lastElementChild;
         const at = old && !old.classList.contains("coming") ? old.scrollTop : 0;
-        // Who is at the end follows it. Who has gone back to read stays there.
-        const end = old && at + old.clientHeight > old.scrollHeight - 4 && (append || at);
+        const end = old && follows(old, at, tile.text, item.text);
+        tile.text = item.text;
         made.classList.add("coming");
         tile.body.append(made);
         tile.ready = Promise.resolve(ready);
