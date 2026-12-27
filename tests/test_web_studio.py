@@ -119,6 +119,17 @@ class FirstRun(unittest.TestCase):
         self.assertNotIn("reach", PAGE[PAGE.index("#figure {"):PAGE.index("#figure img")])
         self.assertIn("radial-gradient(ellipse 50% 80% at 50% 62%, ", PAGE)  # one frame, wide enough for raised hands: one that opens for them is a spotlight
 
+    def test_nothing_lies_over_a_call_that_does_not_have_to(self):
+        header, call = PAGE.split("<header>", 1)[1].split("</header>", 1)[0], PAGE.split('id="call">', 1)[1].split("</section>", 1)[0]
+        # How the call runs stands beside the name, plain, and leaves the corner to the canvas and what is being made.
+        self.assertLess(header.index('id="livePill"'), header.index('id="topRight"'))
+        self.assertNotRegex(re.search(r"#livePill \{[^}]*\}", PAGE)[0], "background|border")
+        self.assertIn("${S.fps} fps", PAGE)
+        # That the words are kept is told, and can be refused, where the call's other facts are.
+        self.assertNotIn("transcript", call.lower())
+        engine = PAGE.split("function renderDrawer()", 1)[1].split("const motionShown", 1)[0]
+        self.assertRegex(engine, r"reviews\.get\(S\.client\)[^`]*`[^`]*hang up[^`]*id=\"discardReview\"")
+
     def test_a_clip_played_or_made_by_hand_says_what_is_happening(self):
         motion = PAGE[PAGE.index("async function loadMotion("):PAGE.index("/* ---------- keys, boot ---------- */")]
         # play: by name, waiting for the engine to show it; the button pulses, then is lit while it plays

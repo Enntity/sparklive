@@ -78,8 +78,8 @@ header > * { pointer-events: auto; }
   transition: background .2s, color .2s; }
 .icon:hover { background: rgba(255,255,255,.1); color: #fff; }
 .icon svg { width: 22px; height: 22px; }
-.pill { display: flex; align-items: center; gap: 9px; padding: 8px 16px; border-radius: 22px; font-size: 15px;
-  background: rgba(28,32,44,.62); border: 1px solid var(--line); backdrop-filter: blur(20px); color: var(--soft); }
+#livePill { display: flex; align-items: center; gap: 7px; margin: 0 auto 0 14px; font-size: 13px; text-shadow: 0 1px 6px #000a; }
+#livePill:has(.ok) { opacity: .65; }
 .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--faint); flex: none; }
 .dot.ok { background: var(--green); box-shadow: 0 0 10px rgba(52,211,153,.7); }
 .dot.warn { background: var(--amber); }
@@ -261,9 +261,6 @@ body[data-scene=call].drawer #caption { left: 37vw; max-width: 52vw; }
   padding: 0 22px; border-radius: 26px; background: rgba(28,32,44,.7); border: 1px solid var(--line-2); backdrop-filter: blur(24px);
   outline: 0; font-size: 16.5px; opacity: 0; visibility: hidden; }
 body.typing #say { opacity: 1; visibility: visible; }
-#review { position: absolute; left: 20px; top: 88px; font-size: 13px; padding: 8px 12px;
-  border-radius: 12px; color: white; background: #161b25da; z-index: 4; }
-#review button { margin-left: 8px; text-decoration: underline; }
 #tag { position: absolute; left: 34px; bottom: 30px; font-size: 17px; color: var(--mute); }
 #pip { position: absolute; right: 32px; bottom: 30px; width: 124px; aspect-ratio: 1; border-radius: 16px; overflow: hidden;
   border: 1px solid var(--line-2); box-shadow: 0 16px 40px rgba(0,0,0,.5); transition: right .6s var(--ease); }
@@ -352,7 +349,7 @@ body.dragging #veil { display: grid; }
 /* The canvas has its own feed beside the avatar's: next to it, or on the stage with the avatar small in the corner. */
 body[data-scene=call].beside:not(.drawer) { --fx: -23vw; }
 body[data-scene=call].full:not(.drawer) { --fs: .34; --fx: calc(-50vw + 19vh); }
-#canvas { position: fixed; z-index: 6; right: 4vw; top: 9vh; bottom: 17vh; width: min(46vw, 79vh); --canvas-font: var(--font); }
+#canvas { position: fixed; z-index: 6; right: 4vw; top: max(9vh, 66px); bottom: 17vh; width: min(46vw, 79vh); --canvas-font: var(--font); }
 #canvas:not([data-items="1"]) { width: 50vw; }
 body.full #canvas { width: auto; left: 38vh; --canvas-tile: 420px; }
 @media (min-width: 741px) {
@@ -391,6 +388,7 @@ body.drawer :is(#canvas, #job) { display: none; }
     </svg>
     SparkLive
   </button>
+  <div id="livePill" hidden><i class="dot busy" id="liveDot"></i><span id="liveText">Connecting</span></div>
   <div id="topRight">
     <button class="icon" id="gear" title="Engine" aria-label="Engine"></button>
     <nav class="dots" id="dots" aria-label="Steps" hidden>
@@ -400,7 +398,6 @@ body.drawer :is(#canvas, #job) { display: none; }
       <button data-step="call" aria-label="Meet" title="Meet" disabled></button>
     </nav>
     <button class="chip" id="wake" hidden>Wake up</button>
-    <div class="pill" id="livePill" hidden><i class="dot busy" id="liveDot"></i><span id="liveText">Connecting</span></div>
   </div>
 </header>
 
@@ -446,7 +443,6 @@ body.drawer :is(#canvas, #job) { display: none; }
 
 <section class="scene" id="call">
   <div id="tag"></div>
-  <div id="review" role="status" hidden>Saving transcript locally at hangup<button id="discardReview">Discard</button></div>
   <div id="pip" hidden><video id="selfCam" playsinline autoplay muted></video></div>
   <input id="say" autocomplete="off" maxlength="2000" placeholder="Write to them" aria-label="Write a message" />
   <div id="job" role="status" hidden><i></i><span id="jobLabel"></span><button id="jobStop" aria-label="Cancel work">×</button></div>
@@ -1455,9 +1451,8 @@ $("dreamGo").onclick = () => {
 
 const reviews = new WeakMap();
 function finishReview(client, discard) {
-  $("review").hidden = true;
   const file = reviews.get(client)?.finish(discard);
-  reviews.delete(client);
+  reviews.set(client, null); // a call that comes back after a break does not begin another
   if (!file) return;
   const link = document.createElement("a");
   link.href = URL.createObjectURL(new Blob([file.content], {type:"application/json"}));
@@ -1466,7 +1461,6 @@ function finishReview(client, discard) {
   setTimeout(() => URL.revokeObjectURL(link.href), 30000);
 }
 function wire(client) {
-  $("discardReview").onclick = () => finishReview(client, true);
   $("jobStop").onclick = () => client.sendCallAction("cancel", {});
   $("bUpload").onclick = () => $("upload").click();
   $("upload").onchange = async () => {
@@ -1500,10 +1494,7 @@ function wire(client) {
       canDream = !!((ev.sessionTools || ev.config?.kind !== "enntity-runtime") &&
         caps?.ltx_video && caps?.ltx_prompt_encoder);
     }
-    if (ev.type === "bridge.hello" && ev.localReview === true && !reviews.has(client)) {
-      reviews.set(client, callReview());
-      $("review").hidden = false;
-    }
+    if (ev.type === "bridge.hello" && ev.localReview === true && !reviews.has(client)) reviews.set(client, callReview());
     reviews.get(client)?.observe(ev);
     if (ev.type === "user.speech_start") setCaption("…", { you: true });
     else if (ev.type === "user.partial" && ev.text) setCaption(ev.text + "…", { you: true });
@@ -1559,7 +1550,7 @@ function countFrames(video) {
   const step = (now) => {
     if (S.scene !== "call" || !S.client) return;
     n += 1;
-    if (now - t0 >= 1000) { S.fps = Math.round((n * 1000) / (now - t0)); n = 0; t0 = now; setLive("ok", `Live · ${S.fps} fps`); }
+    if (now - t0 >= 1000) { S.fps = Math.round((n * 1000) / (now - t0)); n = 0; t0 = now; setLive("ok", `${S.fps} fps`); }
     video.requestVideoFrameCallback(step);
   };
   if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(step);
@@ -1791,7 +1782,9 @@ function renderDrawer() {
       ["Can do", Object.entries(h.capabilities || {}).filter(([, v]) => v).map(([k]) => k).join(" ")],
     ].filter(([, v]) => v);
     pane.innerHTML = `<p class="cap">Engine</p><dl class="kv">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
-      <p class="note">Other clients reach this avatar at <code>${esc(ORIGIN)}</code>.</p>`;
+      <p class="note">Other clients reach this avatar at <code>${esc(ORIGIN)}</code>.</p>
+      ${reviews.get(S.client) ? `<p class="note">The transcript goes to your downloads when you hang up. <button class="link" id="discardReview">Discard it</button></p>` : ""}`;
+    if ($("discardReview")) $("discardReview").onclick = () => { finishReview(S.client, true); renderDrawer(); };
   }
 }
 const motionShown = () => document.body.classList.contains("drawer") && S.tab === "motion";
