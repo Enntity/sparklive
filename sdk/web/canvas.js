@@ -278,6 +278,8 @@ export class EntityCanvas {
         // What is there stays until what comes next is ready to be seen.
         const [made, ready] = DRAW[item.kind](item), old = tile.body.lastElementChild;
         const at = old && !old.classList.contains("coming") ? old.scrollTop : 0;
+        // Who is at the end follows it. Who has gone back to read stays there.
+        const end = old && at + old.clientHeight > old.scrollHeight - 4 && (append || at);
         made.classList.add("coming");
         tile.body.append(made);
         tile.ready = Promise.resolve(ready);
@@ -289,7 +291,7 @@ export class EntityCanvas {
           else this._free(one);
         }
         made.classList.remove("coming");
-        made.scrollTop = append ? made.scrollHeight : at;
+        made.scrollTop = end ? made.scrollHeight : at;
       } else await tile.ready;
     } catch (error) {
       if (current()) this._gone(id, "failed", error?.message?.slice(0, 200) || "it could not be drawn");
