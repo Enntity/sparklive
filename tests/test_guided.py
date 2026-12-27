@@ -599,15 +599,16 @@ def test_a_film_goes_through_a_second_pose_in_the_same_framing(tmp_path):
     assert film([leaned])[0] == []  # an engine from before
 
 
-def test_in_a_dream_an_avatar_rests_on_paintings_of_it_there(tmp_path):
+def test_in_a_dream_an_avatar_rests_on_films_of_it_there(tmp_path):
     import base64
 
-    from studio.motions import MotionForgeManager
+    from studio.motions import SCENE_RESTS, MotionForgeManager
 
-    studio, taken = MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks"), []
+    studio, filmed, kept, over = MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks"), [], 0, False
+    gives_way = 0
 
-    def paint(seen, home, which, mood, pose):
-        assert home.read_bytes() == b"there" and seen == str(home)
+    def paint(seen, home, which, mood, pose, scene):
+        assert home.read_bytes() == b"there" and seen == str(home) and scene == "dream-1"
         pose.write_bytes(b"leaned %d" % which)
         return which != 1  # nothing came of this one
 
@@ -616,17 +617,32 @@ def test_in_a_dream_an_avatar_rests_on_paintings_of_it_there(tmp_path):
             return {"image_b64": base64.b64encode(b"there").decode()}
         if over:
             raise RuntimeError("that scene is over")
-        taken.append((payload["scene"], Path(payload["pose_path"]).read_bytes()))
+        if url.endswith("/stage"):
+            assert payload == {"scene": "dream-1"}
+            return {"ok": True, "rests": kept}
+        # It gives way to the conversation, and another film can follow it.
+        if payload["pose_frame"] == gives_way:
+            raise RuntimeError("it made way for something that was asked for")
+        assert payload["scene"] == "dream-1" and not payload["now"] and not payload["one_shot"] and payload["frames"] % 24 == 0
+        filmed.append((Path(payload["pose_path"]).read_bytes(), payload["pose_frame"], payload["prompt"]))
         return {"ok": True}
 
-    with patch("studio.motions._http_json", side_effect=request), patch.object(studio, "_paint_lean", side_effect=paint) as painted:
-        over = False
+    with patch("studio.motions._http_json", side_effect=request), patch("studio.motions.ensure_ltx_prompt", side_effect=lambda _, words: words[:20]), \
+            patch.object(studio, "_paint_lean", side_effect=paint) as painted:
         studio.rest_in("nova", "dream-1")
-        assert taken == [("dream-1", b"leaned 0"), ("dream-1", b"leaned 2")]
+        assert [film[:2] for film in filmed] == [(b"leaned %d" % n, SCENE_RESTS[n][1]) for n in (0, 2, 3)]
+        assert len({words for *_, words in filmed}) == 2
+        filmed.clear()
+        gives_way = SCENE_RESTS[0][1]  # to a gesture it was asked for meanwhile
+        studio.rest_in("nova", "dream-1")
+        assert [film[1] for film in filmed] == [SCENE_RESTS[n][1] for n in (2, 3)]
+        kept = len(SCENE_RESTS)  # when it dreams this again
+        studio.rest_in("nova", "dream-1")
+        assert len(filmed) == 2
         over = True
         painted.reset_mock()
         studio.rest_in("nova", "dream-1")
-        assert painted.call_count == 1 and len(taken) == 2  # nobody is there to see the others
+        assert not painted.called  # nobody is there to see any
     assert not list(tmp_path.rglob("*.png"))
 
 
