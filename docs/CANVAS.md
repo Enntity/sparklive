@@ -51,11 +51,14 @@ A JSON object. `op` is `show` or `hide`.
 
 | `place` | |
 |---|---|
-| `beside` | The canvas is next to her. Up to four things share it, side by side. A fifth takes the place of the oldest. This is where it starts. |
+| `beside` | The canvas is next to her. This is where it starts. |
 | `full` | The canvas has the stage, and she is small in the corner |
 | `video` | In her picture instead, where a camera would see it. One `image` or `video` at a time. |
 
 `beside` and `full` are about the whole canvas: the last command that names one decides.
+
+One thing is in front: the one she showed or changed last, as soon as it can be seen. Up to three from before wait below
+it, small, and come back with a click until she shows something else. A fifth takes the place of the one left alone longest.
 
 A command with an unknown field, kind or place, or with something missing, is refused as a whole. Nothing is guessed.
 

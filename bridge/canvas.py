@@ -72,7 +72,8 @@ class Canvas:
         else:
             if self.picture is was:
                 self.picture = None
-            self.items[name] = item
+            self.items.pop(name, None)
+            self.items[name] = item  # the last one is in front
             if len(self.items) > LIMITS["items"]:
                 self._drop(next(iter(self.items)))
             self.place = place or self.place

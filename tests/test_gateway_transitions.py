@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
 import os
+import struct
 import time
+import aiohttp
 import numpy as np
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from fractions import Fraction
 
 os.environ.setdefault("SPARKLIVE_ENABLE_WEBRTC", "0")
@@ -108,6 +112,22 @@ def test_a_scene_drifts_in_like_a_dream():
     for scene in (True, False):
         hub._arm_frame_transition(PreparedFrame(new, b"", b"", (z48, z48), False, transition_ms=320, new_scene=scene), 5.0)
         assert hub._trans_drifts is scene
+
+
+def test_a_change_of_scene_starts_from_the_picture_that_is_shown():
+    """Without a direct connection pictures are kept as JPEG alone. The RGB one of a while ago is not on screen."""
+    hub = GlitterMediaHub("http://127.0.0.1:8791")
+    z48 = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
+    pair = lambda rgb, jpeg, **more: PreparedFrame(rgb, jpeg, b"", (z48, z48), False, **more)
+    long_ago, now = _solid_rgb(200, 40, 40), _solid_rgb(40, 40, 200)
+    hub._showing(pair(long_ago, encode_jpeg_rgb(long_ago)))
+    assert hub.has_live_rgb and hub._snapshot_current_rgb() is not None and hub.last_rgb is long_ago
+    hub._showing(pair(None, encode_jpeg_rgb(now)))
+    hub._showing(pair(None, b""))  # her voice alone, over the same picture
+    assert hub.has_live_frame and not hub.has_live_rgb
+    hub._arm_frame_transition(pair(long_ago, b"", transition_ms=1100, new_scene=True), 5.0)
+    assert np.abs(hub._trans_from_rgb.astype(int) - now).mean() < 4
+    hub._encode_pool.shutdown()
 
 
 def test_begin_scene_transition_dedups_already_pulled_scene_gen():
@@ -1223,6 +1243,52 @@ def test_reply_replaces_only_trailing_silent_pairs():
     pairs[4].transition_ms = 0
     hub._live_world_mode = True
     assert hub._drop_idle(1) == 0
+    hub._encode_pool.shutdown()
+
+
+def test_what_a_block_replaces_is_left_out_before_it_is_made():
+    """The engine says where a block joins the queued pictures as soon as it knows. If it then takes longer than it
+    thought, nothing after that place is shown: she would jump back to it."""
+    async def run():
+        async def voice(request):
+            answer = web.StreamResponse()
+            await answer.prepare(request)
+            for ask, count in ((6, 5), (7, 3)):  # the first is of a block that came already
+                await answer.write(struct.pack("<IIII", 0, 8, ask, count))
+            await asyncio.sleep(5)
+            return answer
+
+        app = web.Application()
+        app.router.add_get("/v1/live/voice", voice)
+        async with TestServer(app) as server, aiohttp.ClientSession() as http:
+            hub = GlitterMediaHub(str(server.make_url("")).rstrip("/"))
+            hub._keep_motion_window, hub._http, hub._asks = True, http, 7
+            zero = np.zeros(OPUS_SAMPLES_PER_PKT, np.int16)
+            pairs = [PreparedFrame(_solid_rgb(i, 0, 0), b"", b"", (zero, zero), False) for i in range(8)]
+            hub.frame_q.extend(pairs)
+            listening = asyncio.create_task(hub._voice_loop())
+            while len(hub.frame_q) == 8:
+                await asyncio.sleep(0.01)
+            assert list(hub.frame_q) == pairs[:5]
+            await hub._join(3)  # the block itself says so too
+            assert list(hub.frame_q) == pairs[:5]
+            await hub._join(4)  # and may join one before that
+            assert list(hub.frame_q) == pairs[:4]
+            listening.cancel()
+            hub._encode_pool.shutdown()
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+def test_pictures_keep_their_pace_up_to_a_known_join():
+    """She slows down over her last pictures only while nobody knows what follows them."""
+    hub = GlitterMediaHub("http://127.0.0.1:1")
+    hub._keep_motion_window = True
+    zero = np.zeros(OPUS_SAMPLES_PER_PKT, np.int16)
+    pairs = [PreparedFrame(_solid_rgb(i, 0, 0), b"", b"", (zero, zero), False) for i in range(8)]
+    hub.frame_q.extend(pairs)
+    asyncio.run(hub._join(5))
+    assert [hub._next_pair() for _ in range(4)] == [*pairs[:3], None]
     hub._encode_pool.shutdown()
 
 

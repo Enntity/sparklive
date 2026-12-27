@@ -374,8 +374,7 @@ body.dragging #veil { display: grid; }
 body[data-scene=call].beside:not(.drawer) { --fx: -23vw; }
 body[data-scene=call].full:not(.drawer) { --fs: .34; --fx: calc(-50vw + 19vh); }
 #canvas { position: fixed; z-index: 6; right: 4vw; top: max(9vh, 66px); bottom: 17vh; width: min(46vw, 79vh); --canvas-font: var(--font); }
-#canvas:not([data-items="1"]) { width: 50vw; }
-body.full #canvas { width: auto; left: 38vh; --canvas-tile: 420px; }
+body.full #canvas { width: auto; left: 38vh; }
 body.typing #canvas { margin-bottom: calc(152px - 8.5vh); } /* above what is written to them */
 @media (min-width: 741px) {
   body[data-scene=call].beside:not(.drawer) #caption { left: 25vw; max-width: 43vw; font-size: clamp(16px, 1.6vw, 22px); }
@@ -387,7 +386,7 @@ body.drawer #canvas { display: none; }
   body[data-scene=call].full:not(.drawer) { --fs: .3; --fx: -32vw; --fy: -66vh; }
   body[data-scene=call]:is(.beside, .full):not(.drawer) #caption { bottom: 57vh; font-size: 16px; }
   body[data-scene=call].full:not(.drawer) #caption { bottom: 72vh; left: 62vw; max-width: 60vw; }
-  body #canvas, body.full #canvas, body #canvas:not([data-items="1"]) { left: 4vw; right: 4vw; width: auto; top: auto; bottom: 13vh; height: 43vh; }
+  body #canvas, body.full #canvas { left: 4vw; right: 4vw; width: auto; top: auto; bottom: 13vh; height: 43vh; }
   body.full #canvas { height: 51vh; }
 }
 </style>

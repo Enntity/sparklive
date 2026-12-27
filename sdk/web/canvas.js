@@ -8,7 +8,8 @@
  */
 export const nothing = () => ({ items: new Map(), place: "beside" });
 
-/** Do what a command says. The bridge has checked it, and keeps for itself what goes into the avatar's picture. */
+/** Do what a command says, and put it in front: the last item. The bridge has checked it, and keeps for itself what goes
+ *  into the avatar's picture. */
 export function apply(state, { op, id, place, append, ...given }) {
   if (op === "hide") id === undefined ? state.items.clear() : state.items.delete(id);
   else {
@@ -19,6 +20,7 @@ export function apply(state, { op, id, place, append, ...given }) {
     if (given.url || given.data) { const { url, data, mime, ...rest } = was; was = rest; }
     const item = { id, ...was, ...given };
     for (const key in item) if (item[key] === undefined) delete item[key];
+    state.items.delete(id);
     state.items.set(id, item);
     if (state.items.size > 4) state.items.delete(state.items.keys().next().value);
     state.place = place || state.place;
@@ -134,10 +136,12 @@ const comes = (made, event) => new Promise((resolve, reject) => {
   made.addEventListener("error", reject, { once: true });
 });
 
+const shape = (made, width, height) => made.style.setProperty("--shape", width / height || 1);
+
 /** Each kind as an element, and when it is ready to be seen. */
 const DRAW = {
   markdown: ({ text }) => [el("div", { className: "words" }, ...markdown(text))],
-  text: ({ text }) => [el("pre", {}, text)],
+  text: ({ text }) => [el("pre", {}, ...text.split(/^(\$ .*)$/m).map((part, n) => (n % 2 ? ["b", {}, part] : part)))], // what was typed
   html: ({ title, text }) => {
     const frame = el("iframe", { title: title || "Page", srcdoc: sealed(text, LOOK) });
     frame.setAttribute("sandbox", "allow-scripts");
@@ -145,11 +149,11 @@ const DRAW = {
   },
   image: (item) => {
     const picture = el("img", { alt: item.title || "", src: file(item, item.mime) });
-    return [picture, picture.decode()];
+    return [picture, picture.decode().then(() => shape(picture, picture.naturalWidth, picture.naturalHeight))];
   },
   video: (item) => {
     const film = el("video", { muted: true, loop: true, autoplay: true, playsInline: true, src: file(item, item.mime) });
-    return [film, comes(film, "canplay")];
+    return [film, comes(film, "canplay").then(() => shape(film, film.videoWidth, film.videoHeight))];
   },
   pdf: (item) => {
     if (navigator.pdfViewerEnabled === false) throw Error("this browser shows no PDF");
@@ -163,69 +167,114 @@ const DRAW = {
     return [made, made.querySelector("img")?.decode()];
   },
 };
+const SIGN = { markdown: "\u2261", text: "\u203a_", html: "\u25c7", image: "\u25a3", video: "\u25b7", pdf: "\u2261", link: "\u2197" };
 const ENDING = { markdown: "md", text: "txt", html: "html", "image/jpeg": "jpg" };
 
+// Light on glass, not windows: no bars and no boxes, names as quiet as the rest of a call, and buttons only for who reaches for them.
 const STYLE = `
-:host { display: block; color: var(--canvas-ink, #edf3f9); font: 15px/1.55 var(--canvas-font, system-ui, sans-serif); }
-.all { display: grid; gap: 14px; height: 100%; align-items: center; grid-auto-rows: minmax(0, 1fr);
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--canvas-tile, 290px)), 1fr)); }
-article { position: relative; display: flex; flex-direction: column; min-height: 0; max-height: 100%; overflow: hidden;
-  border-radius: 20px; background: var(--canvas-back, #101a24); border: 1px solid #ffffff24; box-shadow: 0 18px 60px #0005; }
-article[data-kind=html], article[data-kind=pdf] { height: 100%; }
-header { display: flex; align-items: center; gap: 4px; padding: 9px 10px 9px 18px; min-height: 46px; box-sizing: border-box; }
-header b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-button { all: unset; box-sizing: border-box; width: 28px; height: 28px; border-radius: 50%; text-align: center; font-size: 17px;
-  line-height: 27px; cursor: pointer; color: #c6d2de; }
+:host { display: block; color: var(--canvas-ink, #edf3f9); font: 15px/1.55 var(--canvas-font, system-ui, sans-serif);
+  --light: var(--canvas-light, #7df3ff); --ease: cubic-bezier(.2, .75, .15, 1); }
+.all { display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 14px; height: 100%; }
+.stage { container-type: size; display: grid; place-items: center; min-height: 0; }
+article { grid-area: 1 / 1; position: relative; display: flex; flex-direction: column; width: 100%; min-height: 0; max-height: 100cqh;
+  box-sizing: border-box; overflow: hidden; border-radius: 24px; background: linear-gradient(155deg, #78dcff14, #8b70f60f 55%, #06080f26), #080c1699;
+  -webkit-backdrop-filter: blur(28px) saturate(1.4); backdrop-filter: blur(28px) saturate(1.4); box-shadow: 0 0 90px #22d3ee14;
+  opacity: 0; visibility: hidden; transform: translateY(5%) scale(.9); transition: opacity .35s ease, transform .5s var(--ease), visibility 0s .5s; }
+article.front { opacity: 1; visibility: visible; transform: none; transition: opacity .45s ease, transform .5s var(--ease); }
+/* An edge that catches the light in two corners, and a line of it that draws what comes up. */
+article::before { content: ""; position: absolute; inset: 0; z-index: 2; padding: 1px; border-radius: inherit; pointer-events: none;
+  background: linear-gradient(150deg, #7df3ff8c, #ffffff1a 28%, #ffffff0a 68%, #a08cff80);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0); }
+article::after { content: ""; position: absolute; inset: 0; z-index: 3; opacity: 0; pointer-events: none; mix-blend-mode: screen;
+  background: linear-gradient(transparent 55%, #22d3ee2e 97%, #c8fbff 99.6%, transparent); }
+article:is([data-kind=html], [data-kind=pdf]) { height: 100cqh; }
+article:is([data-kind=image], [data-kind=video]) { width: auto; background: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+header { display: flex; align-items: center; gap: 2px; min-height: 40px; padding: 8px 10px 0 24px; box-sizing: border-box; }
+header b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; font-size: 11.5px;
+  letter-spacing: .12em; text-transform: uppercase; color: #a9bccd; }
+:is([data-kind=image], [data-kind=video], [data-kind=link]) > header, header:has(b:empty) { position: absolute; inset: 0 0 auto; z-index: 1; }
+:is([data-kind=image], [data-kind=video]) > header b { color: #fff; text-shadow: 0 0 10px #000, 0 1px 3px #000; }
+[data-kind=link] > header b { visibility: hidden; } /* it is on the card */
+button { all: unset; box-sizing: border-box; cursor: pointer; color: #c6d2de; }
+header button { width: 28px; height: 28px; border-radius: 50%; text-align: center; font-size: 16px; font-weight: 300; line-height: 27px; }
 button:hover { background: #ffffff1f; color: #fff; }
-button:focus-visible, a:focus-visible { outline: 2px solid #6fe3f2; outline-offset: 2px; }
+button:focus-visible, a:focus-visible { outline: 2px solid var(--light); outline-offset: 2px; }
 .body { position: relative; isolation: isolate; display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
 .body > * { flex: 1 1 auto; min-height: 0; box-sizing: border-box; }
 .body > .coming { position: absolute; inset: 0; visibility: hidden; }
 .body > .going { position: absolute; inset: 0; z-index: -1; }
 img, video { display: block; width: 100%; object-fit: contain; }
+.body > :is(img, video) { width: min(100cqw, 100cqh * var(--shape, 1)); aspect-ratio: var(--shape, 1); }
 iframe { width: 100%; height: 100%; border: 0; color-scheme: light; } /* as the page in it, or it is not see-through */
-pre { margin: 0; overflow: auto; font: 13px/1.55 ui-monospace, Menlo, Consolas, monospace; }
-.body > pre { padding: 4px 18px 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.words { padding: 2px 22px 20px; overflow: auto; overflow-wrap: break-word; }
+pre { margin: 0; overflow: auto; font: 13.5px/1.6 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+.body > :is(pre, .words) { padding: 16px 24px 24px; scrollbar-width: none; /* text goes out like light at both ends */
+  -webkit-mask: linear-gradient(transparent, #000 16px calc(100% - 24px), transparent); mask: linear-gradient(transparent, #000 16px calc(100% - 24px), transparent); }
+.body > pre { white-space: pre-wrap; overflow-wrap: anywhere; color: #d3e2ee; }
+.body > pre b { font-weight: 500; color: var(--light); text-shadow: 0 0 16px #22d3ee80; }
+.words { overflow: auto; overflow-wrap: break-word; }
+header:has(b:empty) + .body > :is(pre, .words) { padding-top: 24px; }
 .words > :first-child { margin-top: 0; } .words > :last-child { margin-bottom: 0; }
-.words :is(h1, h2, h3, h4, h5, h6) { margin: 1.1em 0 .4em; line-height: 1.25; }
+.words :is(h1, h2, h3, h4, h5, h6) { margin: 1.1em 0 .4em; line-height: 1.25; font-weight: 500; }
 .words h1 { font-size: 1.6em; } .words h2 { font-size: 1.35em; } .words h3 { font-size: 1.15em; }
 .words :is(p, ul, ol, pre, table, blockquote) { margin: .65em 0; }
-.words :is(ul, ol) { padding-left: 1.5em; }
+.words :is(ul, ol) { padding-left: 1.5em; } .words li::marker { color: var(--light); }
 .words p { white-space: pre-line; }
-.words pre { padding: 12px 14px; border-radius: 10px; background: #0005; }
+.words pre { padding: 12px 14px; border-radius: 12px; background: #0005; }
 .words :not(pre) > code { padding: .1em .35em; border-radius: 5px; background: #ffffff1a; font: .9em ui-monospace, Menlo, monospace; }
-.words blockquote { padding-left: 14px; border-left: 3px solid #ffffff38; color: #bfccd9; }
-.words table { border-collapse: collapse; display: block; overflow-x: auto; }
-.words :is(th, td) { padding: 6px 12px; border-bottom: 1px solid #ffffff1f; text-align: left; }
+.words blockquote { padding-left: 14px; border-left: 1px solid var(--light); color: #bfccd9; }
+.words table { width: 100%; border-collapse: collapse; }
+.words :is(th, td) { padding: 9px 14px 9px 0; border-bottom: 1px solid #ffffff14; text-align: left; vertical-align: top; }
+.words th { font-size: 11.5px; font-weight: 500; letter-spacing: .1em; text-transform: uppercase; color: #a9bccd; }
 .words hr { border: 0; border-top: 1px solid #ffffff2b; }
-a { color: #8bdcf0; }
+a { color: var(--light); }
 .body > a { display: flex; flex-direction: column; color: inherit; text-decoration: none; }
 .body > a img { flex: 0 1 auto; min-height: 0; object-fit: cover; }
-.body > a :is(h3, p, small) { flex: none; margin: 0; padding: 0 20px; }
-.body > a h3 { padding-top: 14px; font-size: 19px; line-height: 1.25; }
+.body > a :is(h3, p, small) { flex: none; margin: 0; padding: 0 24px; }
+.body > a h3 { padding-top: 12px; font-size: 21px; font-weight: 500; line-height: 1.25; }
 .body > a p { padding-top: 6px; color: #bcc9d5; }
-.body > a small { display: block; padding: 10px 20px 18px; color: #8bdcf0; }
-nav { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 11px 18px 13px; border-top: 1px solid #ffffff17; font-size: 13px; }
+.body > a small { display: block; padding: 10px 24px 22px; color: var(--light); }
+nav { display: flex; flex-wrap: wrap; gap: 4px 18px; padding: 0 24px 18px; font-size: 12.5px; }
 nav[hidden] { display: none; }
-nav a { text-decoration: none; } nav a:hover { text-decoration: underline; }
+nav a { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-decoration: none; opacity: .8; }
+nav a:hover { opacity: 1; }
+/* What was up before waits below, small. */
+.shelf { display: flex; justify-content: center; gap: 8px; min-width: 0; }
+.shelf[hidden], .shelf button[hidden] { display: none; }
+.shelf button { display: flex; align-items: center; gap: 9px; min-width: 0; height: 38px; padding: 0 15px 0 13px; border-radius: 19px; font-size: 12.5px;
+  background: #ffffff12; opacity: .75; transition: opacity .2s, background .2s; }
+.shelf button:hover { background: #ffffff26; opacity: 1; }
+.shelf i { font: 13px/1 ui-monospace, Menlo, monospace; color: var(--light); }
+.shelf img { flex: none; width: 28px; height: 28px; margin-left: -8px; border-radius: 50%; object-fit: cover; }
+.shelf span { overflow: hidden; max-width: 150px; text-overflow: ellipsis; white-space: nowrap; }
+.shelf :is(span, i):empty { display: none; }
+@media (hover: hover) {
+  header button { opacity: 0; transition: opacity .2s; }
+  article:is(:hover, :focus-within) header button { opacity: 1; }
+}
 @media (prefers-reduced-motion: no-preference) {
-  article { animation: enter .4s cubic-bezier(.2, .75, .15, 1); }
-  @keyframes enter { from { opacity: 0; transform: translateY(14px); } }
-}`;
+  article.new::after { animation: draw .75s var(--ease); }
+  article.new .body, .shelf button { animation: form .75s var(--ease); }
+  @keyframes draw { from { opacity: 1; transform: translateY(-100%); } 70% { opacity: 1; } to { opacity: 0; transform: none; } }
+  @keyframes form { from { opacity: 0; filter: blur(14px) brightness(1.8); } }
+}
+@media (prefers-reduced-motion: reduce) { article, article.front { transition: none; } }`;
 
 export class EntityCanvas {
   /** `root` is an empty element of the page, which gives it its size. `onplace` hears "beside", "full" or "" for empty. */
   constructor(root, { onplace = () => {} } = {}) {
     Object.assign(this, { root, onplace, state: nothing(), tiles: new Map() });
     this.onstate = () => {}; // the client passes on what becomes of each item
-    this.all = el("div", { className: "all" });
+    this.stage = el("div", { className: "stage" });
+    this.shelf = el("div", { className: "shelf", hidden: true });
+    this.all = el("div", { className: "all" }, this.stage, this.shelf);
     (root.shadowRoot || root.attachShadow({ mode: "open" })).replaceChildren(el("style", {}, STYLE), this.all);
     this._settle();
   }
 
   take(command) {
     apply(this.state, command);
+    if (command.op === "show") this.picked = null;
     this._settle();
     if (command.op === "show") this._show(this.state.items.get(command.id), command);
   }
@@ -238,11 +287,26 @@ export class EntityCanvas {
     for (const [id, tile] of this.tiles) if (!items.has(id)) {
       clearTimeout(tile.timer);
       this._free(tile.page);
+      tile.chip.remove();
       this.tiles.delete(id);
     }
+    this._front();
     this.root.hidden = !items.size;
-    this.root.dataset.items = items.size;
     this.onplace(items.size ? place : "");
+  }
+
+  /** What came last is in front once it can be seen, or what the caller has picked since. The others wait below it. */
+  _front() {
+    const up = [...this.state.items.keys()].filter((id) => this.tiles.get(id)?.seen);
+    const front = up.includes(this.picked) ? this.picked : up.at(-1);
+    up.forEach((id, n) => {
+      const { page, chip } = this.tiles.get(id), waits = id !== front;
+      page.classList.toggle("front", !waits);
+      page.inert = waits;
+      chip.hidden = !waits;
+      chip.style.order = -n;
+    });
+    this.shelf.hidden = up.length < 2;
   }
 
   _free(part) {
@@ -260,9 +324,11 @@ export class EntityCanvas {
     const name = el("b"), body = el("div", { className: "body" }), links = el("nav");
     const page = el("article", {}, el("header", {}, name, button("↓", "Save", () => this._save(id)),
       button("×", "Close", () => this._gone(id, "closed"))), body, links);
-    const tile = { page, name, body, links, turn: 0 };
+    const chip = el("button", { hidden: true, onclick: () => { this.picked = id; this._front(); } });
+    const tile = { page, name, body, links, chip, turn: 0 };
     this.tiles.set(id, tile);
-    this.all.append(page);
+    this.stage.append(page);
+    this.shelf.append(chip);
     return tile;
   }
 
@@ -282,7 +348,7 @@ export class EntityCanvas {
         // What is there stays until what comes next is ready to be seen.
         const [made, ready] = DRAW[item.kind](item), old = tile.body.lastElementChild;
         const at = old && !old.classList.contains("coming") ? old.scrollTop : 0;
-        const end = old && follows(old, at, tile.text, item.text);
+        const before = tile.text, end = old && follows(old, at, before, item.text);
         tile.text = item.text;
         made.classList.add("coming");
         tile.body.append(made);
@@ -296,7 +362,19 @@ export class EntityCanvas {
         }
         made.classList.remove("coming");
         made.scrollTop = end ? made.scrollHeight : at;
+        const grows = old && item.text?.startsWith(before);
+        if (!grows) {
+          tile.page.classList.remove("new");
+          void tile.page.offsetWidth; // so that it is drawn again
+          tile.page.classList.add("new");
+        }
+        tile.seen = true;
       } else await tile.ready;
+      if (!current()) return;
+      const picture = tile.body.querySelector(":scope > img")?.src, name = item.title || tile.body.querySelector("h1, h2, h3")?.textContent || "";
+      tile.chip.ariaLabel = name || item.kind;
+      tile.chip.replaceChildren(picture ? el("img", { alt: "", src: picture }) : el("i", {}, SIGN[item.kind]), el("span", {}, name));
+      this._front();
     } catch (error) {
       if (current()) this._gone(id, "failed", error?.message?.slice(0, 200) || "it could not be drawn");
       return;
