@@ -23,10 +23,10 @@ A JSON object. `op` is `show` or `hide`.
 | `kind` | a new one | What it is, see below |
 | `title` | optional | One line above it, up to 120 characters |
 | `text` | `markdown`, `html`, `text`, `link` | What it says, up to 200,000 characters |
-| `append` | optional | `true` adds `text` to the end of what is there, to write while the caller watches. Who is at the end stays at the end |
+| `append` | optional | `true` adds `text` to the end of what is there, to write while the caller watches. Who is at the end stays at the end. `text` is followed from the start, as in a terminal |
 | `url` | `link`; `image`, `video`, `pdf` | Where it is, `https:` only. A file is loaded from there without anybody asking, so it has to be on a host the client trusts: the Enntity app trusts its own media storage, SparkLive's page none |
 | `data`, `mime` | `image`, `video`, `pdf`; `link` | Or the file itself, in base64, up to 3.9 MB. For a `link`, a picture of its page |
-| `links` | optional | Where it comes from: up to four `{title, url}`, `https:` only, as small links under it |
+| `links` | optional | Where it comes from: up to four `{title, url}`, `https:` only, as small links under it. They belong to what they came with: new content without `links` has none |
 | `place` | optional | Where, see below |
 | `seconds` | optional | Take it away after so long, 1 to 3600. Without it, it stays. |
 

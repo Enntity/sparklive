@@ -17,6 +17,7 @@ export function apply(state, { op, id, place, append, ...given }) {
     const kind = given.kind || was.kind;
     if (kind !== was.kind) { const { title, links, seconds } = was; was = { title, links, seconds }; }
     if (append) given.text = was.text + given.text;
+    else if (given.text !== undefined || given.url || given.data) was = { ...was, links: undefined }; // what is new does not come from there
     if (given.url || given.data) { const { url, data, mime, ...rest } = was; was = rest; }
     const item = { id, ...was, ...given };
     for (const key in item) if (item[key] === undefined) delete item[key];
@@ -29,9 +30,9 @@ export function apply(state, { op, id, place, append, ...given }) {
   return state;
 }
 
-/** Who is at the end of a text follows it as it grows. Who has gone back to read stays there, and a new text starts at its top. */
-export const follows = ({ clientHeight, scrollHeight }, at, before, now) =>
-  at + clientHeight > scrollHeight - 4 && (at > 0 || !!now?.startsWith(before));
+/** Who is at the end follows it as it grows, and who has gone back to read stays there. What a program prints is followed from
+ *  the start. Anything else is read from its top. */
+export const follows = ({ clientHeight, scrollHeight }, at, printed) => at + clientHeight > scrollHeight - 4 && (at > 0 || printed);
 
 /** An address somebody can be sent to, or nothing. */
 export function address(url) {
@@ -348,7 +349,7 @@ export class EntityCanvas {
         // What is there stays until what comes next is ready to be seen.
         const [made, ready] = DRAW[item.kind](item), old = tile.body.lastElementChild;
         const at = old && !old.classList.contains("coming") ? old.scrollTop : 0;
-        const before = tile.text, end = old && follows(old, at, before, item.text);
+        const grows = old && !!item.text?.startsWith(tile.text), end = old && follows(old, at, grows && item.kind === "text");
         tile.text = item.text;
         made.classList.add("coming");
         tile.body.append(made);
@@ -362,7 +363,6 @@ export class EntityCanvas {
         }
         made.classList.remove("coming");
         made.scrollTop = end ? made.scrollHeight : at;
-        const grows = old && item.text?.startsWith(before);
         if (!grows) {
           tile.page.classList.remove("new");
           void tile.page.offsetWidth; // so that it is drawn again
@@ -371,7 +371,7 @@ export class EntityCanvas {
         tile.seen = true;
       } else await tile.ready;
       if (!current()) return;
-      const picture = tile.body.querySelector(":scope > img")?.src, name = item.title || tile.body.querySelector("h1, h2, h3")?.textContent || "";
+      const picture = tile.body.querySelector(":scope > img")?.src, name = item.title || tile.body.querySelector("h1, h2, h3, p, li")?.textContent || "";
       tile.chip.ariaLabel = name || item.kind;
       tile.chip.replaceChildren(picture ? el("img", { alt: "", src: picture }) : el("i", {}, SIGN[item.kind]), el("span", {}, name));
       this._front();

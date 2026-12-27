@@ -102,6 +102,8 @@ class Canvas:
                 given["text"] = item["text"] + given["text"]
         if any(k in given for k in takes):
             item = {k: v for k, v in item.items() if k not in (*takes, "data", "mime")}
+        if not more and any(k in given for k in CONTENT):  # what is new does not come from where the old did
+            item = {k: v for k, v in item.items() if k != "links"}
         item = {"id": item["id"], "kind": kind, **{k: v for k, v in item.items() if k not in ("id", "kind")}, **given}
         _need(any(item.get(k) for k in takes), f"{kind} needs " + " or ".join(takes))
         _need(len(item.get("title", "")) <= LIMITS["title"] and len(item.get("text", "")) <= LIMITS["text"], "too long")
