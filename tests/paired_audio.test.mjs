@@ -70,7 +70,7 @@ test("a three-second catch-up burst preserves speech and keeps lip frames bounde
   const starts = [];
   let closed = 0;
   for (let i = 0; i < 96; i++) {
-    const playAt = client._schedulePairedAudio(1 + i * .018, .04);
+    const playAt = client._wsLastVideoPlayAt = client._schedulePairedAudio(1 + i * .018, .04);
     if (i) assert.equal(playAt, starts[i - 1] + .04);
     starts.push(playAt);
     client._queuePairedFrame({ seq: i, playAt, bmp: { close: () => closed++ } });
@@ -79,12 +79,31 @@ test("a three-second catch-up burst preserves speech and keeps lip frames bounde
   assert.equal(client._wsFrameQueue[0].seq, 0);
   assert.equal(client._wsFrameQueue.at(-1).seq, 95);
   client._flushWsAudio({ dropStaleSpeaking: true });
-  assert.equal(closed, 96);
+  assert.equal(closed, 96, "seconds of pictures are not played out in silence");
   assert.equal(client._nextAudioTime, 0);
   assert.equal(client._wsDropSpeakingUntilIdle, true);
 });
 
-test("an ordered cut clears early audio, mouth frames and stale decode work", async t => {
+test("a cut stops her voice at once, and the few pictures already here still play", () => {
+  const client = new SparkLiveClient();
+  client._audioCtx = { state: "running", currentTime: 1 };
+  const stopped = [], bmp = { close: () => assert.fail("a picture was thrown away") };
+  for (let seq = 0; seq < 5; seq++) {
+    const playAt = client._wsLastVideoPlayAt = client._schedulePairedAudio(1, .04);
+    client._audioSources.add({ stop: () => stopped.push(seq), disconnect() {} });
+    client._queuePairedFrame({ seq, playAt, bmp });
+  }
+  const epoch = client._wsMediaEpoch, last = client._wsLastVideoPlayAt;
+  client._flushWsAudio({ dropStaleSpeaking: true });
+  client._flushWsAudio();
+  assert.deepEqual(stopped, [0, 1, 2, 3, 4]);
+  assert.equal(client._wsFrameQueue.length, 5);
+  assert.equal(client._wsMediaEpoch, epoch, "a picture still being decoded is shown too");
+  const next = client._schedulePairedIdle(1.2);
+  assert.ok(next > last && next <= last + .04, "the next picture follows them");
+});
+
+test("an ordered cut clears early audio and leaves the pictures", async t => {
   const browser = {
     document: { createElement: () => ({ getContext: () => ({}), captureStream: () => ({}) }) },
     WebSocket: class { constructor(url) { this.url = url; } }
@@ -103,7 +122,6 @@ test("an ordered cut clears early audio, mouth frames and stale decode work", as
     await client._startWsMediaFallback();
     const ws = client.streamWs;
     assert.equal(new URL(ws.url).searchParams.has("ahead"), pairedAhead);
-    const epoch = client._wsMediaEpoch;
     const released = [];
     client._audioCtx = {};
     client._audioSources.add({ stop: () => released.push("audio"), disconnect() {} });
@@ -113,8 +131,7 @@ test("an ordered cut clears early audio, mouth frames and stale decode work", as
     ws.onmessage({ data: '{"type":"status"}' });
     assert.equal(client._nextAudioTime, 1.2);
     ws.onmessage({ data: '{"type":"stream.flush"}' });
-    assert.equal(client._wsMediaEpoch, epoch + Number(pairedAhead));
-    assert.deepEqual(released, pairedAhead ? ["audio", "video"] : []);
+    assert.deepEqual(released, pairedAhead ? ["audio"] : []);
     assert.equal(client._nextAudioTime, pairedAhead ? 0 : 1.2);
     assert.equal(client._wsSpeechActive, !pairedAhead);
   }
