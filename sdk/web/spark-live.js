@@ -110,6 +110,7 @@ export class SparkLiveClient extends EventTarget {
         },
         video: false,
       });
+      this._emit("microphone"); // before anything is sent from it
     }
 
     // 3. Establish bidirectional WebRTC connection (gives native browser AEC when mic=true!),

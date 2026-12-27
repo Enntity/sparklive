@@ -499,6 +499,7 @@ class VoiceCallBridge:
         self.forget_gesture: Any = None  # slug, name -> whether the avatar no longer has it (studio)
         self.dreamt: Any = None  # slug, scene: it is on camera now (studio)
         self.rest_in: Any = None  # slug, scene: what an avatar does there while nobody speaks (studio)
+        self._words = ""  # names the recognizer should know: the avatar's own, and those its mind was given
         self.find_manner: Any = None  # slug, persona -> how it comes across on a call (studio), set by the gateway
         self._learning: dict[tuple[str, str], str] = {}  # an avatar's gestures in the making, and the clip once there is one
         self._moves: list[str] | None = None  # the gestures of an avatar that can learn others
@@ -698,6 +699,9 @@ class VoiceCallBridge:
             raise ValueError("End the active call before changing registered identity")
         self.agent_ws.avatar = entity
         mind = None if caller else self.minds.get(entity)
+        name = (mind or {}).get("name") or entity
+        self._words = ",".join(dict.fromkeys(re.findall(
+            r"[^\s,]+", f"{name.title() if name.islower() else name} {(mind or {}).get('words', '')}")))
         sig = (entity, caller or (mind and mind.get("updated_at")), self.minds.keys_version)
         if sig == self._mind_sig:
             return
@@ -1492,7 +1496,7 @@ class VoiceCallBridge:
 
     async def _transcribe(self, wav: bytes, timeout: float) -> dict[str, Any]:
         async with (await self._session()).post(
-            f"{self.engine_url}/v1/audio/transcriptions", data=wav, headers={"Content-Type": "audio/wav"},
+            f"{self.engine_url}/v1/audio/transcriptions", params={"words": self._words}, data=wav, headers={"Content-Type": "audio/wav"},
             timeout=aiohttp.ClientTimeout(total=timeout),
         ) as response:
             if response.status != 200:
@@ -2142,7 +2146,7 @@ class VoiceCallBridge:
 
     async def _vote(self, state: str, criteria: dict[str, str], instructions: str, priority: str = "interactive") -> dict[str, float]:
         """How much each choice suits the moment, asked beside the conversation. Nothing without a quick answer,
-        nor while the avatar speaks, unless the question is `over_speech`."""
+        nor while the avatar writes or speaks, unless the question is `over_speech`."""
         try:
             async with (await self._session()).post(
                 f"{self.engine_url}/v1/systemone", timeout=aiohttp.ClientTimeout(total=0.45), json={
@@ -2163,7 +2167,7 @@ class VoiceCallBridge:
         if word:
             votes = await self._vote(f"Said on the phone: {text}", {
                 "no": "no, it is somebody or something they mention", "yes": "yes, it is who they speak to"},
-                f"Do they call the person on the other end '{word}'?")
+                f"Do they call the person on the other end '{word}'?", "over_speech")
             if votes.get("yes", 0) > .5:
                 return re.sub(rf"\b{word}\b", own, text)
         return text
@@ -2258,6 +2262,8 @@ class VoiceCallBridge:
     async def _look_busy(self, ws: web.WebSocketResponse, state: str, jid: str) -> None:
         """A job can take a minute. The avatar works on it for as long, between the things it says."""
         self._worked_with = ""
+        if self._pause_task is not None:  # a word to pass the time comes first: it could not be said with the hands up
+            await asyncio.wait({self._pause_task})
         while ws is self._call_owner and not ws.closed and self._call_job_id == jid:
             if not self._worked_with or not self._is_assistant_playing():
                 await self._choose_motion(ws, state, job=jid)
@@ -2279,6 +2285,8 @@ class VoiceCallBridge:
         if not self._call_job_id and self._worked_with:
             self._track_aux(self._direct(drop=self._worked_with))  # a move that has not begun yet would come too late
             self._worked_with = ""
+        if first and job.get("long"):
+            self._consider_pause(after=.8)
         if first and self._moves_itself():
             self._track_aux(self._look_busy(ws, f"On a video call, busy with: {job.get('label') or job.get('name', '')}", jid))
         if stage in ("done", "error", "cancelled"):
@@ -2559,21 +2567,21 @@ class VoiceCallBridge:
     def _consider_pause(self, failed: str = "", *, after: float | None = None) -> None:
         # Only a negotiated, live session can offer a second thought. Never
         # schedule from a proactive message, detached mind or HTTP prompt.
-        # While the avatar works on something, nobody has to wait for it in silence.
-        ws, adapter, owner = self._call_owner, self.adapter, self._turn_task
+        # While the avatar works on something that takes long, it says one thing to pass the time.
+        ws, adapter, owner, job = self._call_owner, self.adapter, self._turn_task, self._call_job_id
         after = float(self._manner.get("pause", 2.5)) if after is None else after
         if (ws is None or ws.closed or after <= 0 or self._answers
                 or not self._feature("callPause") or not self._direct_delivery()
                 or not hasattr(adapter, "pause_request")):
             return
-        if self._pause_cooldown and not failed and not self._call_job_id:
+        if self._pause_cooldown and not failed and not job:
             self._pause_cooldown -= 1
             return
         epoch = self._barge_epoch
 
         def valid():
             return (ws is self._call_owner and not ws.closed and self.adapter is adapter
-                    and self._turn_task is owner and epoch == self._barge_epoch
+                    and self._turn_task is owner and epoch == self._barge_epoch and job == self._call_job_id
                     and not self._answers and not self._is_user_speaking()
                     and self._spec_draft is None)
 
@@ -2594,6 +2602,8 @@ class VoiceCallBridge:
                 else:
                     return
                 await asyncio.sleep(.8 if failed else max(.8, after))
+                if self._staging is not None:
+                    await asyncio.wait({self._staging})
                 if not valid() or playing() or self._turn_lock.locked():
                     return
                 attempted = True
@@ -2618,8 +2628,6 @@ class VoiceCallBridge:
                             if failed:
                                 self._learned = {}
                             receipt = await adapter.pause_request("pause_spoken", token)
-                            if self._call_job_id:
-                                self._consider_pause(after=2 * after)
                             # Accepted speech extended the session prefix.
                             if receipt.get("ok") and ws is self._call_owner and self.adapter is adapter:
                                 self._fire_kv_warm()
@@ -2659,7 +2667,7 @@ class VoiceCallBridge:
             self._track_aux(self._idle_hands(self._call_owner, f"Caller: {user_text[-130:]}\nJust said: {reply[-110:]}"))
         if score:
             await self._ask_sparkscore_voice_tone(user_text, delivery_hint)
-        if epoch == self._barge_epoch and owner is self._turn_task and reply and free:
+        if epoch == self._barge_epoch and owner is self._turn_task and reply and free and not self._call_job_id:
             self._consider_pause()
 
     async def _read_ahead(self) -> bool:
@@ -2940,19 +2948,9 @@ class VoiceCallBridge:
             elif audio_wav and not user_text:
                 try:
                     t_stt0 = time.monotonic()
-                    async with http.post(
-                        f"{self.engine_url}/v1/audio/transcriptions",
-                        data=audio_wav,
-                        headers={"Content-Type": "audio/wav"},
-                        timeout=aiohttp.ClientTimeout(total=15.0),
-                    ) as r:
-                        if r.status != 200:
-                            err = await r.text()
-                            await self.broadcast({"type": "call.error", "error": f"STT failed: {err[:160]}"})
-                            return {"ok": False, "error": f"stt_http_{r.status}"}
-                        stt = await r.json()
+                    stt = await self._transcribe(audio_wav, 15.0)
                     t_stt_ms = round((time.monotonic() - t_stt0) * 1000.0, 1)
-                    user_text = await self._by_name(str(stt.get("text") or "").strip())
+                    user_text = await self._by_name(stt["text"])
                     if isinstance(stt.get("prosody"), dict):
                         prosody_obs = self.embodiment.prosody.observe(stt["prosody"], text=user_text, update_baseline=True)
                 except Exception as exc:

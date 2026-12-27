@@ -186,9 +186,9 @@ test("an aborted WebRTC play cannot mute its WebSocket replacement", async () =>
   const startCall = runInNewContext(start + "\nstartCall", {
     S: {}, ORIGIN: "http://localhost", $: () => video, j: async () => ({}),
     drawTag: noop, go: noop, setLive: noop, setCaption: noop, setStill: noop, portraitOf: noop,
-    drawDock: noop, wire: noop, canTalk: () => true,
-    SparkLiveClient: class {
-      constructor(options) { assert.equal(options.autoGainControl, false); }
+    drawDock: noop, wire: noop, canTalk: () => true, nameOf: noop, ringer: { call: async () => {} }, openMic: noop, canvas: {},
+    SparkLiveClient: class extends EventTarget {
+      constructor(options) { super(); assert.equal(options.autoGainControl, false); }
       async connect() { this.localMicStream = {}; }
     },
   });

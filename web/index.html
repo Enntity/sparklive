@@ -50,8 +50,28 @@ body.live-dream #figure { --open: 1; }
 #figure img, #figure video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 #figure video { opacity: 0; transition: opacity .7s ease; }
 #figure video.on { opacity: 1; }
+#still { transition: filter .9s var(--ease); }
 #still.form { animation: form 1.5s var(--ease); }
 @keyframes form { from { filter: blur(26px) brightness(1.7); opacity: 0; transform: scale(1.05); } }
+/* Until a call is answered the portrait is only a projection, with rings going out from it. */
+body[data-line] #still { filter: grayscale(1) brightness(.5) contrast(1.5) sepia(1) hue-rotate(148deg) saturate(3); }
+body[data-line=lost] #still { filter: grayscale(1) brightness(.35); }
+#beam { position: absolute; inset: 0; opacity: 0; transition: opacity .6s; mix-blend-mode: screen;
+  background: linear-gradient(transparent 44%, rgb(150 245 255 / .3) 50%, transparent 51%) 0 0 / 100% 300%,
+    repeating-linear-gradient(rgb(120 240 255 / .17) 0 1px, transparent 1px 4px); animation: scan 2.4s linear infinite; }
+body[data-line]:not([data-line=lost]) #beam { opacity: 1; }
+@keyframes scan { from { background-position: 0 100%, 0 0; } to { background-position: 0 0, 0 0; } }
+#ring { position: absolute; left: 50%; top: 45%; width: 96%; aspect-ratio: 1; translate: -50% -50%; opacity: 0; transform: scale(1.35);
+  transition: opacity .55s ease, transform .7s var(--ease); }
+body[data-line] #ring { opacity: 1; transform: none; }
+#ring * { position: absolute; inset: 0; }
+#ring svg { width: 100%; height: 100%; fill: none; stroke: #7df3ff; stroke-width: 1.1; rotate: -90deg;
+  filter: drop-shadow(0 0 5px rgb(34 211 238 / .8)); }
+#ring circle { opacity: .16; transition: opacity .25s; }
+#ring circle.on { opacity: .95; }
+body[data-line=ringing] #ring svg { animation: spin 14s linear infinite; }
+body[data-line=lost] #ring circle { opacity: .16; }
+#ring i { inset: 14%; border: 1.5px solid #8ff4ff; border-radius: 50%; opacity: 0; box-shadow: 0 0 26px rgb(34 211 238 / .5), inset 0 0 26px rgb(139 112 246 / .35); }
 #motes { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 
 body[data-scene=home] { --fs: .5; --fo: 0; --ao: 0; }
@@ -67,7 +87,6 @@ header > * { pointer-events: auto; }
 .brand { display: flex; align-items: center; gap: 10px; font-size: 21px; font-weight: 600; letter-spacing: -.01em; }
 .brand svg { width: 36px; height: 36px; }
 #topRight { display: flex; align-items: center; gap: 12px; }
-#wake { white-space: nowrap; background: #102129; }
 .dots { display: flex; gap: 6px; }
 .dots button { width: 22px; height: 22px; display: grid; place-items: center; }
 .dots button::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: rgba(255,255,255,.22);
@@ -78,8 +97,13 @@ header > * { pointer-events: auto; }
   transition: background .2s, color .2s; }
 .icon:hover { background: rgba(255,255,255,.1); color: #fff; }
 .icon svg { width: 22px; height: 22px; }
-.pill { display: flex; align-items: center; gap: 9px; padding: 8px 16px; border-radius: 22px; font-size: 15px;
-  background: rgba(28,32,44,.62); border: 1px solid var(--line); backdrop-filter: blur(20px); color: var(--soft); }
+/* All a caller is told during a call, side by side in one place, plain, and off the picture. */
+#status { display: flex; flex-wrap: wrap; align-items: center; gap: 0 20px; margin: 0 auto 0 16px; max-width: 72vw; font-size: 13px;
+  text-shadow: 0 1px 6px #000a; }
+#livePill { display: flex; align-items: center; gap: 7px; }
+#livePill:has(.ok) { opacity: .65; }
+#status:has(#dreaming:not([hidden]), #job:not([hidden]), #note:not(:empty)) .ok + #liveText { display: none; }
+#status button { margin-left: 7px; padding: 6px 2px; color: #fff; text-decoration: underline; text-underline-offset: 3px; }
 .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--faint); flex: none; }
 .dot.ok { background: var(--green); box-shadow: 0 0 10px rgba(52,211,153,.7); }
 .dot.warn { background: var(--amber); }
@@ -261,9 +285,6 @@ body[data-scene=call].drawer #caption { left: 37vw; max-width: 52vw; }
   padding: 0 22px; border-radius: 26px; background: rgba(28,32,44,.7); border: 1px solid var(--line-2); backdrop-filter: blur(24px);
   outline: 0; font-size: 16.5px; opacity: 0; visibility: hidden; }
 body.typing #say { opacity: 1; visibility: visible; }
-#review { position: absolute; left: 20px; top: 88px; font-size: 13px; padding: 8px 12px;
-  border-radius: 12px; color: white; background: #161b25da; z-index: 4; }
-#review button { margin-left: 8px; text-decoration: underline; }
 #tag { position: absolute; left: 34px; bottom: 30px; font-size: 17px; color: var(--mute); }
 #pip { position: absolute; right: 32px; bottom: 30px; width: 124px; aspect-ratio: 1; border-radius: 16px; overflow: hidden;
   border: 1px solid var(--line-2); box-shadow: 0 16px 40px rgba(0,0,0,.5); transition: right .6s var(--ease); }
@@ -352,18 +373,15 @@ body.dragging #veil { display: grid; }
 /* The canvas has its own feed beside the avatar's: next to it, or on the stage with the avatar small in the corner. */
 body[data-scene=call].beside:not(.drawer) { --fx: -23vw; }
 body[data-scene=call].full:not(.drawer) { --fs: .34; --fx: calc(-50vw + 19vh); }
-#canvas { position: fixed; z-index: 6; right: 4vw; top: 9vh; bottom: 17vh; width: min(46vw, 79vh); --canvas-font: var(--font); }
+#canvas { position: fixed; z-index: 6; right: 4vw; top: max(9vh, 66px); bottom: 17vh; width: min(46vw, 79vh); --canvas-font: var(--font); }
 #canvas:not([data-items="1"]) { width: 50vw; }
 body.full #canvas { width: auto; left: 38vh; --canvas-tile: 420px; }
+body.typing #canvas { margin-bottom: calc(152px - 8.5vh); } /* above what is written to them */
 @media (min-width: 741px) {
   body[data-scene=call].beside:not(.drawer) #caption { left: 25vw; max-width: 43vw; font-size: clamp(16px, 1.6vw, 22px); }
   body[data-scene=call].full:not(.drawer) #caption { left: 19vh; bottom: 36vh; max-width: 34vh; font-size: 16px; }
 }
-#job { position: fixed; right: 4vw; top: 3vh; z-index: 7; display: flex; align-items: center; gap: 12px; padding: 10px 18px;
-  color: #edf9f9; background: #102129; border: 1px solid #ffffff23; border-radius: 30px; box-shadow: 0 18px 60px #0004; font-size: 14px; }
-#job i { width: 9px; height: 9px; background: #64e4cb; border-radius: 50%; animation: breathe 1.3s ease infinite alternate; }
-#job button { font-size: 20px; line-height: 1; }
-body.drawer :is(#canvas, #job) { display: none; }
+body.drawer #canvas { display: none; }
 @media (max-width: 740px) {
   body[data-scene=call].beside:not(.drawer) { --fx: 0vw; --fs: .78; --fy: -37vh; }
   body[data-scene=call].full:not(.drawer) { --fs: .3; --fx: -32vw; --fy: -66vh; }
@@ -378,7 +396,8 @@ body.drawer :is(#canvas, #job) { display: none; }
 
 <div id="stage" aria-hidden="true">
   <div class="aura"><i class="c"></i><i class="v"></i></div>
-  <div id="figure"><img id="still" alt="" /><video id="clip" playsinline muted loop></video><video id="live" playsinline autoplay muted></video></div>
+  <div id="figure"><img id="still" alt="" /><div id="beam"></div><video id="clip" playsinline muted loop></video><video id="live" playsinline autoplay muted></video></div>
+  <div id="ring"><svg viewBox="-50 -50 100 100"></svg><i></i><i></i></div>
 </div>
 <canvas id="motes" aria-hidden="true"></canvas>
 
@@ -391,6 +410,12 @@ body.drawer :is(#canvas, #job) { display: none; }
     </svg>
     SparkLive
   </button>
+  <div id="status" hidden>
+    <span id="livePill" role="status"><i class="dot busy" id="liveDot"></i><span id="liveText"></span></span>
+    <span id="dreaming" role="status" hidden><span id="dreamText"></span><button id="wake"></button></span>
+    <span id="job" role="status" hidden><span id="jobLabel"></span><button id="jobStop">Stop</button></span>
+    <span id="note" role="alert"></span>
+  </div>
   <div id="topRight">
     <button class="icon" id="gear" title="Engine" aria-label="Engine"></button>
     <nav class="dots" id="dots" aria-label="Steps" hidden>
@@ -399,8 +424,6 @@ body.drawer :is(#canvas, #job) { display: none; }
       <button data-step="mind" aria-label="Mind" title="Mind"></button>
       <button data-step="call" aria-label="Meet" title="Meet" disabled></button>
     </nav>
-    <button class="chip" id="wake" hidden>Wake up</button>
-    <div class="pill" id="livePill" hidden><i class="dot busy" id="liveDot"></i><span id="liveText">Connecting</span></div>
   </div>
 </header>
 
@@ -447,10 +470,8 @@ body.drawer :is(#canvas, #job) { display: none; }
 
 <section class="scene" id="call">
   <div id="tag"></div>
-  <div id="review" role="status" hidden>Saving transcript locally at hangup<button id="discardReview">Discard</button></div>
   <div id="pip" hidden><video id="selfCam" playsinline autoplay muted></video></div>
   <input id="say" autocomplete="off" maxlength="2000" placeholder="Write to them" aria-label="Write a message" />
-  <div id="job" role="status" hidden><i></i><span id="jobLabel"></span><button id="jobStop" aria-label="Cancel work">×</button></div>
   <aside id="canvas" aria-label="Canvas" hidden></aside>
   <input id="upload" type="file" accept=".txt,.md,.csv,.js,.py,.json,.png,.jpg,.jpeg,.pdf" hidden>
   <div id="dock">
@@ -569,12 +590,18 @@ async function readSSE(url, body, onEvent, signal) {
   }
 }
 
+const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 let toastTimer;
 function toast(msg) {
-  $("toast").textContent = String(msg || "Something went wrong.");
-  $("toast").classList.add("on");
+  hush();
+  $(S.scene === "call" ? "note" : "toast").textContent = String(msg || "Something went wrong.");
+  $("toast").classList.toggle("on", S.scene !== "call"); // on a call it is told beside the rest, not over somebody's face
+  toastTimer = setTimeout(hush, 5200);
+}
+function hush() {
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => $("toast").classList.remove("on"), 5200);
+  $("note").textContent = "";
+  $("toast").classList.remove("on");
 }
 
 // Nothing deleted here can be brought back, so it is asked first. Keep is where the focus starts.
@@ -662,7 +689,7 @@ function go(scene) {
   const creating = Boolean(S.draft) && STEPS.includes(scene) && scene !== "call";
   $("dots").hidden = !creating;
   $("gear").hidden = scene !== "home";
-  $("livePill").hidden = scene !== "call";
+  $("status").hidden = scene !== "call";
   if (creating) {
     const at = STEPS.indexOf(scene);
     S.draft.reached = Math.max(S.draft.reached, at);
@@ -687,7 +714,6 @@ function setStill(url, forming = false) {
 const motes = (() => {
   const cv = $("motes"), ctx = cv.getContext("2d");
   let pts = [], raf = 0, on = false, last = 0;
-  const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const spawn = () => ({ a: Math.random() * 6.283, r: 0.75 + Math.random() * 0.55, v: 0.002 + Math.random() * 0.005, s: 0.6 + Math.random() * 1.6, w: (Math.random() - 0.5) * 0.012 });
   function frame(now) {
     const dt = Math.min(6, (now - (last || now)) / 16.7) || 1; // paced by the clock, not the frame rate
@@ -708,7 +734,7 @@ const motes = (() => {
     raf = pts.length || on ? requestAnimationFrame(frame) : (ctx.clearRect(0, 0, w, h), (last = 0));
   }
   return {
-    start() { if (still) return; on = true; if (!raf) raf = requestAnimationFrame(frame); },
+    start() { if (calm) return; on = true; if (!raf) raf = requestAnimationFrame(frame); },
     stop() { on = false; },
   };
 })();
@@ -1045,6 +1071,7 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
       <label class="field">Name<input class="f-name" maxlength="40" placeholder="Nova" value="${esc(m.name)}" /></label>
       ${direct ? `<label class="field">How do they come across?<textarea class="f-persona" rows="3" maxlength="4000"
         placeholder="Warm, curious, quick to laugh. Speaks plainly.">${esc(m.persona)}</textarea></label>` : ""}
+      <label class="field">Names to listen for<input class="f-words" maxlength="1000" placeholder="People, places, products you will mention" value="${esc(m.words || "")}" /></label>
       <div class="field" style="margin-bottom:0">Brain</div>
       <div class="seg"><button data-mode="direct" class="${direct ? "on" : ""}">Direct model</button><button data-mode="runtime" class="${direct ? "" : "on"}">Enntity Runtime</button></div>
       ${direct ? `
@@ -1090,6 +1117,7 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
   function read() {
     m.name = q(".f-name")?.value ?? m.name;
     m.persona = q(".f-persona")?.value ?? m.persona;
+    m.words = q(".f-words")?.value ?? m.words;
     if (q(".f-base")) b.base_url = q(".f-base").value.trim();
     if (q("input.f-model") || q(".f-model")?.value) b.model = q(".f-model").value.trim();
     if (q(".f-rt")) b.runtime_url = q(".f-rt").value.trim();
@@ -1277,7 +1305,7 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
   return { read, redraw: () => { read(); draw(); } };
 }
 async function saveMind(slug, mind) {
-  const r = await send(`/v1/mind/${encodeURIComponent(slug)}`, { name: mind.name.trim(), persona: mind.persona, brain: mind.brain }, "PUT");
+  const r = await send(`/v1/mind/${encodeURIComponent(slug)}`, { name: mind.name.trim(), persona: mind.persona, words: mind.words, brain: mind.brain }, "PUT");
   if (!r.ok) throw new Error(r.error || "Could not save.");
   S.minds[slug] = r.mind;
   return r.mind;
@@ -1441,8 +1469,8 @@ function showJob({ stage, label, sources }) {
 let dream = "", canDream = false;
 function setDream(state) {
   dream = state;
-  $("wake").hidden = !state;
-  $("wake").textContent = state === "coming" ? "Preparing dream · Cancel" : "Wake up";
+  $("dreaming").hidden = !state;
+  [$("dreamText").textContent, $("wake").textContent] = state === "coming" ? ["Preparing a dream", "Cancel"] : ["Dreaming", "Wake up"];
   document.body.classList.toggle("live-dream", state === "here");
 }
 $("wake").onclick = () => { S.client?.dream("home"); if (dream === "coming") setDream(""); };
@@ -1459,9 +1487,8 @@ $("dreamGo").onclick = () => {
 
 const reviews = new WeakMap();
 function finishReview(client, discard) {
-  $("review").hidden = true;
   const file = reviews.get(client)?.finish(discard);
-  reviews.delete(client);
+  reviews.set(client, null); // a call that comes back after a break does not begin another
   if (!file) return;
   const link = document.createElement("a");
   link.href = URL.createObjectURL(new Blob([file.content], {type:"application/json"}));
@@ -1470,7 +1497,6 @@ function finishReview(client, discard) {
   setTimeout(() => URL.revokeObjectURL(link.href), 30000);
 }
 function wire(client) {
-  $("discardReview").onclick = () => finishReview(client, true);
   $("jobStop").onclick = () => client.sendCallAction("cancel", {});
   $("bUpload").onclick = () => $("upload").click();
   $("upload").onchange = async () => {
@@ -1504,10 +1530,7 @@ function wire(client) {
       canDream = !!((ev.sessionTools || ev.config?.kind !== "enntity-runtime") &&
         caps?.ltx_video && caps?.ltx_prompt_encoder);
     }
-    if (ev.type === "bridge.hello" && ev.localReview === true && !reviews.has(client)) {
-      reviews.set(client, callReview());
-      $("review").hidden = false;
-    }
+    if (ev.type === "bridge.hello" && ev.localReview === true && !reviews.has(client)) reviews.set(client, callReview());
     reviews.get(client)?.observe(ev);
     if (ev.type === "user.speech_start") setCaption("…", { you: true });
     else if (ev.type === "user.partial" && ev.text) setCaption(ev.text + "…", { you: true });
@@ -1563,10 +1586,103 @@ function countFrames(video) {
   const step = (now) => {
     if (S.scene !== "call" || !S.client) return;
     n += 1;
-    if (now - t0 >= 1000) { S.fps = Math.round((n * 1000) / (now - t0)); n = 0; t0 = now; setLive("ok", `Live · ${S.fps} fps`); }
+    if (now - t0 >= 1000) { S.fps = Math.round((n * 1000) / (now - t0)); n = 0; t0 = now; setLive("ok", `${S.fps} fps`); }
     video.requestVideoFrameCallback(step);
   };
   if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(step);
+}
+// A call is dialed, rings and is answered, to be seen and heard. It is as quick as the line, but rings once at least.
+const ringer = (() => {
+  const DIGITS = 9, NOTES = [784, 880, 1047, 1175, 1319, 1568, 1760, 2093];
+  let turn = 0, name = "", ctx, out;
+  const wait = (ms) => new Promise((go) => setTimeout(go, ms));
+  function line(state) {
+    if (state) document.body.dataset.line = state; else delete document.body.dataset.line;
+    if (state === "dialing") motes.start(); else motes.stop();
+    if (state) setLive(state === "lost" ? "bad" : "busy", { dialing: `Calling ${name}`, ringing: "Ringing", lost: "No answer" }[state]);
+  }
+  function sound() {
+    if (ctx) return void ctx.resume?.();
+    ctx = new AudioContext();
+    out = ctx.createGain();
+    out.gain.value = 0.35;
+    // A little room around it: each note comes back twice or three times, softer and darker.
+    const echo = ctx.createDelay(), less = ctx.createGain(), dark = ctx.createBiquadFilter();
+    echo.delayTime.value = 0.17; less.gain.value = 0.34; dark.frequency.value = 2200;
+    out.connect(ctx.destination);
+    out.connect(echo).connect(dark).connect(less).connect(echo);
+    less.connect(ctx.destination);
+  }
+  function tone(hz, secs, loud, { after = 0, to = hz, type = "sine", side = 0 } = {}) {
+    const at = ctx.currentTime + after, voice = ctx.createOscillator(), level = ctx.createGain(), place = ctx.createStereoPanner();
+    voice.type = type;
+    voice.frequency.setValueAtTime(hz, at);
+    voice.frequency.exponentialRampToValueAtTime(to, at + secs);
+    level.gain.setValueAtTime(0.0001, at);
+    level.gain.exponentialRampToValueAtTime(loud, at + 0.015);
+    level.gain.exponentialRampToValueAtTime(0.0001, at + secs);
+    place.pan.value = side;
+    voice.connect(level).connect(place).connect(out);
+    voice.start(at);
+    voice.stop(at + secs + 0.05);
+  }
+  const lit = (count) => $("ring").querySelectorAll("circle").forEach((one, n) => one.classList.toggle("on", n < count));
+  function ring() {
+    for (const after of [0, 0.3]) for (const [hz, loud] of [[523, .3], [784, .22], [1175, .12]]) tone(hz, 0.42, loud, { after, to: hz * 1.01 });
+    if (!calm) $("ring").querySelectorAll("i").forEach((one, n) => one.animate([{ transform: "scale(.9)", opacity: 0 }, { opacity: .9, offset: .12 },
+      { transform: "scale(2.1)", opacity: 0 }], { duration: 1500, delay: n * 300, easing: "cubic-bezier(.2,.6,.3,1)" }));
+  }
+  return {
+    /** Dials, and rings once there is a line. It is done when it has rung once. */
+    async call(who, reached) {
+      const mine = ++turn, over = () => mine !== turn;
+      name = who;
+      sound();
+      line("dialing");
+      for (let n = 0; n < DIGITS; n++) { // everybody has a number of their own
+        const key = (name.charCodeAt(n % name.length) * 7 + n * 5) % NOTES.length;
+        lit(n + 1);
+        tone(NOTES[key], 0.09, .3, { side: (n / (DIGITS - 1) - .5) * 1.2 });
+        tone(NOTES[key] / 2, 0.07, .12, { type: "triangle" });
+        await wait(76);
+        if (over()) return;
+      }
+      let there = false;
+      reached.then(() => { there = true; });
+      for (await wait(20); !there; await wait(100)) if (over()) return;
+      if (over()) return;
+      line("ringing");
+      ring();
+      const again = async () => {
+        for (let n = 0; n < 11; n++) { await wait(2400); if (over()) return; ring(); }
+        await wait(2400);
+        if (!over()) this.stop("No answer");
+      };
+      again();
+      await wait(1000);
+    },
+    answer() {
+      if (!document.body.dataset.line) return;
+      turn++;
+      line("");
+      [659, 988, 1319].forEach((hz, n) => tone(hz, 0.32, .2, { after: n * 0.06, side: (n - 1) * .4 }));
+      tone(120, 0.4, .35, { to: 60 });
+      if (!calm) $("figure").animate([{ filter: "brightness(2.2) blur(3px)" }, { filter: "none" }], { duration: 700, easing: "ease-out" });
+    },
+    /** Hung up, or with nobody there. */
+    stop(lost) {
+      turn++;
+      line(lost ? "lost" : "");
+      if (ctx) for (const n of [0, 1]) tone(lost ? 330 : 659 - n * 165, 0.24, .2, { after: n * (lost ? .32 : .1), to: lost ? 262 : undefined });
+    },
+  };
+})();
+$("ring").firstElementChild.innerHTML = Array.from({ length: 9 }, (_, n) =>
+  `<circle r="38" pathLength="90" stroke-dasharray="7 83" stroke-dashoffset="${-10 * n - 1.5}"/>`).join("");
+/** Nobody hears the caller before the call is answered: the ringing is in the room too. */
+function openMic() {
+  const track = S.client?.localMicStream?.getAudioTracks()[0];
+  if (track) track.enabled = S.mic && !document.body.dataset.line;
 }
 async function startCall(slug) {
   S.slug = slug; S.mood = ""; S.edit = ""; S.draft = null; S.motion = null; S.made = null; S.fps = 0;
@@ -1577,20 +1693,32 @@ async function startCall(slug) {
   setStill(portraitOf(slug));
   go("call");
   drawTag();
-  setLive("busy", "Connecting");
   setCaption("");
+  const line = Promise.withResolvers(), spoken = Promise.withResolvers();
+  const rung = ringer.call(nameOf(slug), line.promise);
   const client = (S.client = new SparkLiveClient({ url: ORIGIN, entity: slug, autoGainControl: false, canvas }));
   wire(client);
-  const show = () => { video.classList.add("on"); setLive("ok", "Live"); countFrames(video); };
+  client.addEventListener("microphone", openMic);
+  client.addEventListener("telemetry", (e) => { if (e.detail?.state === "speaking") spoken.resolve(); });
+  const show = async () => {
+    await Promise.race([rung, spoken.promise]); // who is there already is not kept waiting
+    if (S.client !== client || video.classList.contains("on")) return;
+    video.classList.add("on");
+    ringer.answer();
+    openMic();
+    setLive("ok", "Live");
+    countFrames(video);
+  };
   let reached = true;
   try {
     await client.connect(video, { mic: true });
   } catch (err) {
     if (S.client !== client) return;
     try { await client.connect(video, { mic: false }); }
-    catch (err2) { reached = false; setLive("bad", "Offline"); toast(`Could not reach the avatar: ${err2.message}`); }
+    catch (err2) { reached = false; if (S.client === client) { ringer.stop("No answer"); toast(`Could not reach the avatar: ${err2.message}`); } }
   }
   if (S.client !== client) return;
+  if (reached) line.resolve();
   // Never show one avatar's face under another's name: the engine must really be on this one.
   const on = (await j("/health").catch(() => ({}))).entity;
   if (S.client !== client) return;
@@ -1620,7 +1748,8 @@ async function startCall(slug) {
 async function endCall() {
   $("swatches").hidden = true;
   const client = S.client;
-  if (client) finishReview(client, false);
+  if (client) { finishReview(client, false); ringer.stop(); }
+  hush();
   setDream("");
   canDream = false;
   $("dreamDialog").close();
@@ -1652,12 +1781,13 @@ $("bMic").addEventListener("click", async () => {
   const c = S.client;
   if (!c) return;
   const track = c.localMicStream?.getAudioTracks()[0];
-  if (track) { S.mic = !S.mic; track.enabled = S.mic; return drawDock(); }
+  if (track) { S.mic = !S.mic; openMic(); return drawDock(); }
   if (!canTalk()) return toast(talkHere() ? `To talk, open ${talkHere()}: browsers allow the microphone only over https.`
     : "The microphone needs https or localhost. You can still write to them.");
   try {
     await c.connect($("live"), { mic: true });
     S.mic = Boolean(c.localMicStream);
+    openMic();
     $("live").muted = false;
     if (S.mic) closeSay();
   } catch (err) {
@@ -1795,7 +1925,9 @@ function renderDrawer() {
       ["Can do", Object.entries(h.capabilities || {}).filter(([, v]) => v).map(([k]) => k).join(" ")],
     ].filter(([, v]) => v);
     pane.innerHTML = `<p class="cap">Engine</p><dl class="kv">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
-      <p class="note">Other clients reach this avatar at <code>${esc(ORIGIN)}</code>.</p>`;
+      <p class="note">Other clients reach this avatar at <code>${esc(ORIGIN)}</code>.</p>
+      ${reviews.get(S.client) ? `<p class="note">The transcript goes to your downloads when you hang up. <button class="link" id="discardReview">Discard it</button></p>` : ""}`;
+    if ($("discardReview")) $("discardReview").onclick = () => { finishReview(S.client, true); renderDrawer(); };
   }
 }
 const motionShown = () => document.body.classList.contains("drawer") && S.tab === "motion";

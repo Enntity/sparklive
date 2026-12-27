@@ -119,6 +119,20 @@ class FirstRun(unittest.TestCase):
         self.assertNotIn("reach", PAGE[PAGE.index("#figure {"):PAGE.index("#figure img")])
         self.assertIn("radial-gradient(ellipse 50% 80% at 50% 62%, ", PAGE)  # one frame, wide enough for raised hands: one that opens for them is a spotlight
 
+    def test_nothing_lies_over_a_call_that_does_not_have_to(self):
+        header, call = PAGE.split("<header>", 1)[1].split("</header>", 1)[0], PAGE.split('id="call">', 1)[1].split("</section>", 1)[0]
+        # How the call runs stands beside the name, plain, and leaves the corner to the canvas and what is being made.
+        status = header.split('<div id="status"', 1)[1].split("</div>", 1)[0]
+        for told in ("livePill", "dreaming", "job", "note"):  # one place for all of it, each beside the others
+            self.assertIn(f'id="{told}"', status)
+        self.assertNotRegex("".join(re.findall(r"#(?:status|livePill|dreaming|job|note)[^{]*\{[^}]*\}", PAGE)), "background|border|position")
+        self.assertIn('S.scene === "call" ? "note" : "toast"', PAGE)
+        self.assertIn("${S.fps} fps", PAGE)
+        # That the words are kept is told, and can be refused, where the call's other facts are.
+        self.assertNotIn("transcript", call.lower())
+        engine = PAGE.split("function renderDrawer()", 1)[1].split("const motionShown", 1)[0]
+        self.assertRegex(engine, r"reviews\.get\(S\.client\)[^`]*`[^`]*hang up[^`]*id=\"discardReview\"")
+
     def test_a_clip_played_or_made_by_hand_says_what_is_happening(self):
         motion = PAGE[PAGE.index("async function loadMotion("):PAGE.index("/* ---------- keys, boot ---------- */")]
         # play: by name, waiting for the engine to show it; the button pulses, then is lit while it plays
@@ -149,7 +163,7 @@ class FirstRun(unittest.TestCase):
     def test_a_result_stays_on_screen_until_the_next_one_can_be_seen(self):
         canvas = (REPO / "sdk" / "web" / "canvas.js").read_text(encoding="utf-8")
         show = canvas[canvas.index("async _show("):canvas.index("_save(id) {")]
-        self.assertLess(show.index("await tile.ready;"), show.index("one.remove()"))
+        self.assertLess(show.index("await tile.ready;"), show.index("this._free(one)"))
         self.assertNotIn("innerHTML", canvas)  # what an entity writes is never markup of the page
 
     def test_the_stage_says_whether_the_avatar_is_dreaming(self):
@@ -159,7 +173,7 @@ class FirstRun(unittest.TestCase):
         self.assertRegex(PAGE, r"body\.live-dream #figure \{ --open: 1; \}")
         self.assertNotIn("canvas.clear", PAGE[PAGE.index("function setDream(state)"):PAGE.index('$("wake").onclick')])  # its avatar decides
         # in the header, where no shared result can cover it
-        self.assertIn('id="wake"', PAGE[PAGE.index('<div id="topRight">'):PAGE.index("</header>")])
+        self.assertIn('id="wake"', PAGE[PAGE.index('<div id="status"'):PAGE.index('<div id="topRight">')])
         self.assertNotIn("/v1/live/world", PAGE)  # one way in, whoever asks
         self.assertLess(PAGE.index("function setDream(state)"), PAGE.index('$("wake").onclick'))
 
@@ -285,6 +299,11 @@ class NativeClientStream(AioHTTPTestCase):
         # A page elsewhere that embeds the SDK still places calls and reads what is here.
         self.assertEqual((await self.client.get("/v1/mind/vale", headers=elsewhere)).status, 200)
         self.assertNotEqual((await self.client.post("/v1/bridge/config", json={}, headers=elsewhere)).status, 403)
+
+    async def test_a_page_never_runs_with_an_older_part_of_the_sdk(self):
+        for part in ("spark-live.js", "canvas.js"):
+            r = await self.client.get(f"/sdk/web/{part}")
+            self.assertEqual((r.status, "no-store" in r.headers["Cache-Control"]), (200, True), part)
 
     async def test_a_deleted_avatar_is_not_offered_while_the_engine_still_holds_it(self):
         offered = lambda: self.client.get("/health")
