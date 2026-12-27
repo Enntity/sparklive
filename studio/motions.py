@@ -96,9 +96,9 @@ _WORK_IDEAS = (
     "on them or within reach. Each is about one simple object that looks nothing like the others, held at chest height, "
     "which they bring into view, look down at, handle quietly for three seconds and take away again. Nothing mimed in empty "
     "air, no screen facing the camera, no writing that can be read, nothing that floats or glows, and nothing put on or taken off.\n"
-    "Answer with six lines and nothing else, each: a name of one to three words | what they are doing, starting with a "
-    'verb and naming the object, such as "taps a blue stylus" | one plain sentence of what the camera sees, which names the object and what the hands do with '
-    'it, starting with "The person looks down at"'
+    "Answer with six lines and nothing else. Each has three parts with | between them: the object in one to three words | what "
+    'they are doing with it, starting with a verb and naming the object, such as "taps a blue stylus" | one plain sentence of '
+    'what the camera sees, which names the object and what the hands do with it, starting with "The person looks down at"'
 )
 _WORK_IDEA = re.compile(r"^[\s\d.*-]*([^|\n]{2,40}?)\s*\|\s*(?:they\s+)?([^|\n]+?)\s*[|\n]\s*(The person[^|\n]+)", re.I | re.M)
 WORK_KEPT = 3
@@ -1070,15 +1070,15 @@ class MotionForgeManager:
 
     def _film_work(self, slug: str) -> list[str]:
         portrait = (self._pack_dir(slug) / "identity" / "home.png").read_bytes()
-        ideas = _http_json(f"{self._base()}/v1/chat/completions", {
+        think = lambda: _WORK_IDEA.findall(_http_json(f"{self._base()}/v1/chat/completions", {
             "model": "default", "temperature": 0.7, "max_tokens": 500,
             "chat_template_kwargs": {"enable_thinking": False},
             "messages": [{"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": _encode_data_uri(portrait, "image/png")}},
                 {"type": "text", "text": _WORK_IDEAS}]}],
-        }, timeout=60.0)["choices"][0]["message"]["content"]
+        }, timeout=60.0)["choices"][0]["message"]["content"])
         made: list[str] = []
-        for name, work, words in _WORK_IDEA.findall(ideas):
+        for name, work, words in think() or think():  # now and then an answer cannot be read
             cid = canon_motion_id(name)
             if len(made) < WORK_KEPT and cid not in {*_CATALOG_BY_ID, *bank_gestures(self.banks_dir, slug), *IDLE_MOODS}:
                 if self._film_for_call(slug, cid, words, None, work=work.rstrip(".")):

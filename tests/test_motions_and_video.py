@@ -732,7 +732,8 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
 
         _, manifest = await self._build_nova_bank()
         manager = self.app[MOTION_MANAGER_KEY]
-        self.ideas = (
+        # An answer that cannot be read is asked for again.
+        self.ideas = ["The person looks down at a brass key as they turn a brass key.\n", (
             "Some ideas:\n"
             "Nod | nods along | The person nods.\n"  # it has that already
             "1. Loupe | they turn a jeweller's loupe. | The person turns a small brass loupe between two fingers.\n"
@@ -741,7 +742,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
             "Tweezers | lifts a tiny stone | The person holds up steel tweezers.\n"
             "Cuffs | straightens a cuff | The person straightens one cuff.\n"
             "Pencil | twirls a pencil | The person twirls a short pencil.\n"
-        )
+        )]
         self.looks = ["nothing"] * 6  # no picture and no moment of the film showed the first
         self.glitter_requests.clear()
         made = await asyncio.to_thread(manager.give_work, "nova")
