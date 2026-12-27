@@ -129,7 +129,7 @@ export const sealed = (html, look = "") => `<!doctype html><meta http-equiv="Con
 const LOOK = "<!doctype html><meta charset=utf-8><style>body{margin:0;padding:20px;box-sizing:border-box;" +
   "font:16px/1.5 system-ui,sans-serif;color:#edf3f9}svg{max-width:100%}</style>";
 
-const bytes = (data) => Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+const bytes = (data) => Uint8Array.fromBase64?.(data) || Uint8Array.from(atob(data), (c) => c.charCodeAt(0)); // the first one is new, and much faster
 const file = ({ data, url }, type) => (data ? URL.createObjectURL(new Blob([bytes(data)], { type })) : url);
 const comes = (made, event) => new Promise((resolve, reject) => {
   made.addEventListener(event, () => resolve(made), { once: true });
@@ -177,8 +177,8 @@ const STYLE = `
 .all { display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 14px; height: 100%; }
 .stage { container-type: size; display: grid; place-items: center; min-height: 0; }
 article { grid-area: 1 / 1; position: relative; display: flex; flex-direction: column; width: 100%; min-height: 0; max-height: 100cqh;
-  box-sizing: border-box; overflow: hidden; border-radius: 24px; background: linear-gradient(155deg, #78dcff14, #8b70f60f 55%, #06080f26), #080c1699;
-  -webkit-backdrop-filter: blur(28px) saturate(1.4); backdrop-filter: blur(28px) saturate(1.4); box-shadow: 0 0 90px #22d3ee14;
+  box-sizing: border-box; overflow: hidden; border-radius: 24px; background: linear-gradient(155deg, #78dcff14, #8b70f60f 55%, #06080f26), #080c16c4;
+  box-shadow: 0 0 90px #22d3ee14;
   opacity: 0; visibility: hidden; transform: translateY(5%) scale(.9); transition: opacity .35s ease, transform .5s var(--ease), visibility 0s .5s; }
 article.front { opacity: 1; visibility: visible; transform: none; transition: opacity .45s ease, transform .5s var(--ease); }
 /* An edge that catches the light in two corners, and a line of it that draws what comes up. */
@@ -189,7 +189,7 @@ article::before { content: ""; position: absolute; inset: 0; z-index: 2; padding
 article::after { content: ""; position: absolute; inset: 0; z-index: 3; opacity: 0; pointer-events: none; mix-blend-mode: screen;
   background: linear-gradient(transparent 55%, #22d3ee2e 97%, #c8fbff 99.6%, transparent); }
 article:is([data-kind=html], [data-kind=pdf]) { height: 100cqh; }
-article:is([data-kind=image], [data-kind=video]) { width: auto; background: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+article:is([data-kind=image], [data-kind=video]) { width: auto; background: none; }
 header { display: flex; align-items: center; gap: 2px; min-height: 40px; padding: 8px 10px 0 24px; box-sizing: border-box; }
 header b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; font-size: 11.5px;
   letter-spacing: .12em; text-transform: uppercase; color: #a9bccd; }
@@ -254,9 +254,9 @@ nav a:hover { opacity: 1; }
 }
 @media (prefers-reduced-motion: no-preference) {
   article.new::after { animation: draw .75s var(--ease); }
-  article.new .body, .shelf button { animation: form .75s var(--ease); }
+  article.new .body { animation: open .75s var(--ease); } /* no blur: a page that draws one stops her picture */
   @keyframes draw { from { opacity: 1; transform: translateY(-100%); } 70% { opacity: 1; } to { opacity: 0; transform: none; } }
-  @keyframes form { from { opacity: 0; filter: blur(14px) brightness(1.8); } }
+  @keyframes open { from { clip-path: inset(0 0 100%); } to { clip-path: inset(0); } }
 }
 @media (prefers-reduced-motion: reduce) { article, article.front { transition: none; } }`;
 
