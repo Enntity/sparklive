@@ -227,6 +227,8 @@ _MEANT = {"on": "listens on: a sound of agreement, interest or amusement",
 # plain reply came to a share of .48 at most, on a call once to .60, and an outburst never to less than .68.
 _FLOOR = {"wait": "waits: it is a reply, and it is as good once they have finished",
           "now": "breaks in: it is an outburst, a correction or a warning that comes too late once they have finished"}
+# What a pause means. Asked in these words the scorer told the middle of a sentence from its end best.
+_PAUSE = {"done": "the user is done speaking", "mid": "the user is mid sentence"}
 _NOTICE = 20  # frames of its voice, .8 s, before a caller it cut in on can be expected to have noticed
 LULL_LONGEST = 20.0  # seconds. A lull is offered to a mind again and again, less often the longer it lasts
 _MANNER_WAITS = (10.0, 60.0, 300.0)  # before the engine is asked again for a manner it had no time to write
@@ -234,6 +236,7 @@ MOVES_ASKED = 6  # The engine turns down a longer question. With these, 240 char
 
 FOLLOW_EVERY_S = 2.0  # how often the face follows them. A reply waits for the look that takes
 LISTEN_EVERY_S = .06  # how often the caller's words so far are looked at
+SPEAK_AHEAD_S = .6  # how long before the end of a turn its first line is begun
 SCENE_ARRIVES = 12.0  # seconds a painted scene has before its story is told without it
 
 
@@ -458,6 +461,7 @@ class VoiceCallBridge:
             eager_hangover_frames=int(os.environ.get("SPARKLIVE_VAD_EAGER_MS", "240")) // 20,
             commit_hangover_frames=int(os.environ.get("SPARKLIVE_VAD_COMMIT_MS", "500")) // 20,
             clause_pause_ms=int(os.environ.get("SPARKLIVE_VAD_CLAUSE_MS", "600")),
+            unfinished_pause_ms=int(os.environ.get("SPARKLIVE_VAD_UNFINISHED_MS", "1500")),
         )
         self._partial_enabled = os.getenv("SPARKLIVE_INTERIM_STT", "1") == "1"
         self._partial_started = 0.
@@ -489,6 +493,7 @@ class VoiceCallBridge:
         self._cancel_event: asyncio.Event | None = None
         self._spec_draft: SpeculativeDraft | None = None
         self._ahead: asyncio.Task[Any] | None = None  # the last voice that was made before its turn
+        self._later: asyncio.TimerHandle | None = None  # when a line is begun whose turn is a while off
         self._taking_back: asyncio.Task[Any] | None = None  # one that was not wanted after all
         self._stage_counter: int = 0
         self._barge_epoch: int = 0
@@ -1041,21 +1046,28 @@ class VoiceCallBridge:
             draft.stage = replace(spent, ack=asyncio.Event(), commit=None)
             self._give_voice(draft.stage)
 
-    def _speak_ahead(self, draft: SpeculativeDraft) -> None:
+    def _speak_ahead(self, draft: SpeculativeDraft, now: bool = False) -> None:
         """Voice and face take most of a second to make, more than the pause that ends a turn. They are made during
         it, and the hub shows none of them before the turn is over."""
         due = self.fast_vad.ends_in()
+        if self._later is not None:
+            self._later.cancel()
         if (draft is not self._spec_draft or not due or not draft.paused.is_set() or draft.stage.outcome != "ready"
                 or draft.stage.commit is not None or not hasattr(self.hub, "hold_voice")
                 or (self._asked_to_see is not None and not self._asked_to_see.done())):
             return
+        if due > SPEAK_AHEAD_S and not now:  # until then the avatar's last picture would stand
+            self._later = asyncio.get_running_loop().call_later(due - SPEAK_AHEAD_S, self._speak_ahead, draft, True)
+            return
         self.hub.hold_voice()
-        draft.stage.commit = self._ahead = self._track_aux(
-            self._commit_stage(draft, draft.stage.payload.get("mood", ""), hold_ms=round(due * 1000)))
+        stage = draft.stage
+        stage.commit = self._ahead = self._track_aux(
+            self._commit_stage(draft, stage.payload.get("mood", ""), hold_ms=round(due * 1000)))
 
         async def _give_up() -> None:
             await asyncio.sleep(due + 1)
-            if draft is self._spec_draft:  # the microphone went silent, and nobody will say that it is over
+            # The microphone went silent, and nobody will say that it is over.
+            if draft is self._spec_draft and draft.stage is stage:
                 self._cancel_speculative_draft(reason="no_end")
 
         self._track_aux(_give_up())
@@ -1617,6 +1629,21 @@ class VoiceCallBridge:
             draft.hear(stt)
         draft.paused.set()
         self._speak_ahead(draft)
+        self._track_aux(self._let_finish(draft))
+
+    async def _let_finish(self, draft: SpeculativeDraft) -> None:
+        """Whoever stops in the middle of a sentence looks for words, and is given time to find them."""
+        words = draft.user_text
+        if not words or not self.fast_vad.unfinished_pause_frames:
+            return
+        said = f"Avatar: {self._said[-200:]}\n" if self._said else ""
+        # The recognizer ends everything with a full stop.
+        votes = await self._vote(f"{said}Caller: {words.rstrip('.!?。！？')[-240:]}", _PAUSE, "Is the user done speaking?", "over_speech")
+        if (votes.get("mid", 0) > .5 and draft is self._spec_draft and draft.user_text == words and draft.paused.is_set()
+                and self.fast_vad.wait()):
+            print(f"[call] lets them finish share={votes['mid']:.2f}", flush=True)
+            if draft.stage.commit is not None:
+                await self._not_yet(draft)
 
     def _think(self, draft: SpeculativeDraft, stt: dict[str, Any]) -> None:
         """Have the mind write a reply to these words. Its voice waits for a pause, its tools for the turn's end."""

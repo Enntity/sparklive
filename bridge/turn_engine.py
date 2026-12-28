@@ -77,6 +77,7 @@ class HybridFastVAD:
         eager_hangover_frames: int = 12,
         commit_hangover_frames: int = 26,
         clause_pause_ms: int = 0,
+        unfinished_pause_ms: int = 0,
         resume_onset_frames: int = 2,
         pre_roll_frames: int = 14,
         max_utterance_s: float = 180.0,  # a story may be long. Somebody has to answer a room that is never quiet
@@ -94,6 +95,8 @@ class HybridFastVAD:
         self.eager_hangover_frames = max(1, int(eager_hangover_frames))
         self.commit_hangover_frames = max(self.eager_hangover_frames + 2, int(commit_hangover_frames))
         self.clause_pause_frames = max(0, min(1000, clause_pause_ms)) // frame_ms
+        self.unfinished_pause_frames = max(0, min(5000, unfinished_pause_ms)) // frame_ms
+        self._waits = False  # this pause is in the middle of a sentence
         self.resume_onset_frames = max(1, int(resume_onset_frames))
         self.max_frames = int(max_utterance_s * 1000 / frame_ms)
         self.adaptive_floor = adaptive_floor
@@ -134,7 +137,13 @@ class HybridFastVAD:
         # A pause after a long clause can sound like the end of a request. Let STT and the speculative
         # reply start as usual, but give the caller time to add the question or constraints.
         spoken = (len(self._utt_frames) - self._silence_run) * self.frame_ms
-        return max(self.commit_hangover_frames, self.clause_pause_frames if spoken >= 2200 else 0)
+        return max(self.commit_hangover_frames, self.clause_pause_frames if spoken >= 2200 else 0,
+                   self.unfinished_pause_frames if self._waits else 0)
+
+    def wait(self) -> bool:
+        """The caller has stopped in the middle of a sentence: this pause may last longer. False without a pause."""
+        self._waits = self._eager_pending and self.unfinished_pause_frames > 0
+        return self._waits
 
     def ends_in(self) -> float:
         """How many more seconds of silence end the utterance. 0 while there is no pause."""
@@ -286,6 +295,7 @@ class HybridFastVAD:
                     self._silence_run += 1
                     if not self._eager_pending and self._silence_run == self.eager_hangover_frames:
                         self._eager_pending = True
+                        self._waits = False
                         self._speech_since_eager = False
                         events.append(
                             TurnEvent(

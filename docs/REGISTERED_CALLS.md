@@ -81,6 +81,10 @@ standard authentication and streaming behavior.
 Registered calls using the autonomic draft adapter start a tentative
 recognition pass after 20 ms of silence by default. The ordinary commit
 and longer clause timers still decide when the caller has finished.
+A caller whose words stop in the middle of a sentence is given 1.5 s. The
+engine's scorer is asked about the words of each pause while the draft is
+prepared, so a finished sentence waits for nothing. Without an answer the
+usual timers decide. Set `SPARKLIVE_VAD_UNFINISHED_MS=0` not to ask.
 Set `SPARKLIVE_VAD_EAGER_MS` to tune the first pass separately. The
 same splitter handles tentative and live audio. A tentative phrase can
 start synthesis at terminal punctuation before the next token arrives.

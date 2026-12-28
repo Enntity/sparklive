@@ -80,6 +80,27 @@ class TurnEngineUnitTests(unittest.TestCase):
         self.assertEqual([e.kind for e in more], ["turn_resumed", "eager_end", "turn_end"])
         self.assertGreater(len(more[-1].pcm_bytes), len(tone) * 9)
 
+    def test_an_unfinished_sentence_gets_a_longer_pause_once(self):
+        tone, kinds = make_sine(220, .4, amp=.35), lambda events: [e.kind for e in events]
+        vad = HybridFastVAD(adaptive_floor=False, unfinished_pause_ms=1500)
+        self.assertFalse(vad.wait())  # nobody spoke
+        vad.push_pcm(tone, playing=False)
+        self.assertFalse(vad.wait())  # nobody paused
+        self.assertEqual(kinds(vad.push_pcm(make_silence(.3), playing=False)), ["eager_end"])
+        self.assertTrue(vad.wait())
+        self.assertAlmostEqual(vad.ends_in(), 1.2)
+        self.assertEqual(kinds(vad.push_pcm(make_silence(1.1), playing=False)), [])
+        # They go on. The next pause is an ordinary one, until somebody says otherwise.
+        self.assertEqual(kinds(vad.push_pcm(tone + make_silence(.6), playing=False)), ["turn_resumed", "eager_end", "turn_end"])
+        vad.push_pcm(tone + make_silence(.3), playing=False)
+        vad.wait()
+        ended = vad.push_pcm(make_silence(1.3), playing=False)  # they do not
+        self.assertEqual((kinds(ended), ended[-1].same_speech_as_eager), (["turn_end"], True))
+        self.assertEqual(kinds(vad.push_pcm(tone + make_silence(.6), playing=False)), ["speech_start", "eager_end", "turn_end"])
+        never = HybridFastVAD(adaptive_floor=False, unfinished_pause_ms=0)
+        never.push_pcm(tone + make_silence(.3), playing=False)
+        self.assertFalse(never.wait())
+
     def test_an_utterance_starts_with_its_first_sound(self):
         wait, make_it = make_sine(220, .16, amp=.35), make_sine(330, .3, amp=.35)
         for quiet_since in (False, True):  # the avatar may fall silent at the first word
@@ -413,9 +434,17 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.score_choice, self.score_share = "warm", .9
         self.playful, self.agreed, self.means_stop, self.bursts = .9, .9, .9, .1  # shares of a vote, None for no answer
 
+        self.unfinished, self.pauses = 0., []  # how much a pause sounds like the middle of a sentence
+
         async def m_systemone(_req):
+            asked = await _req.json()
+            if "mid" in asked.get("questions", {}).get("gesture", {}).get("criteria", {}):
+                self.pauses.append(asked["state"])
+                if self.unfinished is None:
+                    return web.json_response({"ok": False}, status=503)
+                return web.json_response({"backend": "qwen4-bank2", "answers": {"gesture": {"probabilities": {"mid": self.unfinished}}}})
             self.systemone_calls += 1
-            self.score_request = await _req.json()
+            self.score_request = asked
             self.call_order.append("systemone")
             if self.score_busy:
                 self.score_busy -= 1
@@ -468,6 +497,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         )
         # Tighten HybridFastVAD windows for fast deterministic tests
         self.bridge.fast_vad = HybridFastVAD(
+            unfinished_pause_ms=1500,
             rms_threshold=300.0,
             onset_frames=3,
             barge_in_onset_frames=10,
@@ -2425,6 +2455,51 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         res = await asyncio.wait_for(self.bridge._turn_task, 2)
         self.assertEqual((res["user_text"], res["staged_tts_hit"]), ("I might have to get him a raincoat and boots.", True))
         self.assertEqual(len(self.commit_staged_calls), 2)
+
+    async def test_a_caller_in_the_middle_of_a_sentence_is_given_time(self):
+        self.unfinished, self.bridge._said = .9, "What are you up to?"
+        self._listen_closely(*["I was thinking we could."] * 2)
+        self._stage()
+        await self._say(.2)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
+        await asyncio.sleep(.2)
+        # The recognizer ends everything with a full stop, so that is not shown.
+        self.assertEqual(self.pauses, ["Avatar: What are you up to?\nCaller: I was thinking we could"])
+        if self.commit_staged_calls:  # what was on its way is taken back, or her last picture would stand all the while
+            self.assertEqual(self.stage[-1], "silence_audio_queues")
+        begun = len(self.commit_staged_calls)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.7), owner=self.bridge._call_owner)
+        self.assertTrue(self.bridge.fast_vad.in_turn)
+        # They say no more. The line is made in the last part of the pause, and is there when it ends.
+        await asyncio.sleep(.8)
+        await self.bridge._ahead
+        self.assertEqual(len(self.commit_staged_calls), begun + 1)
+        self.assertTrue(300 < self.commit_staged_calls[-1]["hold_ms"] <= 700)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.7), owner=self.bridge._call_owner)
+        res = await asyncio.wait_for(self.bridge._turn_task, 2)
+        self.assertEqual((res["user_text"], res["staged_tts_hit"]), ("I was thinking we could.", True))
+        self.assertEqual(len(self.pauses), 1)
+
+    async def test_a_caller_who_is_done_or_whom_nobody_can_judge_is_answered_as_ever(self):
+        for self.unfinished in (.4, None):
+            self._listen_closely(*["I might have to get him a raincoat."] * 2)
+            self._stage()
+            await self._say(.2)
+            await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
+            await asyncio.sleep(.1)
+            await self.bridge.ingest_mic_pcm16k(make_silence(.58), owner=self.bridge._call_owner)
+            self.assertFalse(self.bridge.fast_vad.in_turn)
+            self.assertTrue((await asyncio.wait_for(self.bridge._turn_task, 2))["staged_tts_hit"])
+            self.assertNotIn("silence_audio_queues", self.stage)
+        self.assertEqual(len(self.pauses), 2)
+
+    async def test_a_line_is_not_given_up_for_an_earlier_one_that_was_taken_back(self):
+        await self._begin_ahead()
+        draft = self.bridge._spec_draft
+        await self.bridge._not_yet(draft)
+        with patch.object(self.bridge, "_cancel_speculative_draft") as given_up:
+            await asyncio.sleep(1.7)
+            given_up.assert_called_once()  # for the one that took its place
 
     async def test_a_line_taken_back_is_ready_again_when_there_were_no_more_words(self):
         self._listen_closely(*["I might have to get him a raincoat."] * 4)
