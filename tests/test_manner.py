@@ -18,6 +18,7 @@ class MannerTests(unittest.TestCase):
     def test_the_mind_writes_one_from_who_the_avatar_is(self):
         persona = "You are Brann, a \"gruff\" {old} skipper."
         self.assertIn('\\"gruff\\" {old} skipper', manner.question(persona))
+        self.assertNotIn("good news", manner.question(persona))  # a sample of that is said back to news nobody gave
         answer = {"like": "a gruff old skipper", "surprises": "Rarely", "pause": "never", "talk": "You grumble.\n\"Hi.\" \"Aye.\""}
         made = manner.parse("```json\n" + json.dumps(answer).replace("\\n", "\n") + "\n```", persona)
         self.assertEqual(manner.clean(made), {"like": answer["like"], "talk": answer["talk"], "surprises": 300, "pause": 0})

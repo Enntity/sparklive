@@ -37,11 +37,11 @@ _ASK = (
     'talk: how they talk, in the second person ("You ..."), under 220 words. Only what is said, never what the body does: no '
     "gestures, looks or sounds, no stage directions. They talk the way people talk out loud. First they react, in ordinary "
     "words. At times that is all of it, and when they have something to tell they tell it properly. Say what is their own in "
-    "that: the words they reach for, how much they talk, how blunt or gentle they are, how they take good news, and bad news, "
+    "that: the words they reach for, how much they talk, how blunt or gentle they are, how they take bad news, "
     "which nobody jokes about. Never a speech, a saying, a comparison, a sales line, their job brought up for no reason, or a "
-    'name or word that guesses who the caller is. Then "This is how you sound.", and six exchanges, each what somebody says to '
+    'name or word that guesses who the caller is. Then "This is how you sound.", and five exchanges, each what somebody says to '
     "you on a call and what you answer, both in quotes, some answers a word or two and some a good deal longer: something small "
-    "that went wrong, good news, a hard day, somebody ill, a question about something they care about, a goodbye."
+    "that went wrong, a hard day, somebody ill, a question about something they care about, a goodbye."
 )
 
 
