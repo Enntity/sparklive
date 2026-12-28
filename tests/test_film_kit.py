@@ -30,33 +30,61 @@ class FilmKitTests(unittest.TestCase):
         self.assertNotIn("pose_path", self.ask("wave"))
         self.assertEqual(self.ask("crossed-fingers", pose="p.png")["pose_path"], "p.png")
 
-    def film(self, wrongs, avatar=AVATAR, **how):
-        asked = []
+    def film(self, wrongs, avatar=AVATAR, scores=(), **how):
+        asked, scores = [], iter(scores)
 
         def engine(url, payload, timeout):
             asked.append(payload)
-            Path(payload["export_mp4_path"]).write_bytes(b"film")
+            Path(payload["export_mp4_path"]).write_bytes(str(payload["seed"]).encode())
 
+        def review(raw, finished, home, cid):
+            finished.write_bytes(raw.read_bytes())
+            return next(wrongs)
+
+        wrongs = iter(wrongs)
         with tempfile.TemporaryDirectory() as tmp, patch.object(film_pack, "_http_json", engine), \
-                patch.object(film_pack, "review", side_effect=wrongs):
-            record = film_pack.film("http://e", avatar, Path(tmp), Path(tmp) / "out", **{"takes": 3, **how})
-            self.assertEqual(json.loads((Path(tmp) / "out/takes.json").read_text()), record)
+                patch.object(film_pack, "review", review), \
+                patch.object(film_pack, "judge", lambda *_: {"wrong": "", **next(scores, {"score": 0.5})}):
+            out = Path(tmp) / "out"
+            record = film_pack.film("http://e", "http://e", avatar, out, **{"takes": 3, **how})
+            self.assertEqual(json.loads((out / "takes.json").read_text()), record)
+            self.kept = {f.stem: f.read_text() for f in out.glob("*.mp4")}
         return asked, record
 
-    def test_films_again_on_the_next_seed_until_one_is_good(self):
-        asked, record = self.film(["stayed quiet", ""], {**AVATAR, "seeds": {"nod": 818}}, only=["nod"])
-        self.assertEqual([a["seed"] for a in asked], [818, 819])
-        self.assertEqual([t["wrong"] for t in record["nod"]], ["stayed quiet", ""])
+    def test_films_a_round_and_keeps_the_take_the_judge_likes_best(self):
+        asked, record = self.film(["", "stayed quiet", ""], {**AVATAR, "seeds": {"nod": 818}}, [{"score": 0.4}, {"score": 0.7}], only=["nod"])
+        self.assertEqual([a["seed"] for a in asked], [818, 819, 820])
+        self.assertEqual(self.kept, {"nod": "820"})
 
-    def test_gives_up_after_the_last_take(self):
-        asked, record = self.film(["bad"] * 3, only=["wave"])
-        self.assertEqual(len(asked), 3)
-        self.assertTrue(record["wave"][-1]["wrong"])
-        asked, _ = self.film(["bad"] * 20, only=["nod"])
-        self.assertEqual(len(asked), kit.TAKES["nod"])
+    def test_films_another_round_when_no_take_is_good_and_then_leaves_the_clip_out(self):
+        asked, _ = self.film(["bad"] * 3 + [""] * 3, only=["wave"])
+        self.assertEqual((len(asked), len(self.kept)), (6, 1))
+        asked, record = self.film(["bad"] * 3 + [""] * 3, scores=[{"score": 0.1, "wrong": "seemed to talk"}] * 3, only=["wave"])
+        self.assertEqual((len(asked), self.kept), (6, {}))
+        self.assertFalse(any(t.get("best") for t in record["wave"]))
+
+    def test_the_judge_decides_what_a_nod_means(self):
+        self.film([film_pack.WEAK_NOD] * 3, only=["nod"])
+        self.assertIn("nod", self.kept)
+
+    def test_stops_when_the_engine_only_says_it_filmed(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(film_pack, "_http_json", lambda *a, **k: {"ok": True}):
+            with self.assertRaises(SystemExit):
+                film_pack.film("http://e", "http://e", AVATAR, Path(tmp), ["wave"], 1)
+
+    def test_a_portrait_is_enough(self):
+        said = {"choices": [{"message": {"content": "A static webcam shot of a man in a red coat, by a window.\nHe"}}]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(film_pack, "_ask", lambda *a: said), \
+                patch.object(film_pack, "concerned") as paint:
+            (Path(tmp) / "home.png").write_bytes(b"picture")
+            avatar = film_pack.prepare("http://e", "http://e", {"portrait": "home.png"}, Path(tmp), Path(tmp) / "out")
+        self.assertEqual((avatar["look"], avatar["who"]), ("A static webcam shot of a man in a red coat, by a window.", "He"))
+        paint.assert_called_once()
+        self.assertEqual(kit.says(avatar["look"], "He", kit.ACTS["nod"]).split(". ")[1], "He nods his head yes in agreement.")
+        self.assertEqual(kit.says("", "The person", kit.ACTS["doubtful-look"]), "The person hears something they disagree with.")
 
     def test_clips_with_the_same_words_are_different_films_and_concern_starts_on_its_own_face(self):
-        asked, _ = self.film([""] * 2, only=["idle-warm", "idle-soft"])
+        asked, _ = self.film([""] * 2, only=["idle-warm", "idle-soft"], takes=1)
         self.assertNotEqual(asked[0]["seed"], asked[1]["seed"])
         self.assertEqual([Path(a["image_path"]).name for a in asked], ["home.png", "soft.png"])
 

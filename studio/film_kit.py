@@ -7,11 +7,10 @@ because something went wrong without it (LTX 2.5, 8 bits, 512x512, one photoreal
   the look    Without it the figure fills the time itself: hands to its hair, a bracelet, glasses (2 of 3 idles, then 0 of 6).
   the how     "plays the air drums" alone never drums (0 of 9). With how it looks, 3 of 3.
   "from below the picture"   An object held up is there from the first pictures, a jump at the cut (3 of 5 clips, then none of 3).
-  "in answer to a question"  Without it a nod is a tilt, or nothing (0 of 8 passed). With it most are
-                             nods to the eye but too deep: 1 of 10 passed. "Small", "a little" and "listens" take the nod
-                             away (0 of 24), and a painted lowered chin hardly helps (1 of 8). So it gets more takes.
-                             Only "nods her head yes in agreement" is a sway or a tilt (0 of 8), and "shakes her head no in
-                             disagreement" mostly turns to one side and stays there (2 of 8 passed, both on the slower model).
+  "yes in agreement"  A nod like that is small and warm, and people like it. Our own measurements wanted a deeper one.
+  no "no"     "Shakes her head no" is mouthed. Without the word the head flies to one side, or hardly moves. Quiet
+              disagreement needs no shake: with "silently disagrees" the smile fades and the look is doubtful. What is
+              that quiet is up to the seed (2 of 16 were good), so `take_judge` picks from several takes.
 
 Left out, because it made things worse or changed nothing: "breathing and blinking" (the mouth hangs open), "hands in the
 lap" (the camera goes there), "on a video call" (a hand at the ear), "looks away", "sits still", "the camera is still".
@@ -40,7 +39,9 @@ ACTS = {
     "idle-curious": LISTEN + " with curiosity, eyebrows raised",
     "idle-think": "thinks something over, lips pressed together",
     "idle-smile": HOME + " with a big warm smile",
-    "nod": "nods yes once in answer to a question, chin dipping down and lifting back up, eyes on the viewer",
+    "nod": "nods {their} head yes in agreement",
+    "mild-disagreement": "silently disagrees",
+    "doubtful-look": "hears something {they} {disagree} with",
     "head-shake": "says no, head shaking from side to side",
     "laugh": HOME + " and laughs out loud, shoulders bouncing",
     "lookup-phone": "holds up a phone in one hand and reads the screen",
@@ -62,7 +63,6 @@ ACTS = {
     "playing-drums": "plays the air drums, both fists up in front of the chest, striking down in turn, left and right, in rhythm",
     "heart-with-hands": "makes a heart with both hands in front of the chest, thumbs and fingertips touching",
 }
-TAKES = {"nod": 16}  # the rest need 4 at most
 # What words alone do not get: the fingers came out as a V (3 of 3). Painted first and filmed through, they are crossed.
 POSES = {
     "crossed-fingers": "one hand is held up beside the face with crossed fingers, the middle finger wrapped over the index finger, "
@@ -78,14 +78,19 @@ CONCERNED = ("is gently sad for a friend: eyebrows drawn up slightly in the midd
              "not smiling")
 
 
+WHO = {"She": ("she", "her"), "He": ("he", "his"), "The person": ("they", "their"), "It": ("it", "its")}
+
+
 def shows(thing: str, then: str) -> str:
     """An act with an object in it: `shows("a small gray drive", "turns it between two fingers")`."""
     return f"brings {thing} up from below the picture, then {then}"
 
 
 def says(look: str, who: str, act: str) -> str:
-    """`look` is one sentence about the picture: camera, figure, clothes, wall. `who` is "She", "He", "They", "The robot"."""
-    return f"{look.strip()} {who} {act}."
+    """`look` is one sentence about the picture: camera, figure, clothes, wall. `who` is "She", "He", "It" or "The person"."""
+    they, their = WHO.get(who, WHO["It"])
+    act = act.replace("{their}", their).replace("{they}", they).replace("{disagree}", "disagree" if they == "they" else "disagrees")
+    return f"{look} {who} {act}.".strip()
 
 
 def paint_request(cid: str, portrait: str, seed: int) -> dict[str, Any]:
