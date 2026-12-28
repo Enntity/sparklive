@@ -60,7 +60,6 @@ ACTS = {
     "wave-goodbye": "waves goodbye, one open palm going from side to side",
     "wave": "waves hello, one open palm going from side to side",
     "face-palm": "facepalms, one palm over the forehead and eyes",
-    "playing-drums": "plays the air drums, both fists up in front of the chest, striking down in turn, left and right, in rhythm",
     "heart-with-hands": "makes a heart with both hands in front of the chest, thumbs and fingertips touching",
 }
 # What words alone do not get: the fingers came out as a V (3 of 3). Painted first and filmed through, they are crossed.
