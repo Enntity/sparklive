@@ -10,6 +10,8 @@ because something went wrong without it (LTX 2.5, 8 bits, 512x512, one photoreal
   "in answer to a question"  Without it a nod is a tilt, or nothing (0 of 8 passed). With it most are
                              nods to the eye but too deep: 1 of 10 passed. "Small", "a little" and "listens" take the nod
                              away (0 of 24), and a painted lowered chin hardly helps (1 of 8). So it gets more takes.
+                             Only "nods her head yes in agreement" is a sway or a tilt (0 of 8), and "shakes her head no in
+                             disagreement" mostly turns to one side and stays there (2 of 8 passed, both on the slower model).
 
 Left out, because it made things worse or changed nothing: "breathing and blinking" (the mouth hangs open), "hands in the
 lap" (the camera goes there), "on a video call" (a hand at the ear), "looks away", "sits still", "the camera is still".
