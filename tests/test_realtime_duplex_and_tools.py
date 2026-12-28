@@ -1638,6 +1638,28 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertEqual(b._lulls, 0)
         self.assertIsNone(b._pause_task)  # they talk
 
+    async def test_whoever_is_called_may_speak_first(self):
+        b = self._free_to_speak("Oh, hi!")
+        b._lulls = 6  # the call before ended in silence
+        there = b.hub = SimpleNamespace(speaking_hint=False, has_live_frame=False, has_active_viewers=lambda: True)
+        b._consider_pause(began=True)
+        await asyncio.sleep(1)
+        self.assertEqual(self.turns, [])  # they neither see nor hear anybody yet
+        there.has_live_frame = True
+        await asyncio.wait_for(b._pause_task, 1.5)
+        await b._turn_task
+        self.assertEqual([text for text, _ in self.turns], [""])
+        self.assertEqual([call["text"] for call in self.spoken_calls], ["Oh, hi!"])
+        self.assertEqual(b._lulls, 1)
+
+    async def test_a_hello_that_came_by_itself_is_not_followed_by_another(self):
+        b = self._free_to_speak("Oh, hi!")
+        b._consider_pause(began=True)
+        first = b._pause_task
+        self.assertTrue(await b._speak_proactive_text("Hey, you."))
+        await asyncio.wait({first})
+        self.assertEqual(self.turns, [])
+
     async def test_a_lull_is_offered_after_what_is_said_outside_a_turn_too(self):
         b = self._free_to_speak("So, how was it?", "Anyway.")
         self.assertTrue(await b._speak_proactive_text("Hey, you."))  # a hello, or what came of a job

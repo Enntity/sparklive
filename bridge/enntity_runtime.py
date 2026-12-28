@@ -142,10 +142,13 @@ class EnntityRuntimeAdapter(BotAdapter):
             if self.on_unprompted and (text := str(aside.get("text") or "").strip()):
                 self.on_unprompted(text, str(aside.get("tone") or ""))
             return
-        if self._turn_id and (self.registration or self.policy["preview"] == "draft") and meta.get(CONTRACT["turn"]) != self._turn_id:
+        if self._updates is None or (self._turn_id and (self.registration or self.policy["preview"] == "draft")
+                                     and meta.get(CONTRACT["turn"]) != self._turn_id):
+            late = avatar_action_to_event(meta.get(CONTRACT["action"]))
+            if late and late.scene and self.on_dream:  # its words were out already, and it makes them true
+                self.on_dream(late.scene, late.text)
             return
-        if self._updates is not None:
-            self._updates.put_nowait(update)
+        self._updates.put_nowait(update)
 
     async def _read_loop(self) -> None:
         try:

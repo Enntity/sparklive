@@ -711,7 +711,7 @@ class VoiceCallBridge:
             candidate.pop("_registration", None)
         adapter = create_adapter_from_config(candidate, engine_url=self.engine_url, agent_ws=self.agent_ws)
         self.config, self.adapter = candidate, adapter
-        old_adapter.on_canvas = old_adapter.on_unprompted = None
+        old_adapter.on_canvas = old_adapter.on_dream = old_adapter.on_unprompted = None
         self._listen_to_mind()
         self._set_draft_window()
         if old_adapter is not self.agent_ws and old_adapter is not self.adapter:
@@ -798,6 +798,7 @@ class VoiceCallBridge:
 
     def _listen_to_mind(self) -> None:
         self.adapter.on_canvas = lambda command: self._track_aux(self._mind_canvas(command))
+        self.adapter.on_dream = lambda show, words: self._track_aux(self._dream_late(show, words))
         self.adapter.on_unprompted = lambda text, tone: self._track_aux(self._speak_up(text, tone))
 
     async def _mind_canvas(self, command: Any) -> None:
@@ -2083,6 +2084,10 @@ class VoiceCallBridge:
                 self._learned = {"name": "home" if home else "a dream", "learned": False}
                 await self.broadcast({"type": "call.scene", "show": show, "stage": "failed"})
 
+    async def _dream_late(self, show: str, words: str) -> None:
+        if self._call_owner is not None:
+            await self.dream(await self._resolve_entity(), show, words)
+
     async def leave_scene(self) -> None:
         """A call that went somewhere ends at home."""
         if self.scenes:
@@ -2629,7 +2634,7 @@ class VoiceCallBridge:
             self._pause_task.cancel()
         self._pause_task = None
 
-    def _consider_pause(self, failed: str = "", *, after: float | None = None) -> None:
+    def _consider_pause(self, failed: str = "", *, after: float | None = None, began: bool = False) -> None:
         # Only on a live call, never from an HTTP prompt. A mind with moments of its own gets the lull itself,
         # as often as there is one, and may do with it what it likes.
         # Asked for, it is a word: about a gesture that would not work, or to pass the time while the avatar works.
@@ -2639,6 +2644,8 @@ class VoiceCallBridge:
         after = float(self._manner.get("pause", 2.5)) if after is None else after
         if ws is None or ws.closed or after <= 0 or not (word or self._feature("callMoments")):
             return
+        if began:  # somebody has called, and whoever picks up says hello
+            after = self._lulls = 0
         if not word:
             after = max(after, min(LULL_LONGEST, after * 2 ** min(self._lulls, 9)))
         epoch = self._barge_epoch
@@ -2653,11 +2660,14 @@ class VoiceCallBridge:
             return (self._is_assistant_playing() or getattr(self.hub, "_last_broadcast_was_speaking", False)
                     or any(f.is_speaking for f in getattr(self.hub, "frame_q", ())))
 
+        def in_view():  # the call opens before its picture and sound are through to them
+            return getattr(self.hub, "has_live_frame", True) and getattr(self.hub, "has_active_viewers", lambda: True)()
+
         async def once():
             attempted = False
             try:
                 # speaking_hint can drop while the remaining audio is queued.
-                while playing() or self._turn_lock.locked():
+                while playing() or self._turn_lock.locked() or began and not in_view():
                     if not valid():
                         return
                     await asyncio.sleep(.05)
@@ -3658,6 +3668,7 @@ def mount_bridge_routes(
             if caller:
                 await adapter._ready()  # it answers over this very socket
                 bridge._set_draft_window()
+            bridge._consider_pause(began=True)
             if not bridge._session_warmed:
                 await bridge.warm_call_session()
 

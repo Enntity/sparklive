@@ -58,6 +58,7 @@ class BotAdapter:
     supports_tools: bool = False
     supports_warm: bool = False
     supports_turn_context: bool = False
+    on_dream: Any = None  # callable(show, words) for a dream that comes after the turn it belongs to
     on_canvas: Any = None  # callable(command) for what a mind of its own puts on its canvas, also between turns
     on_unprompted: Any = None  # callable(text, tone) for what it says of its own accord
 

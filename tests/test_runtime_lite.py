@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from bridge.call_contract import Registry
+from bridge.call_contract import CONTRACT, Registry
 from bridge.adapters import create_adapter_from_config
 from bridge.minds import MindStore, adapter_config_for
 from bridge.runtime_lite import LiteAdapter
@@ -301,6 +301,22 @@ class LiteTrust(unittest.TestCase):
         self.assertEqual(seen, [{"stage": "done"}])
         a._session_update({"sessionUpdate": "agent_message_chunk"})
         self.assertEqual(a._updates.qsize(), 1)
+
+    def test_who_says_after_a_turn_that_it_is_home_comes_home(self):
+        with patch.dict(os.environ, {"SPARKLIVE_LITE_AVATAR": "sample", "SPARKLIVE_LITE_CMD": "node fake.js"}):
+            a = LiteAdapter({"avatar": {"packId": "sample"}}, "http://127.0.0.1:1")
+        a.policy = {**a.policy, "preview": "draft"}
+        dreams, late = [], lambda turn, **action: {"sessionUpdate": "agent_message_chunk", "_meta": {CONTRACT["turn"]: turn, CONTRACT["action"]: action}}
+        a.on_dream = lambda *what: dreams.append(what)
+        a._session_update(late("one", action="dream", name="home", description=""))  # between turns
+        self.assertEqual(dreams, [("home", "")])
+        a._turn_id, a._updates = "two", asyncio.Queue()
+        a._session_update(late("one", action="dream", name="home"))  # the next one has begun
+        self.assertEqual(dreams, [("home", "")] * 2)
+        a._session_update(late("one", action="gesture", name="wave"))
+        self.assertTrue(a._updates.empty())
+        a._session_update(late("two", action="dream", name="home"))  # in its own turn it comes in order with the words
+        self.assertEqual((len(dreams), a._updates.qsize()), (2, 1))
 
 
 class AutonomicSpeech(unittest.TestCase):

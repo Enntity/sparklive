@@ -192,8 +192,10 @@ LEAN_FRAME = 40
 LEAN_TRIES = 6  # a second and a half each
 # What an avatar rests on in a dream is filmed there, on the way through a pose painted a moment later and back, so that
 # one film can follow another. Which directions they have, and the frame that shows the pose. One of them is to spare.
-SCENE_RESTS = (("idle-breath", 40), ("idle-shrug", 56), ("idle-fidget", 48), ("idle-breath", 64))
-SCENE_REST_FILM = {"frames": 168, "pass_latents": 12}  # two passes of 89 frames, that share 9
+# Each is one short pass: people talk, and a film has only the pauses.
+SCENE_RESTS = (("idle-breath", 40), ("idle-shrug", 32), ("idle-fidget", 40),
+               ("idle-breath", 32), ("idle-shrug", 40), ("idle-fidget", 32))
+SCENE_REST_FILM = {"frames": 96, "pass_latents": 13}
 # As `FACE_DRIFT`: less is the portrait again, more is too far to go in a film of a few seconds.
 LEAN_DRIFT = (0.4, 2.0)
 # A film zooms as far as the painting it goes through.
@@ -1509,13 +1511,16 @@ class MotionForgeManager:
         try:
             clips.mkdir(parents=True, exist_ok=True)
             with self._resting, tempfile.TemporaryDirectory(prefix=".rest-", dir=clips) as tmp:
-                kept = int(_http_json(stage, {"scene": scene}, timeout=60.0)["rests"])
                 home, pose = Path(tmp) / "home.png", Path(tmp) / "pose.png"
                 home.write_bytes(base64.b64decode(_http_json(stage, timeout=10.0)["image_b64"]))
                 seen, painted = (_engine_visible_avatar_path(p, self.packs_root) for p in (home, pose))
-                for lean, (cid, frame) in list(enumerate(SCENE_RESTS))[kept:]:
+                for take in range(2 * len(SCENE_RESTS)):
+                    kept = int(_http_json(stage, {"scene": scene}, timeout=60.0)["rests"])  # an error, once that is over
+                    if kept >= len(SCENE_RESTS):
+                        return
+                    cid, frame = SCENE_RESTS[kept]
                     try:
-                        if self._paint_lean(seen, home, lean, "warm", pose, scene):
+                        if self._paint_lean(seen, home, take, "warm", pose, scene):
                             prompt = _CATALOG_BY_ID[cid]["prompt"]
                             _http_json(f"{self._base()}/v1/live/forge_gesture", {
                                 "id": f"{scene}-rest", "entity": slug, "scene": scene,
@@ -1524,17 +1529,17 @@ class MotionForgeManager:
                                 "bookend_home": True, "bookend_settle": False, "match_portrait_tone": True, "live_take": True,
                                 "now": False, "force": True, "seed": random.SystemRandom().randint(1, 2_147_483_646)}, timeout=300.0)
                     except Exception as exc:  # the engine drops it for anything the avatar is asked for
-                        print(f"[studio] {slug} in {scene}, film {lean}: {exc}", flush=True)
+                        print(f"[studio] {slug} in {scene}, take {take}: {exc}", flush=True)
         except Exception as exc:
-            print(f"[studio] {slug} rests in {scene} without a film: {exc}", flush=True)
+            print(f"[studio] {slug} in {scene}, no more films: {exc}", flush=True)
 
     def _paint_lean(self, image_path: str, home: Path, which: int, mood: str, pose: Path, scene: str = "") -> bool:
         """Paint the portrait a moment later, in this mood, for a film to go through. Not every figure leans every way."""
         face = FACES[mood][0] if mood in FACES else _AT_REST
         for lean in range(which, which + LEAN_TRIES):
             res = _http_json(f"{self._base()}/v1/images/edits", {
-                "prompt": _LEAN.format(_LEANS[lean % len(_LEANS)], face), "width": 512, "height": 512, "steps": 8, "image_path": image_path,
-                "seed": random.SystemRandom().randint(1, 2_147_483_646), "scene": scene, "response_format": "b64_json"}, timeout=300.0)
+                "prompt": _LEAN.format(_LEANS[lean % len(_LEANS)], face), "width": 512, "height": 512, "steps": 4 if scene else 8,
+                "image_path": image_path, "seed": random.SystemRandom().randint(1, 2_147_483_646), "scene": scene, "response_format": "b64_json"}, timeout=300.0)
             painted = base64.b64decode(res["data"][0]["b64_json"])
             if LEAN_DRIFT[0] <= _face_drift(home.read_bytes(), painted) <= LEAN_DRIFT[1] and zoomed(home.read_bytes(), painted) <= LEAN_ZOOM:
                 pose.write_bytes(painted)
