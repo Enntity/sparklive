@@ -726,52 +726,44 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
                 look.reset_mock()
         self.assertEqual(shown[2:], ["ring-a-toy-bell"])
 
-    async def test_an_avatar_gets_things_to_do_while_a_job_runs_that_suit_it(self):
+    async def test_an_avatar_without_work_gets_the_standard_clips_for_it(self):
         from studio import motions
         from studio.api import MOTION_MANAGER_KEY
 
         _, manifest = await self._build_nova_bank()
         manager = self.app[MOTION_MANAGER_KEY]
-        self.ideas = (
-            "Some ideas:\n"
-            "Nod | nods along | The person nods.\n"  # it has that already
-            "1. Loupe | they turn a jeweller's loupe. | The person turns a small brass loupe between two fingers.\n"
-            "**Ring cloth** | polishes a ring\nThe person rubs a ring with a grey cloth.\n"
-            "Hum a tune\n"
-            "Tweezers | lifts a tiny stone | The person holds up steel tweezers.\n"
-            "Cuffs | straightens a cuff | The person straightens one cuff.\n"
-            "Pencil | twirls a pencil | The person twirls a short pencil.\n"
-        )
-        self.looks = ["nothing"] * 6  # no picture and no moment of the film showed the first
+        work = {cid: spec["work"] for cid, spec in motions._CATALOG_BY_ID.items() if spec.get("work")}
         self.glitter_requests.clear()
-        made = await asyncio.to_thread(manager.give_work, "nova")
-        self.assertEqual(made, ["ring-cloth", "tweezers", "cuffs"])
-        asked = next(b for p, b in self.glitter_requests if p == "/v1/chat/completions")["messages"][0]["content"]
-        self.assertTrue(asked[0]["image_url"]["url"].startswith("data:image/png;base64,"))
+        self.assertEqual(await asyncio.to_thread(manager.give_work, "nova"), list(work))
+        self.assertNotIn("/v1/chat/completions", [p for p, _ in self.glitter_requests])  # nothing is thought up
         # Whoever works is not smiling into the camera.
-        self.assertIn("rubs a ring with a grey cloth, absorbed, lips closed.", next(
-            b["prompt"] for p, b in self.glitter_requests if p == "/v1/images/edits" and "ring cloth" in b["prompt"]))
-        work = {"ring-cloth": "polishes a ring", "tweezers": "lifts a tiny stone", "cuffs": "straightens a cuff"}
-        listed = (await asyncio.to_thread(manager.inspect_entity_motions, "nova"))["custom"]
-        self.assertEqual({c["id"]: c["work"] for c in listed if c["work"]}, work)
-        # They stay, however many gestures it learns on calls, and it is asked once.
+        self.assertTrue(all("absorbed, lips closed." in b["prompt"] for p, b in self.glitter_requests if p == "/v1/images/edits"))
+        self.assertEqual(manager._work("nova"), work)
+        # They stay, however many gestures it learns on calls, and are filmed once.
         with patch.object(motions, "GESTURES_KEPT", 1):
             for name in ("salute", "bow"):
                 await asyncio.to_thread(manager.learn, "nova", name, "Do it.", lambda *_: None)
         self.assertEqual([c["id"] for c in json.loads(manifest.read_text())["clips"]], [*work, "bow"])
         self.assertEqual(await asyncio.to_thread(manager.give_work, "nova"), [])
 
+    async def test_a_pack_with_work_of_its_own_gets_no_other(self):
+        from studio.api import MOTION_MANAGER_KEY
+
+        await self._build_nova_bank()
+        manager = self.app[MOTION_MANAGER_KEY]
+        with patch.object(manager, "_work", lambda slug: {"loupe": "turns a loupe"}):
+            self.assertEqual(await asyncio.to_thread(manager.give_work, "nova"), [])
+
     async def test_filming_everything_an_avatar_lacks_includes_its_work(self):
         from studio.api import MOTION_MANAGER_KEY
 
         await self._build_nova_bank()
-        self.ideas = "Loupe | turns a loupe | The person turns a loupe."
         manager = self.app[MOTION_MANAGER_KEY]
         select = manager._select_specs
         with patch.object(manager, "_select_specs",  # it has every standard clip
                           lambda *a, **k: select(*a, **k) if k.get("custom_clips") else []):
             self.assertTrue((await manager.ensure_standard_motions("nova", background=False))["ok"])
-            self.assertIn("loupe", manager._work("nova"))
+            self.assertTrue(manager._work("nova"))
             self.assertTrue((await manager.ensure_standard_motions("nova", background=False))["already_complete"])
 
     async def test_a_new_gesture_is_looked_at_then_shown_then_saved(self):

@@ -85,20 +85,6 @@ CALL_FILM = {"frames": 144, "pass_latents": 7, "pose_frame": 56}
 _POSE = ("Keep this exact close-up and this exact figure. The head stays the same size, in the same place. With its own arms, "
          "made of what the rest of its body is made of, it now does the {name} gesture: {words}. The hands are held up close "
          "to the face. The camera stays this close: the head fills the picture as before, and large things are only partly seen.")
-# What an avatar does with its hands while a job runs suits who it is, so the engine's mind looks at the
-# portrait and thinks of some. A few of them film well.
-_WORK_IDEAS = (
-    'This person is on a video call and says "let me look into that". Think of six different small things they would do '
-    "with their hands meanwhile, that suit who they are: how they dress, their age, their world and what they would have "
-    "on them or within reach. Each is about one simple object, held at chest height, which they bring into view, look down "
-    "at, handle quietly for three seconds and take away again. Nothing mimed in empty air, no screen facing the camera, no "
-    "writing that can be read, nothing that floats or glows, and nothing put on or taken off.\n"
-    "Answer with six lines and nothing else, each: a name of one to three words | what they are doing, starting with a "
-    'verb and naming the object, such as "taps a blue stylus" | one plain sentence of what the camera sees, which names the object and what the hands do with '
-    'it, starting with "The person looks down at"'
-)
-_WORK_IDEA = re.compile(r"^[\s\d.*-]*([^|\n]{2,40}?)\s*\|\s*(?:they\s+)?([^|\n]+?)\s*[|\n]\s*(The person[^|\n]+)", re.I | re.M)
-WORK_KEPT = 3
 SCENE_WAIT_S = 2.0  # between tries at a take while a scene is showing
 # How many gestures of its own an avatar keeps, besides the standard moves and those it came with.
 GESTURES_KEPT = max(1, int(os.environ.get("SPARKLIVE_GESTURES_KEPT") or 24))
@@ -397,8 +383,7 @@ STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
         "aliases": ["thumbs_up", "thumbsup", "approve"],
         "prompt": "Give a casual enthusiastic thumbs-up with a warm smile.",
     },
-    # What any avatar can do while a job runs (`work`). Optional, since some have no hands or no phone.
-    # What suits an avatar better is thought up for it (`give_work`).
+    # What any avatar can do while a job runs (`work`), filmed when its pack has nothing for that (`give_work`).
     *[
         {
             "id": cid, "title": title, "category": "gesture", "mood": "warm",
@@ -1052,35 +1037,19 @@ class MotionForgeManager:
         return {c["id"]: c["work"] for c in clips if isinstance(c, dict) and c.get("id") and c.get("work")}
 
     def give_work(self, slug: str) -> list[str]:
-        """Film a few things this avatar would do with its hands while a job runs, once. It does without
-        them if that cannot be done."""
+        """Film what an avatar does with its hands while a job runs: the standard clips for that, unless its pack has
+        some of its own. It does without them if that cannot be done."""
         if not self._lacks_work(slug):
             return []
         try:
-            return self._film_work(slug)
+            return [cid for cid, spec in _CATALOG_BY_ID.items()
+                    if spec.get("work") and self._film_for_call(slug, cid, "", None, work=spec["work"])]
         except Exception as exc:
             print(f"[studio] {slug}: nothing to do while a job runs: {exc}", flush=True)
             return []
 
     def _lacks_work(self, slug: str) -> bool:
-        return self._learns(slug) and not self._work(slug).keys() - _CATALOG_BY_ID.keys()
-
-    def _film_work(self, slug: str) -> list[str]:
-        portrait = (self._pack_dir(slug) / "identity" / "home.png").read_bytes()
-        ideas = _http_json(f"{self._base()}/v1/chat/completions", {
-            "model": "default", "temperature": 0.7, "max_tokens": 500,
-            "chat_template_kwargs": {"enable_thinking": False},
-            "messages": [{"role": "user", "content": [
-                {"type": "image_url", "image_url": {"url": _encode_data_uri(portrait, "image/png")}},
-                {"type": "text", "text": _WORK_IDEAS}]}],
-        }, timeout=60.0)["choices"][0]["message"]["content"]
-        made: list[str] = []
-        for name, work, words in _WORK_IDEA.findall(ideas):
-            cid = canon_motion_id(name)
-            if len(made) < WORK_KEPT and cid not in {*_CATALOG_BY_ID, *bank_gestures(self.banks_dir, slug), *IDLE_MOODS}:
-                if self._film_for_call(slug, cid, words, None, work=work.rstrip(".")):
-                    made.append(cid)
-        return made
+        return self._learns(slug) and not self._work(slug)
 
     def _film_for_call(self, slug: str, cid: str, words: str, show: Callable[[str], None] | None, scene: str = "",
                        work: str = "") -> bool:

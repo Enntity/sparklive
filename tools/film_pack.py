@@ -34,11 +34,10 @@ from studio.take_judge import judge  # noqa: E402
 
 # What the measurements say of a nod's or a shake's meaning. The judge knows better: a person liked nods they turned away.
 MEANING = {WEAK_NOD, "kept the nod small enough for conversation", "shook the head from side to side"}
-_DESCRIBE = (
-    "Describe this picture for a video model, in one plain sentence like this one: A static webcam shot of a young woman with "
-    "short turquoise hair and a white high-collared jacket, in front of a pale grey wall. Start with \"A static webcam shot of\". "
-    "Name who it is, the hair, the clothes and the background, nothing else: no mood, no light, no guesses. On a second line write "
-    "the one word that fits the figure: She, He, They or It.")
+_DESCRIBE = (  # no example: what one names turns up in the answers
+    "Describe this picture for a video model in one plain sentence of this form: A static webcam shot of [who it is] with [hair or "
+    "head], wearing [clothes], in front of [background]. Leave out what is not there. Nothing else: no mood, no light, no guesses. "
+    "On a second line write the one word that fits the figure: She, He, They or It.")
 
 
 def describe(engine: str, portrait: Path) -> tuple[str, str]:
