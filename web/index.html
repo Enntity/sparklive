@@ -239,6 +239,8 @@ h2 { margin: 0 0 18px; font-size: 23px; font-weight: 500; letter-spacing: -.01em
 .check { display: flex; align-items: flex-start; gap: 10px; margin: 0 0 14px; font-size: 14px; line-height: 1.45; color: var(--soft); }
 .check:empty { display: none; }
 .check .dot { margin-top: 6px; }
+#voices { max-height: max(132px, calc(100vh - 556px)); overflow-y: auto; } /* what follows them stays in view */
+.row + .note { margin-top: 14px; }
 .note { margin: 0 0 14px; font-size: 13.5px; line-height: 1.5; color: var(--mute); }
 .note code, .kv code, .keyrow code { font: 12.5px var(--mono); color: var(--soft); word-break: break-all; }
 .keyrow code { user-select: all; word-break: normal; overflow-wrap: anywhere; }
