@@ -61,7 +61,7 @@ TOOLS: list[dict[str, Any]] = [
                 "text": {"type": "string", "description": "Spoken text (optional inline cues: [laughs], [sighs], [whispering]). A tone cue holds until another one or [normal]."},
                 "tone": {
                     "type": "string",
-                    "enum": ["warm", "curious", "playful", "excited", "soft", "thoughtful", "whisper", "neutral"],
+                    "enum": ["warm", "curious", "playful", "excited", "soft", "thoughtful", "sarcastic", "angry", "upset", "whisper", "neutral"],
                     "description": "Optional explicit delivery tone.",
                 },
                 "interrupt": {"type": "boolean", "description": "Stop any currently playing speech first."},

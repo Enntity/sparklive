@@ -6,7 +6,7 @@ natural conversational delivery without requiring a separate private cognitive r
   - Live token-to-clause streaming splitter with fresh-KV `[whispering]` chunk isolation
   - One tone for a reply: a cue the bot writes (`[whispering]`, `[excited]`) holds from sentence to
     sentence until it writes another or `[normal]`
-  - Expressive Drama 3 voice-register steering (warm/curious/playful/excited/soft/thoughtful)
+  - Expressive Drama 3 voice-register steering (warm/curious/playful/excited/soft/thoughtful/sarcastic/angry/upset)
     using stabilized Drama 3 sampling (`temp=0.80-0.85, top_p=0.85-0.86, top_k=30, tower=0.78-0.80/0.85, cfg=1.5`)
   - Self-calibrating human vocal prosody EMA tracker (consumes Parakeet's zero-latency CPU prosody)
   - Optional opportunistic SparkScore voiceTone + vision facial-expression cueing & mirror bias
@@ -28,6 +28,9 @@ VOICE_REGISTERS: tuple[str, ...] = (
     "excited",
     "soft",
     "thoughtful",
+    "sarcastic",
+    "angry",
+    "upset",
 )
 
 REGISTER_PROFILES: dict[str, dict[str, Any]] = {
@@ -105,6 +108,10 @@ REGISTER_PROFILES: dict[str, dict[str, Any]] = {
     },
 }
 
+for _name, _as, _mood in (("sarcastic", "playful", "smug"), ("angry", "excited", "angry"), ("upset", "soft", "upset")):
+    REGISTER_PROFILES[_name] = {**REGISTER_PROFILES[_as], "voice_register": _name, "cue": f"[{_name}]",
+                                "followup_cue": f"[{_name}]", "mood": _mood}
+
 # A whisper is spoken on the main voice: an engine with no reference for a register falls back to
 # it. Measured on a studio-built avatar, one whispered sentence a take: whispered in 12 of 16 on the
 # main voice, 5 of 16 on the soft mood's voice and 1 of 16 on the thoughtful one, whose references
@@ -130,6 +137,13 @@ REPLY_TONES: dict[str, str] = {
     "curious": "intrigued: a story is starting",
     "whisper": "caller asks you to whisper",
 }
+# Feelings of the avatar's own about somebody. They are for its mind to have: a scorer that hears one line
+# would take a bad day, or a rude joke, for a reason to be cross.
+OWN_TONES: dict[str, str] = {
+    "sarcastic": "dry and a little biting: you tease them, say the opposite of what you mean, or are not impressed at all",
+    "angry": "annoyed or furious: something is unfair, or they crossed a line",
+    "upset": "hurt or let down yourself: what they said or did stings",
+}
 
 TONE_TO_DIRECTIVE: dict[str, dict[str, str]] = {
     "warm": {"voice_register": "warm", "cue": "", "followup_cue": ""},
@@ -139,7 +153,9 @@ TONE_TO_DIRECTIVE: dict[str, dict[str, str]] = {
     "smug": {"voice_register": "playful", "cue": "[teasing]", "followup_cue": "[playful]"},
     "amused": {"voice_register": "playful", "cue": "[laughs softly]", "followup_cue": "[playful]"},
     "laugh": {"voice_register": "playful", "cue": "[laughs]", "followup_cue": "[playful]"},
-    "sarcastic": {"voice_register": "playful", "cue": "[sarcastic]", "followup_cue": "[playful]"},
+    "sarcastic": {"voice_register": "sarcastic", "cue": "[sarcastic]", "followup_cue": "[sarcastic]"},
+    "angry": {"voice_register": "angry", "cue": "[angry]", "followup_cue": "[angry]"},
+    "upset": {"voice_register": "upset", "cue": "[upset]", "followup_cue": "[upset]"},
     "excited": {"voice_register": "excited", "cue": "[excited]", "followup_cue": "[excited]"},
     "surprised": {"voice_register": "excited", "cue": "[surprised]", "followup_cue": "[excited]"},
     "soft": {"voice_register": "soft", "cue": "[softly]", "followup_cue": "[softly]"},
@@ -478,9 +494,15 @@ def _register_of_cue(cue: str) -> str | None:
     # In "laughs softly", the adverb describes the sound. Match the face to the laugh.
     if any(k in cue for k in ("laugh", "chuckle", "giggle")):
         return "playful"
+    if any(k in cue for k in ("sarcas", "wry", "deadpan", "snark")):
+        return "sarcastic"
+    if any(k in cue for k in ("angry", "annoy", "furious", "irritat")):
+        return "angry"
+    if any(k in cue for k in ("upset", "hurt", "disappoint")):
+        return "upset"
     if any(k in cue for k in ("soft", "sigh", "gentle", "sad", "quiet", "tender")):
         return "soft"
-    if any(k in cue for k in ("playful", "teas", "sarcas", "wry", "amused")):
+    if any(k in cue for k in ("playful", "teas", "amused")):
         return "playful"
     if any(k in cue for k in ("excit", "surpris", "amaze", "delight", "faster", "cheer")):
         return "excited"

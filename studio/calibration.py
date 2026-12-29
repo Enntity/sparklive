@@ -12,6 +12,8 @@ import tempfile
 import threading
 import wave
 
+from bridge.embodiment import OWN_TONES
+
 from . import builder as b
 from .delivery import RECIPE, SAMPLER
 
@@ -28,7 +30,15 @@ SCRIPTS = {
     "thoughtful": ("[thoughtful]", "I think I see it a little differently now.",
                    ("Maybe that's what made it work.", "I keep coming back to that last part.",
                     "I wonder if he knew all along.")),
+    # Feelings that a cue alone barely changes the main voice for. Their lines are performed.
+    "sarcastic": ("[sarcastic]", "Oh, wow. No, really, that is just brilliant. I am so impressed. Please, tell me more.",
+                  ("Oh sure, because that always works.", "Wow, what a completely original idea.")),
+    "angry": ("[angry]", "Are you kidding me? I am so sick of this. Just stop!",
+              ("No. I asked you not to tell anyone.", "I'm not laughing. That was really unfair.")),
+    "upset": ("[upset]", "You promised me. You promised, and then you just forgot about it.",
+              ("I thought you'd at least remember.", "That actually hurt, you know.")),
 }
+PERFORMED = {"temperature": 1.0, "top_p": 0.92}  # a take of one of those, which otherwise comes out as calm as the voice it is made from
 TAKE_SEEDS = (9903, 9956, 10009, 1337, 2275, 8128)
 TEST_SEEDS = (6061, 6083, 6121)
 _LOCK = threading.Lock()
@@ -83,7 +93,7 @@ def score(mood: str, m: dict, anchor: dict) -> float | None:
     lift = 12 * math.log2(m["hz"] / anchor["hz"])
     # In a short exclamation the stressed vowel can occupy most of the voiced frames.
     # Allow that accent to move the median, while guarding against a sustained octave shift.
-    ceiling = (11 if m["dur"] < 2 else 9) if mood == "excited" else 6
+    ceiling = (11 if m["dur"] < 2 else 9) if mood in ("excited", "angry", "upset") else 6
     if not -6 <= lift <= ceiling or m["span"] > 17:
         return None
     # Saturate around a natural gesture. A celebration can land low after a high stressed vowel.
@@ -98,13 +108,17 @@ def score(mood: str, m: dict, anchor: dict) -> float | None:
         shape = 4 * near(m["accent"], 2, 4) + 3 * near(m["turn"], -2, 5)
     elif mood == "playful":
         shape = 7 * near(max(m["accent"], m["turn"]), 3, 5)
+    elif mood in ("angry", "upset"):  # they are heard: the voice gets louder
+        shape = 7 * near(m["rms"] - anchor["rms"], 4, 5)
     else:
         shape = 7 * near(m["accent"], 4, 5)
     if mood == "excited":
         # A plateau from four to seven semitones avoids rewarding a shout.
         lift -= min(3, max(0, lift - 4))
-    target = {"excited": 4, "curious": 1, "playful": 1.5, "soft": -1, "thoughtful": 0}[mood]
-    span = {"excited": 10, "curious": 8, "playful": 8, "soft": 5, "thoughtful": 6}[mood]
+    target = {"excited": 4, "curious": 1, "playful": 1.5, "soft": -1, "thoughtful": 0,
+              "sarcastic": -1, "angry": 5, "upset": 4}[mood]
+    span = {"excited": 10, "curious": 8, "playful": 8, "soft": 5, "thoughtful": 6,
+            "sarcastic": 8, "angry": 11, "upset": 10}[mood]
     pace = m["pace"] / anchor["pace"] if anchor["pace"] and m["pace"] else 1
     penalty = 5 * max(0, abs(pace - 1) - 0.32) + 8 * (1 - m["said"])
     return round(shape + 3 * near(lift, target, 5) + 2 * near(m["span"], span, 7) - penalty, 3)
@@ -115,9 +129,9 @@ def _measure(base, wav, words):
     return {**{k: round(v, 3) for k, v in metrics.items()}, **contour(wav)}
 
 
-def _render(base, slug, key, cue, text, seed):
+def _render(base, slug, key, cue, text, seed, **sampler):
     return b._synth_drama3_with_codes(base, {
-        **SAMPLER, "input": f"{cue} {text}", "voice": slug, "voice_register": key,
+        **SAMPLER, **sampler, "input": f"{cue} {text}", "voice": slug, "voice_register": key,
         "seed": seed, "reset_conversation": True, "continue_conversation": False, "record_history": False,
     }, expected_key=f"{slug}:{key}")
 
@@ -189,7 +203,7 @@ def calibrate(base, slug, bank_path, seed_wav, *, moods=None, takes=6, review=No
                 for seed in TAKE_SEEDS[:takes]:
                     if guard:
                         guard()
-                    audio, codes = _render(base, slug, "warm", cue, text, seed)
+                    audio, codes = _render(base, slug, "warm", cue, text, seed, **(PERFORMED if mood in OWN_TONES else {}))
                     metrics = _measure(base, audio, text)
                     fit = score(mood, metrics, anchor)
                     label = str(seed)

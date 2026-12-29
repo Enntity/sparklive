@@ -393,7 +393,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         from studio.motions import STANDARD_MOTION_CATALOG
 
         filmed = {c["mood"] for c in STANDARD_MOTION_CATALOG if c["category"] == "idle"}
-        self.assertEqual(filmed - {"warm", "soft"}, set(IDLE_MOODS))
+        self.assertEqual(filmed - {"warm", "soft", "angry", "upset"}, set(IDLE_MOODS))
         # and every one of those faces is the portrait itself
         bank, manifest = await self._build_nova_bank()
         self.assertEqual(set(json.loads(manifest.read_text())["anchors"]), {"neutral", "warm", *IDLE_MOODS})
@@ -417,8 +417,10 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         paints = [b for p, b in self.glitter_requests if p == "/v1/images/edits"]
         self.assertEqual(len(paints), len(seen) + 2)  # once for the avatar, not once a clip
         # Each is judged beside the portrait. On a face that is stern anyway, concern shows in no other way.
-        looks = [b for p, b in self.glitter_requests if p == "/v1/systemone" and "soft" in b["questions"]["shows"].get("criteria", {})]
+        looks = [b for p, b in self.glitter_requests if p == "/v1/systemone" and "angry" in b["questions"]["shows"].get("criteria", {})]
         self.assertEqual(len(looks), len(seen) + 1)
+        # Hurt looks much like concern, so it is no choice against it.
+        self.assertNotIn("upset", looks[0]["questions"]["shows"]["criteria"])
         from io import BytesIO
 
         from PIL import Image
@@ -443,7 +445,13 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.assertEqual(meta["idle_mood_families"]["curious"], ["curious", "warm"])
         own = json.loads((self.packs_dir / "nova-avatar" / "manifest.json").read_text())["clips"]
         self.assertEqual([c["anchor_mood"] for c in own], ["soft", "soft"])
-        self.assertEqual({s["id"] for s in STANDARD_MOTION_CATALOG if s.get("home")}, {"idle-soft", "idle-soft-b"})
+        self.assertEqual({s["id"] for s in STANDARD_MOTION_CATALOG if s.get("home")}, {"idle-soft", "idle-soft-b", "idle-angry", "idle-upset"})
+        # An avatar made before there was a mood gets the face it lacks, and keeps the ones it has.
+        (faces / "angry.png").unlink()
+        self.paintings, self.looks = [_png((45, 9, 9))], ["angry"]
+        await self._film("idle-angry")
+        self.assertEqual((faces / "angry.png").read_bytes(), _png((45, 9, 9)))
+        self.assertEqual((faces / "soft.png").read_bytes(), painted[1])
 
     async def _give_speech(self):
         from studio.api import MOTION_MANAGER_KEY
@@ -459,7 +467,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         # The first painting kept the mouth shut, and nothing shows amusement in the middle of a word.
         tries = [_png((30 + i, 9, 9)) for i in range(len(FACES) + 2 + 7)]
         self.paintings = list(tries)
-        self.looks = ["line", "closed", "open", "open", *["closed"] * 8, *["open"] * 3]
+        self.looks = ["line", "closed", "open", "open", *["closed"] * 8, *["open"] * (len(FACES) - 2)]
         self.assertTrue(await self._give_speech())
         paints = [b for p, b in self.glitter_requests if p == "/v1/images/edits"]
         self.assertEqual(len(paints), len(tries))
@@ -1210,7 +1218,7 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         idles = [c for c in STANDARD_MOTION_CATALOG if c["category"] == "idle"]
         rest = [c for c in idles if c["is_base_idle"]]
         self.assertGreaterEqual(len(rest), 4)
-        self.assertEqual({c["mood"] for c in rest}, {"warm", "soft"})
+        self.assertEqual({c["mood"] for c in rest}, {"warm", "soft", "angry", "upset"})
         self.assertEqual(len({c["prompt"] for c in rest if c["mood"] == "warm"}), 1)
         # the moves a viewer would know again are accents: three warm ones, and each mood's own
         accents = {c["id"]: c["mood"] for c in idles if not c["is_base_idle"]}

@@ -6,7 +6,7 @@ Supports a 3-tier cold-start ladder from zero assets to live 25 fps voice + vide
       * Face: upload any portrait photo (PNG/JPG) OR generate locally via on-demand `flux2` Sparkle
       * Voice: upload/record a 5-15 s WAV OR roll a fresh synthetic voice via Drama 3
       * Expressive Voice Bank: optionally mint all 6 emotional registers
-        (`warm`, `curious`, `playful`, `excited`, `soft`, `thoughtful`) with listening tests on fresh lines
+        (`warm`, `curious`, `playful`, `excited`, `soft`, `thoughtful`, `sarcastic`, `angry`, `upset`) with listening tests on fresh lines
       * Compile via `tools/compile_entity_pack.py` and hot-register via `/v1/live/register_entity`
   - Tier 1 (Local Motion, ~3-5 min):
       * Optionally synthesize short subtle idle/reaction clips via local `wan_motion` Sparkle

@@ -160,7 +160,15 @@ FACES = {
                 "lips just parted with a hint of a smile", "The lips are parted a little, with a hint of a smile"),
     "think": ("considers a hard question: relaxed eyebrows, {}, a serious and gentle look, no smile",
               "lips closed and level", "A level mouth and level eyebrows: calm and serious"),
+    "smug": ("gives a sarcastic smirk: {}, one eyebrow raised, heavy eyelids", "one corner of the mouth pulled up",
+             "A crooked smirk, with one eyebrow lifted higher than the other"),
+    "angry": ("is angry: eyebrows pulled down hard and together, a crease between them, a hard stare, {}",
+              "jaw set and lips pressed tight", "Angry: eyebrows pulled down and together over a hard stare"),
+    "upset": ("is hurt and about to cry: {}, wet eyes, eyebrows drawn together and up",
+              "pouting lips, the corners of the mouth turned down", "Hurt or pouting: the corners of the mouth turned down"),
 }
+# Two of these that look alike. A painting of one is not held against the other.
+_ALIKE = {"smug": "smile", "smile": "smug", "upset": "soft", "soft": "upset"}
 # Speech is animated from a portrait, and a mouth that is one drawn line shows nothing to open: it stays a line. Such a
 # figure speaks from paintings of itself in the middle of a word. Lips are found and moved without that.
 _MID_WORD = ("in the middle of saying a word, the mouth a little open, the upper teeth and the dark inside of the mouth "
@@ -238,8 +246,13 @@ def _idle(
     }
 
 
-def _concerned(direction: str) -> str:
-    return re.sub("listens calmly", "listens with quiet concern", direction).replace("a slight smile", "quiet concern")
+# How an avatar listens in a mood that has a face to rest on.
+_RESTS_WITH = {"soft": "quiet concern", "angry": "cold annoyance", "upset": "hurt silence"}
+
+
+def _resting(direction: str, mood: str) -> str:
+    how = _RESTS_WITH[mood]
+    return re.sub("listens calmly", f"listens with {how}", direction).replace("a slight smile", how)
 
 
 STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
@@ -248,8 +261,11 @@ STANDARD_MOTION_CATALOG: list[dict[str, Any]] = [
     _idle("idle-warm-c", "Calm Presence", "warm", _REST, ["idle_warm_c", "warm_presence_c"], rest=True),
     _idle("idle-warm-d", "Settled Presence", "warm", _REST, ["idle_warm_d", "warm_presence_d"], rest=True),
     # Bad news is not listened to with a smile.
-    _idle("idle-soft", "Concerned Presence", "soft", _concerned(_REST), ["idle_soft"], rest=True),
-    _idle("idle-soft-b", "Caring Presence", "soft", _concerned(_REST), ["idle_soft_b"], rest=True),
+    _idle("idle-soft", "Concerned Presence", "soft", _resting(_REST, "soft"), ["idle_soft"], rest=True),
+    _idle("idle-soft-b", "Caring Presence", "soft", _resting(_REST, "soft"), ["idle_soft_b"], rest=True),
+    # Nor does anybody get over being cross, or hurt, with the last word.
+    _idle("idle-angry", "Cross Presence", "angry", _resting(_REST, "angry"), ["idle_angry"], rest=True),
+    _idle("idle-upset", "Hurt Presence", "upset", _resting(_REST, "upset"), ["idle_upset"], rest=True),
     _idle(
         "idle-breath",
         "Deep Breath",
@@ -1436,7 +1452,7 @@ class MotionForgeManager:
             return res
 
     def _paint_faces(self, slug: str, needed: str) -> None:
-        """Paint the face this avatar has in each mood, once. The engine animates speech from it. A mood
+        """Paint the face this avatar has in each mood, those it has none for yet. The engine animates speech from it. A mood
         that no painting shows is spoken with the usual face; without `needed` there is none to film."""
         pack = self._pack_dir(slug)
         portrait, faces = pack / "identity" / "home.png", pack / "identity" / "faces"
@@ -1444,12 +1460,12 @@ class MotionForgeManager:
             return
         speaks = (faces / TALKING).is_dir()  # it has faces to speak with, and only rests on this one
         found: dict[str, bytes] = {}
-        for mood in (needed,) if speaks else FACES:
+        for mood in (needed,) if speaks else [m for m in FACES if not (faces / f"{m}.png").is_file()]:
             words, lips, _ = FACES[mood]
             for painted in self._repaint(portrait, words.format(lips)):
                 seen = self._look(_beside(portrait.read_bytes(), painted), "The same face twice on a video call. On the left as it usually is.", {
                     "instructions": "Which expression is on the face on the right?",
-                    "criteria": {name: looks for name, (_, _, looks) in FACES.items()}})
+                    "criteria": {name: looks for name, (_, _, looks) in FACES.items() if name != _ALIKE.get(mood)}})
                 if seen["choice"] == mood and seen["confidence"] >= 0.8:
                     found[mood] = painted
                     break
@@ -1809,7 +1825,7 @@ class MotionForgeManager:
                         # A long take gives the camera time to drift. One that did is enough to know that of a portrait.
                         compact = compact or retry_adaptive or any(t["missed"] == "held its framing" for t in recent)
                         # Told to look calm or to smile, a concerned face is filmed changing.
-                        words = _concerned(alternative) if home else alternative
+                        words = _resting(alternative, home) if home else alternative
                         if words not in listening_keys:
                             listening_keys[words] = ensure_ltx_prompt(self._base(), words)
                         if key := listening_keys[words]:

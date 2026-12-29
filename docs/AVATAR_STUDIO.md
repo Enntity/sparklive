@@ -42,7 +42,7 @@ Provide either your own assets or let Glitter generate them on-demand:
    - Upload a recording of one person speaking for 5 to 25 seconds, without music. The page takes any audio file the browser can play and needs no transcript: the engine hears the words itself. The API and the command line take a WAV. **Or**
    - Click **Roll New Voice Seed** to mint fresh synthetic 44.1 kHz voices locally via Drama 3 until you find one you like.
 3. **Calibrate the voice**
-   - Studio keeps the main voice as `warm`. It auditions five moods on new lines and saves the results in the pack. This runs during the build by default. Set `mint_registers` to `false` to skip it.
+   - Studio keeps the main voice as `warm`. It auditions eight moods on new lines and saves the results in the pack. This runs during the build by default. Set `mint_registers` to `false` to skip it.
 4. **Compile & Hot-Register**:
    - Compiles `<slug>_wander_bank.safetensors`, `<slug>_wander_manifest.json`, and `<slug>_voice_ref.json` via `tools/compile_entity_pack.py` and hot-registers the avatar with `/v1/live/register_entity` — **zero server restart required**.
 
@@ -111,6 +111,8 @@ The checks assume a centered portrait at Studio’s 25 fps. Movement is measured
 
 **Moods.** A mood is an excursion from the same face, not a different still. Curious, thoughtful, playful, smiling and excited have one performance each, filmed from the same portrait. A mood plays its performance as it arrives, then rests on the quiet clips like any other, and its accents alternate between its own performance and the warm ones. A gesture or a change of mood that arrives while she rests takes effect within about two seconds: the engine leaves the rest clip through a short bridge chunk. That chunk, like the first chunk of speech, continues from the last frames shown; nothing is crossfaded, because a blend there ghosts the eyes and mouth. One that arrives during an accent waits for it to come home. A full build, eighteen clips, takes about seven minutes on one Spark (six of them filming); "Meet now" skips ahead and the rest is filmed later.
 
+**Feelings of its own.** Sarcastic, angry and upset belong to the avatar, not to the caller's mood, so only its mind can choose them. It picks one as it begins a reply. The scorer, which chooses for a mind that says nothing, is never offered them. Each has a painted face to speak with, and an avatar that is angry or upset also listens that way until its next line. To give them to an avatar made earlier, film `idle-angry` and `idle-upset` in Studio, then run `calibrate-voice`. Until then it speaks them with a direction and the nearest face it has.
+
 **A home with its eyes open.** The home portrait is a frame of a first listening take, the one nearest to the picture you gave. If it was caught in a blink, Studio films another take, three at most. Eyes that look closed in all of them are taken as they are.
 
 **A dream is a new picture.** So a drawn figure gets a face to speak with there too, as the dream begins. It is kept with the dream.
@@ -134,7 +136,7 @@ Speech still begins on the next chunk whatever the idle is doing. When that is m
 
 The main reference sets the speaker's everyday voice. Studio gives a rolled voice four chances to read a plain line in its own voice. A recording keeps the person's own delivery. If the audio encoder is installed the main clip is trimmed and levelled. Calibration starts after that choice.
 
-The `conversational-v1` recipe in `studio/calibration.py` runs for curious, playful, excited, soft and thoughtful. Each mood starts with six seeded readings of a short line from the same main voice. The acting cue goes into the speech request. Only spoken words belong in the reference transcript. Studio compares pitch to that speaker in semitones. It looks for emphasis within the phrase, a lift on questions, or a gentler landing and lower energy for a soft response. It checks the recognized words, pace and voiced audio too.
+The `conversational-v1` recipe in `studio/calibration.py` runs for curious, playful, excited, soft, thoughtful, sarcastic, angry and upset. Each mood starts with six seeded readings of a short line from the same main voice. The acting cue goes into the speech request. Only spoken words belong in the reference transcript. Studio compares pitch to that speaker in semitones. It looks for emphasis within the phrase, a lift on questions, or a gentler landing and lower energy for a soft response. It checks the recognized words, pace and voiced audio too.
 
 Studio tests the top two references on two or three different lines per mood. Every candidate gets the same lines and seeds as the main voice with the cue and any existing reference. The exact codes tested are saved, using the PCM encoder when available or the native tokens otherwise. A failed line rules out that candidate. The ranking weights the average by 80% and the weakest line by 20%. An existing reference within 0.35 points of the best stays. These acoustic scores are heuristics. Listen to the comparisons when a particular performance matters.
 
@@ -161,7 +163,7 @@ A recorded voice is encoded by the engine too (`POST /v1/audio/encode`: a WAV in
   --activate
 ```
 
-An avatar speaks every line from its main reference, with its moods as directions. If its five mood recordings should carry the moods instead, set `"mood_clips": true` under `delivery` in its `<slug>_voice_ref.json`. Mira does: her moods differ more that way. Listen for the speaker changing between moods before you keep it.
+An avatar speaks from its main reference, with its moods as directions. Sarcastic, angry and upset are the exception: a direction barely moves a calm voice there, so those lines are spoken from their own recordings once the voice has been calibrated. If its mood recordings should carry the other moods too, set `"mood_clips": true` under `delivery` in its `<slug>_voice_ref.json`. Mira does: her moods differ more that way. Listen for the speaker changing between moods before you keep it.
 
 For an existing registered avatar, run this on the engine host while the stage is idle. Point `--bank` at the current installed bank in the shared banks directory. The new output directory gets auditions, a portable voice folder and the proposed bank. The command restores the original engine registration after the auditions. It leaves the installed files untouched.
 
@@ -172,7 +174,7 @@ For an existing registered avatar, run this on the engine host while the stage i
   --out-dir ./nova-review --keep excited
 ```
 
-Repeat `--keep` for each approved reference, or omit it to audition all five. To update a local Studio avatar in place use `POST /v1/studio/mint-voices`. The older `mint-voices` export command also runs calibration if a local bank is available. Without a bank it can only export unverified samples.
+Repeat `--keep` for each approved reference, or omit it to audition all of them. To update a local Studio avatar in place use `POST /v1/studio/mint-voices`. The older `mint-voices` export command also runs calibration if a local bank is available. Without a bank it can only export unverified samples.
 
 ---
 

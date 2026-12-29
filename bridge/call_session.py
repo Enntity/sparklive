@@ -61,6 +61,7 @@ from .embodiment import (
     StreamingSentenceSplitter,
     VISION_ATTENTION_CRITERIA,
     VISION_EMOTION_CRITERIA,
+    OWN_TONES,
     REPLY_TONES,
     TONE_TO_DIRECTIVE,
     VOICE_TONE_CRITERIA,
@@ -69,7 +70,7 @@ from .tool_runner import BackgroundTask, BackgroundToolManager, canvas_tool, dre
 from .turn_engine import AtdTurnDetector, HybridFastVAD, TurnEvent
 
 _AUTO_SYNTH_CUE_PREFIX_RE = re.compile(
-    r"^(?:\[(?:warm|curious|playful|teasing|laughs softly|laughs|sarcastic|excited|surprised|softly|thoughtful|sighs)\]\s*)+",
+    r"^(?:\[(?:warm|curious|playful|teasing|laughs softly|laughs|sarcastic|angry|upset|excited|surprised|softly|thoughtful|sighs)\]\s*)+",
     re.I,
 )
 
@@ -189,7 +190,7 @@ class DraftTone:
 
     def write(self, tone: str) -> bool:
         """The mind says itself how it means the reply, which needs no vote."""
-        if tone not in REPLY_TONES and tone != "soft":
+        if tone not in {**REPLY_TONES, **OWN_TONES} and tone != "soft":
             return False
         if self.selected is None:
             self.status, self.choice, self.confidence, self.backend = "ready", _register(tone), 1.0, "mind"
@@ -207,7 +208,7 @@ class DraftTone:
                 # Keep amusement in the voice. A literal laugh is up to the speaker.
                 if self.choice in ("amused", "playful"):
                     self.selected = "playful"
-                elif self.choice in ("excited", "soft", "surprised", "thoughtful", "curious"):
+                elif self.choice in ("excited", "soft", "surprised", "thoughtful", "curious", *OWN_TONES):
                     self.selected = self.choice
                 # Only for a caller who asks, not one who mentions it. Then it lasts until the mood changes.
                 elif self.choice == "whisper" and (self.confidence >= .9 or self.prior == "whisper"):
@@ -1344,7 +1345,8 @@ class VoiceCallBridge:
             return (), ()
         if self._voice_consistency_mode(entity) == "single_reference":
             from studio.delivery import MOODS
-            return (), MOODS
+            # A cue barely moves the main voice to anger, scorn or hurt. Those have recordings of their own.
+            return self.voice_profiles.get(entity, (frozenset(),))[0] & OWN_TONES.keys(), MOODS
         if policy(self.adapter).get("preview") == "draft" and (register_override() or entity not in self.voice_profiles):
             return getattr(self.adapter, "expressive_registers", ()), ()
         return self.voice_profiles.get(entity, ((), ()))
@@ -3267,7 +3269,7 @@ class VoiceCallBridge:
                     # it inherit the preamble's register or the caller's tone.
                     if seg_idx == 0 or after_opening:
                         chosen = plan.holds[0] if plan.holds else plan.voice_register
-                        level = {"playful": .76, "excited": .94, "soft": .18, "curious": .64}.get(chosen, .5)
+                        level = {"playful": .76, "sarcastic": .6, "excited": .94, "angry": .9, "soft": .18, "upset": .3, "curious": .64}.get(chosen, .5)
                         self._tell_engine_energy(self.embodiment.observe_energy(None, level=level))
                     after_opening = role not in ("reply", "result")
                     role = "result" if after_opening else "reply"

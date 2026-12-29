@@ -26,7 +26,7 @@ SparkLive gives any AI a face and a voice you can call from a browser. Make an a
 ## What you get
 
 - **Engine ([Glitter](https://github.com/Enntity/glitter), `:8791`)**: one process holds every model.
-  - **Voice**: Drama 3, 44.1 kHz, six voice registers per avatar (`warm`, `curious`, `playful`, `excited`, `soft`, `thoughtful`) and inline cues such as `[laughs]` and `[whispering]`.
+  - **Voice**: Drama 3, 44.1 kHz, nine voice registers per avatar (`warm`, `curious`, `playful`, `excited`, `soft`, `thoughtful`, `sarcastic`, `angry`, `upset`) and inline cues such as `[laughs]` and `[whispering]`.
   - **Video**: FlashHead 1.3B at 25 fps, lip-synced to the voice, and enlarged from 512 to 1024 pixels by a small network. At rest the avatar plays short filmed clips of itself, never a held photograph.
   - **Ears**: Nemotron 3.5 ASR 0.6B speech recognition in 40 locales, with pitch, loudness and pace measured on the CPU alongside it.
   - **Delivery** uses Q4 Bank 2 for mood and energy on the local Qwen4 profiles. Runtime Lite streams the model's words directly. If the autonomic decision arrives late, the staged voice stays unchanged. The bridge still accepts explicit cues from connected bots.

@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from bridge.embodiment import VOICE_REGISTERS
+
 _delivery = json.loads((Path(__file__).resolve().parents[1] / "bridge" / "call-contract.json").read_bytes())["delivery"]
 RECIPE = _delivery["recipe"]
 SAMPLER = _delivery["sampler"]
-MOODS = frozenset({"playful", "curious", "soft", "thoughtful", "excited"})
+MOODS = frozenset(VOICE_REGISTERS) - {"warm"}
 
 
 class Profile(tuple):

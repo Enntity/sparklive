@@ -12,7 +12,8 @@ import numpy as np
 
 from bridge.call_session import VoiceCallBridge
 from studio import builder
-from studio.calibration import SCRIPTS, calibrate, contour, mint_bank, score
+from studio.calibration import PERFORMED, SCRIPTS, calibrate, contour, mint_bank, score
+from bridge.embodiment import OWN_TONES
 from studio.delivery import Profile, MOODS, RECIPE, SAMPLER, profile
 
 
@@ -54,7 +55,7 @@ class Calibration(unittest.TestCase):
             self.assertEqual(expected_key, f"alex:{key}")
             self.assertFalse(payload["continue_conversation"] or payload["record_history"])
             self.assertTrue(payload["reset_conversation"])
-            self.assertEqual({k: payload[k] for k in SAMPLER}, SAMPLER)
+            self.assertIn({k: payload[k] for k in SAMPLER}, (SAMPLER, {**SAMPLER, **PERFORMED}))
             self.words = payload["input"].split("] ")[-1]
             # The first source wins alone. Only the other carries its stress into both new lines.
             lively = key == "audition1" or payload["seed"] == 9903
@@ -86,7 +87,7 @@ class Calibration(unittest.TestCase):
         self.assertIsNone(score("excited", {**m, "hz": 410}, main))
         self.assertIsNone(score("excited", {**m, "said": .5}, main))
 
-    def test_studio_default_new_avatar_runs_all_five_listening_tests(self):
+    def test_studio_default_new_avatar_runs_every_listening_test(self):
         self.engine()
         root = self.bank.parent
         def face(*a, **kw):
@@ -239,7 +240,13 @@ class PackDirection(unittest.TestCase):
 
     def test_single_reference_keeps_the_speaker_and_directs_automatic_cues(self):
         self.b.config["voice_consistency_mode"] = "single_reference"
-        self.assertEqual(self.b._voice_policy("alex"), ((), MOODS))
+        self.assertEqual(self.b._voice_policy("alex"), (OWN_TONES.keys(), MOODS))
+        self.b.voice_profiles["old"] = Profile((frozenset({"soft"}), frozenset()))  # calibrated before there were these
+        for tone in OWN_TONES:  # a cue barely changes the main voice for these, so they have recordings
+            plan = self.plan("alex", "Oh, great.", explicit_tone=tone)
+            self.assertEqual((plan.voice_register, plan.text), (tone, f"[{tone}] Oh, great."))
+            plan = self.plan("old", "Oh, great.", explicit_tone=tone)
+            self.assertEqual((plan.voice_register, plan.text), ("warm", f"[{tone}] Oh, great."))
         self.b._drama_has_history = True
         self.b._drama_last_register = "warm"
         self.b._drama_last_entity = "alex"

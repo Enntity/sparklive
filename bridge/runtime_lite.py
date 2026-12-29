@@ -9,6 +9,7 @@ from typing import Any
 
 from .adapters import READ_AHEAD_S
 from .call_contract import CONTRACT
+from .embodiment import VOICE_REGISTERS
 from .enntity_runtime import EnntityRuntimeAdapter
 
 
@@ -40,7 +41,7 @@ class LiteAdapter(EnntityRuntimeAdapter):
         # avatars keep their existing anchor even when a cue is present.
         self.expressive_registers = frozenset(
             key.strip() for key in os.environ.get("SPARKLIVE_LITE_REGISTERS", "").split(",")
-        ) & {"playful", "curious", "excited", "soft", "thoughtful"}
+        ) & (set(VOICE_REGISTERS) - {"warm"})
         self.casual = self.autonomic or delivery == "casual"
         super().__init__(
             command=command(),
