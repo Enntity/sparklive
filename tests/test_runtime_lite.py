@@ -280,6 +280,9 @@ class LiteTrust(unittest.TestCase):
 
         def allowed(peer, origin, host="127.0.0.1:8080"):
             return local_session_owner(SimpleNamespace(remote=peer, headers={"Origin": origin}, host=host))
+        for proxy in ("X-Forwarded-For", "Forwarded"):
+            self.assertFalse(local_session_owner(SimpleNamespace(remote="127.0.0.1", host="localhost:8790", headers={
+                "Origin": "http://localhost:8790", proxy: "203.0.113.9"})))
 
         self.assertTrue(allowed("127.0.0.1", "http://127.0.0.1:8080"))
         self.assertTrue(allowed("::1", "https://localhost", "localhost"))

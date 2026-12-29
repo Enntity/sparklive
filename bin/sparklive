@@ -45,6 +45,7 @@ PROFILES = {
     "rtx-96g": {
         "fits": "a 128 GB RTX Spark laptop (96 GiB GPU max: ~92 GiB, whatever it is doing)",
         "windows_gb": 150,
+        "headroom_gib": "0.5",  # everything is loaded already: nothing else will ask for room
         "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale", "qwen4", "qwen-image", "ltx25"],
         "on_demand": ["qwen3-embedding"],
         "description": "Everything loaded at once on a 96 GiB GPU, so a call can paint, film a new gesture or open a scene in seconds: Qwen4-35B-A3B (mind + Bank-2 /v1/systemone), Image 2.1 and LTX 2.5. Embeddings load when asked for.",
@@ -356,6 +357,9 @@ def cmd_up(args: argparse.Namespace) -> int:
     env = os.environ.copy()
     env["SPARKLIVE_BUNDLE"] = bundle
     env["SPARKLIVE_ENTITY"] = args.entity
+    headroom = PROFILES[args.profile].get("headroom_gib", "")
+    if headroom and _setting("SPARKLIVE_HEADROOM_GIB", "4") == "4":  # what .env.example said up to 0.4
+        env["SPARKLIVE_HEADROOM_GIB"] = headroom
     if args.bot_kind:
         env["SPARKLIVE_BOT_KIND"] = args.bot_kind
     if args.bot_url:
@@ -364,7 +368,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         env["SPARKLIVE_BOT_MODEL"] = args.bot_model
     cmd = _compose("up", "-d")
     if args.dry_run:
-        print(f"SPARKLIVE_BUNDLE={bundle} SPARKLIVE_ENTITY={args.entity} " + " ".join(cmd))
+        room = f"SPARKLIVE_HEADROOM_GIB={env['SPARKLIVE_HEADROOM_GIB']} " if env.get("SPARKLIVE_HEADROOM_GIB") else ""
+        print(f"SPARKLIVE_BUNDLE={bundle} SPARKLIVE_ENTITY={args.entity} {room}" + " ".join(cmd))
         return 0
     _needs_docker()
     code = subprocess.call(cmd, env=env)

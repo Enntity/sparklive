@@ -49,6 +49,15 @@ class SparkLiveCli(unittest.TestCase):
             self.assertIn(f" install sparklive-{profile}", sparklive("install", "--profile", profile, "--dry-run").stdout)
             self.assertIn(f"SPARKLIVE_BUNDLE=sparklive-{profile}.json", sparklive("up", "--profile", profile, "--dry-run").stdout)
 
+    def test_the_profile_that_fills_the_gpu_leaves_little_of_it_free(self):
+        def up(profile, **env):
+            return sparklive("up", "--profile", profile, "--dry-run", env={"SPARKLIVE_HEADROOM_GIB": "", **env}).stdout
+
+        self.assertIn("SPARKLIVE_HEADROOM_GIB=0.5", up("rtx-96g"))
+        self.assertIn("SPARKLIVE_HEADROOM_GIB=0.5", up("rtx-96g", SPARKLIVE_HEADROOM_GIB="4"))
+        self.assertIn("SPARKLIVE_HEADROOM_GIB=2", up("rtx-96g", SPARKLIVE_HEADROOM_GIB="2"))
+        self.assertNotIn("HEADROOM", up("presence"))
+
     def test_install_makes_the_folders_it_fills_so_they_are_not_roots(self):
         with tempfile.TemporaryDirectory() as tmp:
             docker = Path(tmp) / "bin" / "docker"  # stands in for docker: this test fetches nothing

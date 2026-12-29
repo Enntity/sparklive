@@ -371,6 +371,8 @@ class SpeculativeDraft:
 
 def local_session_owner(req: web.Request) -> bool:
     """Only a same-origin browser on the loopback listener (including SSH forwarding)."""
+    if any(h in req.headers for h in ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP")):
+        return False  # somebody else's browser, through a proxy on this machine
     try:
         origin = urlsplit(req.headers.get("Origin", ""))
         return (ipaddress.ip_address(req.remote or "").is_loopback and
