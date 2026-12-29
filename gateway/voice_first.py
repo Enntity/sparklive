@@ -10,9 +10,10 @@ class VoiceFirst:
         self._said = Counter()  # pairs of a block that were heard without theirs
         self._late = deque()  # pictures of what was said already
 
-    def came(self, block, pairs) -> None:
+    def came(self, block, pairs) -> bool:
         if self._on:  # or it is the rest of a line that was cut
             self._waiting.extend((block, pair) for pair in pairs)
+        return self._on
 
     def next(self):
         """The voice of the next pair, to be heard over the picture there is."""

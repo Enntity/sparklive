@@ -230,6 +230,8 @@ class PreparedFrame:
     transition_ms: int = 0
     clear_overlay_on_show: bool = False
     new_scene: bool = False  # the first of a dream, or of the way back from one
+    block: int = 0  # of the engine's, when it speaks
+    block_voice: bytes = b""  # on the first pair of a block: all it says
 
     @property
     def picture(self) -> tuple:
@@ -248,6 +250,7 @@ class WsClient:
     send_q: asyncio.Queue
     writer_task: asyncio.Task | None = None
     ahead: bool = False
+    voice_ahead: bool = False  # takes the voice of a block before its pictures
 
     def enqueue(self, is_bytes: bool, payload: bytes | str) -> None:
         if self.ws.closed:
@@ -754,6 +757,8 @@ class GlitterMediaHub:
         self._voice_held = False  # a line is not shown before its turn has come
         self._voice_first = VoiceFirst()
         self._voice_level = self._voice_goes_to = 1.0
+        self._early = deque()  # (block, voice) to be sent as soon as its line is being heard
+        self._sent_early = 0  # the newest block whose voice was sent before its pictures
         self._unshown = 0  # frames the engine sent that an interruption threw away
         self.caller_talks = lambda: False  # the call says so
         self._tail_speaking = False
@@ -1211,8 +1216,14 @@ class GlitterMediaHub:
             await asyncio.sleep(2)
 
     def voice_came(self, block: int, p44: np.ndarray) -> None:
-        self._voice_first.came(block, prepare_frame_slice(
-            None, p44, resample_i16_44k_to_48k(p44), 0, -(-len(p44) // PCM44_SAMPLES_PER_FRAME), True, False, False))
+        pairs = prepare_frame_slice(
+            None, p44, resample_i16_44k_to_48k(p44), 0, -(-len(p44) // PCM44_SAMPLES_PER_FRAME), True, False, False)
+        for pair in pairs:
+            pair.block = block
+        if self._voice_first.came(block, pairs) and self._paired_clock() and not self._has_overlay_media():
+            self._early.append((block, b"".join(pair.pcm44 for pair in pairs)))
+            if self._last_broadcast_was_speaking:
+                self._send_early_voice()
 
     def _voice_alone(self) -> PreparedFrame | None:
         """Her voice for this tick, when its picture is not there in time."""
@@ -1226,6 +1237,8 @@ class GlitterMediaHub:
         """A place has no mouth to match, so there the pictures and the voice each follow on from
         their own kind. The voice starts on the first silent picture that is already queued. It can
         also run ahead of the pictures, which then fill in under it."""
+        for pair in batch:
+            pair.block = block
         if not self._live_world_mode:
             self.frame_q.extend(self._voice_first.arrived(block, batch))
             return
@@ -1411,7 +1424,26 @@ class GlitterMediaHub:
 
     def lower_voice(self, lowered: bool) -> None:
         """Somebody talks over the voice, and whether that is meant to stop it is being decided. Go on softly meanwhile."""
-        self._voice_goes_to = .3 if lowered else 1.0
+        self._set_voice_level(.3 if lowered else 1.0)
+
+    def _set_voice_level(self, level: float) -> None:
+        if level != self._voice_goes_to:
+            for client in self.ws_clients.values():
+                if client.voice_ahead:  # the voice it has already gets softer too
+                    client.enqueue(False, json.dumps({"type": "stream.level", "level": level}))
+        self._voice_goes_to = level
+
+    def _send_early_voice(self) -> None:
+        """A picture is some thirty times the size of its voice. On a slow line her words would wait behind them, with
+        next to nothing in hand to play meanwhile, so the voice of a block leaves as soon as it is there."""
+        while self._early:
+            block, voice = self._early.popleft()
+            if block <= self._sent_early:
+                continue
+            self._sent_early = block
+            for client in self.ws_clients.values():
+                if client.voice_ahead:
+                    client.enqueue(True, struct.pack("<BIBI", 0x04, block, 1, len(voice)) + voice)
 
     def silence_audio_queues(self):
         """Stop the voice at once on barge-in. The studio engine continues from the last frame that
@@ -1463,7 +1495,10 @@ class GlitterMediaHub:
     def _end_speech_playout(self):
         self._voice_held = False
         self._voice_first.clear()
-        self._voice_level = self._voice_goes_to = 1.0
+        self._set_voice_level(1.0)
+        self._voice_level = 1.0
+        self._early.clear()
+        self._sent_early = 0
         self.speaking_hint = False
         self._speech_prefilling = False
         self.force_speech_pulls = 0
@@ -1961,10 +1996,12 @@ class GlitterMediaHub:
                 need_rgb=bool(self.video_subscribers),
             )
             if self._voice_level != 1.0 or self._voice_goes_to != 1.0:
-                pcm44, pkts48 = _at_level(pcm44, pkts48, self._voice_level, self._voice_goes_to)
+                softer, pkts48 = _at_level(pcm44, pkts48, self._voice_level, self._voice_goes_to)
                 self._voice_level = self._voice_goes_to
+            else:
+                softer = pcm44
             if self.echo_guard is not None:
-                self.echo_guard.playback(pcm44)
+                self.echo_guard.playback(softer)
             # Only a stream tick counts. Snapshot and health probes cannot establish display.
             if self._has_overlay_media() and self._overlay_alpha >= 0.5:
                 self._overlay_composited = True
@@ -1986,10 +2023,17 @@ class GlitterMediaHub:
                 self.frame_seq = (self.frame_seq + 1) & 0xFFFFFFFF
                 jpg = out_jpeg
                 legacy_jpg = b"\x01" + jpg
-                legacy_pcm44 = (b"\x02" + pcm44) if pcm44 else None
+                legacy_pcm44 = (b"\x02" + softer) if softer else None
                 pcm48_cat = np.concatenate(pkts48)
                 legacy_pcm48 = (b"\x02" + pcm48_cat.tobytes()) if np.any(pcm48_cat) else None
-                paired_44 = struct.pack("<BIBI", 0x03, self.frame_seq, 1 if is_spk else 0, len(pcm44)) + pcm44 + jpg
+                flags = int(is_spk)
+                if is_spk and frame is not None:
+                    if frame.block_voice and self._paired_clock() and not self._has_overlay_media():
+                        self._early.appendleft((frame.block, frame.block_voice))
+                    self._send_early_voice()
+                    if 0 < frame.block <= self._sent_early:
+                        flags |= 2 | (frame.block & 63) << 2
+                paired_44 = struct.pack("<BIBI", 0x03, self.frame_seq, flags, len(pcm44)) + pcm44 + jpg
 
                 dead = []
                 for ws, client in list(self.ws_clients.items()):
@@ -1997,7 +2041,8 @@ class GlitterMediaHub:
                         dead.append(ws)
                         continue
                     if client.paired:
-                        client.enqueue(True, paired_44)
+                        client.enqueue(True, paired_44 if client.voice_ahead or softer == pcm44 else
+                                       paired_44[:10] + softer + jpg)
                     else:
                         client.enqueue(True, legacy_jpg)
                         p = legacy_pcm44 if client.pcm_rate == SRC_SR else legacy_pcm48
@@ -2350,6 +2395,8 @@ class GlitterMediaHub:
                     need_webrtc,
                     keep_rgb_until,
                 )
+                if is_speaking and head and p44.size:
+                    head[0].block_voice = p44.tobytes() + bytes(-2 * p44.size % (2 * PCM44_SAMPLES_PER_FRAME))
                 if cut_trans_ms > 0 and head:
                     head[0].transition_ms = cut_trans_ms
                     head[0].clear_overlay_on_show = True
@@ -3054,7 +3101,8 @@ def create_app(
 
             session_guard = asyncio.create_task(check_grant())
         client = hub.register_ws_client(ws, pcm_rate=rate, paired=paired)
-        client.ahead = paired and req.query.get("ahead") == "1"
+        client.ahead = paired and req.query.get("ahead") in ("1", "2")
+        client.voice_ahead = client.ahead and req.query["ahead"] == "2"
         print(
             f"[WS] viewer connected from {req.remote} (rate={rate}, paired={paired}, entity={req_entity or 'current'}); ws_viewers={len(hub.ws_clients)}",
             flush=True,

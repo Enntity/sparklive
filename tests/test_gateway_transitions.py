@@ -453,6 +453,56 @@ def test_broadcast_lead_is_bounded_and_a_barge_or_switch_drops_what_was_not_sent
     asyncio.run(scenario())
 
 
+def test_the_voice_of_a_block_leaves_before_its_pictures(monkeypatch):
+    import contextlib
+    import struct
+    from gateway import webrtc_gateway as gateway
+
+    async def scenario():
+        clock = [0.0]
+        monkeypatch.setattr(gateway, "_media_time", lambda: clock[0])
+        hub = GlitterMediaHub("http://127.0.0.1:1")
+        ws, old = (type("Socket", (), {"closed": False})() for _ in range(2))
+        new = hub.ws_clients[ws] = gateway.WsClient(ws, 44100, True, asyncio.Queue(), ahead=True, voice_ahead=True)
+        plain = hub.ws_clients[old] = gateway.WsClient(old, 44100, True, asyncio.Queue(), ahead=True)
+        z = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
+
+        def block(number, count):
+            pairs = [PreparedFrame(None, b"s", b"\1" * 3528, (z, z), True) for _ in range(count)]
+            pairs[0].block_voice = b"\1" * 3528 * count
+            hub._enqueue(pairs, number)
+            hub._broadcast_wake.set()
+
+        def sent(client):
+            got = [client.send_q.get_nowait()[1] for _ in range(client.send_q.qsize())]
+            return [struct.unpack("<BIBI", m[:10])[::2] if isinstance(m, bytes) else m for m in got]
+
+        hub._enqueue([], 69)
+        hub.voice_came(71, np.ones(2 * 1764, np.int16))
+        assert not sent(new), "nothing is heard before its line has begun"
+        task = asyncio.create_task(hub._broadcast_loop())
+        try:
+            block(70, 2)
+            await asyncio.sleep(.01)
+            assert sent(new) == [(4, 1), (4, 1), (3, 3 | 6 << 2), (3, 3 | 6 << 2)]
+            hub.voice_came(72, np.ones(1764, np.int16))
+            assert sent(new) == [(4, 1)], "at once while she speaks"
+            block(71, 2)
+            await asyncio.sleep(.01)
+            assert sent(new) == [(3, 3 | 7 << 2)] * 2, "and only once"
+            hub.lower_voice(True)
+            assert sent(new) == ['{"type": "stream.level", "level": 0.3}']
+            hub.silence_audio_queues()
+            assert sent(new) == ['{"type":"stream.flush"}', '{"type": "stream.level", "level": 1.0}']
+            assert [m for m in sent(plain) if m != '{"type":"stream.flush"}'] == [], "the cut took the rest"
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())
+
+
 def test_after_a_cut_the_next_picture_waits_for_those_sent_ahead(monkeypatch):
     import contextlib
     from gateway import webrtc_gateway as gateway

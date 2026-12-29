@@ -137,6 +137,33 @@ test("an ordered cut clears early audio and leaves the pictures", async t => {
   }
 });
 
+test("the voice of a block plays on when its pictures are late, and is heard once", () => {
+  const client = new SparkLiveClient();
+  let underruns = 0;
+  const starts = [], ctx = client._audioCtx = {
+    state: "suspended", currentTime: 1, createBuffer: (_, n) => ({ duration: n / 44100, getChannelData: () => new Float32Array(n) }),
+    createBufferSource: () => ({ connect() {}, start: at => starts.push(at), stop() {}, disconnect() {} })
+  };
+  const levels = [];
+  client._audioGain = { gain: { setTargetAtTime: to => levels.push(to) } };
+  client.addEventListener("audio.underrun", () => underruns++);
+  const pair = block => client._voiceAt(3 | (block & 63) << 2);
+  client._voiceCame(70, new Int16Array(14 * 1764));
+  client._voiceCame(71, new Int16Array(15 * 1764)); // sound of the next block, before any picture of it
+  assert.equal(starts[0], 1.088);
+  assert.ok(Math.abs(starts[1] - (1.088 + 14 * .04)) < 1e-9, "and it joins on without a gap");
+  ctx.currentTime = 1.4; // the pictures took far longer than the 88 ms in hand
+  for (let i = 0; i < 12; i++) assert.ok(Math.abs(pair(70) - (1.088 + i * .04)) < 1e-9);
+  assert.ok(Math.abs(pair(71) - starts[1]) < 1e-9, "a block that ends early does not shift the next one");
+  assert.equal(client._voiceAt(1), undefined, "a pair whose voice was not sent before brings its own");
+  assert.equal(underruns, 0);
+  client._voiceLevel = .3;
+  client._syncGain();
+  assert.equal(levels.at(-1), .3);
+  client._flushWsAudio();
+  assert.equal(pair(71), undefined, "a cut takes it back");
+});
+
 test("early pairs absorb a 240 ms pause without delaying first playout", () => {
   const client = new SparkLiveClient();
   let underruns = 0;

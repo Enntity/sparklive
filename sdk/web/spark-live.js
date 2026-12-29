@@ -13,6 +13,7 @@
 // a 116 ms interval was followed by two packets within 14 ms. Absorb that
 // burst once at onset so adjacent speech samples stay on the same timeline.
 const PAIRED_AUDIO_LEAD_S = 2 / 25 + 0.008;
+const PAIR_SAMPLES = 44100 / 25;
 
 export class SparkLiveClient extends EventTarget {
   constructor({ url = "", entity = "", mic = false, camera = false, pairedAhead = true, autoGainControl = true, canvas = null } = {}) {
@@ -57,6 +58,8 @@ export class SparkLiveClient extends EventTarget {
     this._audioGain = null;
     this._audioSources = new Set();
     this._nextAudioTime = 0;
+    this._voiceSent = []; // [block, when it plays] of each pair whose voice came before its picture
+    this._voiceLevel = 1;
     this._wsAudioLead = PAIRED_AUDIO_LEAD_S;
     this._volSyncHandler = null;
     this._micCtx = null;
@@ -257,6 +260,7 @@ export class SparkLiveClient extends EventTarget {
       }
     }
     this._audioSources.clear();
+    this._voiceSent = [];
     // The gateway goes on from the last picture it sent. Without the few on
     // hand she would stand still and then jump. Only a long queue is dropped.
     if (this._wsLastVideoPlayAt > this._wsNow() + .5) this._clearWsVideoQueue();
@@ -311,6 +315,49 @@ export class SparkLiveClient extends EventTarget {
     }
     this._nextAudioTime = at + duration;
     return at;
+  }
+
+  /** Her voice is small and a picture is not, so the voice of a block comes first. Its pairs say which it is. */
+  _voiceCame(block, pcm) {
+    const at = this._playPcm(pcm, true);
+    for (let i = 0; i < pcm.length; i += PAIR_SAMPLES) this._voiceSent.push([block & 63, at + i / 44100]);
+  }
+
+  /** When this pair plays, if its voice is there already. */
+  _voiceAt(flags) {
+    if (!(flags & 2)) return undefined;
+    while (this._voiceSent.length && this._voiceSent[0][0] !== flags >> 2) this._voiceSent.shift();
+    return this._voiceSent.shift()?.[1];
+  }
+
+  /** Softer while somebody talks over her, what is here already included. */
+  _syncGain() {
+    if (!this._audioGain) return;
+    const muted = Boolean(this._videoEl && this._videoEl.muted);
+    const vol = this._videoEl && typeof this._videoEl.volume === "number" ? this._videoEl.volume : 1.0;
+    this._audioGain.gain.setTargetAtTime(muted ? 0.0 : vol * this._voiceLevel, this._audioCtx.currentTime, .013);
+    return !muted && vol > 0;
+  }
+
+  _playPcm(pcm, isSpeaking) {
+    const ctx = this._audioCtx;
+    const audible = this._syncGain();
+    const ab = ctx.createBuffer(1, pcm.length, 44100);
+    const ch = ab.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768.0;
+    const src = ctx.createBufferSource();
+    src.buffer = ab;
+    src.connect(this._audioGain);
+    const playAt = this._schedulePairedAudio(ctx.currentTime, ab.duration);
+    src.start(playAt);
+    if (ctx.state === "running" && audible && isSpeaking && !this._wsSpeechActive) {
+      this._playoutSerial = (this._playoutSerial || 0) + 1;
+      this._reportPlayout(ctx, playAt, performance.now(), this._playoutSerial);
+    }
+    this._wsSpeechActive = isSpeaking;
+    this._audioSources.add(src);
+    src.onended = () => this._audioSources.delete(src);
+    return playAt;
   }
 
   _schedulePairedIdle(now) {
@@ -465,12 +512,7 @@ export class SparkLiveClient extends EventTarget {
     if (AudioCtx) {
       const ctx = new AudioCtx({ sampleRate: 44100 });
       const gain = ctx.createGain();
-      const syncGain = () => {
-        if (!this._audioGain) return;
-        const muted = Boolean(this._videoEl && this._videoEl.muted);
-        const vol = this._videoEl && typeof this._videoEl.volume === "number" ? this._videoEl.volume : 1.0;
-        this._audioGain.gain.value = muted ? 0.0 : vol;
-      };
+      const syncGain = () => this._syncGain();
       // Route WebAudio directly to `ctx.destination` in ws-paired mode (avoids Chrome's hidden
       // 60-120 ms `createMediaStreamDestination -> <video>` audio delay that caused A/V desync!).
       gain.connect(ctx.destination);
@@ -500,7 +542,7 @@ export class SparkLiveClient extends EventTarget {
     }
 
     const entQ = this.entity ? `&entity=${encodeURIComponent(this.entity)}` : "";
-    const ahead = this.pairedAhead ? "&ahead=1" : "";
+    const ahead = this.pairedAhead ? "&ahead=2" : "";
     const ws = new WebSocket(this._wsUrl(`/ws/stream?paired=1&pcm_rate=44100${entQ}${ahead}`));
     ws.binaryType = "arraybuffer";
     this.streamWs = ws;
@@ -527,11 +569,17 @@ export class SparkLiveClient extends EventTarget {
         this._playoutSerial = (this._playoutSerial || 0) + 1;
         return;
       }
+      if (typeof ev.data === "string" && ev.data.startsWith('{"type": "stream.level"')) {
+        this._voiceLevel = JSON.parse(ev.data).level;
+        this._syncGain();
+        return;
+      }
       if (!(ev.data instanceof ArrayBuffer)) return;
       const buf = ev.data;
       if (buf.byteLength < 10) return;
       const view = new DataView(buf);
-      if (view.getUint8(0) !== 0x03) return;
+      const alone = view.getUint8(0) === 0x04;
+      if (!alone && view.getUint8(0) !== 0x03) return;
       const flags = view.getUint8(5);
       const isSpeaking = Boolean(flags & 1);
       const pcmLen = view.getUint32(6, true);
@@ -542,34 +590,18 @@ export class SparkLiveClient extends EventTarget {
       this._wsDropSpeakingUntilIdle = cut;
 
       const ctx = this._audioCtx;
-      const ctxRunning = Boolean(ctx && ctx.state === "running");
       if (pcmLen > 0 && ctx && ctx.state === "suspended") {
         ctx.resume?.().catch(() => {});
+      }
+      if (alone) {
+        if (!cut && ctx && this._audioGain) this._voiceCame(view.getUint32(1, true), new Int16Array(buf, 10, pcmLen >> 1));
+        return;
       }
       const now = this._wsNow();
       let playAt = now;
 
       if (pcmLen > 0 && !cut && ctx && this._audioGain) {
-        const muted = Boolean(this._videoEl && this._videoEl.muted);
-        const vol = this._videoEl && typeof this._videoEl.volume === "number" ? this._videoEl.volume : 1.0;
-        this._audioGain.gain.value = muted ? 0.0 : vol;
-        const nSamples = pcmLen >> 1;
-        const i16 = new Int16Array(buf, 10, nSamples);
-        const ab = ctx.createBuffer(1, nSamples, 44100);
-        const ch = ab.getChannelData(0);
-        for (let i = 0; i < nSamples; i++) ch[i] = i16[i] / 32768.0;
-        const src = ctx.createBufferSource();
-        src.buffer = ab;
-        src.connect(this._audioGain);
-        playAt = this._schedulePairedAudio(ctx.currentTime, ab.duration);
-        src.start(playAt);
-        if (ctxRunning && !muted && vol > 0 && isSpeaking && !this._wsSpeechActive) {
-          this._playoutSerial = (this._playoutSerial || 0) + 1;
-          this._reportPlayout(ctx, playAt, performance.now(), this._playoutSerial);
-        }
-        this._wsSpeechActive = isSpeaking;
-        this._audioSources.add(src);
-        src.onended = () => this._audioSources.delete(src);
+        playAt = this._voiceAt(flags) ?? this._playPcm(new Int16Array(buf, 10, pcmLen >> 1), isSpeaking);
       } else {
         this._wsSpeechActive = false;
         playAt = this._schedulePairedIdle(now);
