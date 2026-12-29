@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from bridge.call_session import mount_bridge_routes
-from bridge.enntity_runtime import COMMAND_ENV, EnntityRuntimeAdapter, avatar_action_to_event
+from bridge.enntity_runtime import COMMAND_ENV, CONTRACT, EnntityRuntimeAdapter, avatar_action_to_event
 from bridge.minds import MindStore, adapter_config_for, mount_mind_routes
 
 # A stand-in for `enn acp`: newline-delimited JSON-RPC on stdio. It records what it is sent.
@@ -100,7 +100,7 @@ class EnntityRuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         )
         try:
             events = await self._turn(
-                adapter, "Do you remember me?", system_hint="They sound tired.",
+                adapter, "Do you remember me?", system_hint="They sound tired.", scene="a quiet beach", gesture={"name": "bow", "learned": False},
                 history=[{"role": "user", "content": "a client-side history must not be sent"}],
             )
         finally:
@@ -122,7 +122,11 @@ class EnntityRuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         prompt = next(m for m in got if m.get("method") == "session/prompt")["params"]
         self.assertEqual(prompt["prompt"], [{"type": "text", "text": "Do you remember me?"}])
         self.assertEqual(prompt["_meta"]["sparklive/delivery"], "They sound tired.")
+        self.assertEqual(prompt["_meta"]["sparklive/scene"], "a quiet beach")
+        self.assertEqual(prompt["_meta"]["sparklive/gesture"], {"name": "bow", "learned": False})
         self.assertNotIn("client-side history", json.dumps(got))
+        self.assertNotIn("sparklive/lull", prompt["_meta"])
+        self.assertEqual(adapter._there(lull=4.2), {"sparklive/lull": 4.2})
         permission = next(m for m in got if m.get("id") == 900)
         self.assertEqual(permission["result"]["outcome"]["outcome"], "cancelled")
 
@@ -136,10 +140,28 @@ class EnntityRuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.rt.script.write_text(FAKE_AGENT.replace('"voiceTransport": True', '"voiceTransport": True, "voicePreview": True'))
         adapter = EnntityRuntimeAdapter(command=self.rt.command, token="tok-1")
         try:
-            self.assertEqual(await adapter.preview("Hi!"), {"text": "Hello."})
+            up = {"place": "beside", "items": [{"id": "tea", "kind": "markdown"}]}
+            self.assertEqual(await adapter.preview("Hi!", turn_id="t1", canvas=up, scene="a beach"), {"text": "Hello."})
+            asked = next(m for m in self.rt.received() if m.get("method") == "enntity/voice/preview")
+            # What it sees now is what it is told with the turn, or its reply would have to be made again.
+            self.assertEqual(asked["params"]["_meta"], {"enntity/turnId": "t1", "sparklive/scene": "a beach", "enntity/canvas": up})
             self.assertFalse(any(m.get("method") == "session/prompt" for m in self.rt.received()))
         finally:
             await adapter.close()
+
+    async def test_what_the_mind_says_of_its_own_accord_is_not_part_of_a_turn(self):
+        aside = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": ""},
+                 "_meta": {"enntity/unprompted": {"version": 1, "text": " Look, snow! ", "tone": "excited"}}}
+        thought = 'update({"sessionUpdate": "agent_thought_chunk"'
+        self.rt.script.write_text(FAKE_AGENT.replace(thought, f"update({aside!r}); {thought}"))
+        adapter, said = EnntityRuntimeAdapter(command=self.rt.command, token="tok-1"), []
+        adapter.on_unprompted = lambda *what: said.append(what)
+        try:
+            events = await self._turn(adapter, "hello")
+        finally:
+            await adapter.close()
+        self.assertEqual(said, [("Look, snow!", "excited")])
+        self.assertNotIn("snow", str(events))
 
     async def test_one_connection_serves_many_turns(self):
         adapter = EnntityRuntimeAdapter(command=self.rt.command, token="tok-1")
@@ -166,6 +188,34 @@ class EnntityRuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e.kind for e in events], ["turn_end"])
         self.assertIn("session/cancel", [m.get("method") for m in self.rt.received()])
 
+    async def test_a_request_waits_for_the_one_it_replaces_to_close(self):
+        adapter = EnntityRuntimeAdapter(command=self.rt.command, token="tok-1")
+        cancel = asyncio.Event()
+        try:
+            first = asyncio.create_task(self._turn(adapter, "slow one", cancel_event=cancel))
+            await asyncio.sleep(0.4)
+            cancel.set()
+            events = await asyncio.wait_for(self._turn(adapter, "make me a picture"), timeout=5)
+            await first
+        finally:
+            await adapter.close()
+        self.assertNotIn("error", [e.kind for e in events])
+        self.assertIn("Hey you. ", [e.text for e in events])
+
+    async def test_a_mind_that_keeps_the_call_is_told_what_was_heard_of_a_reply(self):
+        for exclusive in (True, False):
+            adapter = EnntityRuntimeAdapter(command=self.rt.command, token="tok-1")
+            try:
+                await self._turn(adapter, "hi")
+                adapter.policy = {**adapter.policy, "exclusive": exclusive}
+                await adapter.note_heard("Hey you. I")
+            finally:
+                await adapter.close()
+        sent = self.rt.received()
+        turn = next(m for m in sent if m.get("method") == "session/prompt")["params"]["_meta"][CONTRACT["turn"]]
+        self.assertEqual([m["params"]["_meta"] for m in sent if m.get("method") == "session/cancel"],
+                         [{CONTRACT["turn"]: turn, "sparklive/heard": "Hey you. I"}])
+
     async def test_refused_login_and_missing_runtime_read_as_errors(self):
         adapter = EnntityRuntimeAdapter(command=self.rt.command, token="wrong")
         try:
@@ -184,9 +234,56 @@ class EnntityRuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
     def test_avatar_actions_map_to_mood_and_gesture(self):
         self.assertEqual(avatar_action_to_event({"action": "emotion", "name": "Smile"}).mood, "smile")
         self.assertEqual(avatar_action_to_event({"action": "gesture", "name": "wave"}).gesture, "wave")
+        dream = avatar_action_to_event({"action": "dream", "name": "me", "description": "On the moon."})
+        self.assertEqual((dream.scene, dream.text), ("me", "On the moon."))
+        forgotten = avatar_action_to_event({"action": "forget", "name": "bow"})
+        self.assertEqual((forgotten.kind, forgotten.gesture), ("forget", "bow"))
         self.assertIsNone(avatar_action_to_event({"action": "none", "name": "x"}))
         self.assertIsNone(avatar_action_to_event({"action": "message", "name": "hello-clip"}))
         self.assertIsNone(avatar_action_to_event("nod"))
+
+
+class SeeingTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.rt = _FakeRuntime()
+
+    async def turn(self, script=FAKE_AGENT, look=None, exclusive=True):
+        self.rt.script.write_text(script)
+        adapter = EnntityRuntimeAdapter(command=self.rt.command, token="tok-1")
+        adapter.policy["exclusive"], adapter.on_look = exclusive, look
+        try:
+            [_ async for _ in adapter.stream_turn("Hi", snapshot_b64="data:image/jpeg;base64,QUJD")]
+            await asyncio.sleep(0.05)
+        finally:
+            await adapter.close()
+        sent = self.rt.received()
+        return next(m for m in sent if m.get("method") == "session/prompt")["params"]["prompt"][1:], sent
+
+    async def test_a_picture_goes_to_whoever_can_see_it(self):
+        """Runtime Lite takes one caller at a time, and was never sent what their camera shows."""
+        picture = [{"type": "image", "mimeType": "image/jpeg", "data": "QUJD"}]
+        self.assertEqual((await self.turn())[0], [])
+        self.rt.log.unlink()
+        self.assertEqual((await self.turn(exclusive=False))[0], picture)
+        self.rt.log.unlink()
+        sees = FAKE_AGENT.replace('"protocolVersion": 1,', '"protocolVersion": 1, "agentCapabilities": {"promptCapabilities": {"image": True}},')
+        self.assertEqual((await self.turn(sees))[0], picture)
+
+    async def test_a_mind_can_look_at_its_own_picture(self):
+        asks = lambda session: FAKE_AGENT.replace("session/request_permission", "enntity/perception/snapshot").replace(
+            '"params": {"sessionId": "s1"}})', f'"params": {{"sessionId": "{session}", "camera": "self"}}}})')
+        looked = []
+
+        async def look(of_itself):
+            looked.append(of_itself)
+            return "TUU="
+
+        for session, answer in (("s1", {"ok": True, "jpegBase64": "TUU="}), ("other", {"ok": False, "cameraOff": True})):
+            _, sent = await self.turn(asks(session), look)
+            self.assertEqual(sent[0]["params"]["clientCapabilities"]["enntity/perception/snapshot"], 1)
+            self.assertEqual(next(m for m in sent if m.get("id") == 900)["result"], answer)
+            self.rt.log.unlink()
+        self.assertEqual(looked, [True])
 
 
 class RuntimeMindHttpTests(AioHTTPTestCase):
@@ -253,6 +350,8 @@ class RuntimeMindHttpTests(AioHTTPTestCase):
             "standard": [
                 {"id": "nod", "category": "gesture", "status": "ready"},
                 {"id": "wave", "category": "gesture", "status": "missing"},
+                {"id": "sip", "category": "special", "status": "ready", "work": "drinks coffee"},
+                {"id": "jot", "category": "special", "status": "missing", "work": "writes in a notebook"},
                 {"id": "smile", "category": "emotion", "status": "ready"},
             ],
             "custom": [{"id": "salute", "category": "gesture", "status": "ready"}],
@@ -267,6 +366,7 @@ class RuntimeMindHttpTests(AioHTTPTestCase):
         self.assertEqual(shown["avatar"]["displayName"], "Vela")
         self.assertEqual(shown["avatar"]["gestures"], ["nod", "salute"])
         self.assertEqual(shown["avatar"]["emotions"], ["smile"])
+        self.assertEqual(shown["avatar"]["working"], {"sip": "drinks coffee"})
         self.assertIn("thoughtful", shown["avatar"]["idleMoods"])
 
     def test_the_environment_token_stays_with_the_local_runtime(self):

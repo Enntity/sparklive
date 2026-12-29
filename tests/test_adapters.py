@@ -96,7 +96,7 @@ class ClaudeCodeSession(unittest.IsolatedAsyncioTestCase):
 class ClaudeOverTheApi(unittest.IsolatedAsyncioTestCase):
     """A spoken reply wants its first word now, and thinking is paid for out of the reply's token cap."""
 
-    async def asked(self, model: str) -> dict:
+    async def asked(self, model: str, **turn) -> dict:
         seen: list[dict] = []
 
         async def messages(req: web.Request) -> web.Response:
@@ -111,7 +111,7 @@ class ClaudeOverTheApi(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(server.close)
         bot = AnthropicSSEAdapter(api_key="sk-test", model=model, base_url=str(server.make_url("")), max_tokens=220)
         self.addAsyncCleanup(bot.close)
-        self.assertEqual([ev.kind for ev in [ev async for ev in bot.stream_turn("hello")]], ["text_delta", "turn_end"])
+        self.assertEqual([ev.kind for ev in [ev async for ev in bot.stream_turn("hello", **turn)]], ["text_delta", "turn_end"])
         return seen[0]
 
     async def test_thinking_is_turned_off_the_way_each_model_accepts(self):
@@ -124,6 +124,18 @@ class ClaudeOverTheApi(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("thinking", opus)
         self.assertEqual(opus["output_config"], {"effort": "low"})
         self.assertGreater(opus["max_tokens"], 220)
+
+    async def test_a_gesture_made_without_a_word_is_remembered_as_done(self):
+        call = {"id": "toolu_1", "name": "gesture", "arguments": {"name": "thumbs-up"}}
+        past = [{"role": "user", "content": "Thumbs up?"}, {"role": "assistant", "content": "", "did": [call]}]
+        sent = await self.asked("claude-haiku-5-5", history=past, tools=[{"name": "gesture"}])
+        self.assertEqual(sent["messages"], [
+            {"role": "user", "content": "Thumbs up?"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "gesture", "input": {"name": "thumbs-up"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1"}]},
+            {"role": "user", "content": "hello"}])
+        # The API takes no such call from a request that has no tools.
+        self.assertEqual([m["content"] for m in (await self.asked("claude-haiku-5-5", history=past))["messages"]], ["Thumbs up?", "hello"])
 
     async def test_another_makers_model_on_this_api_is_sent_nothing_it_may_not_know(self):
         other = await self.asked("some-other-model")

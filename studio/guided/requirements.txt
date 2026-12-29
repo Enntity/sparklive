@@ -1,0 +1,10 @@
+# Install an appropriate CUDA-enabled torch separately. See docs/GUIDED_MOTION.md.
+av==19.1.0
+colour-science==0.4.7
+einops==0.8.2
+numpy==2.5.5
+onnxruntime==1.32.0
+opencv-python-headless==5.1.0.95
+pillow==13.0.0
+safetensors==0.8.0
+scipy==1.18.1

@@ -25,15 +25,17 @@ def sparklive(*args: str, env: dict | None = None, check: bool = True) -> subpro
 
 
 class SparkLiveCli(unittest.TestCase):
-    def test_install_fetches_the_profiles_bundle_and_then_the_starter_avatar(self):
-        packs, avatars = [line for line in sparklive("install", "--profile", "compact", "--dry-run").stdout.splitlines()]
+    def test_install_fetches_the_profiles_bundle_and_then_the_starter_avatars(self):
+        packs, *avatars = [line for line in sparklive("install", "--profile", "compact", "--dry-run").stdout.splitlines()]
         self.assertTrue(packs.endswith(" install sparklive-compact"), packs)
-        self.assertIn(" install-avatar hf:Enntity/", avatars)
-        for line in (packs, avatars):
+        self.assertEqual(len(avatars), 2)
+        for line in avatars:
+            self.assertRegex(line, r" install-avatar hf:Enntity/SparkLive-Starter-(Vela|Mira)@[0-9a-f]{40}$")
+        for line in (packs, *avatars):
             self.assertIn("run --rm --user ", line)  # what lands belongs to whoever ran it, not to root
             self.assertIn("docker-compose.yml", line)
 
-    def test_install_can_leave_the_starter_avatar_out(self):
+    def test_install_can_leave_the_starter_avatars_out(self):
         self.assertEqual(len(sparklive("install", "--no-starter", "--dry-run").stdout.splitlines()), 1)
 
     def test_install_defaults_to_the_profile_that_up_starts(self):
@@ -46,6 +48,15 @@ class SparkLiveCli(unittest.TestCase):
             self.assertIn(f"bundle=sparklive-{profile}.json", listed)
             self.assertIn(f" install sparklive-{profile}", sparklive("install", "--profile", profile, "--dry-run").stdout)
             self.assertIn(f"SPARKLIVE_BUNDLE=sparklive-{profile}.json", sparklive("up", "--profile", profile, "--dry-run").stdout)
+
+    def test_the_profile_that_fills_the_gpu_leaves_little_of_it_free(self):
+        def up(profile, **env):
+            return sparklive("up", "--profile", profile, "--dry-run", env={"SPARKLIVE_HEADROOM_GIB": "", **env}).stdout
+
+        self.assertIn("SPARKLIVE_HEADROOM_GIB=0.5", up("rtx-96g"))
+        self.assertIn("SPARKLIVE_HEADROOM_GIB=0.5", up("rtx-96g", SPARKLIVE_HEADROOM_GIB="4"))
+        self.assertIn("SPARKLIVE_HEADROOM_GIB=2", up("rtx-96g", SPARKLIVE_HEADROOM_GIB="2"))
+        self.assertNotIn("HEADROOM", up("presence"))
 
     def test_install_makes_the_folders_it_fills_so_they_are_not_roots(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -98,6 +109,17 @@ class SparkLiveCli(unittest.TestCase):
             self.assertNotIn("needs a mind", sparklive("up", "--profile", "rtx-64g", env=env).stdout)
             self.assertIn("needs a mind", sparklive("up", "--profile", "rtx-32g", env=env).stdout)
             self.assertNotIn("needs a mind", sparklive("up", "--bot-kind", "claude-code", env=env).stdout)  # it has one
+
+            # Under Windows, what the GPU holds counts against a limit Windows sets. Linux is killed at it.
+            self.assertNotIn("page file", sparklive("up", "--profile", "rtx-96g", env=env).stdout)
+            windows = Path(tmp) / "powershell.exe"
+            for limit_kb, warned in (("128450000\r\n", True), ("166195700\r\n", False), ("no answer", False)):
+                windows.write_text(f"#!/bin/sh\nprintf '{limit_kb}'\n")
+                windows.chmod(0o755)
+                for command in ("install", "up"):
+                    said = sparklive(command, "--profile", "rtx-96g", env=env).stdout
+                    self.assertEqual("page file" in said, warned, (command, limit_kb))
+                self.assertNotIn("page file", sparklive("up", "--profile", "compact", env=env).stdout)
 
     def test_up_gives_the_https_address_the_gateway_really_opened(self):
         """Not the one in the settings: another program may hold that port, and then there is none."""

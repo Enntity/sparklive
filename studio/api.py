@@ -17,15 +17,13 @@ from typing import Any, Callable
 
 from aiohttp import web
 
+from .backdrop import edit_portrait, make_real
 from .builder import (
     adopt_shipped_avatars,
     can_clone_voice,
     DEFAULT_VOICE_SEED_TEXT,
-    MOTION_CLIP_SPECS,
-    PORTRAIT_VARIATIONS,
     VOICE_STYLE_PRESETS,
     build_avatar_pack,
-    generate_local_motion_clips,
     generate_portrait,
     list_studio_avatars,
     mint_expressive_voice_registers,
@@ -84,7 +82,8 @@ def mount_studio_routes(
     packs_root: Path | None = None,
     banks_dir: Path | None = None,
     is_live_active: Callable[[], bool] | None = None,
-    protected_packs=frozenset(),
+    registry=None,
+    hidden=(),
 ) -> None:
     repo_root = Path(__file__).resolve().parent.parent
     eff_packs = Path(packs_root or os.environ.get("SPARKLIVE_PACKS_DIR") or (repo_root / "avatars")).resolve()
@@ -102,8 +101,11 @@ def mount_studio_routes(
 
     profiles = app[DELIVERY_KEY] = {}
 
+    motion_mgr.registry = registry
+
     def require_editable(slug):
-        if slug in protected_packs:
+        """A registered avatar stays as approved. It only learns gestures, which the motion manager sees to."""
+        if motion_mgr.locked(slug):
             raise web.HTTPConflict(text="Registered avatar. Install an approved pack release")
 
     def refresh_voice(slug):
@@ -192,7 +194,6 @@ def mount_studio_routes(
     async def api_delete_motion(req: web.Request) -> web.Response:
         """Delete one clip of an avatar. A standard clip can be made again."""
         slug = slugify_avatar(req.match_info["slug"])
-        require_editable(slug)
         answer = await asyncio.get_running_loop().run_in_executor(
             None, motion_mgr.remove_clip, slug, req.match_info["clip_id"]
         )
@@ -208,7 +209,7 @@ def mount_studio_routes(
             adopt_avatars()
             avatars = list_studio_avatars(eff_packs, eff_banks)
             register_forgotten_avatars(engine_url.rstrip("/"), avatars, eff_banks)
-            return avatars, can_clone_voice(engine_url)
+            return [avatar for avatar in avatars if avatar["slug"] not in hidden], can_clone_voice(engine_url)
 
         # copying a starter avatar's files and registering it can take seconds: not on the loop that carries live calls
         avatars, can_record = await asyncio.get_running_loop().run_in_executor(None, avatars_here)
@@ -232,6 +233,28 @@ def mount_studio_routes(
                 ],
             }
         )
+
+    async def api_backdrop(req: web.Request) -> web.Response:
+        if is_live_active is not None and is_live_active():
+            return web.json_response({"ok": False, "error": "Please wait until the call ends."}, status=409)
+        try:
+            body = await req.json()
+            if not isinstance(body, dict) or not body.get("portrait_b64"):
+                raise ValueError("Select a portrait first")
+            raw = _decode_b64_payload(body["portrait_b64"])
+            seed = int(body.get("seed") or 0)
+            if body.get("real"):
+                edited, seed = await asyncio.to_thread(make_real, engine_url, raw, seed)
+            else:
+                edited, seed = await asyncio.to_thread(edit_portrait, engine_url, raw, str(body.get("color", "charcoal")), seed)
+        except (ValueError, TypeError) as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error": "Could not edit the portrait. Check the local image model."},
+                status=502,
+            )
+        return web.json_response({"ok": True, "seed": seed, "image_b64": base64.b64encode(edited).decode("ascii")})
 
     async def api_generate_portrait(req: web.Request) -> web.Response:
         try:
@@ -294,27 +317,24 @@ def mount_studio_routes(
 
         loop = asyncio.get_running_loop()
         rng = random.SystemRandom()
-        var_offset = rng.randint(0, len(PORTRAIT_VARIATIONS) - 1)
         generated = 0
         with tempfile.TemporaryDirectory(prefix="sparklive-portraits-") as td:
             for idx in range(count):
                 if req.transport is None or req.transport.is_closing():
                     break
                 out_png = Path(td) / f"portrait_{idx}.png"
-                variation = PORTRAIT_VARIATIONS[(var_offset + idx) % len(PORTRAIT_VARIATIONS)]
                 seed = rng.randint(1, 2_147_483_646)
                 t0 = time.monotonic()
                 try:
                     res = await loop.run_in_executor(
                         None,
-                        lambda p=out_png, v=variation, sd=seed: generate_portrait(
+                        lambda p=out_png, sd=seed: generate_portrait(
                             engine_url,
                             prompt,
                             p,
                             flux2_pack_path=flux2_pack,
                             size=size,
                             seed=sd,
-                            variation=v,
                         ),
                     )
                     img_b64 = base64.b64encode(out_png.read_bytes()).decode("ascii")
@@ -459,6 +479,8 @@ def mount_studio_routes(
     def build(body: dict[str, Any], name: str, portrait: bytes | None, voice_wav: bytes | None, on_progress=None):
         """Build the avatar a request describes. While it is written, it is not deleted."""
         slug = slugify_avatar(name)
+        if body.get("reference", "auto") not in ("auto", "source"):
+            raise ValueError("Expected reference to be auto or source")
         building.add(slug)
         try:
             avatar = build_avatar_pack(
@@ -476,6 +498,7 @@ def mount_studio_routes(
                 mint_registers=bool(body.get("mint_registers", True)),
                 calibration_guard=idle,
                 generate_motion=bool(body.get("generate_motion", False)),
+                motion_reference=body.get("reference", "auto") == "auto",
                 compile_bank=bool(body.get("compile_bank", True)),
                 register_live=bool(body.get("register_live", True)),
                 activate=bool(body.get("activate", True)),
@@ -700,6 +723,7 @@ def mount_studio_routes(
                     break
                 if showing(now_on):
                     out["playing"] = True
+                    motion_mgr.played(str(now_on.get("entity") or ""), cid)
                     break
                 if now_on.get("state") == "speaking":  # the engine holds the clip until the speech is over
                     out["waiting"] = "speaking"
@@ -723,11 +747,12 @@ def mount_studio_routes(
         except Exception:
             return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
         slug = slugify_avatar(str(body.get("entity") or body.get("slug") or ""))
-        require_editable(slug)
         if not slug:
             return web.json_response({"ok": False, "error": "entity slug is required"}, status=400)
         clip_ids = body.get("clips") if isinstance(body.get("clips"), list) else None
         custom_clips = body.get("custom_clips") if isinstance(body.get("custom_clips"), list) else None
+        if clip_ids or not custom_clips:
+            require_editable(slug)
         tier = str(body.get("tier") or "core").strip().lower()
         only_missing = bool(body.get("only_missing", False))
         force = bool(body.get("force", False))
@@ -808,6 +833,7 @@ def mount_studio_routes(
     app.router.add_post("/v1/live/motion_clips/ensure", api_ensure_motions)
     app.router.add_post("/v1/videos/avatar", api_render_avatar_video)
     app.router.add_post("/v1/videos/compose", api_compose_open_video)
+    app.router.add_post("/v1/studio/backdrop", api_backdrop)
     app.router.add_post("/v1/studio/generate-portrait", api_generate_portrait)
     app.router.add_post("/v1/studio/generate-portraits-stream", api_generate_portraits_stream)
     app.router.add_post("/v1/studio/roll-voice", api_roll_voice)

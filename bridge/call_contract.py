@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
@@ -10,12 +12,17 @@ import os
 import re
 import secrets
 import stat
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
+
+import aiohttp
 
 CONTRACT = json.loads(Path(__file__).with_name("call-contract.json").read_text())
 HELLO = CONTRACT["hello"]
+PRIVATE_CALL = "sparklive_private_call"  # on a request that came in by the private door: whether it may go on
 
 
 def _check(value):
@@ -53,6 +60,7 @@ class Binding:
     key: bytes = field(repr=False)
     route: str = ""
     digest: str = ""
+    kept: bool = True  # in the ledger, and its avatar pinned with it
 
     def route_check(self, mode, url, command):
         _check(mode == "runtime" and (not url or url.startswith("wss://")))
@@ -75,10 +83,54 @@ class Binding:
             _check(hello.get(k) == offer[k])
         _check(hmac.compare_digest(self.proof("runtime", offer["nonce"], offer["issued"]),
                                    str(hello.get("proof", ""))))
-        policy = CONTRACT["policy"]["session" if self.kind == "lite" else "persistent"]
-        _check(hello.get("preview") in (policy["preview"], "none"))
-        for k in ("exclusive", "callerNotes", "sessionTools", "disconnect", "retainTranscript"):
-            _check(hello.get(k) == policy[k])
+        _keeps(hello, CONTRACT["policy"]["session" if self.kind == "lite" else "persistent"])
+
+
+def _keeps(hello, policy):
+    _check(hello.get("preview") in (policy["preview"], "none"))
+    for k in ("exclusive", "callerNotes", "sessionTools", "disconnect", "retainTranscript"):
+        _check(hello.get(k) == policy[k])
+
+
+class Caller:
+    """The avatar's own Runtime, reached through the app of whoever is calling it: the app is signed in
+    there, and the avatar answered its call. The door they came in by knows the app and the avatar, so this
+    stands in for a Binding with no key, and for the socket to the Runtime as well."""
+
+    kind, kept = "full", True
+
+    def __init__(self, pack, tell):
+        self.pack, self._tell, self.closed = pack, tell, True
+
+    def route_check(self, *_):
+        pass
+
+    def offer(self):
+        return {"version": CONTRACT["version"]}
+
+    def verify(self, offer, meta):
+        hello = meta.get(HELLO)
+        _check(isinstance(hello, dict) and hello.get("version") == offer["version"])
+        _keeps(hello, CONTRACT["policy"]["persistent"])
+
+    def join(self):
+        self._frames, self.closed = asyncio.Queue(), False
+        return self
+
+    def heard(self, frame):
+        if not self.closed and isinstance(frame, dict):
+            self._frames.put_nowait(json.dumps(frame))
+
+    async def send_str(self, line):
+        await self._tell(line)
+
+    async def close(self):
+        self.closed = True
+        self._frames.put_nowait(None)
+
+    async def __aiter__(self):
+        while (line := await self._frames.get()) is not None:
+            yield SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=line)
 
 
 def route_digest(url, command):
@@ -90,6 +142,7 @@ class Registry:
     def __init__(self, state):
         self.root = Path(os.environ.get("SPARKLIVE_RUNTIME_BINDINGS") or Path(state) / "runtime-identities")
         self.bound = {}
+        self._passing = {}
         if os.environ.get("SPARKLIVE_RUNTIME_BINDINGS"):
             _check(self.root.is_dir())
         for pin in self.root.glob("*.pin"):
@@ -105,7 +158,7 @@ class Registry:
         _check(hashlib.sha256(_bytes(value)).hexdigest() == pin["digest"])
         _check(value["version"] == CONTRACT["version"] and value["pack"] == pack)
         _check(value["kind"] in ("full", "lite") and re.fullmatch(r"[A-Za-z0-9_.@-]{1,128}", value["subject"]))
-        _check(not any(b.subject == value["subject"] for b in self.bound.values()))
+        _check(not any(b.subject == value["subject"] and b.pack != pack for b in self.bound.values()))
         _check(re.fullmatch("[a-f0-9]{64}", value["key"]))
         self.bound[pack] = Binding(value["kind"], value["subject"], pack, path.resolve(),
                                    bytes.fromhex(value["key"]), pin["route"], pin.get("packSha256", ""))
@@ -120,7 +173,41 @@ class Registry:
                 folder = found[0]
                 _check(folder.is_dir() and not folder.is_symlink())
                 _check(not any(p.is_symlink() for p in folder.rglob("*")))
-                _check(binding.digest and compute_pack_digest(folder)[0] == binding.digest)
+                if self._mark(slug).exists():  # stopped while a gesture was joining or leaving
+                    self._repin(slug, folder)
+                else:
+                    self.approved(slug, folder)
+
+    def _mark(self, pack):
+        return self.root / f"{pack}.changing"
+
+    def approved(self, pack, folder):
+        from gateway.pack_sync import compute_pack_digest
+        _check(self.bound[pack].digest and compute_pack_digest(folder)[0] == self.bound[pack].digest)
+
+    def _repin(self, pack, folder):
+        from gateway.pack_sync import compute_pack_digest
+        path = self.root / f"{pack}.pin"
+        tmp = path.with_name(f".{pack}.{secrets.token_hex(4)}")
+        _write_once(tmp, {**_read(path), "packSha256": compute_pack_digest(folder)[0]})
+        os.replace(tmp, path)
+        self._load(pack)
+        self._mark(pack).unlink(missing_ok=True)
+
+    @contextlib.contextmanager
+    def changing(self, pack, folder):
+        """Around a gesture joining or leaving an avatar's pack: the pack must be the approved one
+        before it, and what is left is the approved one after it."""
+        binding = self.bound.get(pack)
+        if binding is None or not binding.digest:
+            yield
+            return
+        self.approved(pack, folder)
+        self._mark(pack).touch(mode=0o600)
+        try:
+            yield
+        finally:
+            self._repin(pack, folder)
 
     def enroll(self, pack, kind, subject, command=(), url="", digest=""):
         _check(not digest or re.fullmatch(r"[0-9a-f]{64}", digest))
@@ -134,6 +221,23 @@ class Registry:
                                                    route=route_digest(url, command), packSha256=digest))
         _write_once(path, value)
         self._load(pack)
+
+
+    def passing(self, pack, command):
+        """A credential for an avatar nobody registered, good until this gateway stops. A runtime that lives
+        for one call has no identity to keep, so the avatar stays free to be changed and deleted."""
+        _check(pack not in self.bound and re.fullmatch(r"[a-z0-9_-]{1,40}", pack))
+        route = route_digest("", command)
+        found = self._passing.get(pack)
+        if found is None or found.route != route:
+            if not self._passing:
+                self._folder = tempfile.TemporaryDirectory(prefix="sparklive-calls-")
+            subject = "session-" + secrets.token_hex(12)
+            value = dict(version=1, kind="lite", subject=subject, pack=pack, key=secrets.token_hex(32))
+            path = Path(self._folder.name) / (subject + ".json")
+            _write_once(path, value)
+            found = self._passing[pack] = Binding("lite", subject, pack, path, bytes.fromhex(value["key"]), route, kept=False)
+        return found
 
 
 def policy(adapter):

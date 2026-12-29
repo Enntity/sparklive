@@ -4,39 +4,38 @@
 bookend-exact SparkLive LTX-VAE Wander-Gesture Latent Bank
 (`.safetensors` + `manifest.json`).
 
-Every bookended clip is resampled to exact 1.0x native speed at 25 fps,
-front-padded with 9 copies of its shared home keyframe (`frame[0]`) and
-tail-padded with copies of its home keyframe (`frame[-1]`) to an exact
-multiple of 24 frames, then encoded chunk-by-chunk as genuine 33-frame
-causal LTX-VAE volumes `[128, 5, 16, 16]`.
-
-At runtime, Glitter's FlashHead Sparkle decodes chunks `0..num_chunks` sequentially through
-`ltx_vae_dec_fp16.plan` (`[-24:]`), playing every single frame from home
-`frame[0]` all the way through return-to-home `frame[-1]` at exact 1.0x
-speed with zero causal-latent hitches and zero mid-gesture cuts.
+At 25 fps a Studio cycle owns its opening home and returns over the
+remaining samples. The next cycle supplies home once. The nine copies
+of frame zero are encoder history, never extra playback frames. A legacy
+partial chunk still pads with its last sample to fill the VAE window.
 """
+from __future__ import annotations
+
 import argparse
+import base64
 import json
 import math
 import os
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
-import torch
 from PIL import Image
-from safetensors.torch import save_file
+
+if TYPE_CHECKING:
+    import torch
+    from flash_head.ltx_video.ltx_vae import LtxVAE
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from studio.source_pack import face_crop, home_image, read_manifest, source_videos
+from studio.builder import _encode_anchor, _write_safetensors
+from studio.source_pack import face_crop, home_image, idle_families, read_manifest, source_videos
 
 FLASHHEAD_ROOT = os.environ.get(
     "FLASHHEAD_ROOT", "/workspace/sparklive/eval/SoulX-FlashHead"
 )
-sys.path.insert(0, FLASHHEAD_ROOT)
-sys.modules["flash_attn"] = None
-
-from flash_head.ltx_video.ltx_vae import LtxVAE
 
 
 def crop_frame(arr: np.ndarray, box: tuple[float, float, float, float], size: int = 512) -> np.ndarray:
@@ -66,24 +65,27 @@ def decode_mp4_exact_25fps(
     return out, dur
 
 
-@torch.no_grad()
 def encode_clip_latents(vae: LtxVAE, frames_u8: np.ndarray, device: str = "cuda") -> torch.Tensor:
     """Encode [T, H, W, 3] uint8 (T = 8k+1) into normalized LTX latents [128, k+1, 16, 16] BF16."""
+    import torch
+
     t = torch.from_numpy(frames_u8).to(device=device, dtype=torch.bfloat16)
     t = (t / 127.5 - 1.0).permute(3, 0, 1, 2).unsqueeze(0).contiguous()
-    lat = vae.encode(t)
+    with torch.no_grad():
+        lat = vae.encode(t)
     return lat.to(torch.bfloat16).cpu().contiguous()
 
 
-@torch.no_grad()
 def encode_bookended_chunks(vae: LtxVAE, frames_u8: np.ndarray, device: str = "cuda") -> tuple[torch.Tensor, int]:
     """Encode a full-length 1.0x clip into exact 24-frame causal LTX chunks `[128, 5*N, 16, 16]`.
 
     Prepends 9 copies of `frames_u8[0]` (shared home keyframe) and pads the end with
-    `frames_u8[-1]` (shared home keyframe) to a multiple of 24 frames, then encodes
+    `frames_u8[-1]` when needed to reach a multiple of 24 frames, then encodes
     each 33-frame window `[24*k : 24*k + 33]` so `ltx_vae_dec_fp16.plan` (`[-24:]`)
     reproduces every frame from `frame[0]` through `frame[-1]` with exact causal context.
     """
+    import torch
+
     n_real = len(frames_u8)
     n_chunks = max(1, math.ceil(n_real / 24))
     pad_tail = n_chunks * 24 - n_real
@@ -102,53 +104,128 @@ def encode_bookended_chunks(vae: LtxVAE, frames_u8: np.ndarray, device: str = "c
     return full, n_chunks
 
 
+def studio_home(portrait: Path) -> np.ndarray:
+    """Recover the same center crop for a Studio take and incremental bank updates."""
+    import cv2 as cv
+
+    source = cv.imread(str(portrait))
+    if source is None:
+        raise ValueError("Missing portrait")
+    size = min(source.shape[:2])
+    y, x = ((v - size) // 2 for v in source.shape[:2])
+    crop = source[y:y + size, x:x + size]
+    return cv.cvtColor(cv.resize(crop, (512, 512), interpolation=cv.INTER_AREA), cv.COLOR_BGR2RGB)
+
+
+def native_clip(url: str, frames: np.ndarray, *, portrait: Path | None = None) -> tuple[str, list[int], bytes]:
+    """Send at most 72 RGB frames. Keep the preceding chunk for the nine-frame causal context."""
+    parts = []
+    start = 0
+    while start < len(frames):
+        first = max(0, start - 24)
+        batch = frames[first:first + 72]
+        if not start and portrait is not None:
+            batch = batch.copy()
+            batch[0] = studio_home(portrait)
+        req = urllib.request.Request(
+            url.rstrip("/") + "/v1/live/encode_clip", data=batch.tobytes(),
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=180) as reply:
+                result = json.load(reply)
+        except urllib.error.HTTPError as exc:
+            reason = exc.read(500).decode(errors="replace")
+            raise ValueError(f"Glitter clip encoding failed ({exc.code}). Check engine version and enc33 plan. {reason}") from exc
+        shape = [128, math.ceil(len(batch) / 24) * 5, 16, 16]
+        data = base64.b64decode(result.get("latent_b64", ""), validate=True)
+        if (not result.get("ok") or result.get("latent_shape") != shape or
+                result.get("latent_dtype") != "BF16" or len(data) != math.prod(shape) * 2):
+            raise ValueError("Invalid clip latents from Glitter")
+        # The overlap's five latents were already kept in the previous reply.
+        skip = 5 if start else 0
+        parts.append(np.frombuffer(data, dtype="<u2").reshape(shape)[:, skip:])
+        start = first + len(batch)
+    full = np.concatenate(parts, axis=1)
+    return "BF16", list(full.shape), full.tobytes()
+
+
 def build_visual_bank(
-    entity: str, vae_dir: str, box: tuple[float, ...], home: Path | None, videos: list[tuple[dict, Path]]
+    entity: str, vae_dir: str, box: tuple[float, ...], home: Path | None, videos: list[tuple[dict, Path]],
+    *, glitter_url: str = "",
 ) -> tuple[dict, list[dict]]:
     """Encode a resolved source pack identically for both CLI entry points."""
-    vae = LtxVAE(pretrained_model_type_or_path=vae_dir, dtype=torch.bfloat16, device="cuda")
+    if not glitter_url:
+        try:
+            import torch
+        except ModuleNotFoundError as exc:
+            if exc.name != "torch":
+                raise
+            raise ValueError(
+                "The checkpoint encoder requires PyTorch. For packaged models, pass "
+                "--glitter-url with the local Glitter engine address (see docs/AVATAR_STUDIO.md)."
+            ) from exc
+        sys.path.insert(0, FLASHHEAD_ROOT)
+        sys.modules["flash_attn"] = None
+        from flash_head.ltx_video.ltx_vae import LtxVAE
+
+        vae = LtxVAE(pretrained_model_type_or_path=vae_dir, dtype=torch.bfloat16, device="cuda")
+
+    def as_bytes(latent):
+        return "BF16", list(latent.shape), latent.view(torch.uint8).numpy().tobytes()
+
+    def anchor(name, frame):
+        rgb = frame.tobytes()
+        if glitter_url:
+            latent = _encode_anchor(glitter_url, rgb)
+        else:
+            latent = as_bytes(encode_clip_latents(vae, np.repeat(frame[None, ...], 33, axis=0)))
+        tensors[f"anchor.{name}"] = latent
+        tensors[f"color.{name}"] = ("U8", [512, 512, 3], rgb)
+
     tensors = {}
     clips_meta = []
     if home:
         home_arr = np.asarray(Image.open(home).convert("RGB"))
         home_frame_512 = crop_frame(home_arr, box, 512)
-        home_seq = np.repeat(home_frame_512[None, ...], 33, axis=0)
-        tensors["anchor.neutral"] = encode_clip_latents(vae, home_seq)
-        tensors["color.neutral"] = torch.from_numpy(home_frame_512).to(torch.uint8)
-        print(f"[{entity}] Encoded anchor.neutral {tuple(tensors['anchor.neutral'].shape)}", flush=True)
+        anchor("neutral", home_frame_512)
 
-    # A neutral clip must preserve the portrait or the first bookend as the home anchor.
-    mood_anchor_done = {"neutral"}
+    # Mood selects a performance. A frame inside that performance can be a
+    # blink, a head turn or even a hand in front of the face. Never make
+    # it the identity, pose and color target for every spoken word.
+    homes = {}
     for clip, mp4 in videos:
         cid, mood = clip["id"], clip["mood"]
         frames, dur_s = decode_mp4_exact_25fps(mp4, box, 512)
         if not len(frames):
             raise ValueError(f"Clip {cid} has no video frames")
 
-        # Ensure anchor.neutral matches the exact shared bookend frame[0] of the pack!
-        if "anchor.neutral" not in tensors and clip["bookended"]:
-            f0 = frames[0]
-            f0_seq = np.repeat(f0[None, ...], 33, axis=0)
-            tensors["anchor.neutral"] = encode_clip_latents(vae, f0_seq)
-            tensors["color.neutral"] = torch.from_numpy(f0).to(torch.uint8)
-            print(f"[{entity}] Encoded bookend anchor.neutral from {cid}[0]", flush=True)
+        # Only an explicit named bookend creates a separate portrait.
+        # Resolve aliases after decoding: the first shared home may come later.
+        target = clip.get("anchor_mood", "neutral")
+        if clip["bookended"] and f"anchor.{target}" not in tensors:
+            anchor(target, frames[0])
+        if clip["bookended"]:
+            # One shared sample per boundary, owned by the incoming clip.
+            # Use identical pixels for the VAE history and the opening,
+            # even after different MP4 encodes of the same portrait.
+            raw = tensors[f"color.{target}"][2]
+            frames[0] = np.frombuffer(raw, np.uint8).reshape(frames[0].shape)
+        if not clip["one_shot"] and homes.setdefault(mood, target) != target:
+            raise ValueError(f"Conflicting home anchors for {mood} idles")
 
-        lat, n_chunks = encode_bookended_chunks(vae, frames)
-        tensors[f"clip.{cid}"] = lat
-
-        # Peak-expression mid-frame repeated 33x as crisp mood reference anchor (first clip per mood)
-        if mood not in mood_anchor_done:
-            mid = frames[len(frames) // 2]
-            mid_seq = np.repeat(mid[None, ...], 33, axis=0)
-            tensors[f"anchor.{mood}"] = encode_clip_latents(vae, mid_seq)
-            tensors[f"color.{mood}"] = torch.from_numpy(mid).to(torch.uint8)
-            mood_anchor_done.add(mood)
+        if glitter_url:
+            latent = native_clip(glitter_url, frames)
+        else:
+            latent = as_bytes(encode_bookended_chunks(vae, frames)[0])
+        n_chunks = latent[1][1] // 5
+        tensors[f"clip.{cid}"] = latent
 
         clips_meta.append({
             **clip,
             "duration_secs": round(float(dur_s), 2),
             "num_frames_25fps": int(len(frames)),
-            "num_latents": int(lat.shape[1]),
+            "num_latents": n_chunks * 5,
             "num_chunks": int(n_chunks),
         })
         print(
@@ -159,13 +236,21 @@ def build_visual_bank(
 
     if "anchor.neutral" not in tensors:
         raise ValueError(f"Pack {entity} needs a home image or a bookended video")
+    for mood, target in homes.items():
+        if mood != target:
+            if f"anchor.{mood}" in tensors:
+                raise ValueError(f"Conflicting home anchors for {mood}")
+            for kind in ("anchor", "color"):
+                tensors[f"{kind}.{mood}"] = tensors[f"{kind}.{target}"]
     return tensors, clips_meta
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pack-dir", required=True, help="Extracted pack dir containing manifest.json")
-    ap.add_argument("--vae-dir", required=True, help="Path to SoulX-FlashHead VAE_LTX directory")
+    group = ap.add_mutually_exclusive_group(required=True)
+    group.add_argument("--glitter-url", default="", help="Native Glitter engine URL")
+    group.add_argument("--vae-dir", help="Path to SoulX-FlashHead VAE_LTX directory")
     ap.add_argument("--out-dir", required=True, help="Output dir for wander_bank.safetensors + manifest.json")
     ap.add_argument("--entity", required=True)
     ap.add_argument("--crop", default="", help="Normalized x0,y0,x1,y1 crop box")
@@ -179,10 +264,10 @@ def main():
     box = face_crop(manifest, args.crop)
     tensors, clips_meta = build_visual_bank(
         args.entity, args.vae_dir, box, home_image(pack_dir, manifest, args.home_png),
-        source_videos(pack_dir, manifest),
+        source_videos(pack_dir, manifest), glitter_url=args.glitter_url,
     )
     bank_path = out_dir / f"{args.entity}_wander_bank.safetensors"
-    save_file(tensors, str(bank_path))
+    _write_safetensors(bank_path, tensors)
 
     out_manifest = {
         "schema_version": 2,
@@ -192,7 +277,7 @@ def main():
         "resolution": 512,
         "crop": list(box),
         "vae": "LTX-Video-Causal",
-        "idle_mood_families": manifest.get("idle_mood_families") or manifest.get("idleMoodFamilies") or {},
+        "idle_mood_families": idle_families(manifest, clips_meta),
         "anchors": sorted([k.split(".", 1)[1] for k in tensors if k.startswith("anchor.")]),
         "clips": clips_meta,
     }

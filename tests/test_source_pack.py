@@ -89,6 +89,28 @@ class SourcePack(unittest.TestCase):
         self.assertEqual(self.check(self.pack).stdout, result.stdout)
         self.assertIn("0 clips", self.check(self.pack, "--skip-videos").stdout)
 
+    def test_both_formats_get_the_same_read_only_motion_review(self):
+        def review(pack):
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/compile_entity_pack.py"), "--check-motion", "--pack", str(pack)],
+                capture_output=True, text=True, cwd=self.root,
+            )
+            return result.returncode, [json.loads(line) for line in result.stdout.splitlines()]
+
+        code, clips = review(self.archive)
+        self.assertEqual(code, 0, clips)
+        self.assertEqual([r["id"] for r in clips if r["ok"]], ["idle-warm", "nod"])
+        (self.pack / "manifest.json").write_text(json.dumps(self.legacy))
+        self.assertEqual(review(self.pack), (code, clips))
+        # Substituting an actual moving idle under the name "nod" must fail.
+        idle = self.pack / "clips/idle-warm.mp4"
+        nod = self.pack / "clips/nod.mp4"
+        nod.write_bytes(idle.read_bytes())
+        code, clips = review(self.pack)
+        self.assertNotEqual(code, 0)
+        self.assertIn("chin", clips[1]["missed"])
+        self.assertEqual(nod.read_bytes(), idle.read_bytes())
+
     def test_mixed_sections_avoid_duplicates_and_preserve_explicit_false(self):
         current = self.manifest["clips"][0]
         current.update(oneShot=True, playback_style="", playbackStyle="performance")

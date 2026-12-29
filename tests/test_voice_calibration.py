@@ -13,7 +13,7 @@ import numpy as np
 from bridge.call_session import VoiceCallBridge
 from studio import builder
 from studio.calibration import SCRIPTS, calibrate, contour, mint_bank, score
-from studio.delivery import MOODS, RECIPE, SAMPLER, profile
+from studio.delivery import Profile, MOODS, RECIPE, SAMPLER, profile
 
 
 def tone(notes):
@@ -190,9 +190,9 @@ class PackDirection(unittest.TestCase):
 
     def test_calibration_is_per_avatar_and_cue_only_is_clean(self):
         self.assertEqual(self.plan("legacy", "You did it!").voice_register, "warm")
-        self.assertEqual(self.plan("alex", "You did it!").voice_register, "excited")
+        self.assertEqual(self.plan("alex", "You did it!", knee_tone="excited", directed=True).voice_register, "excited")
         self.b._note_drama_spoken("alex", self.plan("alex", "I'll see you there."))
-        plan = self.plan("alex", "I'm sorry.")
+        plan = self.plan("alex", "I'm sorry.", knee_tone="soft", directed=True)
         self.assertEqual((plan.voice_register, plan.text), ("warm", "[softly] I'm sorry."))
         self.assertFalse(plan.record_history or plan.continue_conversation)
         self.assertTrue(plan.reset_conversation)
@@ -200,15 +200,48 @@ class PackDirection(unittest.TestCase):
         self.assertEqual(self.plan("alex", "[normal] You did it!").voice_register, "warm")
         self.assertEqual(self.plan("alex", "[whispering] Wait.").voice_register, "whisper")
 
+    def test_an_avatar_whose_bank_asks_for_it_speaks_its_moods_from_their_own_clips(self):
+        self.b.config["voice_consistency_mode"] = ""
+        own = Profile((MOODS, frozenset()))
+        own.mood_clips = True
+        self.b.voice_profiles.update(mira=own, vela=Profile((MOODS, frozenset())))
+        for entity, register, text in (("mira", "excited", "[excited] You did it!"), ("vela", "warm", "[thrilled] You did it!")):
+            plan = self.plan(entity, "You did it!", knee_tone="excited", directed=True)
+            self.assertEqual((plan.voice_register, plan.text), (register, text))
+        self.b.config["voice_consistency_mode"] = "single_reference"  # the gateway's own setting is for everybody
+        self.assertEqual(self.plan("mira", "You did it!", knee_tone="excited", directed=True).voice_register, "warm")
+
+    def test_single_reference_keeps_the_speaker_and_directs_automatic_cues(self):
+        self.b.config["voice_consistency_mode"] = "single_reference"
+        self.assertEqual(self.b._voice_policy("alex"), ((), MOODS))
+        self.b._drama_has_history = True
+        self.b._drama_last_register = "warm"
+        self.b._drama_last_entity = "alex"
+        for words, cue in (("You did it!", "[thrilled] "), ("I'm sorry.", "[gently] "),
+                           ("[normal] The train left.", ""), ("[excited] Yes!", "[excited] ")):
+            plan = self.plan("alex", words, knee_tone="excited" if cue == "[thrilled] " else "soft", directed=True)
+            self.assertEqual(plan.voice_register, "warm")
+            self.assertEqual(plan.text, cue + words.split("] ")[-1])
+            self.assertTrue(plan.reset_conversation)
+            self.assertFalse(plan.record_history or plan.continue_conversation)
+        self.assertEqual(self.plan("alex", "Hey.", explicit_tone="soft").text, "[softly] Hey.")
+        self.assertEqual(self.plan("alex", "[whispering] Wait.").voice_register, "whisper")
+        smile = self.plan("alex", "Of course.", knee_tone="playful", directed=True)
+        follow = self.plan("alex", "Very funny.", previous=smile)
+        self.assertEqual((smile.mood, follow.mood), ("smile", "smile"))
+        self.assertEqual(follow.text, "[smiling] Very funny.")
+        held = self.plan("alex", "You did it!", knee_tone="excited", directed=True)
+        self.assertEqual(self.plan("alex", "Really.", previous=held).text, "[thrilled] Really.")
+
     def test_director_uses_audition_cues_and_classifier_provenance(self):
         for mood, text in (("excited", "You did it!"), ("curious", "Did it work?"), ("soft", "I'm sorry."),
                            ("playful", "Good call."), ("thoughtful", "I've been thinking about it.")):
-            self.assertEqual(self.plan("alex", text).text, f"{SCRIPTS[mood][0]} {text}")
+            self.assertEqual(self.plan("alex", text, knee_tone=mood, directed=True).text, f"{SCRIPTS[mood][0]} {text}")
         plan = self.plan("alex", "That's a first.", knee_tone="playful", directed=True)
         self.assertEqual(plan.source, "q4-tone")
 
     def test_held_tone_repeats_direction_once_and_explicit_neutral_clears_it(self):
-        plan = self.plan("alex", "You did it!")
+        plan = self.plan("alex", "You did it!", knee_tone="excited", directed=True)
         follow = self.plan("alex", "That's incredible.", previous=plan)
         self.assertEqual(follow.text, "[excited] That's incredible.")
         neutral = self.plan("alex", "The package arrived.", previous=follow, explicit_tone="neutral")
@@ -217,8 +250,8 @@ class PackDirection(unittest.TestCase):
     def test_lite_explicit_override_and_unavailable_classifier(self):
         self.b.adapter = SimpleNamespace(is_lite=True, is_local_glitter=True, autonomic=True, casual=True,
                                          expressive_registers={"excited"})
-        self.assertEqual(self.plan("alex", "Did it work?").voice_register, "curious")
+        self.assertEqual(self.plan("alex", "Did it work?", knee_tone="curious", directed=True).voice_register, "curious")
         with patch.dict("os.environ", {"SPARKLIVE_LITE_REGISTERS": "excited"}):
-            self.assertEqual(self.plan("alex", "Did it work?").voice_register, "warm")
+            self.assertEqual(self.plan("alex", "Did it work?", knee_tone="curious", directed=True).voice_register, "warm")
         self.b.hub = SimpleNamespace(telemetry={"capabilities": {"scorer_backend": "none"}})
         self.assertFalse(self.b._can_direct_draft("alex"))

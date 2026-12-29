@@ -22,54 +22,59 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from studio.builder import DEFAULT_VOICE_SEED_TEXT, build_avatar_pack, mint_expressive_voice_registers, slugify_avatar
 
-# What each profile loads. `on_demand` packs build avatars: they load when asked for and unload afterwards.
+# What each profile loads. `on_demand` packs, mostly the ones that build avatars, load when asked for and unload afterwards.
 PROFILES = {
     "presence": {
         "fits": "a 128 GB Spark (~67 GiB at rest, ~81 GiB building an avatar)",
-        "sparkles": ["drama3", "flashhead", "parakeet", "qwen4"],
+        "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale", "qwen4"],
         "on_demand": ["ltx25", "qwen-image"],
         "description": "Voice, 25 fps video, ears, and Qwen4-35B-A3B (Bank-2 autonomic /v1/systemone + ready local mind), with avatar building. Connect your own mind any time.",
     },
     "compact": {
         "fits": "a 64 GB box (26 GiB at rest, 43 GiB building an avatar)",
-        "sparkles": ["drama3", "flashhead", "parakeet"],
+        "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale"],
         "on_demand": ["ltx25", "qwen-image"],
         "description": "Voice, 25 fps video and ears, with avatar building. No scorer. The mind is a model elsewhere.",
     },
     "single-box": {
         "fits": "a 128 GB DGX Spark (~75 GiB at rest, ~88 GiB building an avatar)",
-        "sparkles": ["drama3", "flashhead", "parakeet", "qwen4", "qwen3-embedding"],
+        "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale", "qwen4", "qwen3-embedding"],
         "on_demand": ["ltx25", "qwen-image"],
         "description": "Everything on the box with zero tradeoffs: Qwen4-35B-A3B (mind + Bank-2 autonomic /v1/systemone), embeddings, Image 2.1, and LTX 2.5.",
     },
     "rtx-96g": {
-        "fits": "a 128 GB RTX Spark laptop (96 GiB GPU max: ~75 GiB at rest, ~81-94 GiB building an avatar)",
-        "sparkles": ["drama3", "flashhead", "parakeet", "qwen4", "qwen3-embedding"],
-        "on_demand": ["ltx25", "qwen-image"],
-        "description": "Zero UX tradeoffs on 96 GiB GPU: Qwen4 Bank-2 handles autonomic /v1/systemone reactions, keeping Q4 PLE resident plus embeddings, Image 2.1, and LTX 2.5.",
+        "fits": "a 128 GB RTX Spark laptop (96 GiB GPU max: ~92 GiB, whatever it is doing)",
+        "windows_gb": 150,
+        "headroom_gib": "0.5",  # everything is loaded already: nothing else will ask for room
+        "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale", "qwen4", "qwen-image", "ltx25"],
+        "on_demand": ["qwen3-embedding"],
+        "description": "Everything loaded at once on a 96 GiB GPU, so a call can paint, film a new gesture or open a scene in seconds: Qwen4-35B-A3B (mind + Bank-2 /v1/systemone), Image 2.1 and LTX 2.5. Embeddings load when asked for.",
     },
     "rtx-64g": {
         "fits": "a 64 GB RTX Spark (~48-52 GiB at rest, ~54-58 GiB portrait gen)",
-        "sparkles": ["drama3", "flashhead", "parakeet", "qwen4"],
+        "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale", "qwen4"],
         "on_demand": ["qwen-image"],
         "description": "Local Qwen4-35B-A3B (parallel mmap PLE + Bank-2 /v1/systemone) and Image 2.1; drops LTX 2.5 and dedicated SparkScore.",
     },
     "rtx-32g": {
         "fits": "a 32 GB RTX Spark (~23 GiB at rest, ~29 GiB portrait gen)",
-        "sparkles": ["drama3", "flashhead", "parakeet"],
+        "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale"],
         "on_demand": ["qwen-image"],
         "description": "Voice, 25 fps video, STT, HybridFastVAD, and Image 2.1; offloads the mind and drops LTX 2.5.",
     },
     "avatar-only": {
         "fits": "a 64 GB box (25 GiB)",
-        "sparkles": ["drama3", "flashhead"],
+        "sparkles": ["drama3", "flashhead", "upscale"],
         "on_demand": [],
         "description": "Voice and 25 fps video only, for avatars you bring yourself.",
     },
 }
 
-# The avatar a new install starts with, so there is someone to call before you build your own.
-STARTER_AVATAR = "hf:Enntity/SparkLive-Starter-Mira@b94d20e629113eb6207022d67b7503e77a826557"
+# Who a new install starts with, so there is someone to call before you build your own.
+STARTER_AVATARS = (
+    "hf:Enntity/SparkLive-Starter-Vela@2977008c3081f8278ed0fa320f395453782a0e2b",
+    "hf:Enntity/SparkLive-Starter-Mira@5460e4d0867d27a0719cb5083f3153f5ead75128",
+)
 
 
 def _req(url: str, payload: dict | None = None, timeout: float = 60.0) -> dict:
@@ -113,6 +118,24 @@ def _needs_docker() -> None:
         sys.exit("Docker was not found. `sparklive install` and `sparklive up` run the stack with Docker Compose.")
 
 
+def _windows_note(profile: str) -> str:
+    """Under Windows, what the GPU holds counts against memory plus page file, and Linux is killed when they run out."""
+    need = PROFILES[profile].get("windows_gb", 0)
+    shell = need and shutil.which("powershell.exe", path=f"{os.environ.get('PATH', '')}:/mnt/c/Windows/System32/WindowsPowerShell/v1.0")
+    if not shell:
+        return ""
+    ask = [shell, "-NoProfile", "-Command", "(Get-CimInstance Win32_OperatingSystem).TotalVirtualMemorySize"]
+    try:
+        have = int(subprocess.run(ask, capture_output=True, text=True, timeout=30).stdout) / 2**20
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return ""
+    if have >= need:
+        return ""
+    return (f"\nWindows can hold {have:.0f} GB in memory and page file together, and this profile needs about {need}. When it runs out, "
+            f"Windows stops Linux in the middle of a call. Make the page file {need - have:.0f} GB larger: Windows Settings > System > "
+            "About > Advanced system settings > Performance > Advanced > Virtual memory. Then restart Windows.")  # fmt: skip
+
+
 def cmd_profiles(_args: argparse.Namespace) -> int:
     for name, info in PROFILES.items():
         print(f"{name:12s}  bundle={_bundle(name)}.json  fits {info['fits']}")
@@ -144,6 +167,7 @@ def cmd_create(args: argparse.Namespace) -> int:
         wan_pack_path=args.wan_pack,
         mint_registers=not args.no_mint_registers,
         generate_motion=args.local_motion,
+        motion_reference=args.local_motion and args.reference != "source",
         compile_bank=not args.no_compile,
         register_live=not args.no_register,
         activate=args.activate,
@@ -224,11 +248,11 @@ def cmd_register(args: argparse.Namespace) -> int:
 
 
 def cmd_install(args: argparse.Namespace) -> int:
-    """Fetch the profile's model packs, then the starter avatar, with the engine image's own installer."""
+    """Fetch the profile's model packs, then the starter avatars, with the engine image's own installer."""
     run = ("run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}")
     cmds = [_compose(*run, "install", _bundle(args.profile))]
     if not args.no_starter:
-        cmds.append(_compose(*run, "install-avatar", STARTER_AVATAR))
+        cmds += [_compose(*run, "install-avatar", avatar) for avatar in STARTER_AVATARS]
     if args.dry_run:
         print("\n".join(" ".join(cmd) for cmd in cmds))
         return 0
@@ -249,7 +273,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         if code:
             return code
     flag = "" if args.profile == "presence" else f" --profile {args.profile}"
-    print(f"\nInstalled. Start it with: ./bin/sparklive up{flag}")
+    print(f"\nInstalled. Start it with: ./bin/sparklive up{flag}{_windows_note(args.profile)}")
     return 0
 
 
@@ -333,6 +357,9 @@ def cmd_up(args: argparse.Namespace) -> int:
     env = os.environ.copy()
     env["SPARKLIVE_BUNDLE"] = bundle
     env["SPARKLIVE_ENTITY"] = args.entity
+    headroom = PROFILES[args.profile].get("headroom_gib", "")
+    if headroom and _setting("SPARKLIVE_HEADROOM_GIB", "4") == "4":  # what .env.example said up to 0.4
+        env["SPARKLIVE_HEADROOM_GIB"] = headroom
     if args.bot_kind:
         env["SPARKLIVE_BOT_KIND"] = args.bot_kind
     if args.bot_url:
@@ -341,12 +368,13 @@ def cmd_up(args: argparse.Namespace) -> int:
         env["SPARKLIVE_BOT_MODEL"] = args.bot_model
     cmd = _compose("up", "-d")
     if args.dry_run:
-        print(f"SPARKLIVE_BUNDLE={bundle} SPARKLIVE_ENTITY={args.entity} " + " ".join(cmd))
+        room = f"SPARKLIVE_HEADROOM_GIB={env['SPARKLIVE_HEADROOM_GIB']} " if env.get("SPARKLIVE_HEADROOM_GIB") else ""
+        print(f"SPARKLIVE_BUNDLE={bundle} SPARKLIVE_ENTITY={args.entity} {room}" + " ".join(cmd))
         return 0
     _needs_docker()
     code = subprocess.call(cmd, env=env)
     if not code:
-        print(_after_up(args.profile, args.bot_kind or _setting("SPARKLIVE_BOT_KIND", "local-glitter")))
+        print(_after_up(args.profile, args.bot_kind or _setting("SPARKLIVE_BOT_KIND", "local-glitter")) + _windows_note(args.profile))
     return code
 
 
@@ -389,8 +417,12 @@ def main() -> int:
     ap = argparse.ArgumentParser(prog="sparklive", description="SparkLive CLI — Avatar Studio, Bot Bridge & Engine")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    from deploy.mira_demo import register as register_demo
-    register_demo(sub)
+    from studio.backdrop import configure as configure_backdrop
+    configure_backdrop(sub.add_parser("backdrop", help="Preview a plain backdrop on an existing Studio portrait"))
+    configure_backdrop(sub.add_parser("portrait-edit", help="Create a new portrait candidate from a reference image"), custom=True)
+    configure_backdrop(sub.add_parser("portrait-real", help="Turn a rendered or drawn portrait into a photograph"), real=True)
+    from studio.guided import configure as configure_guided
+    configure_guided(sub.add_parser("guided", help="Render, review and compile a local motion pack"))
 
     sub.add_parser("profiles", help="List modular GPU profiles").set_defaults(func=cmd_profiles)
 
@@ -410,7 +442,9 @@ def main() -> int:
     p_cr.add_argument("--flux2-pack", default="")
     p_cr.add_argument("--wan-pack", default="")
     p_cr.add_argument("--no-mint-registers", action="store_true", help="Skip 6-register expressive voice bank minting")
-    p_cr.add_argument("--local-motion", action="store_true", help="Generate Tier-1 local motion clips via wan_motion")
+    p_cr.add_argument("--reference", choices=("auto", "source"), default="auto",
+                      help="Choose an LTX home frame for local motion or keep the source portrait")
+    p_cr.add_argument("--local-motion", action="store_true", help="Generate local motion clips with LTX or Wan")
     p_cr.add_argument("--no-compile", action="store_true")
     p_cr.add_argument("--no-register", action="store_true")
     p_cr.add_argument("--activate", action="store_true")
@@ -455,7 +489,7 @@ def main() -> int:
 
     p_in = sub.add_parser("install", help="Fetch a profile's model packs (checked against their checksums)")
     p_in.add_argument("--profile", choices=list(PROFILES.keys()), default="presence")
-    p_in.add_argument("--no-starter", action="store_true", help="Leave out the starter avatar")
+    p_in.add_argument("--no-starter", action="store_true", help="Leave out the starter avatars, Vela and Mira")
     p_in.add_argument("--dry-run", action="store_true")
     p_in.set_defaults(func=cmd_install)
 

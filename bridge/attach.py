@@ -480,7 +480,7 @@ async def run_attach_loop(
                     )
                 elif ev.kind == "direct":
                     await ws.send_json(
-                        {"type": "assistant.direct", "turn_id": turn_id, "mood": ev.mood, "gesture": ev.gesture}
+                        {"type": "assistant.direct", "turn_id": turn_id, "mood": ev.mood, "gesture": ev.gesture, "description": ev.text}
                     )
                 elif ev.kind == "error":
                     print(f"\n[Error] {ev.error}", flush=True)

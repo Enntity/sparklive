@@ -1,11 +1,11 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Connecting Any Personal Bot to SparkLive
 
-SparkLive's **Voice-Call Bridge** owns the hard real-time media loop (WebRTC AEC mic → VAD → Parakeet STT + prosody → SparkScore tone/vision → streaming sentence chunker → Drama 3 expressive registers + FlashHead 25 fps video → <30 ms barge-in). Your bot only needs to stream text (and optional mood/overlay hints).
+SparkLive's **Voice-Call Bridge** owns the hard real-time media loop (WebRTC AEC mic → VAD → speech recognition + prosody → autonomic tone/vision → streaming sentence chunker → Drama 3 expressive registers + FlashHead 25 fps video → <30 ms barge-in). Your bot only needs to stream text (and optional mood/overlay hints).
 
 ### How a reply is voiced
 
-A reply is spoken in one voice from its first sentence to its last. The bridge picks that voice at the first sentence, from the wording and from how the person sounded, and it changes only when the bot says so:
+A reply is spoken in one voice from its first sentence to its last. The bridge freezes delivery at the first sentence using explicit direction or the available autonomic signal. A silent tool call stays silent. Caller and reply wording never trigger a canned line or gesture.
 
 - **A tone cue** written in the text, such as `[whispering]`, `[excited]`, `[softly]` or one of your own (`[sternly]`), holds from that sentence on. Another cue replaces it, and `[normal]` returns to the main voice. `<whisper>…</whisper>` is read as `[whispering] … [normal]`.
 - **A sound or a movement** (`[laughs]`, `[sighs]`, `[nods]`, `[waves]`) happens once, where it is written, and ends no tone.
@@ -17,7 +17,7 @@ A reply is spoken in one voice from its first sentence to its last. The bridge p
 
 The quickest route needs no command line. Open the studio, and in the **Mind** panel pick a brain for the avatar:
 
-- **Direct model**: This Spark, Anthropic, OpenAI, Google Gemini, Groq, OpenRouter, DeepSeek, Ollama, or any OpenAI-compatible endpoint. Paste a key once (it stays on the box) and press **Hear the first word** to see the model's time to first word; for a live call pick a small, fast model. The model is told the avatar's name and the manner you wrote, and nothing else: it does not remember earlier calls.
+- **Direct model**: This Spark, Anthropic, OpenAI, Google Gemini, Groq, OpenRouter, DeepSeek, Ollama, or any OpenAI-compatible endpoint. Paste a key once (it stays on the box) and press **Hear the first word** to see the model's time to first word; for a live call pick a small, fast model. The model is told the avatar's name and the manner you wrote, and nothing else: it does not remember earlier calls. **This Spark** is more than a bare model: [Runtime Lite](REGISTERED_CALLS.md#runtime-lite) runs it, with gestures, dreams, the canvas and the camera.
 - **Enntity Runtime**: see section 8.
 
 Each avatar keeps its own mind, and the bridge switches minds when you call a different avatar. Avatars with no saved mind use the bridge configuration described in the sections below. The same settings are available over HTTP at `/v1/mind/*` (see `docs/API.md`).
@@ -127,9 +127,11 @@ asyncio.run(agent.run_forever())
 - **Bridge → Bot:**
   - `{"type": "user.speech_start"}` — user started talking; cancel current generation immediately.
   - `{"type": "user.turn", "turn_id": "...", "text": "...", "social_hint": "...", "snapshot_b64": "..."}`
+  - `{"type": "user.canvas", "canvas": {"id": "plan", "state": "shown"}}`: or `failed` with a `reason`, or `closed` by the user
 - **Bot → Bridge:**
   - `{"type": "assistant.text_delta", "turn_id": "...", "text": "...", "tone": ""}`
   - `{"type": "assistant.direct", "mood": "smile", "gesture": "nod"}`
+  - `{"type": "assistant.canvas", "canvas": {"op": "show", "id": "plan", "kind": "markdown", "text": "..."}}`, also between turns: something beside the avatar or in its picture, see [CANVAS.md](CANVAS.md)
   - `{"type": "assistant.overlay", "image_b64": "...", "caption": "..."}`
   - `{"type": "assistant.clear_overlay"}`
   - `{"type": "assistant.turn_end", "turn_id": "..."}`
@@ -154,7 +156,7 @@ For terminal coding agents that only want to speak notifications, react visually
 }
 ```
 
-Tools exposed: `avatar_speak`, `avatar_direct`, `avatar_overlay`, `avatar_clear_overlay`, `avatar_status`.
+Tools exposed: `avatar_speak`, `avatar_direct`, `avatar_canvas`, `avatar_overlay`, `avatar_clear_overlay`, `avatar_status`.
 
 ---
 
@@ -176,7 +178,7 @@ Set the avatar's brain to **Enntity Runtime** in the Mind panel, then connect on
 2. **Run the runtime on this box**: start the gateway with `SPARKLIVE_ENNTITY_RUNTIME_CMD="enn acp"` (and `ENNTITY_RUNTIME_TOKEN` if it needs one). The command is read from the environment only; it cannot be set from the browser or the API.
 3. **Let it call in**: leave the address empty and the avatar waits for a runtime, or any agent, on `/ws/agent` (section 5).
 
-When SparkLive reaches out to the runtime (a `runtime_url`, or the local command) it tells it on connect which moods and ready gestures this avatar has. A runtime that calls in on `/ws/agent` is not told.
+When SparkLive reaches out to the runtime (a `runtime_url`, or the local command) it tells it on connect which moods and ready gestures this avatar has, in `learnsGestures` whether it can film others, in `dreams` what it can dream: `me` (itself somewhere else) and `scene` (a place without it), and in `working` what it is seen doing while a job runs. An `assistant.direct` for a gesture it does not know carries a `description` of the movement. One with a `dream` of `me`, `scene` or `home` and a `description` changes what the caller sees. During a dream or in another scene, each prompt's `_meta` has the scene's description in `sparklive/scene`. From the moment a gesture is being filmed, the prompts have `{"name", "learned"}` in `sparklive/gesture`: `null` until the caller has seen it (`true`) or it could not be made (`false`). With `unasked: true` the avatar made one by itself, just for fun: the mind lets it pass without a word unless the caller brings it up. An `enntity/avatarAction` of `{"action": "forget", "name"}` takes a gesture away that the avatar learned and says is not like it. The next prompt has `forgotten` with it: `true` when its film is deleted, `false` when it came with the avatar and stays. When the caller interrupts, a `session/cancel` for that turn has the part of the reply they heard in `sparklive/heard`. It can arrive after the turn has ended. A runtime that calls in on `/ws/agent` is not told.
 
 ## Full Enntity Runtime with SparkLive media
 

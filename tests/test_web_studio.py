@@ -100,6 +100,39 @@ class FirstRun(unittest.TestCase):
         self.assertIn("is not attached yet. Run the command above", form)  # and not called before it is there
         self.assertIn("Agent not attached", PAGE)
 
+    def test_captions_wait_for_the_voice_and_leave_the_mouth_free(self):
+        self.assertIn('else if (ev.type === "assistant.saying") setCaption(spoken(ev.text), { fade: 7000 });', PAGE)
+        for early in ("assistant.text_delta", "assistant.turn_end"):  # the words come seconds before the voice
+            self.assertRegex(PAGE, rf'ev\.type === "{early}"[^)]*&& !inStep\)')
+        self.assertIn("text.length > 110 ?", PAGE)
+        self.assertIn('if (!speaking && document.body.classList.contains("speaking")) endCaption();', PAGE)  # and leave with it
+
+    def test_nothing_covers_the_hands_while_the_caller_only_watches(self):
+        stir = PAGE[PAGE.index("function stir() {"):PAGE.index("function drawDock() {")]
+        for busy in ("!S.mic", '":is(.typing, .drawer)"', ":hover", ":focus-visible"):  # a muted caller always sees it
+            self.assertIn(busy, stir)
+        self.assertIn('body.replace("rest", "waking")', stir)  # the tap that brings the buttons back presses none
+        self.assertIn("body:is(.rest, .waking) #dock { pointer-events: none; }", PAGE)
+        self.assertIn("body.rest #dock { opacity: 0; }", PAGE)
+        dock = PAGE[PAGE.index("function drawDock() {"):PAGE.index("function countFrames(")]
+        self.assertIn("stir();", dock)
+        self.assertNotIn("reach", PAGE[PAGE.index("#figure {"):PAGE.index("#figure img")])
+        self.assertIn("radial-gradient(ellipse 50% 80% at 50% 62%, ", PAGE)  # one frame, wide enough for raised hands: one that opens for them is a spotlight
+
+    def test_nothing_lies_over_a_call_that_does_not_have_to(self):
+        header, call = PAGE.split("<header>", 1)[1].split("</header>", 1)[0], PAGE.split('id="call">', 1)[1].split("</section>", 1)[0]
+        # How the call runs stands beside the name, plain, and leaves the corner to the canvas and what is being made.
+        status = header.split('<div id="status"', 1)[1].split("</div>", 1)[0]
+        for told in ("livePill", "dreaming", "job", "note"):  # one place for all of it, each beside the others
+            self.assertIn(f'id="{told}"', status)
+        self.assertNotRegex("".join(re.findall(r"#(?:status|livePill|dreaming|job|note)[^{]*\{[^}]*\}", PAGE)), "background|border|position")
+        self.assertIn('S.scene === "call" ? "note" : "toast"', PAGE)
+        self.assertIn("${S.fps} fps", PAGE)
+        # That the words are kept is told, and can be refused, where the call's other facts are.
+        self.assertNotIn("transcript", call.lower())
+        engine = PAGE.split("function renderDrawer()", 1)[1].split("const motionShown", 1)[0]
+        self.assertRegex(engine, r"reviews\.get\(S\.client\)[^`]*`[^`]*hang up[^`]*id=\"discardReview\"")
+
     def test_a_clip_played_or_made_by_hand_says_what_is_happening(self):
         motion = PAGE[PAGE.index("async function loadMotion("):PAGE.index("/* ---------- keys, boot ---------- */")]
         # play: by name, waiting for the engine to show it; the button pulses, then is lit while it plays
@@ -126,6 +159,23 @@ class FirstRun(unittest.TestCase):
         # a making this page did not start is shown too, and watched to its end
         self.assertIn("else if (busy && !S.forge) watchMaking();", motion)
         self.assertIn(".making { position: sticky;", PAGE)  # the line stays in view wherever the list is scrolled
+
+    def test_a_result_stays_on_screen_until_the_next_one_can_be_seen(self):
+        canvas = (REPO / "sdk" / "web" / "canvas.js").read_text(encoding="utf-8")
+        show = canvas[canvas.index("async _show("):canvas.index("_save(id) {")]
+        self.assertLess(show.index("await tile.ready;"), show.index("this._free(one)"))
+        self.assertNotIn("innerHTML", canvas)  # what an entity writes is never markup of the page
+
+    def test_the_stage_says_whether_the_avatar_is_dreaming(self):
+        self.assertIn('S.client.dream("scene", prompt);', PAGE)
+        # with the picture: the engine is already in the next scene while the last one still plays
+        self.assertIn('!["", "studio", "home"].includes(t.shown_scene ?? t.active_scene ?? "")', PAGE)
+        self.assertRegex(PAGE, r"body\.live-dream #figure \{ --open: 1; \}")
+        self.assertNotIn("canvas.clear", PAGE[PAGE.index("function setDream(state)"):PAGE.index('$("wake").onclick')])  # its avatar decides
+        # in the header, where no shared result can cover it
+        self.assertIn('id="wake"', PAGE[PAGE.index('<div id="status"'):PAGE.index('<div id="topRight">')])
+        self.assertNotIn("/v1/live/world", PAGE)  # one way in, whoever asks
+        self.assertLess(PAGE.index("function setDream(state)"), PAGE.index('$("wake").onclick'))
 
     def test_deleting_an_avatar_or_a_clip_is_asked_first(self):
         home = PAGE[PAGE.index("async function removeAvatar("):PAGE.index("async function goHome(")]
@@ -186,6 +236,7 @@ class NativeClientStream(AioHTTPTestCase):
     async def get_application(self) -> web.Application:
         self.restored: list[str] = []
         self.on_stage = "default"
+        self.health_takes, self.asked = 0.0, asyncio.Event()
         engine = web.Application()
 
         async def switch(req):  # an engine that restarted: it knows none of the avatars built here
@@ -195,7 +246,10 @@ class NativeClientStream(AioHTTPTestCase):
             return web.json_response({"ok": False, "error": "unknown entity"}, status=404)
 
         async def health(_req):
-            return web.json_response({"ok": True, "entity": self.on_stage, "available_entities": ["bundled", "vale"]})
+            entity = self.on_stage
+            self.asked.set()
+            await asyncio.sleep(self.health_takes)
+            return web.json_response({"ok": True, "entity": entity, "available_entities": ["bundled", "vale"]})
 
         engine.router.add_post("/v1/live/switch", switch)
         engine.router.add_get("/health", health)
@@ -250,6 +304,11 @@ class NativeClientStream(AioHTTPTestCase):
         self.assertEqual((await self.client.get("/v1/mind/vale", headers=elsewhere)).status, 200)
         self.assertNotEqual((await self.client.post("/v1/bridge/config", json={}, headers=elsewhere)).status, 403)
 
+    async def test_a_page_never_runs_with_an_older_part_of_the_sdk(self):
+        for part in ("spark-live.js", "canvas.js"):
+            r = await self.client.get(f"/sdk/web/{part}")
+            self.assertEqual((r.status, "no-store" in r.headers["Cache-Control"]), (200, True), part)
+
     async def test_a_deleted_avatar_is_not_offered_while_the_engine_still_holds_it(self):
         offered = lambda: self.client.get("/health")
         self.assertEqual((await (await offered()).json())["available_entities"], ["bundled", "vale"])
@@ -276,6 +335,17 @@ class NativeClientStream(AioHTTPTestCase):
                     break
                 await asyncio.sleep(0.02)
             self.assertEqual(await bridge._resolve_entity(), "bundled")
+
+    async def test_an_answer_from_before_a_switch_does_not_put_the_old_avatar_back(self):
+        """The first call after a start would otherwise get a mind without tools, for as long as it lasts."""
+        bridge = self.app[VOICE_BRIDGE_KEY]
+        self.health_takes = 0.3
+        self.asked.clear()
+        await self.asked.wait()
+        await self.client.post("/v1/live/switch", json={"entity": "bundled"})
+        for _ in range(40):
+            self.assertEqual(await bridge._resolve_entity(), "bundled")
+            await asyncio.sleep(0.01)
 
 
 if __name__ == "__main__":

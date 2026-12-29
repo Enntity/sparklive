@@ -37,17 +37,41 @@ svg { display: block; }
   background: radial-gradient(closest-side, rgba(34,211,238,.8), rgba(34,211,238,0)); }
 .aura .v { right: 10%; bottom: -4%; width: 50%; height: 72%;
   background: radial-gradient(closest-side, rgba(139,112,246,.85), rgba(139,112,246,0)); }
-body.speaking .aura { animation: breathe 1.6s ease-in-out infinite; }
 @keyframes breathe { 50% { opacity: 1; transform: scale(1.04); } }
-#figure { position: absolute; inset: 0; opacity: 0; transition: opacity .8s ease;
-  -webkit-mask-image: radial-gradient(ellipse 47% 76% at 50% 63%, #000 54%, transparent 100%);
-  mask-image: radial-gradient(ellipse 47% 76% at 50% 63%, #000 54%, transparent 100%); }
+/* A figure at home, the whole picture in a dream: --open widens it with the picture that changes beneath. */
+@property --open { syntax: "<number>"; inherits: false; initial-value: 0; }
+#figure { position: absolute; inset: 0; opacity: 0; transition: opacity .8s ease, --open 1.1s ease-in-out; --open: 0;
+  /* Soft, and wide enough for raised hands. It stays the same while she gestures: a frame that opens then is a spotlight. */
+  --m: radial-gradient(ellipse 50% 80% at 50% 62%, #000 56%, rgb(0 0 0 / .82) 72%, rgb(0 0 0 / .4) 86%, transparent),
+    linear-gradient(90deg, transparent, rgb(0 0 0 / var(--open)) 7%, rgb(0 0 0 / var(--open)) 93%, transparent);
+  -webkit-mask-image: var(--m); mask-image: var(--m); }
 #figure.has { opacity: var(--fo, 1); }
+body.live-dream #figure { --open: 1; }
 #figure img, #figure video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 #figure video { opacity: 0; transition: opacity .7s ease; }
 #figure video.on { opacity: 1; }
+#still { transition: filter .9s var(--ease); }
 #still.form { animation: form 1.5s var(--ease); }
 @keyframes form { from { filter: blur(26px) brightness(1.7); opacity: 0; transform: scale(1.05); } }
+/* Until a call is answered the portrait is only a projection, with rings going out from it. */
+body[data-line] #still { filter: grayscale(1) brightness(.5) contrast(1.5) sepia(1) hue-rotate(148deg) saturate(3); }
+body[data-line=lost] #still { filter: grayscale(1) brightness(.35); }
+#beam { position: absolute; inset: 0; opacity: 0; transition: opacity .6s; mix-blend-mode: screen;
+  background: linear-gradient(transparent 44%, rgb(150 245 255 / .3) 50%, transparent 51%) 0 0 / 100% 300%,
+    repeating-linear-gradient(rgb(120 240 255 / .17) 0 1px, transparent 1px 4px); animation: scan 2.4s linear infinite; }
+body[data-line]:not([data-line=lost]) #beam { opacity: 1; }
+@keyframes scan { from { background-position: 0 100%, 0 0; } to { background-position: 0 0, 0 0; } }
+#ring { position: absolute; left: 50%; top: 45%; width: 96%; aspect-ratio: 1; translate: -50% -50%; opacity: 0; transform: scale(1.35);
+  transition: opacity .55s ease, transform .7s var(--ease); }
+body[data-line] #ring { opacity: 1; transform: none; }
+#ring * { position: absolute; inset: 0; }
+#ring svg { width: 100%; height: 100%; fill: none; stroke: #7df3ff; stroke-width: 1.1; rotate: -90deg;
+  filter: drop-shadow(0 0 5px rgb(34 211 238 / .8)); }
+#ring circle { opacity: .16; transition: opacity .25s; }
+#ring circle.on { opacity: .95; }
+body[data-line=ringing] #ring svg { animation: spin 14s linear infinite; }
+body[data-line=lost] #ring circle { opacity: .16; }
+#ring i { inset: 14%; border: 1.5px solid #8ff4ff; border-radius: 50%; opacity: 0; box-shadow: 0 0 26px rgb(34 211 238 / .5), inset 0 0 26px rgb(139 112 246 / .35); }
 #motes { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 
 body[data-scene=home] { --fs: .5; --fo: 0; --ao: 0; }
@@ -62,6 +86,7 @@ header { position: fixed; inset: 0 0 auto 0; display: flex; justify-content: spa
 header > * { pointer-events: auto; }
 .brand { display: flex; align-items: center; gap: 10px; font-size: 21px; font-weight: 600; letter-spacing: -.01em; }
 .brand svg { width: 36px; height: 36px; }
+#topRight { display: flex; align-items: center; gap: 12px; }
 .dots { display: flex; gap: 6px; }
 .dots button { width: 22px; height: 22px; display: grid; place-items: center; }
 .dots button::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: rgba(255,255,255,.22);
@@ -72,8 +97,13 @@ header > * { pointer-events: auto; }
   transition: background .2s, color .2s; }
 .icon:hover { background: rgba(255,255,255,.1); color: #fff; }
 .icon svg { width: 22px; height: 22px; }
-.pill { display: flex; align-items: center; gap: 9px; padding: 8px 16px; border-radius: 22px; font-size: 15px;
-  background: rgba(28,32,44,.62); border: 1px solid var(--line); backdrop-filter: blur(20px); color: var(--soft); }
+/* All a caller is told during a call, side by side in one place, plain, and off the picture. */
+#status { display: flex; flex-wrap: wrap; align-items: center; gap: 0 20px; margin: 0 auto 0 16px; max-width: 72vw; font-size: 13px;
+  text-shadow: 0 1px 6px #000a; }
+#livePill { display: flex; align-items: center; gap: 7px; }
+#livePill:has(.ok) { opacity: .65; }
+#status:has(#dreaming:not([hidden]), #job:not([hidden]), #note:not(:empty)) .ok + #liveText { display: none; }
+#status button { margin-left: 7px; padding: 6px 2px; color: #fff; text-decoration: underline; text-underline-offset: 3px; }
 .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--faint); flex: none; }
 .dot.ok { background: var(--green); box-shadow: 0 0 10px rgba(52,211,153,.7); }
 .dot.warn { background: var(--amber); }
@@ -116,6 +146,9 @@ h1 { margin: 0; font-size: clamp(19px, 2vw, 25px); font-weight: 400; color: var(
 
 /* ---- face ---- */
 #face { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 18px; padding: 0 20px 5.5vh; }
+#backdropHint { font-size: 14px; text-align: center; max-width: min(460px, 88vw); }
+#backdropTools { display: flex; align-items: center; gap: 12px; }
+#backdropColor { border: 1px solid var(--line); border-radius: 16px; padding: 5px 10px; color: inherit; background: #1a1c24; }
 #face h1 { position: absolute; top: 13vh; }
 .thumbs { display: flex; gap: 14px; min-height: 66px; max-width: 92vw; overflow-x: auto; padding: 2px; scrollbar-width: none; }
 .thumb { flex: none; width: 62px; height: 62px; border-radius: 50%; overflow: hidden; padding: 0;
@@ -206,6 +239,8 @@ h2 { margin: 0 0 18px; font-size: 23px; font-weight: 500; letter-spacing: -.01em
 .check { display: flex; align-items: flex-start; gap: 10px; margin: 0 0 14px; font-size: 14px; line-height: 1.45; color: var(--soft); }
 .check:empty { display: none; }
 .check .dot { margin-top: 6px; }
+#voices { max-height: max(132px, calc(100vh - 556px)); overflow-y: auto; } /* what follows them stays in view */
+.row + .note { margin-top: 14px; }
 .note { margin: 0 0 14px; font-size: 13.5px; line-height: 1.5; color: var(--mute); }
 .note code, .kv code, .keyrow code { font: 12.5px var(--mono); color: var(--soft); word-break: break-all; }
 .keyrow code { user-select: all; word-break: normal; overflow-wrap: anywhere; }
@@ -259,6 +294,9 @@ body.typing #say { opacity: 1; visibility: visible; }
 body.drawer #pip { right: calc(min(400px, 94vw) + 48px); }
 #dock, #say { transition: left .9s var(--ease), opacity .3s; }
 body.drawer #dock, body.drawer #say { left: 37vw; }
+body.rest #dock { opacity: 0; }
+body.rest:not(.beside, .full) #caption { bottom: 6vh; }
+body:is(.rest, .waking) #dock { pointer-events: none; }
 
 #drawer { position: fixed; top: 88px; right: 24px; bottom: 24px; width: min(400px, 94vw); display: flex; flex-direction: column;
   transform: translateX(calc(100% + 48px)); transition: transform .65s var(--ease); z-index: 25; }
@@ -314,6 +352,7 @@ body.dragging #veil { display: grid; }
 
 @media (max-width: 860px) {
   header { padding: 18px 18px; }
+  #topRight { flex-direction: column-reverse; align-items: flex-end; }
   body[data-scene=voice], body[data-scene=mind] { --fx: 0vw; --fs: .6; --fy: -44vh; }
   body[data-scene=call].drawer { --fx: 0vw; }
   body[data-scene=voice] #caption, body[data-scene=call].drawer #caption, body.drawer #dock, body.drawer #say { left: 50%; }
@@ -333,30 +372,24 @@ body.dragging #veil { display: grid; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
-body[data-scene=call].with-result:not(.drawer) { --fx:-23vw; }
-#job, #result { position:fixed; right:4vw; z-index:6; color:#edf9f9; background:#102129;
-  border:1px solid #ffffff23; box-shadow:0 18px 60px #0004; }
-#job { top:9vh; display:flex; align-items:center; gap:12px; padding:10px 18px; font-size:14px; border-radius:30px; }
-#job i { width:9px; height:9px; background:#64e4cb; border-radius:50%; animation:breathe 1.3s ease infinite alternate; }
-@keyframes resultEnter { from { opacity:0; transform:translate(22%,-50%); } to { opacity:1; transform:translate(0,-50%); } }
-@media(min-width:741px) and (prefers-reduced-motion:no-preference) {
- #result { animation:resultEnter .65s var(--ease) both; }
+/* The canvas has its own feed beside the avatar's: next to it, or on the stage with the avatar small in the corner. */
+body[data-scene=call].beside:not(.drawer) { --fx: -23vw; }
+body[data-scene=call].full:not(.drawer) { --fs: .34; --fx: calc(-50vw + 19vh); }
+#canvas { position: fixed; z-index: 6; right: 4vw; top: max(9vh, 66px); bottom: 17vh; width: min(46vw, 79vh); --canvas-font: var(--font); }
+body.full #canvas { width: auto; left: 38vh; }
+body.typing #canvas { margin-bottom: calc(152px - 8.5vh); } /* above what is written to them */
+@media (min-width: 741px) {
+  body[data-scene=call].beside:not(.drawer) #caption { left: 25vw; max-width: 43vw; font-size: clamp(16px, 1.6vw, 22px); }
+  body[data-scene=call].full:not(.drawer) #caption { left: 19vh; bottom: 36vh; max-width: 34vh; font-size: 16px; }
 }
-#result { top:47%; transform:translateY(-50%); width:min(46vw,79vh); overflow:auto; max-height:74vh; border-radius:22px; }
-#result img { display:block; width:100%; max-height:57vh; object-fit:contain; }
-#result nav { display:flex; gap:14px; flex-wrap:wrap; padding:16px 6%; border-top:1px solid #ffffff17; }
-#result a { text-decoration:none; color:#aec3d0; font-size:13px; font-weight:550; }
-#result a:hover { text-decoration:underline; }
-#result a[download] { color:#72e8d1; }
-#result button { position:absolute; right:12px; top:10px; background:#142933cd; border-radius:50%; width:30px; height:30px; }
-#job button, #result button { font-size:20px; }
-#job button { line-height:1; }
-body.drawer #result, body.drawer #job { display:none; }
-@media(max-width:740px){
- body[data-scene=call].with-result:not(.drawer){--fx:0vw;--fs:.78;--fy:-37vh}
- #result { width:92vw; max-height:43vh; top:auto; bottom:13vh; transform:none; }
- #result img { max-height:32vh; }
- #result nav { gap:9px; padding:8px 14px; }
+body.drawer #canvas { display: none; }
+@media (max-width: 740px) {
+  body[data-scene=call].beside:not(.drawer) { --fx: 0vw; --fs: .78; --fy: -37vh; }
+  body[data-scene=call].full:not(.drawer) { --fs: .3; --fx: -32vw; --fy: -66vh; }
+  body[data-scene=call]:is(.beside, .full):not(.drawer) #caption { bottom: 57vh; font-size: 16px; }
+  body[data-scene=call].full:not(.drawer) #caption { bottom: 72vh; left: 62vw; max-width: 60vw; }
+  body #canvas, body.full #canvas { left: 4vw; right: 4vw; width: auto; top: auto; bottom: 13vh; height: 43vh; }
+  body.full #canvas { height: 51vh; }
 }
 </style>
 </head>
@@ -364,7 +397,8 @@ body.drawer #result, body.drawer #job { display:none; }
 
 <div id="stage" aria-hidden="true">
   <div class="aura"><i class="c"></i><i class="v"></i></div>
-  <div id="figure"><img id="still" alt="" /><video id="clip" playsinline muted loop></video><video id="live" playsinline autoplay muted></video></div>
+  <div id="figure"><img id="still" alt="" /><div id="beam"></div><video id="clip" playsinline muted loop></video><video id="live" playsinline autoplay muted></video></div>
+  <div id="ring"><svg viewBox="-50 -50 100 100"></svg><i></i><i></i></div>
 </div>
 <canvas id="motes" aria-hidden="true"></canvas>
 
@@ -377,6 +411,12 @@ body.drawer #result, body.drawer #job { display:none; }
     </svg>
     SparkLive
   </button>
+  <div id="status" hidden>
+    <span id="livePill" role="status"><i class="dot busy" id="liveDot"></i><span id="liveText"></span></span>
+    <span id="dreaming" role="status" hidden><span id="dreamText"></span><button id="wake"></button></span>
+    <span id="job" role="status" hidden><span id="jobLabel"></span><button id="jobStop">Stop</button></span>
+    <span id="note" role="alert"></span>
+  </div>
   <div id="topRight">
     <button class="icon" id="gear" title="Engine" aria-label="Engine"></button>
     <nav class="dots" id="dots" aria-label="Steps" hidden>
@@ -385,7 +425,6 @@ body.drawer #result, body.drawer #job { display:none; }
       <button data-step="mind" aria-label="Mind" title="Mind"></button>
       <button data-step="call" aria-label="Meet" title="Meet" disabled></button>
     </nav>
-    <div class="pill" id="livePill" hidden><i class="dot busy" id="liveDot"></i><span id="liveText">Connecting</span></div>
   </div>
 </header>
 
@@ -404,8 +443,19 @@ body.drawer #result, body.drawer #job { display:none; }
       placeholder="A calm woman in her late twenties, short dark bob, charcoal knit" />
     <button type="submit" id="askGo" aria-label="Create faces" title="Create faces"></button>
   </form>
-  <button class="link" id="photoLink">or drop a photo</button>
+  <div class="quiet" id="backdropHint">Describe the person and clothing. A plain, still backdrop works best for video.</div>
+  <div id="backdropTools">
+    <button class="link" id="photoLink">Use photo</button>
+    <select id="backdropColor" aria-label="Backdrop color" hidden>
+      <option value="charcoal">Charcoal</option><option value="slate">Slate</option>
+      <option value="stone">Stone</option><option value="teal">Teal</option>
+      <option value="pearl">Pearl</option><option value="green">Green screen</option>
+    </select>
+    <button class="link" id="tryBackdrop" hidden>Try backdrop</button>
+    <button class="link" id="makeReal" title="The same character as a photograph" hidden>Make it real</button>
+  </div>
   <input type="file" id="photoFile" accept="image/*" hidden />
+  <input type="file" id="voiceFile" accept="audio/*,video/mp4,video/quicktime" hidden />
   <button class="next" id="faceNext" hidden>Continue</button>
 </section>
 
@@ -424,8 +474,7 @@ body.drawer #result, body.drawer #job { display:none; }
   <div id="tag"></div>
   <div id="pip" hidden><video id="selfCam" playsinline autoplay muted></video></div>
   <input id="say" autocomplete="off" maxlength="2000" placeholder="Write to them" aria-label="Write a message" />
-  <div id="job" role="status" hidden><i></i><span id="jobLabel"></span><button id="jobStop" aria-label="Cancel work">×</button></div>
-  <aside id="result" aria-label="Shared result" hidden></aside>
+  <aside id="canvas" aria-label="Canvas" hidden></aside>
   <input id="upload" type="file" accept=".txt,.md,.csv,.js,.py,.json,.png,.jpg,.jpeg,.pdf" hidden>
   <div id="dock">
     <button class="db" id="bUpload" aria-label="Add project file" title="Add project file" hidden>＋</button>
@@ -462,11 +511,19 @@ body.drawer #result, body.drawer #job { display:none; }
   <p id="directNote"></p>
   <div><button class="ghost" id="directNo">Cancel</button><button class="ghost" id="directStd">Standard words</button><button class="ghost go" id="directYes">Make it</button></div>
 </dialog>
+<dialog id="dreamDialog" aria-labelledby="dreamTitle">
+  <h2 id="dreamTitle">Dream a scene</h2>
+  <p>Keep talking while live video takes the stage. Choose Wake up to come back.</p>
+  <label class="field">What do you imagine?<textarea id="dreamPrompt" rows="4" maxlength="600"
+    placeholder="A glass whale swims between lanterns in a moonlit garden"></textarea></label>
+  <div><button class="ghost" id="dreamNo">Cancel</button><button class="ghost go" id="dreamGo">Start dream</button></div>
+</dialog>
 <div id="toast" role="alert"></div>
 <div id="veil">Drop a photo to use this face</div>
 
 <script type="module">
-import { SparkLiveClient } from "/sdk/web/spark-live.js";
+import { SparkLiveClient, callReview } from "/sdk/web/spark-live.js";
+import { EntityCanvas } from "/sdk/web/canvas.js";
 
 const ORIGIN = window.location.origin;
 const $ = (id) => document.getElementById(id);
@@ -490,8 +547,6 @@ const I = {
   x: svg('<path d="M6 6l12 12M18 6 6 18"/>'),
   bin: svg('<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5M10 10.5v6M14 10.5v6"/>'),
 };
-// The engine paints a head-and-shoulders portrait; this keeps it sitting in the dark room.
-const ROOM_LOOK = " Deep charcoal studio backdrop, soft rim light.";
 const STEPS = ["face", "voice", "mind", "call"];
 
 const S = {
@@ -537,12 +592,18 @@ async function readSSE(url, body, onEvent, signal) {
   }
 }
 
+const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 let toastTimer;
 function toast(msg) {
-  $("toast").textContent = String(msg || "Something went wrong.");
-  $("toast").classList.add("on");
+  hush();
+  $(S.scene === "call" ? "note" : "toast").textContent = String(msg || "Something went wrong.");
+  $("toast").classList.toggle("on", S.scene !== "call"); // on a call it is told beside the rest, not over somebody's face
+  toastTimer = setTimeout(hush, 5200);
+}
+function hush() {
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => $("toast").classList.remove("on"), 5200);
+  $("note").textContent = "";
+  $("toast").classList.remove("on");
 }
 
 // Nothing deleted here can be brought back, so it is asked first. Keep is where the focus starts.
@@ -630,7 +691,7 @@ function go(scene) {
   const creating = Boolean(S.draft) && STEPS.includes(scene) && scene !== "call";
   $("dots").hidden = !creating;
   $("gear").hidden = scene !== "home";
-  $("livePill").hidden = scene !== "call";
+  $("status").hidden = scene !== "call";
   if (creating) {
     const at = STEPS.indexOf(scene);
     S.draft.reached = Math.max(S.draft.reached, at);
@@ -655,7 +716,6 @@ function setStill(url, forming = false) {
 const motes = (() => {
   const cv = $("motes"), ctx = cv.getContext("2d");
   let pts = [], raf = 0, on = false, last = 0;
-  const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const spawn = () => ({ a: Math.random() * 6.283, r: 0.75 + Math.random() * 0.55, v: 0.002 + Math.random() * 0.005, s: 0.6 + Math.random() * 1.6, w: (Math.random() - 0.5) * 0.012 });
   function frame(now) {
     const dt = Math.min(6, (now - (last || now)) / 16.7) || 1; // paced by the clock, not the frame rate
@@ -676,7 +736,7 @@ const motes = (() => {
     raf = pts.length || on ? requestAnimationFrame(frame) : (ctx.clearRect(0, 0, w, h), (last = 0));
   }
   return {
-    start() { if (still) return; on = true; if (!raf) raf = requestAnimationFrame(frame); },
+    start() { if (calm) return; on = true; if (!raf) raf = requestAnimationFrame(frame); },
     stop() { on = false; },
   };
 })();
@@ -746,7 +806,12 @@ function renderThumbs() {
   $("thumbs").innerHTML = d.portraits.map((p, i) => p
     ? `<button class="thumb${i === d.pick ? " sel" : ""}" data-i="${i}" aria-label="Face ${i + 1}"><img src="${p}" alt="" /></button>`
     : `<span class="thumb wait"></span>`).join("");
-  $("faceNext").hidden = d.pick < 0;
+  $("faceNext").hidden = d.pick < 0 || d.editing;
+  $("backdropHint").hidden = d.pick >= 0;
+  $("backdropColor").hidden = $("tryBackdrop").hidden = $("makeReal").hidden = d.pick < 0;
+  $("photoLink").disabled = $("backdropColor").disabled = $("tryBackdrop").disabled = $("makeReal").disabled = d.busyFace;
+  $("tryBackdrop").textContent = d.editing === "tryBackdrop" ? "Editing…" : "Try backdrop";
+  $("makeReal").textContent = d.editing === "makeReal" ? "Painting…" : "Make it real";
   $("ask").classList.toggle("busy", d.busyFace);
   $("askGo").disabled = d.busyFace;
 }
@@ -771,7 +836,7 @@ $("ask").addEventListener("submit", async (e) => {
   motes.start();
   let first = true;
   try {
-    await readSSE("/v1/studio/generate-portraits-stream", { prompt: prompt + ROOM_LOOK, count: 3, size: "768x768" }, (ev) => {
+    await readSSE("/v1/studio/generate-portraits-stream", { prompt, count: 3, size: "768x768" }, (ev) => {
       if (ev.type === "portrait") {
         d.portraits[base + ev.index] = `data:image/png;base64,${ev.image_b64}`;
         if (first) { first = false; pickFace(base + ev.index, true); } else renderThumbs();
@@ -784,18 +849,42 @@ $("ask").addEventListener("submit", async (e) => {
   motes.stop();
   renderThumbs();
 });
+async function editFace(button, how) {
+  const d = S.draft;
+  if (!d || d.busyFace || !d.portraits[d.pick]) return;
+  const original = d.portraits[d.pick];
+  d.editing = button;
+  d.busyFace = true;
+  renderThumbs();
+  const result = await send("/v1/studio/backdrop", {
+    portrait_b64: original, ...how,
+  });
+  if (S.draft !== d) return;
+  d.editing = "";
+  d.busyFace = false;
+  if (!result.ok || !result.image_b64) {
+    renderThumbs();
+    return toast(result.error || "Could not edit this portrait.");
+  }
+  d.portraits.push("data:image/png;base64," + result.image_b64);
+  if (S.scene === "face" && d.portraits[d.pick] === original) pickFace(d.portraits.length - 1, true);
+  else renderThumbs();
+}
+$("tryBackdrop").addEventListener("click", () => editFace("tryBackdrop", { color: $("backdropColor").value }));
+$("makeReal").addEventListener("click", () => editFace("makeReal", { real: true }));
 function usePhoto(file) {
-  if (!S.draft || !file || !file.type.startsWith("image/")) return;
+  if (!S.draft || S.draft.busyFace || !file || !file.type.startsWith("image/")) return;
   const r = new FileReader();
   r.onload = () => { S.draft.portraits.push(String(r.result)); pickFace(S.draft.portraits.length - 1, true); };
   r.readAsDataURL(file);
 }
 $("photoLink").addEventListener("click", () => $("photoFile").click());
 $("photoFile").addEventListener("change", (e) => usePhoto(e.target.files?.[0]));
-window.addEventListener("dragover", (e) => { if (S.scene === "face") { e.preventDefault(); document.body.classList.add("dragging"); } });
+window.addEventListener("dragover", (e) => { if (S.scene === "face" || (S.scene === "voice" && S.canRecord)) { e.preventDefault(); document.body.classList.add("dragging"); } });
 window.addEventListener("dragleave", (e) => { if (!e.relatedTarget) document.body.classList.remove("dragging"); });
 window.addEventListener("drop", (e) => {
   document.body.classList.remove("dragging");
+  if (S.scene === "voice" && S.canRecord) { e.preventDefault(); return useVoiceFile(e.dataTransfer?.files?.[0]); }
   if (S.scene !== "face") return;
   e.preventDefault();
   usePhoto(e.dataTransfer.files?.[0]);
@@ -809,7 +898,7 @@ $("dots").addEventListener("click", (e) => {
 });
 
 /* ---------- voice ---------- */
-const spoken = (text) => String(text || "").replace(/\[[^\]]*\]\s*/g, "").trim();
+const spoken = (text) => String(text || "").replace(/\[(?!["'])[^\]\d]*\]\s*/g, "").trim(); // cues go, a list of numbers stays
 function peaks(wavB64, n = 26) {
   try {
     const bin = atob(wavB64), total = Math.floor((bin.length - 44) / 2), stride = Math.max(1, Math.floor(total / n));
@@ -843,8 +932,10 @@ function renderVoice() {
       <div class="row"><button class="chip on" id="recStop">Stop recording</button></div></div>` : `
     <div class="row">
       <button class="chip" id="roll" ${d.busyVoice ? "disabled" : ""}>Roll again</button>
-      ${S.canRecord ? `<button class="chip" id="recGo" ${d.busyVoice ? "disabled" : ""}>Record your own</button>` : ""}
-    </div>`}
+      ${S.canRecord ? `<button class="chip" id="recGo" ${d.busyVoice ? "disabled" : ""}>Record your own</button>
+      <button class="chip" id="upGo" ${d.busyVoice ? "disabled" : ""}>Upload a voice</button>` : ""}
+    </div>
+    ${S.canRecord ? `<p class="note">An upload is one person speaking, 5 to 25 seconds, without music. Only use a voice that is yours or that you have consent to use.</p>` : ""}`}
     <div class="styles">${keys.map((k) => `<button data-style="${esc(k)}" class="${k === d.style ? "on" : ""}">${esc(k)}</button>`).join("")}</div>
     <button class="go" id="voiceNext" ${d.voice < 0 ? "disabled" : ""}>Continue</button>`;
 }
@@ -952,14 +1043,45 @@ async function recordStop() {
   const { b64, seconds } = wavOf(chunks, ctx.sampleRate);
   d.recording = false;
   if (seconds < 4) toast("That was short. Read the whole line so the voice has enough to learn from.");
-  else {
-    d.voices = d.voices.filter((v) => !v?.own);
-    d.voices.unshift({ wav: b64, codes: null, own: true, label: "Your recording", peaks: peaks(b64),
-      text: spoken(S.styles[d.style]?.text) || "Yeah, that sounds good to me. I'm around for most of the afternoon, so just let me know when you want to start, and we can go through it one step at a time." });
-    d.voice = 0;
-  }
+  else ownVoice(b64, "Your recording", spoken(S.styles[d.style]?.text) || "Yeah, that sounds good to me. I'm around for most of the afternoon, so just let me know when you want to start, and we can go through it one step at a time.");
   renderVoice();
 }
+function ownVoice(wav, label, text) {
+  const d = S.draft;
+  d.voices = d.voices.filter((v) => !v?.own);
+  d.voices.unshift({ wav, codes: null, own: true, label, text, peaks: peaks(wav) });
+  d.voice = 0;
+}
+// The part of an upload the voice is made from: from where it starts to sound, and a long one ends in its
+// quietest moment between 10 seconds and the most the encoder takes, so it stops between words.
+function voicePart(pcm, rate) {
+  const win = Math.round(rate / 10), loud = [];
+  for (let i = 0; i + win <= pcm.length; i += win) loud.push(pcm.subarray(i, i + win).reduce((a, x) => a + x * x, 0));
+  const top = loud.reduce((a, v) => Math.max(a, v), 0);
+  const from = Math.max(0, loud.findIndex((v) => v > top / 1000) - 1);
+  if (loud.length - from <= REC_MAX_S * 10) return pcm.subarray(from * win);
+  let end = from + 100;
+  for (let k = end; k < from + REC_MAX_S * 10; k++) if (loud[k] < loud[end]) end = k;
+  return pcm.subarray(from * win, end * win + (win >> 1));
+}
+async function useVoiceFile(file) {
+  const d = S.draft;
+  if (!file || !d || S.scene !== "voice" || d.busyVoice) return;
+  try {
+    if (file.size > 200e6) throw new Error("that file is too large. Cut out up to 25 seconds of the voice first");
+    const heard = await new OfflineAudioContext(1, 1, 44100).decodeAudioData(await file.arrayBuffer())
+      .catch(() => { throw new Error("this browser cannot read that file. Try a WAV, MP3 or M4A"); });
+    const mono = new Float32Array(heard.length);
+    for (let c = 0; c < heard.numberOfChannels; c++) heard.getChannelData(c).forEach((x, i) => { mono[i] += x / heard.numberOfChannels; });
+    const { b64, seconds } = wavOf([voicePart(mono, heard.sampleRate)], heard.sampleRate);
+    if (seconds < 4) throw new Error("it is short. Five seconds or more of one person speaking works best");
+    if (S.draft !== d || d.busyVoice || d.recording) return;
+    stopVoice();
+    ownVoice(b64, file.name.replace(/\.[^.]+$/, "") || "Your upload", "");  // its words are heard when the avatar is built
+    renderVoice();
+  } catch (err) { toast(`Could not use that voice: ${err.message}.`); }
+}
+$("voiceFile").addEventListener("change", (e) => { useVoiceFile(e.target.files?.[0]); e.target.value = ""; });
 
 /* ---------- mind ---------- */
 // One form, used while making an avatar (in the panel) and for one that exists (drawer or panel).
@@ -985,6 +1107,7 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
       <label class="field">Name<input class="f-name" maxlength="40" placeholder="Nova" value="${esc(m.name)}" /></label>
       ${direct ? `<label class="field">How do they come across?<textarea class="f-persona" rows="3" maxlength="4000"
         placeholder="Warm, curious, quick to laugh. Speaks plainly.">${esc(m.persona)}</textarea></label>` : ""}
+      <label class="field">Names to listen for<input class="f-words" maxlength="1000" placeholder="People, places, products you will mention" value="${esc(m.words || "")}" /></label>
       <div class="field" style="margin-bottom:0">Brain</div>
       <div class="seg"><button data-mode="direct" class="${direct ? "on" : ""}">Direct model</button><button data-mode="runtime" class="${direct ? "" : "on"}">Enntity Runtime</button></div>
       ${direct ? `
@@ -1030,6 +1153,7 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
   function read() {
     m.name = q(".f-name")?.value ?? m.name;
     m.persona = q(".f-persona")?.value ?? m.persona;
+    m.words = q(".f-words")?.value ?? m.words;
     if (q(".f-base")) b.base_url = q(".f-base").value.trim();
     if (q("input.f-model") || q(".f-model")?.value) b.model = q(".f-model").value.trim();
     if (q(".f-rt")) b.runtime_url = q(".f-rt").value.trim();
@@ -1217,7 +1341,7 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
   return { read, redraw: () => { read(); draw(); } };
 }
 async function saveMind(slug, mind) {
-  const r = await send(`/v1/mind/${encodeURIComponent(slug)}`, { name: mind.name.trim(), persona: mind.persona, brain: mind.brain }, "PUT");
+  const r = await send(`/v1/mind/${encodeURIComponent(slug)}`, { name: mind.name.trim(), persona: mind.persona, words: mind.words, brain: mind.brain }, "PUT");
   if (!r.ok) throw new Error(r.error || "Could not save.");
   S.minds[slug] = r.mind;
   return r.mind;
@@ -1251,6 +1375,7 @@ $("panel").addEventListener("click", (e) => {
   else if (b.id === "roll") rollVoices();
   else if (b.id === "recGo") recordStart();
   else if (b.id === "recStop") recordStop();
+  else if (b.id === "upGo") $("voiceFile").click();
   else if (b.id === "voiceNext") showMind();
 });
 
@@ -1335,12 +1460,19 @@ function setCaption(text, { you = false, fade = 0 } = {}) {
   const el = $("caption");
   clearTimeout(capTimer);
   if (!text) return el.classList.remove("on");
-  // Keep the caption to what is being said now, not the whole reply.
-  const tail = text.length > 150 ? text.slice(text.lastIndexOf(" ", text.length - 130) + 1) : text;
+  // What is being said now, not the whole reply. A third line would cover the mouth.
+  const tail = text.length > 110 ? text.slice(text.lastIndexOf(" ", text.length - 95) + 1) : text;
   el.textContent = tail;
   el.classList.toggle("you", you);
   el.classList.add("on");
   if (fade) capTimer = setTimeout(() => el.classList.remove("on"), fade);
+}
+// The voice is done. What she does next is not to be covered by what she said.
+function endCaption() {
+  const el = $("caption");
+  if (el.classList.contains("you")) return;
+  clearTimeout(capTimer);
+  capTimer = setTimeout(() => el.classList.remove("on"), 1200);
 }
 function setLive(kind, text) {
   $("liveDot").className = `dot ${kind}`;
@@ -1363,55 +1495,43 @@ function showPalette(colors) {
   clearTimeout(paletteTimer);
   paletteTimer = setTimeout(() => { el.hidden = true; }, 8500);
 }
-function hideResult() {
-  $("result").hidden = true;
-  $("result").replaceChildren();
-  document.body.classList.remove("with-result");
+const canvas = new EntityCanvas($("canvas"), {
+  onplace(place) { for (const one of ["beside", "full"]) document.body.classList.toggle(one, one === place); },
+});
+function showJob({ stage, label, sources }) {
+  if (stage !== "display" || !sources) $("job").hidden = stage !== "progress"; // it goes on past a page it reads
+  if (stage === "progress") $("jobLabel").textContent = label;
 }
-function resetJobs() {
-  hideResult();
-  $("job").hidden = $("bUpload").hidden = true;
+// The avatar dreams when it wants to, or the caller starts one here. What is on the stage says which: "", "coming" or "here".
+let dream = "", canDream = false;
+function setDream(state) {
+  dream = state;
+  $("dreaming").hidden = !state;
+  [$("dreamText").textContent, $("wake").textContent] = state === "coming" ? ["Preparing a dream", "Cancel"] : ["Dreaming", "Wake up"];
+  document.body.classList.toggle("live-dream", state === "here");
 }
-async function showJob(client, job) {
-  $("job").hidden = job.stage !== "progress";
-  if (job.stage === "progress") {
-    $("jobLabel").textContent = job.label;
-    return;
-  }
-  if (!["done", "display"].includes(job.stage)) return;
-  const card = $("result"), links = document.createElement("nav");
-  hideResult();
-  const close = document.createElement("button");
-  close.textContent = "×"; close.ariaLabel = "Close result"; close.onclick = hideResult;
-  card.append(close);
-  for (const source of job.sources || []) {
-    const url = new URL(source.url);
-    if (!["https:", "http:"].includes(url.protocol)) continue;
-    const link = document.createElement("a");
-    link.href = url.href; link.rel = "noopener noreferrer"; link.target = "_blank";
-    link.textContent = (source.title || url.hostname).slice(0, 36) + " ↗";
-    links.append(link);
-  }
-  let preview;
-  for (const item of job.artifacts || []) {
-    if (!/^(image\/(png|jpeg)|text\/(csv|plain)|application\/(json|pdf))$/.test(item.mime)) continue;
-    const link = document.createElement("a");
-    link.href = "data:" + item.mime + ";base64," + item.b64;
-    link.download = item.name; link.textContent = item.name + " ↓"; links.append(link);
-    if (!preview && item.mime.startsWith("image/")) {
-      preview = new Image(); preview.src = link.href; preview.alt = item.name;
-      card.append(preview);
-    }
-  }
-  if (!links.childElementCount) return;
-  card.append(links);
-  card.hidden = false;
-  document.body.classList.add("with-result");
-  if (preview) await preview.decode();
-  requestAnimationFrame(() => {
-    if (card.contains(close) && !card.hidden && card.getClientRects().length)
-      client.sendCallAction("displayed", { id:job.id});
-  });
+$("wake").onclick = () => { S.client?.dream("home"); if (dream === "coming") setDream(""); };
+$("dreamNo").onclick = () => $("dreamDialog").close();
+$("dreamGo").onclick = () => {
+  const prompt = $("dreamPrompt").value.trim();
+  if (!prompt) return $("dreamPrompt").focus();
+  if (dream || !canDream || !S.client || S.scene !== "call") return;
+  if (!$("job").hidden || S.forge) return toast("Finish the current job first");
+  $("dreamDialog").close();
+  closeDrawer();
+  S.client.dream("scene", prompt);
+};
+
+const reviews = new WeakMap();
+function finishReview(client, discard) {
+  const file = reviews.get(client)?.finish(discard);
+  reviews.set(client, null); // a call that comes back after a break does not begin another
+  if (!file) return;
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([file.content], {type:"application/json"}));
+  link.download = file.name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
 }
 function wire(client) {
   $("jobStop").onclick = () => client.sendCallAction("cancel", {});
@@ -1424,10 +1544,14 @@ function wire(client) {
     reader.onload = () => client.sendCallAction("upload", {name:file.name,b64:reader.result.split(",")[1]});
     reader.readAsDataURL(file);
   };
-  let said = "";
+  let said = "", inStep = false;  // the caption follows the voice, not the writing
   client.addEventListener("telemetry", (e) => {
     const t = e.detail || {};
-    document.body.classList.toggle("speaking", t.state === "speaking");
+    const speaking = t.state === "speaking";
+    if (!speaking && document.body.classList.contains("speaking")) endCaption();
+    document.body.classList.toggle("speaking", speaking);
+    const away = !["", "studio", "home"].includes(t.shown_scene ?? t.active_scene ?? "");
+    if (away !== (dream === "here") && (away || dream !== "coming")) setDream(away ? "here" : "");
     if (t.mood && t.mood !== (ENGINE_MOOD[S.mood] || S.mood)) { S.mood = studioMood(t.mood); drawTag(); if (S.tab === "express") renderDrawer(); }
   });
   client.addEventListener("state", (e) => {
@@ -1436,15 +1560,29 @@ function wire(client) {
   });
   client.addEventListener("event", (e) => {
     const ev = e.detail || {};
+    if (ev.type === "bridge.hello") {
+      inStep = !!ev.captions;
+      const caps = S.health?.capabilities;
+      // Every mind of this studio's is told where the call is. A runtime that calls in from elsewhere is not moved.
+      canDream = !!((ev.sessionTools || ev.config?.kind !== "enntity-runtime") &&
+        caps?.ltx_video && caps?.ltx_prompt_encoder);
+    }
+    if (ev.type === "bridge.hello" && ev.localReview === true && !reviews.has(client)) reviews.set(client, callReview());
+    reviews.get(client)?.observe(ev);
     if (ev.type === "user.speech_start") setCaption("…", { you: true });
+    else if (ev.type === "user.partial" && ev.text) setCaption(ev.text + "…", { you: true });
     else if (ev.type === "user.transcript" && ev.text) { said = ""; setCaption(ev.text, { you: true }); }
-    else if (ev.type === "assistant.text_delta" && ev.text) { said += ev.text; setCaption(spoken(said)); }
-    else if (ev.type === "assistant.turn_end") { if (ev.text) setCaption(spoken(ev.text), { fade: 7000 }); said = ""; }
+    else if (ev.type === "assistant.saying") setCaption(spoken(ev.text), { fade: 7000 });
+    else if (ev.type === "assistant.text_delta" && ev.text && !inStep) { said += ev.text; setCaption(spoken(said)); }
+    else if (ev.type === "assistant.turn_end" && !inStep) { if (ev.text) setCaption(spoken(ev.text), { fade: 7000 }); said = ""; }
     else if (ev.type === "bridge.hello") $("bUpload").hidden = !ev.sessionTools;
-    else if (ev.type === "call.job") showJob(client, ev.job).catch(() => toast("Couldn’t display result"));
+    else if (ev.type === "call.job") showJob(ev.job);
     else if (ev.type === "call.receipt" && ev.op === "upload") toast(ev.ok ? "Added " + ev.path : "Couldn’t add file");
-    else if (ev.type === "assistant.proactive") setCaption(spoken(ev.text), {fade:7000});
-    else if (ev.type === "call.tool" && ev.tool?.name === "show_palette" && ev.tool.ok) showPalette(ev.tool.colors);
+    else if (ev.type === "assistant.proactive" && !inStep) setCaption(spoken(ev.text), {fade:7000});
+    else if (ev.type === "call.tool" && ev.tool?.ok && Array.isArray(ev.tool.colors)) showPalette(ev.tool.colors);
+    else if (ev.type === "call.scene" && ev.stage === "coming") { if (!dream) setDream("coming"); }
+    else if (ev.type === "call.scene" && ev.stage === "home") { if (dream === "coming") setDream(""); }
+    else if (ev.type === "call.scene") { toast(ev.show === "home" ? "Couldn’t return to the avatar" : "The dream didn’t start"); if (dream === "coming") setDream(""); }
     else if (ev.type === "call.error") toast(ev.error);
     else if (ev.type === "bridge.agent_connected" || ev.type === "bridge.agent_disconnected") refreshRuntime();
   });
@@ -1460,7 +1598,21 @@ async function refreshRuntime() {
 const ENGINE_MOOD = { thoughtful: "think", playful: "smug", excited: "amped", soft: "warm" };
 const studioMood = (m) => Object.keys(ENGINE_MOOD).find((k) => ENGINE_MOOD[k] === m && k !== "soft") || m;
 function drawTag() { $("tag").textContent = S.slug ? `${nameOf(S.slug)}${S.mood ? ` · ${S.mood}` : ""}` : ""; }
+// The buttons sit where hands move, and go when nobody has touched anything for a while.
+let restTimer;
+function stir() {
+  const body = document.body.classList;
+  // The tap that brings them back is not a press on one of them.
+  if (body.replace("rest", "waking")) setTimeout(() => body.remove("waking"), 350);
+  clearTimeout(restTimer);
+  restTimer = setTimeout(() => {
+    if (S.scene !== "call" || !S.mic || document.body.matches(":is(.typing, .drawer)") || $("dock").matches(":hover, :has(:focus-visible)")) return;
+    body.add("rest");
+  }, 4000);
+}
+for (const touch of ["pointermove", "pointerdown", "keydown", "focusin"]) window.addEventListener(touch, stir);
 function drawDock() {
+  stir();
   $("bMic").innerHTML = S.mic ? I.mic : I.micOff;
   $("bMic").classList.toggle("on", !S.mic);
   $("bCam").classList.toggle("on", S.cam);
@@ -1471,10 +1623,103 @@ function countFrames(video) {
   const step = (now) => {
     if (S.scene !== "call" || !S.client) return;
     n += 1;
-    if (now - t0 >= 1000) { S.fps = Math.round((n * 1000) / (now - t0)); n = 0; t0 = now; setLive("ok", `Live · ${S.fps} fps`); }
+    if (now - t0 >= 1000) { S.fps = Math.round((n * 1000) / (now - t0)); n = 0; t0 = now; setLive("ok", `${S.fps} fps`); }
     video.requestVideoFrameCallback(step);
   };
   if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(step);
+}
+// A call is dialed, rings and is answered, to be seen and heard. It is as quick as the line, but rings once at least.
+const ringer = (() => {
+  const DIGITS = 9, NOTES = [784, 880, 1047, 1175, 1319, 1568, 1760, 2093];
+  let turn = 0, name = "", ctx, out;
+  const wait = (ms) => new Promise((go) => setTimeout(go, ms));
+  function line(state) {
+    if (state) document.body.dataset.line = state; else delete document.body.dataset.line;
+    if (state === "dialing") motes.start(); else motes.stop();
+    if (state) setLive(state === "lost" ? "bad" : "busy", { dialing: `Calling ${name}`, ringing: "Ringing", lost: "No answer" }[state]);
+  }
+  function sound() {
+    if (ctx) return void ctx.resume?.();
+    ctx = new AudioContext();
+    out = ctx.createGain();
+    out.gain.value = 0.35;
+    // A little room around it: each note comes back twice or three times, softer and darker.
+    const echo = ctx.createDelay(), less = ctx.createGain(), dark = ctx.createBiquadFilter();
+    echo.delayTime.value = 0.17; less.gain.value = 0.34; dark.frequency.value = 2200;
+    out.connect(ctx.destination);
+    out.connect(echo).connect(dark).connect(less).connect(echo);
+    less.connect(ctx.destination);
+  }
+  function tone(hz, secs, loud, { after = 0, to = hz, type = "sine", side = 0 } = {}) {
+    const at = ctx.currentTime + after, voice = ctx.createOscillator(), level = ctx.createGain(), place = ctx.createStereoPanner();
+    voice.type = type;
+    voice.frequency.setValueAtTime(hz, at);
+    voice.frequency.exponentialRampToValueAtTime(to, at + secs);
+    level.gain.setValueAtTime(0.0001, at);
+    level.gain.exponentialRampToValueAtTime(loud, at + 0.015);
+    level.gain.exponentialRampToValueAtTime(0.0001, at + secs);
+    place.pan.value = side;
+    voice.connect(level).connect(place).connect(out);
+    voice.start(at);
+    voice.stop(at + secs + 0.05);
+  }
+  const lit = (count) => $("ring").querySelectorAll("circle").forEach((one, n) => one.classList.toggle("on", n < count));
+  function ring() {
+    for (const after of [0, 0.3]) for (const [hz, loud] of [[523, .3], [784, .22], [1175, .12]]) tone(hz, 0.42, loud, { after, to: hz * 1.01 });
+    if (!calm) $("ring").querySelectorAll("i").forEach((one, n) => one.animate([{ transform: "scale(.9)", opacity: 0 }, { opacity: .9, offset: .12 },
+      { transform: "scale(2.1)", opacity: 0 }], { duration: 1500, delay: n * 300, easing: "cubic-bezier(.2,.6,.3,1)" }));
+  }
+  return {
+    /** Dials, and rings once there is a line. It is done when it has rung once. */
+    async call(who, reached) {
+      const mine = ++turn, over = () => mine !== turn;
+      name = who;
+      sound();
+      line("dialing");
+      for (let n = 0; n < DIGITS; n++) { // everybody has a number of their own
+        const key = (name.charCodeAt(n % name.length) * 7 + n * 5) % NOTES.length;
+        lit(n + 1);
+        tone(NOTES[key], 0.09, .3, { side: (n / (DIGITS - 1) - .5) * 1.2 });
+        tone(NOTES[key] / 2, 0.07, .12, { type: "triangle" });
+        await wait(76);
+        if (over()) return;
+      }
+      let there = false;
+      reached.then(() => { there = true; });
+      for (await wait(20); !there; await wait(100)) if (over()) return;
+      if (over()) return;
+      line("ringing");
+      ring();
+      const again = async () => {
+        for (let n = 0; n < 11; n++) { await wait(2400); if (over()) return; ring(); }
+        await wait(2400);
+        if (!over()) this.stop("No answer");
+      };
+      again();
+      await wait(1000);
+    },
+    answer() {
+      if (!document.body.dataset.line) return;
+      turn++;
+      line("");
+      [659, 988, 1319].forEach((hz, n) => tone(hz, 0.32, .2, { after: n * 0.06, side: (n - 1) * .4 }));
+      tone(120, 0.4, .35, { to: 60 });
+      if (!calm) $("figure").animate([{ filter: "brightness(2.2) blur(3px)" }, { filter: "none" }], { duration: 700, easing: "ease-out" });
+    },
+    /** Hung up, or with nobody there. */
+    stop(lost) {
+      turn++;
+      line(lost ? "lost" : "");
+      if (ctx) for (const n of [0, 1]) tone(lost ? 330 : 659 - n * 165, 0.24, .2, { after: n * (lost ? .32 : .1), to: lost ? 262 : undefined });
+    },
+  };
+})();
+$("ring").firstElementChild.innerHTML = Array.from({ length: 9 }, (_, n) =>
+  `<circle r="38" pathLength="90" stroke-dasharray="7 83" stroke-dashoffset="${-10 * n - 1.5}"/>`).join("");
+/** Nobody hears the caller before the call is answered: the ringing is in the room too. */
+function openMic() {
+  const track = S.client?.localMicStream?.getAudioTracks()[0];
+  if (track) track.enabled = S.mic && !document.body.dataset.line;
 }
 async function startCall(slug) {
   S.slug = slug; S.mood = ""; S.edit = ""; S.draft = null; S.motion = null; S.made = null; S.fps = 0;
@@ -1485,20 +1730,32 @@ async function startCall(slug) {
   setStill(portraitOf(slug));
   go("call");
   drawTag();
-  setLive("busy", "Connecting");
   setCaption("");
-  const client = (S.client = new SparkLiveClient({ url: ORIGIN, entity: slug }));
+  const line = Promise.withResolvers(), spoken = Promise.withResolvers();
+  const rung = ringer.call(nameOf(slug), line.promise);
+  const client = (S.client = new SparkLiveClient({ url: ORIGIN, entity: slug, autoGainControl: false, canvas }));
   wire(client);
-  const show = () => { video.classList.add("on"); setLive("ok", "Live"); countFrames(video); };
+  client.addEventListener("microphone", openMic);
+  client.addEventListener("telemetry", (e) => { if (e.detail?.state === "speaking") spoken.resolve(); });
+  const show = async () => {
+    await Promise.race([rung, spoken.promise]); // who is there already is not kept waiting
+    if (S.client !== client || video.classList.contains("on")) return;
+    video.classList.add("on");
+    ringer.answer();
+    openMic();
+    setLive("ok", "Live");
+    countFrames(video);
+  };
   let reached = true;
   try {
     await client.connect(video, { mic: true });
   } catch (err) {
     if (S.client !== client) return;
     try { await client.connect(video, { mic: false }); }
-    catch (err2) { reached = false; setLive("bad", "Offline"); toast(`Could not reach the avatar: ${err2.message}`); }
+    catch (err2) { reached = false; if (S.client === client) { ringer.stop("No answer"); toast(`Could not reach the avatar: ${err2.message}`); } }
   }
   if (S.client !== client) return;
+  if (reached) line.resolve();
   // Never show one avatar's face under another's name: the engine must really be on this one.
   const on = (await j("/health").catch(() => ({}))).entity;
   if (S.client !== client) return;
@@ -1512,7 +1769,15 @@ async function startCall(slug) {
   S.cam = false;
   drawDock();
   video.muted = false;
-  video.play().catch(() => { video.muted = true; video.play().catch(() => {}); setCaption("Click anywhere to hear them", { you: true }); });
+  const startingStream = video.srcObject;
+  video.play().catch(() => {
+    // ICE fallback replaces srcObject, rejecting the old stream's pending play().
+    // An abandoned WebRTC attempt must never mute the new Web Audio output.
+    if (S.client !== client || video.srcObject !== startingStream) return;
+    video.muted = true;
+    video.play().catch(() => {});
+    setCaption("Click anywhere to hear them", { you: true });
+  });
   if (!S.mic) openSay();
   if (reached && !canTalk()) toast(talkHere() ? `To talk, open ${talkHere()}: browsers allow the microphone only over https. Here you can type.`
     : "Browsers allow the microphone only over https or on localhost. Here you can type.");
@@ -1520,6 +1785,12 @@ async function startCall(slug) {
 async function endCall() {
   $("swatches").hidden = true;
   const client = S.client;
+  if (client) { finishReview(client, false); ringer.stop(); }
+  hush();
+  setDream("");
+  canDream = false;
+  $("dreamDialog").close();
+  $("dreamPrompt").value = "";
   S.client = null;
   S.cam = false;
   $("selfCam").srcObject = null;
@@ -1528,7 +1799,8 @@ async function endCall() {
   setCaption("");
   document.body.classList.remove("speaking");
   $("live").classList.remove("on");
-  resetJobs();
+  canvas.clear();
+  $("job").hidden = $("bUpload").hidden = true;
   await client?.disconnect().catch(() => {});
   $("live").srcObject = null;
   S.slug = "";
@@ -1546,12 +1818,13 @@ $("bMic").addEventListener("click", async () => {
   const c = S.client;
   if (!c) return;
   const track = c.localMicStream?.getAudioTracks()[0];
-  if (track) { S.mic = !S.mic; track.enabled = S.mic; return drawDock(); }
+  if (track) { S.mic = !S.mic; openMic(); return drawDock(); }
   if (!canTalk()) return toast(talkHere() ? `To talk, open ${talkHere()}: browsers allow the microphone only over https.`
     : "The microphone needs https or localhost. You can still write to them.");
   try {
     await c.connect($("live"), { mic: true });
     S.mic = Boolean(c.localMicStream);
+    openMic();
     $("live").muted = false;
     if (S.mic) closeSay();
   } catch (err) {
@@ -1574,7 +1847,7 @@ $("bCam").addEventListener("click", async () => {
       if (!navigator.mediaDevices?.getUserMedia) throw new Error("the camera needs https or localhost");
       // Unhide #pip BEFORE binding/playing #selfCam so WebKit/Safari & Chrome decode live frames immediately.
       $("pip").hidden = false;
-      await c.startCamera({ intervalMs: 1500, width: 320, height: 240, previewEl: $("selfCam") });
+      await c.startCamera({ intervalMs: 1500, width: 512, height: 384, previewEl: $("selfCam") });
       S.cam = Boolean(c.localCamStream);
       if (S.cam) {
         if ($("selfCam").srcObject !== c.localCamStream) $("selfCam").srcObject = c.localCamStream;
@@ -1639,9 +1912,14 @@ function renderDrawer() {
     pane.innerHTML = `
       <p class="cap">Mood</p>
       <div class="row">${S.moods.map((m) => `<button class="chip${m === S.mood ? " on" : ""}" data-mood="${m}">${m}</button>`).join("")}</div>
+      ${canDream ? '<div class="row"><button class="chip" id="openDream">Dream a scene</button></div>' : ""}
       <p class="cap">Gestures</p>
       ${ready.length ? `<div class="row">${ready.map((c) => `<button class="chip${playCls(c.id)}" data-play="${esc(c.id)}">${esc(c.title)}</button>`).join("")}</div>`
         : `<p class="note">${S.motion ? "No gestures yet. Make some under Motion." : "Loading"}</p>`}`;
+    if ($("openDream")) $("openDream").onclick = () => {
+      if (dream) { closeDrawer(); return toast("Choose Wake up first"); }
+      $("dreamDialog").showModal();
+    };
     if (!S.motion) loadMotion().then(() => S.tab === "express" && S.motion && renderDrawer());
   } else if (S.tab === "motion") {
     const caps = S.health?.capabilities || {}, can = Boolean(caps.motion_forge || caps.ltx_video || caps.video_gen || S.motion?.motion_forge || S.motion?.video_gen);
@@ -1684,7 +1962,9 @@ function renderDrawer() {
       ["Can do", Object.entries(h.capabilities || {}).filter(([, v]) => v).map(([k]) => k).join(" ")],
     ].filter(([, v]) => v);
     pane.innerHTML = `<p class="cap">Engine</p><dl class="kv">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
-      <p class="note">Other clients reach this avatar at <code>${esc(ORIGIN)}</code>.</p>`;
+      <p class="note">Other clients reach this avatar at <code>${esc(ORIGIN)}</code>.</p>
+      ${reviews.get(S.client) ? `<p class="note">The transcript goes to your downloads when you hang up. <button class="link" id="discardReview">Discard it</button></p>` : ""}`;
+    if ($("discardReview")) $("discardReview").onclick = () => { finishReview(S.client, true); renderDrawer(); };
   }
 }
 const motionShown = () => document.body.classList.contains("drawer") && S.tab === "motion";
@@ -1745,7 +2025,8 @@ async function forge(payload, title) {
       } else if (ev.type === "clip_start") {
         Object.assign(S.forge, { id: ev.id, title: ev.title, index: ev.index, total: ev.total, take: 1, of: 1, missed: "" });
         if (c) c.status = "generating";
-      } else if (ev.type === "clip_take") Object.assign(S.forge, { take: ev.take, of: ev.of, missed: ev.missed });
+      } else if (ev.type === "clip_again") { if (c) c.status = "queued"; }
+      else if (ev.type === "clip_take") Object.assign(S.forge, { take: ev.take, of: ev.of, missed: ev.missed });
       else if (ev.type === "clip_done") {
         if (c) c.status = ev.ok ? "ready" : c.was || "missing";
         (ev.ok ? made : failed).push({ id: ev.id, title: ev.title, why: String(ev.error || "").replace(/ of '.*?'/, ""), take: /^no take/.test(ev.error || "") });

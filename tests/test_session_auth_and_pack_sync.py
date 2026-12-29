@@ -35,7 +35,7 @@ def _make_pack_tar(files: dict[str, bytes], *, gzipped: bool = True) -> bytes:
     return buf.getvalue()
 
 
-async def _start_mock_engine() -> tuple[web.AppRunner, str, dict]:
+async def _start_mock_engine(extra=()) -> tuple[web.AppRunner, str, dict]:
     state = {
         "entity": "default",
         "available_entities": ["default"],
@@ -132,7 +132,9 @@ async def _start_mock_engine() -> tuple[web.AppRunner, str, dict]:
     for op in ("stage_speak", "commit_staged", "cancel_staged"):
         app.router.add_post("/v1/live/" + op, staged)
 
-    runner = web.AppRunner(app)
+    for path, handler in dict(extra).items():
+        app.router.add_post(path, handler)
+    runner = web.AppRunner(app, handler_cancellation=True)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
@@ -158,7 +160,7 @@ async def _start_gateway(engine_url: str, tmpdir: Path, admin_token: str = "") -
 
 class TestSessionAuthAndPackSync(unittest.IsolatedAsyncioTestCase):
     async def test_private_renderer_requires_individual_keys(self):
-        from gateway.private_calls import private_calls
+        from gateway.private_calls import private_calls, read_keys
         from gateway.session_auth import SessionAuthManager
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "bindings.json"
@@ -166,10 +168,10 @@ class TestSessionAuthAndPackSync(unittest.IsolatedAsyncioTestCase):
                          {"bad slug": "x" * 32}, {"nova": "a" * 32}):
                 path.write_text(json.dumps(keys))
                 with self.assertRaises(ValueError):
-                    private_calls(SessionAuthManager("a" * 32), path, None)
+                    private_calls(SessionAuthManager("a" * 32), read_keys(path), None)
             path.write_text(json.dumps({"nova": "x" * 32}))
             with self.assertRaises(ValueError):
-                private_calls(SessionAuthManager(""), path, None)
+                private_calls(SessionAuthManager(""), read_keys(path), None)
 
     async def test_native_private_stage_rejects_wrong_packs_and_busy_viewers(self):
         from unittest.mock import patch
@@ -244,6 +246,151 @@ class TestSessionAuthAndPackSync(unittest.IsolatedAsyncioTestCase):
                             pass
                     self.assertTrue(second.closed)
                     await second.close()
+            finally:
+                await gw.cleanup()
+                await engine.cleanup()
+
+    async def test_a_private_door_beside_the_page_shares_one_stage(self):
+        import socket
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td, socket.socket() as spare:
+            spare.bind(("127.0.0.1", 0))
+            port = spare.getsockname()[1]
+            spare.close()
+            path = Path(td) / "bindings.json"
+            path.write_text(json.dumps({"nova": "n" * 32}))
+            engine, eng_url, state = await _start_mock_engine()
+            state["available_entities"].append("nova")
+            with patch.dict("os.environ", {"SPARKLIVE_RUNTIME_KEYS_FILE": str(path), "SPARKLIVE_PRIVATE_PORT": str(port)}):
+                gw, page = await _start_gateway(eng_url, Path(td))
+            await web.TCPSite(gw, "127.0.0.1", port).start()
+            door, auth = f"http://127.0.0.1:{port}", {"Authorization": "Bearer " + "n" * 32}
+            try:
+                async with aiohttp.ClientSession() as client:
+                    async def mint(url, headers=None, who="nova"):
+                        async with client.post(url + "/v1/live/sessions", headers=headers, json={"entity": who}) as r:
+                            return r.status, (await r.json()).get("token", "") if r.status == 200 else ""
+
+                    async def viewer(url, token=""):
+                        return await client.ws_connect(url + "/ws/stream?paired=1&entity=nova",
+                                                       headers={"Authorization": "Bearer " + token} if token else {})
+
+                    async def refused(code, *where):
+                        with self.assertRaises(aiohttp.WSServerHandshakeError) as caught:
+                            await viewer(*where)
+                        self.assertEqual(caught.exception.status, code)
+
+                    # The page is as open as ever, but it neither lists nor reaches the private avatar.
+                    async with client.get(page + "/health") as r:
+                        self.assertEqual(r.status, 200)
+                        self.assertNotIn("nova", (await r.json())["available_entities"])
+                    self.assertEqual((await mint(door))[0], 401)
+                    self.assertEqual((await mint(page))[0], 404)
+                    status, own = await mint(page, who="default")
+                    self.assertEqual(status, 200)
+                    await refused(401, door, own)  # a token of the page's opens nothing here
+                    status, token = await mint(door, auth)
+                    self.assertEqual(status, 200)
+
+                    for ask in (client.get(page + "/v1/live/packs/nova"), client.get(page + "/v1/live/portrait?entity=nova"),
+                                client.post(page + "/v1/live/switch", json={"entity": "Nova"})):
+                        async with ask as r:
+                            self.assertEqual(r.status, 404)
+                    await refused(404, page)
+
+                    # One stage: whoever talks there keeps it, and whoever only looks at it is shown out.
+                    talking = await client.ws_connect(page + "/ws/call")
+                    await refused(409, door, token)
+                    self.assertEqual(state["entity"], "default")
+                    await talking.close()
+                    await asyncio.sleep(0.1)
+                    with self.assertRaises(aiohttp.WSServerHandshakeError):
+                        await client.ws_connect(door + "/ws/call?entity=nova", headers={"Authorization": "Bearer " + token})
+                    watching = await client.ws_connect(page + "/ws/stream?paired=1")
+                    call = await viewer(door, token)
+                    async with asyncio.timeout(3):
+                        async for _ in watching:
+                            pass
+                    self.assertEqual(state["entity"], "nova")
+                    await refused(409, page)
+                    for route in ("/v1/live/speak", "/api/switch", "/offer", "/v1/live/dream"):
+                        async with client.post(page + route, json={"entity": "default", "text": "hi"}) as r:
+                            self.assertEqual(r.status, 409, route)
+                    async with client.get(page + "/v1/live/snapshot") as r:
+                        self.assertEqual(r.status, 409)
+                    async with client.get(page + "/health") as r:
+                        self.assertEqual(r.status, 200)
+
+                    # The call itself. The avatar's own Runtime is reached through the app that calls.
+                    with patch.dict("os.environ", {"SPARKLIVE_REVIEW_AVATAR": "vela"}):
+                        talk = await client.ws_connect(door + "/ws/call?call_protocol=1&canvas=1&entity=nova&token=" + token)
+                        hello = await talk.receive_json()
+                    self.assertFalse(hello["localReview"])
+                    async with talk:
+                        asked, said = {}, ""
+
+                        async def tell(**frame):
+                            await talk.send_json({"type": "call.mind", "frame": {"jsonrpc": "2.0", **frame}})
+
+                        async with asyncio.timeout(10):
+                            async for msg in talk:
+                                event = msg.json()
+                                if event["type"] == "assistant.text_delta":
+                                    said += event["text"]
+                                if event["type"] == "assistant.turn_end":
+                                    break
+                                if event["type"] != "call.mind":
+                                    continue
+                                frame = event["frame"]
+                                method, params = frame["method"], frame["params"]
+                                asked[method] = params
+                                if method == "initialize":
+                                    self.assertEqual(params["_meta"]["enntity/presentation"]["avatar"]["packId"], "nova")
+                                    await tell(id=frame["id"], result={"_meta": {"enntity/call": {
+                                        "version": 1, "preview": "none", "exclusive": False, "callerNotes": False,
+                                        "sessionTools": False, "retainTranscript": False, "disconnect": "detach"}}})
+                                elif method == "session/new":
+                                    await tell(id=frame["id"], result={"sessionId": "s1"})
+                                    await talk.send_json({"type": "user.text", "text": "Hi Nova."})
+                                elif method == "session/prompt":
+                                    for turn, text in ((params["_meta"]["enntity/turnId"], "Hey you."), ("other", "Not this.")):
+                                        await tell(method="session/update", params={"sessionId": "s1", "update": {
+                                            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text},
+                                            "_meta": {"enntity/turnId": turn}}})
+                                    await tell(id=frame["id"], result={"stopReason": "end_turn"})
+                        self.assertEqual(asked["session/prompt"]["prompt"][0]["text"], "Hi Nova.")
+                        self.assertEqual(said.strip(), "Hey you.")
+                        with self.assertRaises(aiohttp.WSServerHandshakeError):  # one call
+                            await client.ws_connect(door + "/ws/call?entity=nova&token=" + token)
+                    await call.close()
+                    for _ in range(40):
+                        if state["entity"] == "default":
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertEqual(state["entity"], "default")  # the page finds its own avatar again
+            finally:
+                await gw.cleanup()
+                await engine.cleanup()
+
+    async def test_an_answer_nobody_waits_for_is_not_made(self) -> None:
+        begun, dropped = asyncio.Event(), asyncio.Event()
+
+        async def think(_req):
+            begun.set()
+            try:
+                await asyncio.sleep(10)
+            finally:
+                dropped.set()
+
+        engine, eng_url, _ = await _start_mock_engine(extra={"/v1/chat/warm": think})
+        with tempfile.TemporaryDirectory() as td:
+            gw, page = await _start_gateway(eng_url, Path(td))
+            try:
+                async with aiohttp.ClientSession() as client:
+                    asked = asyncio.create_task(client.post(page + "/v1/chat/warm", json={"messages": []}))
+                    await asyncio.wait_for(begun.wait(), 2)
+                    asked.cancel()
+                    await asyncio.wait_for(dropped.wait(), 2)
             finally:
                 await gw.cleanup()
                 await engine.cleanup()

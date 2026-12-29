@@ -38,6 +38,26 @@ class EmbodimentTests(unittest.TestCase):
         txt = clean_speakable_text("[laughs] **Awesome** work on `foo()`! See [docs](https://example.com).")
         self.assertEqual(txt, "[laughs] Awesome work on foo()! See docs.")
 
+    def test_code_is_never_said_however_it_arrives(self):
+        reply = "Here's the program, and it ran clean:\n\n```python\nif n < 2: return False.\n\nprint(n)\n```\n\nTen primes, `2` to 29."
+        for size in (1, 2, 3, 7, len(reply)):
+            with self.subTest(size=size):
+                sp = StreamingSentenceSplitter(first_min_chars=18)
+                said = [p for i in range(0, len(reply), size) for p in sp.push(reply[i:i + size])] + sp.flush()
+                self.assertEqual(said, ["Here's the program, and it ran clean:", "Ten primes, 2 to 29."])
+        sp = StreamingSentenceSplitter(first_min_chars=18)  # cut off before the code ended
+        self.assertEqual(sp.push("Like this. ```js\nlet a = 1; ") + sp.flush(), ["Like this."])
+
+    def test_a_list_in_brackets_is_said_and_a_footnote_is_not(self):
+        for written, said in (
+            ("It printed [2, 3, 5, 7, 11, 13, 17, 19, 23, 29], saved as primes.py.", "It printed 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, saved as primes.py."),
+            ("[curious] The answer is [42].", "[curious] The answer is 42."),
+            ("It has ['tea', \"milk\"] in it.", "It has 'tea', \"milk\" in it."),
+            ("It opened in 2025.[1] It is tall[2][13].", "It opened in 2025. It is tall."),
+            ("[laughs softly] Sure. [it's a secret] Come closer.", "[laughs softly] Sure. [it's a secret] Come closer."),
+        ):
+            self.assertEqual(clean_speakable_text(written), said)
+
     def test_register_steering_priority_hierarchy(self):
         d = EmbodimentDirector()
         # 1. Explicit inline tag wins
@@ -50,10 +70,10 @@ class EmbodimentTests(unittest.TestCase):
         self.assertEqual(p2.voice_register, "thoughtful")
         self.assertEqual(p2.source, "explicit-tone")
 
-        # 3. Pragmatic exclamation catches short punchy greetings even with neutral knee
+        # 3. Punctuation cannot override a neutral classifier
         p3 = d.plan_segment("Hey there he is!", knee_tone="neutral")
-        self.assertEqual(p3.voice_register, "excited")
-        self.assertTrue(p3.text.startswith("[excited]"))
+        self.assertEqual(p3.voice_register, "warm")
+        self.assertEqual(p3.text, "Hey there he is!")
 
         # 4. SparkScore knee_tone steers neutral prose
         p4 = d.plan_segment("Yeah, I see what you mean.", knee_tone="soft")
@@ -130,8 +150,8 @@ class EmbodimentTests(unittest.TestCase):
         # Each sentence used to be given a tone of its own from its wording: a greeting excited, a
         # question curious, the rest warm, each on another voice reference and at another loudness.
         plans = self._reply("Oh, hey! I was just thinking about you.", "How did the interview go this morning?", "Honestly, I hope it went well.")
-        self.assertEqual([p.voice_register for p in plans], ["excited"] * 3)
-        self.assertTrue(plans[0].text.startswith("[excited]"))  # the opening is still read as it was
+        self.assertEqual([p.voice_register for p in plans], ["warm"] * 3)
+        self.assertEqual(plans[0].text, "Oh, hey! I was just thinking about you.")
         self.assertEqual([p.text for p in plans[1:]], ["How did the interview go this morning?", "Honestly, I hope it went well."])
         # the caller's tone goes on as before: its cue on every sentence
         first, then = self._reply("Come and look at this.", "It is right over here.", explicit_tone="curious")

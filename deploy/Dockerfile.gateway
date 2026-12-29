@@ -6,7 +6,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libavutil-dev libswresample-dev libswscale-dev pkg-config build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir aiohttp aiortc av pillow numpy
+# The gateway changes how aiortc encodes and sends, so a newer aiortc needs a run of
+# tests/test_gateway_transitions.py first.
+RUN pip install --no-cache-dir aiohttp 'aiortc>=1.17,<1.19' 'av>=19.1' pillow numpy opencv-python-headless
 
 WORKDIR /app
 COPY gateway/ /app/gateway/
@@ -15,8 +17,13 @@ COPY studio/ /app/studio/
 COPY sdk/ /app/sdk/
 COPY web/ /app/web/
 COPY bin/ /app/bin/
-COPY deploy/mira_demo.py deploy/mira-models.json deploy/mira-requirements.txt /app/deploy/
 COPY tools/ /app/tools/
+
+# Enntity Runtime Lite: the agent behind an avatar whose mind is the model on this box.
+ARG LITE_SOURCE=https://github.com/Enntity/enntity-runtime-lite.git#v1.0.0
+ADD ${LITE_SOURCE} /opt/runtime-lite
+COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+RUN echo '{"jsonrpc":"2.0","id":1,"method":"initialize"}' | node /opt/runtime-lite/src/cli.js acp | grep -q enntity-runtime-lite
 
 EXPOSE 8790
 CMD ["python3", "/app/gateway/webrtc_gateway.py"]
