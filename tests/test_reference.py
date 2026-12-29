@@ -237,6 +237,27 @@ def test_a_home_frame_caught_in_a_blink_is_not_kept(tmp_path, sees, blinks, look
     assert len(asked) == max(1, looked + blinks)
 
 
+@pytest.mark.parametrize("last_strays", [False, True])
+def test_eyes_that_look_closed_in_every_take_do_not_stop_the_build(tmp_path, last_strays):
+    from studio.guided.reference import TAKES, film_reference
+
+    image, seeds = pattern(), []
+    source = tmp_path / "input.png"
+    Image.fromarray(image).save(source)
+
+    class Manager:
+        def film_source_motion(self, home, path, seed, **kwargs):
+            seeds.append(seed)
+            write_movie(path, [255 - image if last_strays and len(seeds) == TAKES else image + 3] * 48)
+            return {"free_frames": 33, "seed": seed}
+
+        def blinks(self, portrait, frame):
+            return True
+
+    assert film_reference(Manager(), tmp_path / "take", source, image[:, :, ::-1], 7)[1]["seed"] == 7
+    assert seeds == [7, 8, 9]
+
+
 @pytest.mark.parametrize("mouths", [["closed"], ["open", "open", "closed"]])
 def test_browser_uses_selected_pixels_on_shared_mount(tmp_path, monkeypatch, mouths):
     from studio.builder import build_avatar_pack

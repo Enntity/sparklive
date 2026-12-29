@@ -67,7 +67,7 @@ def select_frame(video, portrait, *, free_frames=None):
     return best[1], best[2]
 
 
-TAKES = 3  # to find a home frame in: one that strays from the portrait all along has none, nor one caught in a blink
+TAKES = 3  # to find a home frame in: one that strays from the portrait all along has none
 
 
 def film_reference(manager, folder, image, crop, seed):
@@ -80,6 +80,7 @@ def film_reference(manager, folder, image, crop, seed):
     raw = folder / "portrait.png"
     if not cv.imwrite(str(raw), pixels):
         raise ValueError("Cannot write calibration portrait")
+    blink = None  # better than no avatar, if every take is one: narrow eyes may look closed all along
     for take in range(TAKES):
         video = folder / str(take) / "idle-warm.mp4"
         video.parent.mkdir()
@@ -89,12 +90,17 @@ def film_reference(manager, folder, image, crop, seed):
             raise ValueError("Cannot isolate a listening performance for the reference")
         try:
             rgb, stats = select_frame(video, cv.cvtColor(portrait, cv.COLOR_BGR2RGB), free_frames=free)
-            if manager.blinks(raw.read_bytes(), rgb):
-                raise ValueError("The eyes are closed in the frame nearest the portrait. Try another take.")
-            break
         except ValueError:
-            if take == TAKES - 1:
+            if take == TAKES - 1 and blink is None:
                 raise
+            continue
+        found = rgb, stats, info, video
+        if not manager.blinks(raw.read_bytes(), rgb):
+            break
+        blink = blink or found
+    else:
+        found = blink
+    rgb, stats, info, video = found
     receipt = {
         "version": 1, "method": "video", "portrait_sha256": digest(image),
         "video_sha256": digest(video), **info, **stats,

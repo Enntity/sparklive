@@ -111,7 +111,7 @@ The checks assume a centered portrait at Studio’s 25 fps. Movement is measured
 
 **Moods.** A mood is an excursion from the same face, not a different still. Curious, thoughtful, playful, smiling and excited have one performance each, filmed from the same portrait. A mood plays its performance as it arrives, then rests on the quiet clips like any other, and its accents alternate between its own performance and the warm ones. A gesture or a change of mood that arrives while she rests takes effect within about two seconds: the engine leaves the rest clip through a short bridge chunk. That chunk, like the first chunk of speech, continues from the last frames shown; nothing is crossfaded, because a blend there ghosts the eyes and mouth. One that arrives during an accent waits for it to come home. A full build, eighteen clips, takes about seven minutes on one Spark (six of them filming); "Meet now" skips ahead and the rest is filmed later.
 
-**A home with its eyes open.** The home portrait is a frame of a first listening take, the one nearest to the picture you gave. If it was caught in a blink, Studio films another take.
+**A home with its eyes open.** The home portrait is a frame of a first listening take, the one nearest to the picture you gave. If it was caught in a blink, Studio films another take, three at most. Eyes that look closed in all of them are taken as they are.
 
 **A dream is a new picture.** So a drawn figure gets a face to speak with there too, as the dream begins. It is kept with the dream.
 
