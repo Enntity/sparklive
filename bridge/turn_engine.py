@@ -99,6 +99,7 @@ class HybridFastVAD:
         self._waits = False  # this pause is in the middle of a sentence
         self.holding = False  # the caller says so itself: it has more to say, however long it is quiet,
         self.closing = False  # but these are its last lines, and an answer may be thought about
+        self.finished = False  # it has said that it is done: no pause has to tell
         self.resume_onset_frames = max(1, int(resume_onset_frames))
         self.max_frames = int(max_utterance_s * 1000 / frame_ms)
         self.adaptive_floor = adaptive_floor
@@ -136,6 +137,11 @@ class HybridFastVAD:
         return self._active and self._silence_run * self.frame_ms >= (160 if self.holding and not self.closing else 40)
 
     @property
+    def still_ms(self) -> int:
+        """How long the caller has been quiet, outside an utterance."""
+        return 0 if self._active else self._still_frames * self.frame_ms
+
+    @property
     def spoken(self) -> int:
         """How long the utterance is, in frames, up to its last sound."""
         return len(self._utt_frames) - self._silence_run if self._active else 0
@@ -146,6 +152,8 @@ class HybridFastVAD:
     def _ends_after(self) -> int:
         # A pause after a long clause can sound like the end of a request. Let STT and the speculative
         # reply start as usual, but give the caller time to add the question or constraints.
+        if self.finished:
+            return self.eager_hangover_frames
         spoken = (len(self._utt_frames) - self._silence_run) * self.frame_ms
         return max(self.commit_hangover_frames, self.clause_pause_frames if spoken >= 2200 else 0,
                    self.unfinished_pause_frames if self._waits else 0)
@@ -173,6 +181,7 @@ class HybridFastVAD:
     def begin(self) -> None:
         """An utterance starts with the last sounds heard."""
         self._active = True
+        self.finished = False
         self._recent.clear()
         self._eager_pending = False
         self._speech_since_eager = False
@@ -193,7 +202,7 @@ class HybridFastVAD:
 
     def reset(self) -> None:
         self._residual.clear()
-        self.holding = self.closing = False
+        self.holding = self.closing = self.finished = False
         self._pre_roll.clear()
         self._recent.clear()
         self._sound_frames = 0
@@ -304,7 +313,8 @@ class HybridFastVAD:
                 else:
                     self._resume_run = 0
                     self._silence_run += 1
-                    if not (self.holding or self._eager_pending) and self._silence_run >= self.eager_hangover_frames:
+                    if not (self.holding or self._eager_pending) and self._silence_run >= (
+                            min(2, self.eager_hangover_frames) if self.finished else self.eager_hangover_frames):
                         self._silence_run = self.eager_hangover_frames  # one that has just said it is done may still be heard
                         self._eager_pending = True
                         self._waits = False

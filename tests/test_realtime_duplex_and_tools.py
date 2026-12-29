@@ -1215,7 +1215,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.bridge.adapter.note_heard.assert_not_awaited()
 
     async def test_a_tools_result_is_captioned_and_outlives_an_interruption(self):
-        hub = self.bridge.hub = SimpleNamespace(speaking_hint=False, voice_frames=1000, silence_audio_queues=lambda: None)
+        hub = self.bridge.hub = SimpleNamespace(speaking_hint=False, voice_frames=1000, silence_audio_queues=lambda: None, voice_left=lambda: None)
         hub.voice_frames_due = lambda: hub.voice_frames
         shown, broadcast = [], self.bridge.broadcast
 
@@ -1302,13 +1302,17 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             self.assertLessEqual(max(map(len, pages)), 100)
 
     async def test_captions_keep_to_what_is_being_said(self):
-        hub = self.bridge.hub = SimpleNamespace(speaking_hint=False, voice_frames=500)
+        hub = self.bridge.hub = SimpleNamespace(speaking_hint=False, voice_frames=500, voice_left=lambda: hub.left, left=None)
         hub.voice_frames_due = lambda: hub.voice_frames
-        shown = []
+        shown, last, spoken = [], [], []
 
         async def broadcast(event):
-            if event["type"] == "assistant.saying":
+            if event["type"] == "assistant.saying" and event["text"] not in shown:
                 shown.append(event["text"])
+            if event.get("last"):
+                last.append(event["text"])
+            if event["type"] == "assistant.spoken":
+                spoken.append(time.monotonic())
 
         self.bridge.broadcast = broadcast
         story = ("Her name was Sable, and she was old enough to remember when the peaks below were still under water. "
@@ -1322,7 +1326,13 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             await asyncio.sleep(.12)
         self.assertEqual(" ".join(shown), story)  # each line once, in turn
         self.assertTrue(all(len(line) <= 100 for line in shown))
+        hub.left = 9
+        await asyncio.sleep(.1)
+        self.assertEqual((last, spoken), (shown[-1:], []))  # she says how it ends, and not yet when
+        hub.left, over = 8, time.monotonic()
         await asyncio.sleep(.15)
+        self.assertEqual(len(spoken), 1)
+        self.assertLess(spoken[0] - over, .1)
         self.assertFalse([t for t in self.bridge._aux_tasks if t.get_coro().__name__ == "_caption"])
 
     async def test_background_tool_delivery_queues_cleanly_while_assistant_still_playing(self):
@@ -2378,6 +2388,66 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertTrue(vad.in_turn)
         vad.holding = False
         self.assertEqual([e.kind for e in vad.push_pcm(make_silence(1))], ["eager_end", "turn_end"])
+
+    async def test_a_caller_that_says_it_is_done_is_answered_at_once(self):
+        vad = self.bridge.fast_vad
+        self.bridge._caller_turn({"open": True})
+        vad.push_pcm(make_sine(220, .3))
+        self.bridge._caller_turn({"open": False})
+        self.assertFalse(vad.push_pcm(make_sine(220, .1)))  # the last of it is still on its way
+        self.assertEqual([e.kind for e in vad.push_pcm(make_silence(.06))], ["eager_end", "turn_end"])
+        vad.push_pcm(make_sine(220, .3))
+        self.assertFalse(vad.push_pcm(make_silence(.06)))  # that was for one turn
+
+    async def test_the_words_a_caller_hands_over_are_not_transcribed_and_not_answered_too_soon(self):
+        words = "I might have to get him a raincoat, and boots."
+        self._listen_closely()
+        self.bridge._transcribe = AsyncMock(side_effect=AssertionError("nobody has to listen"))
+        self.bridge._caller_turn({"open": True})
+        self.bridge._caller_turn({"open": True, "last": True, "text": words})
+        await self._say(.2)
+        self.assertEqual((self.asked, self.bridge._turn_task), ([words], None))
+        self.bridge._caller_turn({"open": False})
+        await self.bridge.ingest_mic_pcm16k(make_silence(.1), owner=self.bridge._call_owner)
+        self.assertTrue((await asyncio.wait_for(self.bridge._turn_task, 2))["ok"])
+        self.assertEqual((self.asked[-1], self.bridge._told), (words, None))
+        self.bridge._caller_turn({"open": True, "last": True, "text": words})
+        self.bridge._caller_turn({"open": False, "text": None})  # it was cut short, so what was heard counts
+        self.assertIsNone(self.bridge._told)
+
+    async def test_the_words_said_so_far_are_enough_to_break_in_on(self):
+        b, said = self._free_to_speak("No way!"), "So I told them the whole thing was mine."
+        b._transcribe = AsyncMock(side_effect=AssertionError("nobody has to listen"))
+        self.bursts = .9
+        self._stage()
+        b._caller_turn({"open": True, "text": ""})
+        await self._say(.3)
+        self.assertEqual((self.turns, b._turn_task), ([], None))
+        b._caller_turn({"open": True, "text": said})
+        await self._say(.2)
+        for _ in range(100):
+            if self.turns:
+                break
+            await asyncio.sleep(.01)
+        self.assertEqual(self.turns, [(said, 0)])
+
+    async def test_an_answer_that_is_ready_begins_with_the_last_word_and_not_after_it(self):
+        words = "I might have to get him a raincoat."
+        self._listen_closely(*[words] * 2)
+        self._stage()
+        self.bridge._caller_turn({"open": True})
+        self.bridge._caller_turn({"open": True, "last": True, "text": words})
+        await self._say(.2)
+        await asyncio.wait_for(self.bridge._spec_draft.stage.ack.wait(), 1)
+        self.bridge._caller_turn({"open": False})  # its last sound is still on its way
+        turn = self.bridge._turn_task
+        self.assertTrue(turn and self.bridge._talks_over() and not self.bridge.fast_vad.in_turn)
+        self.assertTrue((await asyncio.wait_for(turn, 2))["staged_tts_hit"])
+        # All of it is written, and none of it is heard yet: they still have the rest of their sentence to say.
+        self.bridge.hub.speaking_hint = True
+        self.bridge._over = time.monotonic() - 4, 0
+        await self._hear(.3)
+        self.assertEqual((self.barge_count, self.bridge.fast_vad.in_turn), (0, False))
 
     async def test_words_heard_once_are_not_unheard(self):
         self._listen_closely("It was about money.", "It was about", "It was about mon", "It was about mo ney")

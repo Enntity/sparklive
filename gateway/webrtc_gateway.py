@@ -205,7 +205,8 @@ IDLE_TARGET_FRAMES = 10  # 400 ms smooth idle cover (FlashHead VAE is ~107 ms; k
 SPEECH_RUNWAY_FRAMES = 24  # a first block has taken 970 ms to arrive behind other work
 CUT_OFF_FRAMES = 10  # muted motion that covers the render of an interrupted speaker's return
 IDLE_REFILL_LOW_WATER = 8  # 320 ms cushion covers Speech Chunk 0 (~260 ms staged) with 0 freezes and cuts ~400 ms onset lag!
-SPEAK_TARGET_FRAMES = 44  # 1.76 s speech cushion lets Glitter grant 240 ms FG Inkling bursts while keeping >= 32f (1.28 s) floor ahead of long Segment 2 prefills!
+# With several avatars on one engine a shorter one leaves the others room to think: 28 is still a block and a bit.
+SPEAK_TARGET_FRAMES = max(24, min(88, int(os.environ.get("SPARKLIVE_SPEAK_AHEAD") or 44)))  # 1.76 s speech cushion lets Glitter grant 240 ms FG Inkling bursts while keeping >= 32f (1.28 s) floor ahead of long Segment 2 prefills!
 FIRST_BATCH_FRAMES = 3  # Encode & push first 3 frames (~6 ms) before the remaining frames!
 PAIRED_AHEAD_FRAMES = 5  # Bound delivery to 200 ms of already rendered speech.
 WS_CLIENT_QUEUE_MAX = 48  # 1.92 s per-client write buffer; slow/backgrounded clients never stall broadcast clock
@@ -1210,6 +1211,13 @@ class GlitterMediaHub:
         """Pairs of voice sent so far, once those already queued for an earlier line have gone too."""
         return self.voice_frames + (0 if self._voice_held else sum(pair.is_speaking for pair in self.frame_q))
 
+    def voice_left(self) -> int | None:
+        """Pairs until the last sound that is queued. None while the engine still makes more of the line."""
+        if self.speaking_hint or self._voice_held:
+            return None
+        return next((i for i in range(len(self.frame_q), 0, -1) if (pcm := self.frame_q[i - 1].pcm44)
+                     and np.abs(np.frombuffer(pcm, np.int16).astype(np.int32)).max() > 300), 0)
+
     def _voice_ahead(self) -> int:
         """Pairs until the queued voice ends."""
         return next((i for i in range(len(self.frame_q), 0, -1) if self.frame_q[i - 1].is_speaking), 0)
@@ -1393,16 +1401,20 @@ class GlitterMediaHub:
         self.frame_q = kept
         return before - len(kept)
 
+    def expect_speech(self):
+        """The engine has a line to say. A silent block that was already on its way says nothing about that."""
+        self._speak_gen += 1
+        self.speaking_hint = True
+        self._pull_wake.set()
+
     def trim_idle_for_speech_onset(self):
         """Wake pull loop immediately for speech chunk 0 and trim excess unplayed idle frames
         once Speech Chunk 0 lands so staged speech starts speaking without waiting behind a long
         backlog of silent idle frames."""
-        self._speak_gen += 1
         self._speech_prefilling = False
-        self.speaking_hint = True
         self.force_speech_pulls = max(self.force_speech_pulls, 2)
         self._drop_silent_on_next_speech = True
-        self._pull_wake.set()
+        self.expect_speech()
 
     def trim_idle_for_gesture(self):
         """Ask for the next pictures now, however many are queued: a gesture can take the place of those."""

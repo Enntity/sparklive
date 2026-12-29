@@ -1349,6 +1349,25 @@ def test_pictures_keep_their_pace_up_to_a_known_join():
     hub._encode_pool.shutdown()
 
 
+def test_it_is_known_when_her_last_sound_comes():
+    """The engine fills her last block up with silence. Whoever answers need not sit through that."""
+    hub = _studio_hub(0)
+    zero = np.zeros(OPUS_SAMPLES_PER_PKT, np.int16)
+    hub.speaking_hint = False
+    said, still = (PreparedFrame(None, b"", np.full(1764, v, np.int16).tobytes(), (zero, zero), True) for v in (4000, 12))
+    hub.frame_q.extend([still, said, still, still])
+    assert hub.voice_left() == 2
+    hub.frame_q.popleft()
+    hub.frame_q.popleft()
+    assert hub.voice_left() == 0
+    hub.speaking_hint = True  # she only draws breath: more is being made
+    assert hub.voice_left() is None
+    hub.speaking_hint, behind = False, hub._speak_gen
+    hub.expect_speech()  # another line is on its way
+    assert hub.voice_left() is None and hub._speak_gen != behind
+    hub._encode_pool.shutdown()
+
+
 def test_a_line_made_before_its_turn_waits_for_it():
     from collections import deque
 
