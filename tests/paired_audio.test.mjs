@@ -154,7 +154,8 @@ test("the voice of a block plays on when its pictures are late, and is heard onc
   assert.ok(Math.abs(starts[1] - (1.088 + 14 * .04)) < 1e-9, "and it joins on without a gap");
   ctx.currentTime = 1.4; // the pictures took far longer than the 88 ms in hand
   for (let i = 0; i < 12; i++) assert.ok(Math.abs(pair(70) - (1.088 + i * .04)) < 1e-9);
-  assert.ok(Math.abs(pair(71) - starts[1]) < 1e-9, "a block that ends early does not shift the next one");
+  assert.equal(pair(69), undefined);
+  assert.ok(Math.abs(pair(71) - starts[1]) < 1e-9, "a block that was never sent, or that ends early, does not shift the next one");
   assert.equal(client._voiceAt(1), undefined, "a pair whose voice was not sent before brings its own");
   assert.equal(underruns, 0);
   client._voiceLevel = .3;

@@ -326,8 +326,8 @@ export class SparkLiveClient extends EventTarget {
   /** When this pair plays, if its voice is there already. */
   _voiceAt(flags) {
     if (!(flags & 2)) return undefined;
-    while (this._voiceSent.length && this._voiceSent[0][0] !== flags >> 2) this._voiceSent.shift();
-    return this._voiceSent.shift()?.[1];
+    const i = this._voiceSent.findIndex(([block]) => block === flags >> 2);
+    return i < 0 ? undefined : this._voiceSent.splice(0, i + 1).at(-1)[1];
   }
 
   /** Softer while somebody talks over her, what is here already included. */

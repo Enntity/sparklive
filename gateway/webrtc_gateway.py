@@ -1433,10 +1433,11 @@ class GlitterMediaHub:
                     client.enqueue(False, json.dumps({"type": "stream.level", "level": level}))
         self._voice_goes_to = level
 
-    def _send_early_voice(self) -> None:
+    def _send_early_voice(self, showing: int = 0) -> None:
         """A picture is some thirty times the size of its voice. On a slow line her words would wait behind them, with
-        next to nothing in hand to play meanwhile, so the voice of a block leaves as soon as it is there."""
-        while self._early:
+        next to nothing in hand to play meanwhile, so the voice of a block leaves as soon as it is there. Blocks go in
+        their order: the opening of her next line waits for its turn, and what follows it was made before that."""
+        while self._early and self._early[0][0] <= max(self._sent_early + 1, showing):
             block, voice = self._early.popleft()
             if block <= self._sent_early:
                 continue
@@ -2030,7 +2031,7 @@ class GlitterMediaHub:
                 if is_spk and frame is not None:
                     if frame.block_voice and self._paired_clock() and not self._has_overlay_media():
                         self._early.appendleft((frame.block, frame.block_voice))
-                    self._send_early_voice()
+                    self._send_early_voice(frame.block)
                     if 0 < frame.block <= self._sent_early:
                         flags |= 2 | (frame.block & 63) << 2
                 paired_44 = struct.pack("<BIBI", 0x03, self.frame_seq, flags, len(pcm44)) + pcm44 + jpg
