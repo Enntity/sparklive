@@ -2724,18 +2724,22 @@ class VoiceCallBridge:
         async def once():
             attempted = False
             try:
-                # speaking_hint can drop while the remaining audio is queued.
-                while playing() or self._turn_lock.locked() or began and not in_view():
+                # speaking_hint can drop while the remaining audio is queued, and a reply that was ready ahead
+                # ends its turn before any of it is heard: the quiet comes after its voice.
+                while True:
+                    while playing() or self._turn_lock.locked() or began and not in_view():
+                        if not valid():
+                            return
+                        await asyncio.sleep(.05)
+                    if not self._lulls or self._reply and self._reply.said:
+                        self._lull_from = time.monotonic()
+                    await asyncio.sleep(.8 if failed else max(.8, after))
+                    if self._staging is not None:
+                        await asyncio.wait({self._staging})
                     if not valid():
                         return
-                    await asyncio.sleep(.05)
-                if not self._lulls or self._reply and self._reply.said:
-                    self._lull_from = time.monotonic()
-                await asyncio.sleep(.8 if failed else max(.8, after))
-                if self._staging is not None:
-                    await asyncio.wait({self._staging})
-                if not valid() or playing() or self._turn_lock.locked():
-                    return
+                    if not playing() and not self._turn_lock.locked():
+                        break
                 if not word:
                     self._pause_task, self._lulls = None, self._lulls + 1
                     self._launch_turn(lull=round(time.monotonic() - self._lull_from, 1))
@@ -3847,6 +3851,7 @@ def mount_bridge_routes(
                     adapter.on_job = None
                     await adapter.close()
                     bridge.forget_call()
+                    await bridge.canvas({"op": "hide"})  # what a job still put there after the page had gone
                     bridge.embodiment.reset()
                     bridge._reset_drama_voice_history()
                     bridge._session_warmed = False

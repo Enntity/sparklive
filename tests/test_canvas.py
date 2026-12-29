@@ -5,6 +5,7 @@ import base64
 import io
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from aiohttp import web
@@ -227,6 +228,22 @@ class OnACall(AioHTTPTestCase):
         await ws.close()
         await old.close()
         await self.until(lambda: not self.bridge._canvas.items)  # they hung up
+
+    async def test_what_comes_after_they_hung_up_is_not_there_for_the_next_caller(self):
+        late = {"op": "show", "id": "cat", "kind": "text", "text": "x"}
+        done = asyncio.Event()
+
+        async def still_drawing(**_):
+            await asyncio.sleep(.05)
+            await self.bridge.canvas(late)
+            done.set()
+        self.server.runner.server.handler_cancellation = False  # as in the gateway: a call that ends is put away in full
+        with patch("bridge.call_session.policy", return_value={"exclusive": True}), patch.object(self.bridge, "barge_in", still_drawing):
+            ws = await self.page()
+            await ws.close()
+            await asyncio.wait_for(done.wait(), 2)
+            await self.until(lambda: self.bridge._call_owner is None)
+        self.assertFalse(self.bridge._canvas.items)
 
     async def test_her_own_picture_is_another_place_for_it(self):
         ws, hub = await self.page(), self.bridge.hub

@@ -136,7 +136,7 @@ In anchored mode the gateway loads `delivery` from that avatar's bank. A mood ca
 
 **Following the conversation.** The director can give Q4 the previous committed mood for up to 12 seconds within the same call and avatar. It keeps no transcript. Q4 decides whether that mood still fits. A missing vote leaves the voice at its baseline. Words, punctuation and tool names cannot force a register. The first delivery decision is frozen for stage and commit. A tool result starts a new thought. Look for `q4-tone` on the `assistant.speak_segment` event.
 
-**Live resolution.** Studio compiles the home frame at 512×512. The current call gateway also sends a 512×512 square, even on a high-density display. A larger source portrait alone cannot add detail to the delivered frames. Check the home frame, idle, speech and return at the same scale before changing a pack.
+**Live resolution.** Studio compiles the home frame at 512×512. The call sends 1024×1024: the engine enlarges each picture with the `upscale` pack ([API.md](API.md#1024--1024-output)). A larger source portrait alone cannot add detail to the delivered frames. Check the home frame, idle, speech and return at the same scale before changing a pack.
 
 The face is encoded by the engine itself (`POST /v1/live/encode_anchor`: a 512×512 portrait in, the bank's anchor latent out), so a build needs no Python model stack on the box. The engine keeps registered avatars in memory only; when it restarts, the gateway registers a studio-built avatar again the first time someone calls it. Filmed clips belong to one avatar: the engine loads an avatar's clips when it takes the stage and drops the previous avatar's.
 

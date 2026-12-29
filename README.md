@@ -5,6 +5,9 @@
 
 **Live AI avatars on one NVIDIA DGX Spark (GB10 / SM121): a face that speaks with 25 fps lip-synced video and an expressive voice, listens, and can be interrupted. Everything runs on the box, on the [Glitter](https://github.com/Enntity/glitter) engine.**
 
+<p align="center"><a href="https://github.com/Enntity/sparklive/releases/download/v1.0.2/vela-seattle.mp4"><img src="docs/assets/vela.webp" alt="Vela hears good news on a call and beams, then hears that the caller's father is ill, and her face falls." width="100%"></a></p>
+<p align="center"><sub>Twenty seconds from a live call with Vela on one RTX Spark. <a href="https://github.com/Enntity/sparklive/releases/download/v1.0.2/vela-seattle.mp4">Watch the whole call with sound</a> (3 minutes, one take). The caller's lines are scripted and spoken by a synthetic voice.</sub></p>
+
 SparkLive gives any AI a face and a voice you can call from a browser. Make an avatar in the web studio (a face, a voice, a mind), then talk to it. The mind is your choice: a model on the box, any cloud model with your key, your own agent, or an Enntity Runtime entity.
 
 **This is SparkLive 1.0.** A new install comes with two avatars to call, **[Vela](https://huggingface.co/Enntity/SparkLive-Starter-Vela)** and **[Mira](https://huggingface.co/Enntity/SparkLive-Starter-Mira)**, a mind that runs on the box, and the studio to make your own from a sentence or a photo.
@@ -185,7 +188,6 @@ The parts, from the receipts of the 0.4 engine in [`results/`](results/) (GB10, 
 |---|---|---|
 | **Voice** (Drama 3 NVFP4) | **12.5 ms per frame**, 3.7× real time | A new line starts in 72 ms with the avatar's voice cached (1,055 ms cold) |
 | **Video** (FlashHead 1.3B NVFP4) | **424 ms per 24-frame chunk** (0.96 s of video) | 285 ms for the four diffusion steps, 139 ms to decode |
-| **Speech recognition** (Parakeet 0.6B) | **39 ms** for 1 s of speech, **60 ms** for 1.7 s | Over HTTP, warm |
 | **Scorer** (SparkScore `d3-ultra`) | **173–179 ms** | Three questions in one pass (`presence` receipt) |
 | **Switching avatars** | **1.1 ms** to a loaded avatar, 129 ms back | No weights reloaded (`presence` receipt) |
 | **Audio underruns** | **0** | 61 samples of live voice and video with a language model answering at the same time |
