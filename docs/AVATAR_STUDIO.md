@@ -3,7 +3,7 @@
 
 SparkLive builds a new live 25 fps voice + video avatar from a face and a voice, on the box, with no cloud service. Build time depends on the hardware and installed models. Much of it goes into filming the avatar's idle and gesture clips.
 
-In the browser the studio is four steps in one room: **Face** (describe someone or drop a photo), **Voice** (pick, roll again, record your own by reading a line aloud, or upload a recording), **Mind** (the name, manner and brain this face is for; see `docs/CONNECTING_BOTS.md`), and **Meet**, which builds the avatar, films the core idle and gesture clips from the portrait when a motion model is loaded, and turns the page into the call. More clips can be made from the ✦ drawer during a call. Making a clip there shows the sentence it is filmed from, to keep or rewrite, and a clip the studio made can be deleted. Describe a person, an animal, a puppet or anything else, in any language and style. The engine's mind makes a portrait for a call out of it, a little different for each of the three. A person is a photo unless you say otherwise. The tiers below describe what is built and the command-line equivalents.
+In the browser the studio is four steps in one room: **Face** (describe someone or drop a photo), **Voice** (pick, describe one and roll again, record your own by reading a line aloud, or upload a recording), **Mind** (the name, manner and brain this face is for; see `docs/CONNECTING_BOTS.md`), and **Meet**, which builds the avatar, films the core idle and gesture clips from the portrait when a motion model is loaded, and turns the page into the call. More clips can be made from the ✦ drawer during a call. Making a clip there shows the sentence it is filmed from, to keep or rewrite, and a clip the studio made can be deleted. Describe a person, an animal, a puppet or anything else, in any language and style. The engine's mind makes a portrait for a call out of it, a little different for each of the three. A person is a photo unless you say otherwise. The tiers below describe what is built and the command-line equivalents.
 
 ---
 
@@ -121,6 +121,8 @@ The checks assume a centered portrait at Studio’s 25 fps. Movement is measured
 Speech still begins on the next chunk whatever the idle is doing. When that is mid-move there is a small step as the face returns to the portrait; a hand-made pack shows the same.
 
 **Voices that suit the face.** Left to itself the voice model gives a woman's voice most of the time. The studio shows the engine the chosen portrait, asks whose voice fits, and rolls voices of that kind, checking the pitch of each and rolling again when it comes out wrong. A face it cannot place (a robot, a creature) gets any voice. `POST /v1/studio/roll-voice` and `/v1/studio/roll-voices-stream` take `portrait_b64` for this, or `kind` (`man` / `woman`) to say it outright.
+
+**Describing a voice.** Type what you want to hear under the voices ("older, gravelly, in no hurry") and roll again. Age, depth and texture follow the words well; pace and accents only sometimes, so roll more than once. The words count for more than the portrait: ask for a woman's voice and you get one, whoever is in the picture. The two routes above take it as `hint`.
 
 ### Choosing a voice for conversation
 

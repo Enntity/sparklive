@@ -217,6 +217,7 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
             body = await req.json()
             if "voice" in body["questions"]:
                 self.portrait_looks += 1
+                self.portrait_asked = body["state"]
                 self.assertTrue(body["images"][0].startswith("data:image/png;base64,"))
                 return web.json_response(
                     {"answers": {"voice": {"choice": self.portrait_voice or "unclear", "confidence": 0.99}}}
@@ -673,6 +674,31 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
             said = (await r.json())["text"]
         self.assertEqual(self.speech_calls[-1]["input"], f"[excited] {said}")
         self.assertEqual(said, VOICE_STYLE_PRESETS["bright"]["text"])
+
+    async def test_a_voice_is_rolled_from_a_description(self):
+        portrait = base64.b64encode(make_tiny_png()).decode("ascii")
+        self.portrait_voice, self.heard = "woman", DEFAULT_VOICE_SEED_TEXT
+        self.pitches = [131.0]  # lower than most women speak: what was asked for, so it stays
+        ask = {"count": 1, "style": "warm", "portrait_b64": portrait, "hint": " low, [slow]\n husky "}
+        async with self.client.post("/v1/studio/roll-voices-stream", json=ask) as r:
+            voices = [e for e in _parse_sse(await r.text()) if e.get("type") == "voice"]
+        self.assertEqual([c["input"] for c in self.speech_calls],
+                         [f"[female voice, low, slow husky] {DEFAULT_VOICE_SEED_TEXT}"])
+        self.assertEqual(voices[0]["text"], DEFAULT_VOICE_SEED_TEXT)
+        self.assertIn("low, slow husky", self.portrait_asked)  # the words can say whose voice it is, whatever the face
+
+        # with no face to go by, the words alone
+        self.speech_calls.clear()
+        async with self.client.post("/v1/studio/roll-voice", json={"hint": "an old sailor", "text": DEFAULT_VOICE_SEED_TEXT}) as r:
+            self.assertTrue((await r.json())["ok"])
+        self.assertEqual(self.speech_calls[0]["input"], f"[an old sailor] {DEFAULT_VOICE_SEED_TEXT}")
+
+        # a take that loses the words is rolled again
+        self.speech_calls.clear()
+        self.heard = "Mumbling."
+        async with self.client.post("/v1/studio/roll-voice", json={"hint": "an old sailor"}) as r:
+            self.assertTrue((await r.json())["ok"])
+        self.assertEqual(len(self.speech_calls), 4)
 
     async def test_studio_native_glitter_compile_and_6register_mint(self):
         # Full cold-start compile + 6-register minting with ZERO PyTorch or external repos!

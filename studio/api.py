@@ -32,6 +32,7 @@ from .builder import (
     register_forgotten_avatars,
     removed_avatars,
     slugify_avatar,
+    voice_words,
     voice_kind_for_portrait,
 )
 from .motions import (
@@ -363,7 +364,8 @@ def mount_studio_routes(
         if body.get("kind") or not body.get("portrait_b64"):
             return str(body.get("kind") or "")
         portrait = _decode_b64_payload(body["portrait_b64"])
-        return await asyncio.get_running_loop().run_in_executor(None, voice_kind_for_portrait, engine_url, portrait)
+        return await asyncio.get_running_loop().run_in_executor(
+            None, voice_kind_for_portrait, engine_url, portrait, voice_words(body.get("hint")))
 
     async def api_roll_voice(req: web.Request) -> web.Response:
         try:
@@ -384,7 +386,8 @@ def mount_studio_routes(
                 res = await loop.run_in_executor(
                     None,
                     lambda: roll_voice_seed(
-                        engine_url, out_wav, seed_text=seed_text, cue=cue, seed=seed, temperature=temp, kind=kind
+                        engine_url, out_wav, seed_text=seed_text, cue=cue, seed=seed, temperature=temp, kind=kind,
+                        hint=body.get("hint") or "",
                     ),
                 )
                 wav_b64 = base64.b64encode(out_wav.read_bytes()).decode("ascii")
@@ -443,7 +446,8 @@ def mount_studio_routes(
                     res = await loop.run_in_executor(
                         None,
                         lambda p=out_wav, sd=seed: roll_voice_seed(
-                            engine_url, p, seed_text=seed_text, cue=cue, seed=sd, temperature=temp, kind=kind
+                            engine_url, p, seed_text=seed_text, cue=cue, seed=sd, temperature=temp, kind=kind,
+                            hint=body.get("hint") or "",
                         ),
                     )
                     wav_b64 = base64.b64encode(out_wav.read_bytes()).decode("ascii")
