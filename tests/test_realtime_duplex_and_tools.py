@@ -1668,6 +1668,21 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertEqual(b._lulls, 0)
         self.assertIsNone(b._pause_task)  # they talk
 
+    async def test_the_quiet_comes_after_a_reply_that_was_ready_ahead(self):
+        b = self._free_to_speak("Still here.")
+        b.hub = SimpleNamespace(speaking_hint=False)
+        b._consider_pause(after=.8)  # the turn has ended, and its voice is only on its way
+        await asyncio.sleep(.3)
+        b.hub.speaking_hint = True
+        await asyncio.sleep(.9)
+        self.assertEqual(self.turns, [])
+        b.hub.speaking_hint = False
+        await asyncio.sleep(.5)
+        self.assertEqual(self.turns, [])
+        await asyncio.wait_for(b._pause_task, 1)
+        await b._turn_task
+        self.assertEqual([text for text, _ in self.turns], [""])
+
     async def test_whoever_is_called_may_speak_first(self):
         b = self._free_to_speak("Oh, hi!")
         b._lulls = 6  # the call before ended in silence
