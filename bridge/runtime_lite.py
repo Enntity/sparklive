@@ -21,6 +21,10 @@ def enabled(avatar: str) -> bool:
     return bool(os.environ.get("SPARKLIVE_LITE_CMD")) and avatar in (avatars() or {avatar})
 
 
+def command() -> list[str]:
+    return shlex.split(os.environ["SPARKLIVE_LITE_CMD"])
+
+
 class LiteAdapter(EnntityRuntimeAdapter):
     name = "enntity-runtime-lite"
     is_local_glitter = True
@@ -39,7 +43,7 @@ class LiteAdapter(EnntityRuntimeAdapter):
         ) & {"playful", "curious", "excited", "soft", "thoughtful"}
         self.casual = self.autonomic or delivery == "casual"
         super().__init__(
-            command=shlex.split(os.environ["SPARKLIVE_LITE_CMD"]),
+            command=command(),
             presentation={**presentation, "avatar": {**avatar, "continuousPresence": False},
                           "litePalette": True},
             connect_timeout=4.0, registration=registration,

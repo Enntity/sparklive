@@ -49,6 +49,7 @@ from .adapters import (
     BotAdapter,
     BotEvent,
     DEFAULT_VOICE_SYSTEM_PROMPT,
+    LOCAL_KINDS,
     create_adapter_from_config,
 )
 from .embodiment import (
@@ -671,8 +672,12 @@ class VoiceCallBridge:
         safe["running_background_tasks"] = len(self.tool_manager.running_tasks())
         return safe
 
+    def _registered(self) -> bool:
+        """Whether the mind on stage has an identity of its own to protect."""
+        return bool(getattr(self.config.get("_registration"), "kept", False))
+
     async def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
-        if "_registration" in patch or ((self.config.get("_registration") or (self.minds and self.minds.registry.bound)) and
+        if "_registration" in patch or ((self._registered() or (self.minds and self.minds.registry.bound)) and
                 set(patch) - {"turn_detector", "enable_kv_warm", "clear_history"}):
             raise web.HTTPConflict(text="Bound runtime settings are private")
         await self.barge_in(reason="config_change")
@@ -735,10 +740,12 @@ class VoiceCallBridge:
         if self.minds is None or (self._call_owner is not None and caller is None and isinstance(prior, Caller)):
             return
         if self._mind_sig and self._mind_sig[0] != entity and (
-                prior or entity in self.minds.registry.bound) and (self.call_clients or self._call_owner):
+                self._registered() or entity in self.minds.registry.bound) and (self.call_clients or self._call_owner):
             raise ValueError("End the active call before changing registered identity")
         self.agent_ws.avatar = entity
         mind = None if caller else self.minds.get(entity)
+        if mind is None and not caller and self.kind_without_mind() in LOCAL_KINDS:
+            mind = self.minds.from_pack(entity)
         name = (mind or {}).get("name") or entity
         self._words = ",".join(dict.fromkeys(re.findall(
             r"[^\s,]+", f"{name.title() if name.islower() else name} {(mind or {}).get('words', '')}")))
@@ -778,7 +785,7 @@ class VoiceCallBridge:
         engine's mind makes of its persona, if the pack says nothing yet or that has changed. A call that is
         on takes up its timing. What it does to the way they talk begins with the next one."""
         def persona() -> str:
-            return str(((self.minds and self.minds.get(entity)) or {}).get("persona") or "")
+            return str(((self.minds and (self.minds.get(entity) or self.minds.from_pack(entity))) or {}).get("persona") or "")
 
         asked = self._manners_asked[entity] = self._manners_asked.get(entity, 0) + 1
 
@@ -3603,7 +3610,7 @@ def mount_bridge_routes(
     async def post_turn(req: web.Request) -> web.Response:
         if bridge._call_owner is not None:
             raise web.HTTPConflict(text="A private call is in progress")
-        if bridge.minds and bridge.minds.registry.bound:
+        if bridge.minds and (bridge.minds.registry.bound or os.environ.get("SPARKLIVE_LITE_CMD")):
             # A standalone HTTP turn owns a single ephemeral ACP session. Only
             # a live socket may carry context, callbacks or grants across turns.
             if bridge._http_active or bridge.call_clients or bridge._turn_lock.locked():

@@ -78,10 +78,8 @@ class LiteStdio(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("pauseOnly", payload)
                 self.assertEqual(request.headers["x-lloom-request-class"], "background")
                 reply = "New thought " + str(len(decisions))
-                if "your hands would not do it" in payload["messages"][0]["content"]:
+                if len(decisions) == 3:
                     await asyncio.sleep(1.8)  # the chip has only just stopped filming
-                else:
-                    reply = json.dumps({"line": reply})
             else:
                 prompts.append(payload["messages"])
                 reply = "Answer."
@@ -109,7 +107,8 @@ class LiteStdio(unittest.IsolatedAsyncioTestCase):
                     events = [e async for e in adapter.stream_turn("Subject " + str(turn))]
                     self.assertEqual(events[-1].kind, "turn_end")
                     if turn < 2:
-                        candidate = await adapter.pause_request("pause")
+                        self.assertEqual(await adapter.pause_request("pause"), {})  # nothing failed and nothing runs
+                        candidate = await adapter.pause_request("pause", failed="curtsy")
                         self.assertEqual(candidate["line"], "New thought " + str(turn+1))
                         self.assertFalse((await adapter.pause_request("pause_spoken", "stale"))["ok"])
                         await adapter.pause_request("discard_pause" if turn == 0 else "pause_spoken", candidate["id"])

@@ -145,22 +145,22 @@ class MindStore:
         self._keys: dict[str, str] = self._read(self._secrets_file)
         self.keys_version = 0
         self.registry = Registry(self.dir)
+        self._avatars = Path(avatars_root) if avatars_root else None
         self.legacy_runtime = legacy_runtime and not self.registry.bound and not os.environ.get("SPARKLIVE_RUNTIME_BINDINGS")
         if avatars_root:
             self.registry.check_packs(avatars_root)
 
     def binding_for(self, slug, brain):
-        import shlex
         record = self.registry.bound.get(slug)
         if not record:
             if brain.get("mode") == "runtime" and not self.legacy_runtime:
                 raise ValueError("This runtime needs a trusted registration")
             return None
-        from .runtime_lite import avatars, enabled
+        from .runtime_lite import avatars, command as lite_command, enabled
         if record.kind == "lite":
             if not enabled(slug):
                 raise ValueError("Bound local runtime unavailable")
-            command = shlex.split(os.environ["SPARKLIVE_LITE_CMD"])
+            command = lite_command()
         else:
             if slug in avatars():
                 raise ValueError("Conflicting runtime registration")
@@ -244,6 +244,14 @@ class MindStore:
         if mind and mind.get("slug") != key:
             raise ValueError("Stored mind mismatch")
         return json.loads(json.dumps(mind)) if mind else None
+
+    def from_pack(self, slug: str) -> dict[str, Any] | None:
+        """Who an avatar is before anybody gave it a mind: the name and persona it came with."""
+        try:
+            pack = json.loads((self._avatars / f"{slugify(slug)}-avatar" / "manifest.json").read_text(encoding="utf-8"))
+            return self.normalize(slug, {"name": pack.get("displayName") or pack.get("name"), "persona": pack["persona"]})
+        except (TypeError, AttributeError, KeyError, OSError, ValueError):
+            return None
 
     def put(self, slug: str, patch: dict[str, Any]) -> dict[str, Any]:
         mind = self.normalize(slug, patch, base=self.get(slug))
@@ -329,19 +337,29 @@ def presentation_for(mind: dict[str, Any], motions: dict[str, Any] | None = None
     }
 
 
+def _passing_lite(slug: str, brain: dict[str, Any], store: MindStore) -> Any:
+    """Where Runtime Lite is installed, it is how the model on this box holds a conversation."""
+    from .runtime_lite import command, enabled
+
+    if (brain.get("mode") or "direct") != "direct" or (brain.get("provider") or "local") != "local" or not enabled(slug):
+        return None
+    if brain.get("model") not in (None, "", _PROVIDER_BY_ID["local"]["default_model"]):
+        return None  # another model was asked for by name
+    return store.registry.passing(slug, command())
+
+
 def adapter_config_for(mind: dict[str, Any], store: MindStore, motions: dict[str, Any] | None = None) -> dict[str, Any]:
     """Translate a mind into the Voice-Call Bridge's adapter config."""
     brain, mind = mind.get("brain") or {}, {**mind, "manner": (motions or {}).get("manner")}
-    registration = store.binding_for(mind["slug"], brain)
+    registration = store.binding_for(mind["slug"], brain) or _passing_lite(mind["slug"], brain, store)
+    if registration and registration.kind == "lite":
+        presentation = presentation_for(mind, motions)
+        presentation["avatar"]["continuousPresence"] = False
+        persona = str(mind.get("persona") or "").strip()[:4000]
+        if persona:
+            presentation["avatar"]["persona"] = persona
+        return {"kind": "enntity-runtime-lite", "_registration": registration, "presentation": presentation, "api_key": "", "runtime_url": ""}
     if brain.get("mode") == "runtime":
-
-        if registration and registration.kind == "lite":
-            presentation = presentation_for(mind, motions)
-            presentation["avatar"]["continuousPresence"] = False
-            persona = str(mind.get("persona") or "").strip()[:4000]
-            if persona:
-                presentation["avatar"]["persona"] = persona
-            return {"kind": "enntity-runtime-lite", "_registration": registration, "presentation": presentation, "api_key": "", "runtime_url": ""}
         # Reach out to a Runtime when told where one is; otherwise wait for one to call in on /ws/agent.
         if brain.get("runtime_url") or runtime_command_from_env():
             return {"kind": "enntity-runtime", "_registration": registration, "runtime_url": brain.get("runtime_url") or "",
@@ -448,6 +466,8 @@ def mount_mind_routes(app: web.Application, *, bridge: Any, store: MindStore) ->
 
     async def get_mind(req: web.Request) -> web.Response:
         mind = store.public(req.match_info["slug"])
+        if mind is None and bridge.kind_without_mind() in LOCAL_KINDS:
+            mind = store.from_pack(req.match_info["slug"])
         needs = needs_before_a_call(
             mind, store, local_model=await bridge.has_local_model(), bridge_kind=bridge.kind_without_mind(),
             agent=_agent_status()["adapter"] if bridge.agent_ws.connected else None,

@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import stat
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,6 +60,7 @@ class Binding:
     key: bytes = field(repr=False)
     route: str = ""
     digest: str = ""
+    kept: bool = True  # in the ledger, and its avatar pinned with it
 
     def route_check(self, mode, url, command):
         _check(mode == "runtime" and (not url or url.startswith("wss://")))
@@ -95,7 +97,7 @@ class Caller:
     there, and the avatar answered its call. The door they came in by knows the app and the avatar, so this
     stands in for a Binding with no key, and for the socket to the Runtime as well."""
 
-    kind = "full"
+    kind, kept = "full", True
 
     def __init__(self, pack, tell):
         self.pack, self._tell, self.closed = pack, tell, True
@@ -140,6 +142,7 @@ class Registry:
     def __init__(self, state):
         self.root = Path(os.environ.get("SPARKLIVE_RUNTIME_BINDINGS") or Path(state) / "runtime-identities")
         self.bound = {}
+        self._passing = {}
         if os.environ.get("SPARKLIVE_RUNTIME_BINDINGS"):
             _check(self.root.is_dir())
         for pin in self.root.glob("*.pin"):
@@ -218,6 +221,23 @@ class Registry:
                                                    route=route_digest(url, command), packSha256=digest))
         _write_once(path, value)
         self._load(pack)
+
+
+    def passing(self, pack, command):
+        """A credential for an avatar nobody registered, good until this gateway stops. A runtime that lives
+        for one call has no identity to keep, so the avatar stays free to be changed and deleted."""
+        _check(pack not in self.bound and re.fullmatch(r"[a-z0-9_-]{1,40}", pack))
+        route = route_digest("", command)
+        found = self._passing.get(pack)
+        if found is None or found.route != route:
+            if not self._passing:
+                self._folder = tempfile.TemporaryDirectory(prefix="sparklive-calls-")
+            subject = "session-" + secrets.token_hex(12)
+            value = dict(version=1, kind="lite", subject=subject, pack=pack, key=secrets.token_hex(32))
+            path = Path(self._folder.name) / (subject + ".json")
+            _write_once(path, value)
+            found = self._passing[pack] = Binding("lite", subject, pack, path, bytes.fromhex(value["key"]), route, kept=False)
+        return found
 
 
 def policy(adapter):
