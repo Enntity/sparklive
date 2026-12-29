@@ -20,7 +20,7 @@ COPY bin/ /app/bin/
 COPY tools/ /app/tools/
 
 # Enntity Runtime Lite: the agent behind an avatar whose mind is the model on this box.
-ARG LITE_SOURCE=https://github.com/Enntity/enntity-runtime-lite.git#v1.0.1
+ARG LITE_SOURCE=https://github.com/Enntity/enntity-runtime-lite.git#v1.0.2
 ADD ${LITE_SOURCE} /opt/runtime-lite
 COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
 RUN echo '{"jsonrpc":"2.0","id":1,"method":"initialize"}' | node /opt/runtime-lite/src/cli.js acp | grep -q enntity-runtime-lite
