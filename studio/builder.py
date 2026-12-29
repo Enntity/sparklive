@@ -1714,7 +1714,7 @@ def forget_dreams(slug: str, keep: int = 0) -> None:
     scenes = scene_cache_dir()
     painted = scenes.glob(f"{glob.escape(slug)}_dream-*.png") if scenes else ()
     for picture in sorted(painted, key=lambda path: path.stat().st_mtime, reverse=True)[keep:]:
-        for file in (picture, *(picture.with_name(picture.name + kept) for kept in (".prompt", ".rests"))):
+        for file in (picture, *(picture.with_name(picture.name + kept) for kept in (".prompt", ".rests", ".face"))):
             file.unlink(missing_ok=True)
 
 

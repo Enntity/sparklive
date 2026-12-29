@@ -659,6 +659,39 @@ def test_in_a_dream_an_avatar_rests_on_films_of_it_there(tmp_path):
     assert {asked.args[1][:20] for asked in read.call_args_list} >= {words for *_, words in first}
 
 
+@pytest.mark.parametrize("speaks,has,fails,mouths,gets", [
+    (True, False, 0, ["open"], True), (True, False, 1, ["closed", "open"], True), (True, False, 99, [], False),
+    (True, True, 0, [], False), (True, None, 0, [], False), (False, False, 0, [], False)])
+def test_in_a_dream_a_drawn_mouth_opens_too(tmp_path, speaks, has, fails, mouths, gets):
+    import base64
+
+    from studio.motions import TALKING, MotionForgeManager
+
+    studio, given, asked, mouths = MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks"), [], [], [*mouths]
+    if speaks:
+        (tmp_path / "nova-avatar" / "identity" / "faces" / TALKING).mkdir(parents=True)
+    home, face = tmp_path / "home.png", tmp_path / "pose.png"
+    home.write_bytes(b"there")
+
+    def request(url, payload=None, timeout=None):
+        if url.endswith("/v1/images/edits"):
+            asked.append(payload)
+            assert payload["scene"] == "dream-1" and payload["image_path"] == str(home)
+            if len(asked) <= fails:
+                raise RuntimeError("it made way for another picture or film")
+            return {"data": [{"b64_json": base64.b64encode(b"mid word").decode()}]}
+        if "face_path" not in payload:
+            return {"ok": True, "rests": 0, **({} if has is None else {"face": has})}
+        given.append((payload["scene"], Path(payload["face_path"]).read_bytes()))
+        return {"ok": True, "face": True}
+
+    with patch("studio.motions._http_json", side_effect=request), patch("studio.motions._face_drift", return_value=0), \
+            patch.object(studio, "_look", side_effect=lambda *_: {"choice": mouths.pop(0), "confidence": .9}):
+        studio._speak_in("nova", "dream-1", home, face)
+    assert given == ([("dream-1", b"mid word")] if gets else []) and not mouths
+    assert bool(asked) == (speaks and has is False) and len(asked) < 9
+
+
 def test_browser_compiles_the_reviewed_frames(tmp_path):
     from studio.motions import MotionForgeManager, find_standard_motion
 

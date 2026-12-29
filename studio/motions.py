@@ -1492,11 +1492,11 @@ class MotionForgeManager:
             copy_bank_to_pack(pack, self.banks_dir, slug)
         return True
 
-    def _repaint(self, portrait: Path, words: str, side: int = 512) -> Iterator[bytes]:
+    def _repaint(self, portrait: Path, words: str, side: int = 512, scene: str = "") -> Iterator[bytes]:
         """The portrait with another expression, for as long as there are tries. One whose head moved is left out."""
         for _ in range(FACE_TRIES):
             res = _http_json(f"{self._base()}/v1/images/edits", {
-                "prompt": _FACE.format(words), "width": side, "height": side, "steps": 8,
+                "prompt": _FACE.format(words), "width": side, "height": side, "steps": 4 if scene else 8, "scene": scene,
                 "image_path": _engine_visible_avatar_path(portrait, self.packs_root),
                 "seed": random.SystemRandom().randint(1, 2_147_483_646), "response_format": "b64_json"}, timeout=120.0)
             painted = base64.b64decode(res["data"][0]["b64_json"])
@@ -1526,6 +1526,7 @@ class MotionForgeManager:
                 home, pose = Path(tmp) / "home.png", Path(tmp) / "pose.png"
                 home.write_bytes(base64.b64decode(_http_json(stage, timeout=10.0)["image_b64"]))
                 seen, painted = (_engine_visible_avatar_path(p, self.packs_root) for p in (home, pose))
+                self._speak_in(slug, scene, home, pose)
                 for take in range(2 * len(SCENE_RESTS)):
                     kept = int(_http_json(stage, {"scene": scene}, timeout=60.0)["rests"])  # an error, once that is over
                     if kept >= len(SCENE_RESTS):
@@ -1544,6 +1545,23 @@ class MotionForgeManager:
                         print(f"[studio] {slug} in {scene}, take {take}: {exc}", flush=True)
         except Exception as exc:
             print(f"[studio] {slug} in {scene}, no more films: {exc}", flush=True)
+
+    def _speak_in(self, slug: str, scene: str, home: Path, face: Path) -> None:
+        """A figure that has faces to speak with gets one for this dream too, on the picture it is in there."""
+        stage = f"{self._base()}/v1/live/stage"
+        if not (self._pack_dir(slug) / "identity" / "faces" / TALKING).is_dir():
+            return
+        if _http_json(stage, {"scene": scene}, timeout=60.0).get("face", True):  # it has one, or the engine takes none
+            return
+        for _ in range(FACE_TRIES):
+            try:
+                for painted in self._repaint(home, "is " + _MID_WORD, scene=scene):
+                    if self._look(painted, "A portrait for a video call.", _MOUTH)["choice"] == "open":
+                        face.write_bytes(painted)
+                        _http_json(stage, {"scene": scene, "face_path": _engine_visible_avatar_path(face, self.packs_root)}, timeout=60.0)
+                        return
+            except Exception as exc:  # the engine drops it for anything the avatar is asked for
+                print(f"[studio] {slug} in {scene}, a face to speak with: {exc}", flush=True)
 
     def _paint_lean(self, image_path: str, home: Path, which: int, mood: str, pose: Path, scene: str = "") -> bool:
         """Paint the portrait a moment later, in this mood, for a film to go through. Not every figure leans every way."""

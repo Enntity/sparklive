@@ -703,19 +703,19 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         scenes = assets / "scene_cache"
         scenes.mkdir(parents=True)
         for age, name in enumerate(("nova_dream-new", "nova_dream-beach", "nova_dream-old", "nova-two_dream-hers", "nova_portrait")):
-            for file in (scenes / f"{name}.png{end}" for end in ("", ".prompt", ".rests")):
+            for file in (scenes / f"{name}.png{end}" for end in ("", ".prompt", ".rests", ".face")):
                 file.write_bytes(b"x")
                 os.utime(file, (time.time() - 60 * (age + 1),) * 2)
         left = lambda: sorted(file.name for file in scenes.iterdir())
         with patch.dict(os.environ, {"SPARKLIVE_ASSETS_DIR": str(assets)}), patch.object(motions, "DREAMS_KEPT", 2):
             manager.dreamt("nova", "dream-old")  # gone back to, so the beach is the oldest now
-        self.assertEqual(left(), sorted(f"{name}{end}" for end in (".png", ".png.prompt", ".png.rests")
+        self.assertEqual(left(), sorted(f"{name}{end}" for end in (".png", ".png.prompt", ".png.rests", ".png.face")
                                         for name in ("nova_dream-new", "nova_dream-old", "nova-two_dream-hers", "nova_portrait")))
         with patch.dict(os.environ, {"SPARKLIVE_ASSETS_DIR": ""}):
             manager.dreamt("nova", "dream-old")  # the engine's files are not to be seen from here
         with patch.dict(os.environ, {"SPARKLIVE_ASSETS_DIR": str(assets)}):
             manager.remove_avatar("nova")  # and an avatar that goes takes its dreams along
-        self.assertEqual(left(), [f"{name}{end}" for name in ("nova-two_dream-hers", "nova_portrait") for end in (".png", ".png.prompt", ".png.rests")])
+        self.assertEqual(left(), [f"{name}{end}" for name in ("nova-two_dream-hers", "nova_portrait") for end in (".png", ".png.face", ".png.prompt", ".png.rests")])
 
     async def test_a_pack_says_how_its_avatar_comes_across(self):
         from bridge.call_contract import Registry
