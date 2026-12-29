@@ -14,7 +14,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from bridge.adapters import AnthropicSSEAdapter, ClaudeCodeAdapter
+from bridge.adapters import AnthropicSSEAdapter, ClaudeCodeAdapter, create_adapter_from_config
 
 # Speaks the stream-json protocol the way Claude Code does: one session that counts its turns, a reply
 # that streams word by word, an interrupt request that ends the reply with a `result`, and, like the
@@ -140,6 +140,67 @@ class ClaudeOverTheApi(unittest.IsolatedAsyncioTestCase):
     async def test_another_makers_model_on_this_api_is_sent_nothing_it_may_not_know(self):
         other = await self.asked("some-other-model")
         self.assertEqual(sorted(other), ["max_tokens", "messages", "model", "stream", "system"])
+
+
+class SelfHostedThinkingModels(unittest.IsolatedAsyncioTestCase):
+    """A self-hosted Qwen thinks before its first word unless its chat template is told not to."""
+
+    async def asked(self, cfg: dict) -> dict:
+        seen: list[dict] = []
+
+        async def chat(req: web.Request) -> web.Response:
+            seen.append(await req.json())
+            return web.Response(text='data: {"choices": [{"delta": {"content": "Hi."}}]}\n\ndata: [DONE]\n\n',
+                                content_type="text/event-stream")
+
+        api = web.Application()
+        api.router.add_post("/v1/chat/completions", chat)
+        server = TestServer(api)
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        bot = create_adapter_from_config({"kind": "openai", **cfg, "base_url": str(server.make_url("/v1"))})
+        self.addAsyncCleanup(bot.close)
+        self.assertEqual([ev.kind for ev in [ev async for ev in bot.stream_turn("hello")]], ["text_delta", "turn_end"])
+        return seen[0]
+
+    async def test_a_model_on_this_box_is_asked_not_to_think_unless_told_it_may(self):
+        self.assertEqual((await self.asked({}))["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertNotIn("chat_template_kwargs", await self.asked({"reasoning_effort": "low"}))
+
+    async def test_a_server_that_refuses_the_request_is_asked_again_without_it(self):
+        """Being on this network does not mean that a server knows the field, and a refusal is silence on a call."""
+        async def turns(refuse, count: int = 1) -> tuple[list[bool], list[str]]:
+            seen: list[bool] = []
+
+            async def chat(req: web.Request) -> web.Response:
+                seen.append("chat_template_kwargs" in await req.json())
+                status = refuse(seen[-1])
+                if status:
+                    return web.json_response({"error": "bad request"}, status=status)
+                return web.Response(text='data: {"choices": [{"delta": {"content": "Hi."}}]}\n\ndata: [DONE]\n\n',
+                                    content_type="text/event-stream")
+
+            api = web.Application()
+            api.router.add_post("/v1/chat/completions", chat)
+            server = TestServer(api)
+            await server.start_server()
+            self.addAsyncCleanup(server.close)
+            bot = create_adapter_from_config({"kind": "openai", "base_url": str(server.make_url("/v1"))})
+            self.addAsyncCleanup(bot.close)
+            return seen, [ev.kind for _ in range(count) for ev in [ev async for ev in bot.stream_turn("hello")]]
+
+        for status in (400, 422):  # and it is not asked a second time in the turns that follow
+            self.assertEqual(await turns(lambda sent: sent and status, count=2),
+                             ([True, False, False], ["text_delta", "turn_end"] * 2))
+        # One that refuses either way says why, once. Any other failure is not the field's doing.
+        self.assertEqual(await turns(lambda sent: 400), ([True, False], ["error"]))
+        self.assertEqual(await turns(lambda sent: 503), ([True], ["error"]))
+
+    def test_a_cloud_api_is_sent_nothing_it_may_not_know(self):
+        for url in ("https://api.openai.com/v1", "https://8.8.8.8/v1"):
+            self.assertEqual(create_adapter_from_config({"kind": "openai", "base_url": url}).default_extra_body, {}, url)
+        for url in ("http://localhost:11434/v1", "http://192.168.1.20:8000/v1"):
+            self.assertTrue(create_adapter_from_config({"kind": "openai", "base_url": url}).default_extra_body, url)
 
 
 if __name__ == "__main__":
