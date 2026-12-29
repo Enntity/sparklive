@@ -97,7 +97,8 @@ class HybridFastVAD:
         self.clause_pause_frames = max(0, min(1000, clause_pause_ms)) // frame_ms
         self.unfinished_pause_frames = max(0, min(5000, unfinished_pause_ms)) // frame_ms
         self._waits = False  # this pause is in the middle of a sentence
-        self.holding = False  # the caller says so itself: it has more to say, however long it is quiet
+        self.holding = False  # the caller says so itself: it has more to say, however long it is quiet,
+        self.closing = False  # but these are its last lines, and an answer may be thought about
         self.resume_onset_frames = max(1, int(resume_onset_frames))
         self.max_frames = int(max_utterance_s * 1000 / frame_ms)
         self.adaptive_floor = adaptive_floor
@@ -131,8 +132,8 @@ class HybridFastVAD:
 
     @property
     def between_words(self) -> bool:
-        """The caller has not made a sound for a moment."""
-        return self._active and self._silence_run * self.frame_ms >= 40
+        """The caller has not made a sound for a moment. Of one with more to say it takes the end of a sentence."""
+        return self._active and self._silence_run * self.frame_ms >= (160 if self.holding and not self.closing else 40)
 
     @property
     def spoken(self) -> int:
@@ -192,7 +193,7 @@ class HybridFastVAD:
 
     def reset(self) -> None:
         self._residual.clear()
-        self.holding = False
+        self.holding = self.closing = False
         self._pre_roll.clear()
         self._recent.clear()
         self._sound_frames = 0
@@ -302,9 +303,9 @@ class HybridFastVAD:
                             )
                 else:
                     self._resume_run = 0
-                    if not self.holding or self._silence_run < self.eager_hangover_frames - 1:
-                        self._silence_run += 1
-                    if not self.holding and not self._eager_pending and self._silence_run == self.eager_hangover_frames:
+                    self._silence_run += 1
+                    if not (self.holding or self._eager_pending) and self._silence_run >= self.eager_hangover_frames:
+                        self._silence_run = self.eager_hangover_frames  # one that has just said it is done may still be heard
                         self._eager_pending = True
                         self._waits = False
                         self._speech_since_eager = False
@@ -320,7 +321,7 @@ class HybridFastVAD:
                             )
                         )
 
-                if self._silence_run >= self._ends_after() or len(self._utt_frames) >= self.max_frames:
+                if self._silence_run >= self._ends_after() and not self.holding or len(self._utt_frames) >= self.max_frames:
                     raw = b"".join(self._utt_frames)
                     same_as_eager = self._eager_pending and not self._speech_since_eager
                     self._active = False

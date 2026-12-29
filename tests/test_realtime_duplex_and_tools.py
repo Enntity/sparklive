@@ -2314,7 +2314,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         """Each look takes the chip, and each new word one begins a reply. Between looks nothing is lost: the next hears all."""
         self._listen_closely(*(f"word {n}" for n in range(9)))
         looks = []
-        self.bridge._keep_up = lambda ws, sample: asyncio.sleep(0, looks.append(len(sample)))
+        self.bridge._keep_up = lambda ws, sample, answer: asyncio.sleep(0, looks.append(len(sample)))
         hear = lambda pcm: self.bridge.ingest_mic_pcm16k(pcm, owner=self.bridge._call_owner)
         await hear(make_sine(220, .2))
         self.assertEqual(len(looks), 0)
@@ -2332,6 +2332,43 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         await asyncio.sleep(.01)
         self.assertEqual(len(looks), 2)  # somebody who does not pause is looked at too
         self.assertGreater(looks[1], looks[0])
+
+    async def test_for_a_caller_with_more_to_say_no_reply_is_written_unless_the_avatar_cannot_wait(self):
+        self._listen_closely("I might have to", "I might have to get him", "I might have to get him a raincoat.", "He is a duck.", "He is a duck. Stop!", "He is a duck. Stop!")
+        self.bridge.hub = SimpleNamespace(voice_frames=0, speaking_hint=False, voice_frames_due=lambda: 0)
+        self.bridge._feature = lambda name: name == "callMoments"
+        votes, shares, answers = [], [.2, .9], []
+
+        async def vote(state, criteria, instructions, priority="interactive"):
+            votes.append(state)
+            return {"now": shares.pop(0)}
+
+        self.bridge._vote, self.bridge._answer = vote, answers.append
+        vad = self.bridge.fast_vad
+        vad.holding = True
+
+        async def hear(pcm, ago=.2):
+            self.bridge._partial_started = time.monotonic() - ago
+            await self.bridge.ingest_mic_pcm16k(pcm, owner=self.bridge._call_owner)
+            if self.bridge._partial_task:
+                await self.bridge._partial_task
+            await asyncio.sleep(.01)
+
+        await hear(make_sine(220, .2), 1)
+        await hear(make_sine(220, .1), 1)
+        await hear(make_silence(.1), .2)
+        self.assertEqual((self.asked, votes), ([], []))  # words, and the gap after one
+        await hear(make_silence(.08), 1)
+        self.assertEqual((self.asked, len(votes), answers), ([], 1, []))  # the end of a sentence. It can wait
+        vad.closing = True  # its last lines: now a reply is due soon
+        await hear(make_sine(220, .1), 1)
+        self.assertEqual((len(self.asked), len(votes)), (1, 1))
+        self.assertTrue(vad.holding)
+        vad.closing = False
+        await hear(make_sine(220, .1), 0)
+        await hear(make_silence(.18), 1)
+        self.assertEqual((len(votes), len(self.asked), len(answers)), (2, 2, 1))
+        self.assertFalse(vad.in_turn or vad.holding)
 
     async def test_a_caller_that_says_when_it_is_done_may_be_quiet_until_then(self):
         vad = self.bridge.fast_vad

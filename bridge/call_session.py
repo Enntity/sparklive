@@ -471,6 +471,7 @@ class VoiceCallBridge:
         self._partial_enabled = os.getenv("SPARKLIVE_INTERIM_STT", "1") == "1"
         self._partial_started = 0.
         self._partial_spoken = 0
+        self._judged = ""  # what of a caller with more to say was last thought about
         self._listened_at = 0.
         self._heard = ""  # the mood the caller's words have so far
         self._pieces: dict[bytes, tuple[int, str]] = {}  # of a long story: how long each is, and what was said in it
@@ -646,6 +647,23 @@ class VoiceCallBridge:
             if voiced >= _NOTICE or voiced and not self._is_assistant_playing() or time.monotonic() - since > 3:
                 self._over = None
         return self._over is not None
+
+    async def _break_in(self, stt: dict[str, Any]) -> None:
+        """A caller with more to say gets no reply yet, so none is written. Whether the avatar can wait is asked
+        after each sentence, which takes a moment and not a second."""
+        if not self._feature("callMoments") or not hasattr(self.hub, "voice_frames"):
+            return
+        votes = await self._vote(f"The avatar is like {self._like()[:80]}.\nThe caller, still talking: {stt['text'][-300:]}",
+                                 _FLOOR, "Can the avatar wait until they have finished, or does it break in now?", "over_speech")
+        if votes.get("now", 0) > .65 and self.fast_vad.holding and self.fast_vad.in_turn:
+            print(f"[call] breaks in share={votes['now']:.2f}", flush=True)
+            draft = self._new_draft()
+            self._think(draft, stt)
+            draft.stt_done_at = time.monotonic()
+            self.fast_vad.dismiss()  # what they say next is another turn
+            self.fast_vad.holding = False
+            self._answer(draft)
+            self._over = time.monotonic(), self.hub.voice_frames
 
     async def _burst_in(self, draft: SpeculativeDraft, line: str) -> None:
         """A mind that speaks when it wants to need not wait for the caller to finish. How it comes across says when."""
@@ -2058,10 +2076,11 @@ class VoiceCallBridge:
                 and (self._partial_task is None or self._partial_task.done())):
             sample = self.fast_vad.partial_audio()
             if sample:
-                self._partial_started, self._partial_spoken = time.monotonic(), self.fast_vad.spoken
-                self._partial_task = self._track_aux(self._keep_up(self._call_owner, sample))
+                answer = self.fast_vad.between_words or not self.fast_vad.holding or self.fast_vad.closing
+                self._partial_started, self._partial_spoken = time.monotonic(), self.fast_vad.spoken if answer else 0
+                self._partial_task = self._track_aux(self._keep_up(self._call_owner, sample, answer))
 
-    async def _keep_up(self, ws, sample):
+    async def _keep_up(self, ws, sample, answer=True):
         """What the caller has said so far: they see it, and a reply to it is begun, because they often say no more.
         Nobody else hears of either."""
         try:
@@ -2074,7 +2093,11 @@ class VoiceCallBridge:
                 return
             if draft is not None and letters(draft.user_text).startswith(letters(text)):
                 return  # nothing new. Fewer words were only heard worse: nobody can unsay one
-            if self._early_call():
+            if self.fast_vad.holding and not self.fast_vad.closing:
+                if answer and letters(text) != self._judged:
+                    self._judged = letters(text)
+                    self._track_aux(self._break_in(stt))
+            elif self._early_call():
                 # The caller may have paused meanwhile. Whether these are all the words is still being checked.
                 check = draft.check if pause else None
                 if check:
@@ -2464,16 +2487,25 @@ class VoiceCallBridge:
         return reply
 
     async def _caption(self, reply: Reply) -> None:
-        """Send each line of a reply as its voice goes out. The words are written long before."""
-        turn, shown = self._turn_task, ""
+        """Send each line of a reply as its voice goes out, and say when all of it has. The words are written long before."""
+        turn, shown, sent, since = self._turn_task, ("", False), reply.start, 0.0
         while reply is self._reply:
             line, last = reply.line(self.hub.voice_frames)
-            if line != shown:
-                shown = line
-                await self.broadcast({"type": "assistant.saying", "text": line})
-            if last and (turn is None or turn.done()):
-                return
+            written = turn is None or turn.done()
+            if line and (now := (line, written and " ".join(reply.said).endswith(line))) != shown:
+                shown = now
+                await self.broadcast({"type": "assistant.saying", "text": line, **({"last": True} if now[1] else {})})
+            if self.hub.voice_frames != sent:
+                sent, since = self.hub.voice_frames, time.monotonic()
+            # Whoever talks fast is done before their words should be.
+            out = since and time.monotonic() - since > 1.5 and not self._is_assistant_playing()
+            if (last or out) and written:
+                break
             await asyncio.sleep(.1)
+        while reply is self._reply and (self._is_assistant_playing() or self.hub.voice_frames_due() > self.hub.voice_frames):
+            await asyncio.sleep(.04)
+        if reply is self._reply:  # nobody cut it off
+            await self.broadcast({"type": "assistant.spoken"})
 
     async def _speak_up(self, text: str, tone: str) -> None:
         """What the mind says of its own accord, a hello or a thought, once the line before it is over."""
@@ -3783,6 +3815,7 @@ def mount_bridge_routes(
                         caller.heard(data.get("frame"))
                     elif mtype == "caller.turn" and bridge._call_owner is ws:  # from a caller that knows when it is done, such as another avatar
                         bridge.fast_vad.holding = data.get("open") is True
+                        bridge.fast_vad.closing = data.get("last") is True
                     elif mtype == "call.canvas":
                         await bridge._canvas_heard(data.get("canvas"))
                     elif mtype == "user.text":
