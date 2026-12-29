@@ -747,14 +747,21 @@ VOICE_KINDS: dict[str, tuple[str, float, float]] = {
 }
 
 
-def voice_kind_for_portrait(glitter_url: str, portrait: bytes) -> str:
-    """Ask the engine whose voice fits a portrait: a `VOICE_KINDS` key, or "" when it cannot tell."""
+def voice_words(text: Any) -> str:
+    """A description of a voice, as it can go into a direction for Drama 3."""
+    return re.sub(r"[\[\]\s]+", " ", str(text or "")).strip()[:200]
+
+
+def voice_kind_for_portrait(glitter_url: str, portrait: bytes, hint: str = "") -> str:
+    """Ask the engine whose voice fits a portrait: a `VOICE_KINDS` key, or "" when it cannot tell.
+    What somebody asked for in words (`hint`) goes before what the picture shows."""
     mime = "jpeg" if portrait[:2] == b"\xff\xd8" else "webp" if portrait[8:12] == b"WEBP" else "png"
     try:
         res = _http_json(
             f"{glitter_url.rstrip('/')}/v1/systemone",
             {
-                "state": "A portrait of a character who needs a speaking voice.",
+                "state": "A portrait of a character who needs a speaking voice."
+                + (f' The voice was described as: "{hint}". Where that says whose voice it is, it is right.' if hint else ""),
                 "images": [f"data:image/{mime};base64,{base64.b64encode(portrait).decode('ascii')}"],
                 "questions": {
                     "voice": {
@@ -995,16 +1002,23 @@ def roll_voice_seed(
     seed: int = 0,
     temperature: float = 1.02,
     kind: str = "",
+    hint: str = "",
     takes: int = 1,
 ) -> dict[str, Any]:
     """Synthesize a brand-new 44.1 kHz voice seed WAV + exact Fish DAC codes via Glitter Drama 3.
 
     `kind` (a `VOICE_KINDS` key) asks for a voice that suits the face, and rolls again when the pitch
-    of what came back says otherwise. `cue` directs the delivery. Someone choosing by ear wants one
+    of what came back says otherwise. `hint` describes the voice in anyone's words. Whoever asks for a
+    low woman's voice gets one, so it is not checked for pitch, only for the line being said, which Drama 3
+    now and then forgets over a description. `cue` directs the delivery. Someone choosing by ear wants one
     take; a build with nobody listening asks for several (`takes`) and keeps the one `_fit` rates best.
     """
     base = glitter_url.rstrip("/")
     kind_cue, pitch_lo, pitch_hi = VOICE_KINDS.get(kind, ("", 0.0, 0.0))
+    hint = voice_words(hint)
+    if hint:  # in one direction with whose voice it is: apart, the later one is often lost
+        whose = {"man": "male voice, ", "woman": "female voice, "}.get(kind, "")
+        kind_cue, pitch_lo, pitch_hi = f"[{whose}{hint}]", 0.0, math.inf
     takes = max(1, takes)
     best: tuple[bool, float] | None = None
     suited = 0
@@ -1029,6 +1043,7 @@ def roll_voice_seed(
             continue  # one failed take does not lose the ones already made
         judged = _measure(base, take_wav, seed_text) if kind_cue or takes > 1 else None
         suits = not (kind_cue and judged["pitch"]) or pitch_lo <= judged["pitch"] <= pitch_hi
+        suits = suits and not (hint and judged["said"] < 0.85)
         rated = (suits, _fit(judged, judged) if judged else 0.0)
         if best is None or rated > best:
             best, wav_bytes, codes, eff_seed = rated, take_wav, take_codes, take_seed

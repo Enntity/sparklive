@@ -920,6 +920,7 @@ function renderVoice() {
   const d = S.draft;
   if (!d || S.scene !== "voice") return;
   const keys = Object.keys(S.styles).length ? Object.keys(S.styles) : ["warm"];
+  const typing = document.activeElement?.id === "voiceHint" && document.activeElement.selectionStart;
   $("panel").innerHTML = `
     <h2>Voice</h2>
     <div id="voices">${d.voices.map((v, i) => v ? `
@@ -930,6 +931,8 @@ function renderVoice() {
       </button>` : `<div class="voice wait">Finding a voice</div>`).join("")}</div>
     ${d.recording ? `<div class="rec">Read this aloud, then stop.<q>${esc(spoken(S.styles[d.style]?.text) || "Yeah, that sounds good to me. I'm around for most of the afternoon, so just let me know when you want to start, and we can go through it one step at a time.")}</q>
       <div class="row"><button class="chip on" id="recStop">Stop recording</button></div></div>` : `
+    <label class="field" style="margin:16px 0 14px">Describe the voice, if you like<input id="voiceHint" maxlength="200" autocomplete="off"
+      placeholder="Older, gravelly, in no hurry" value="${esc(d.voiceHint || "")}" /></label>
     <div class="row">
       <button class="chip" id="roll" ${d.busyVoice ? "disabled" : ""}>Roll again</button>
       ${S.canRecord ? `<button class="chip" id="recGo" ${d.busyVoice ? "disabled" : ""}>Record your own</button>
@@ -938,6 +941,7 @@ function renderVoice() {
     ${S.canRecord ? `<p class="note">An upload is one person speaking, 5 to 25 seconds, without music. Only use a voice that is yours or that you have consent to use.</p>` : ""}`}
     <div class="styles">${keys.map((k) => `<button data-style="${esc(k)}" class="${k === d.style ? "on" : ""}">${esc(k)}</button>`).join("")}</div>
     <button class="go" id="voiceNext" ${d.voice < 0 ? "disabled" : ""}>Continue</button>`;
+  if (typing !== false) { $("voiceHint")?.focus(); $("voiceHint")?.setSelectionRange(typing, typing); }
 }
 async function rollVoices() {
   const d = S.draft;
@@ -950,7 +954,7 @@ async function rollVoices() {
   d.voice = d.voices.findIndex((v) => v?.own);
   renderVoice();
   try {
-    await readSSE("/v1/studio/roll-voices-stream", { count: 3, style: d.style, portrait_b64: d.portraits[d.pick] }, (ev) => {
+    await readSSE("/v1/studio/roll-voices-stream", { count: 3, style: d.style, hint: d.voiceHint, portrait_b64: d.portraits[d.pick] }, (ev) => {
       if (ev.type === "voice") {
         d.voices[base + ev.index] = { wav: ev.wav_b64, codes: ev.voice_codes || null, text: ev.text, peaks: peaks(ev.wav_b64),
           label: `${cap(d.style)} ${base + ev.index + 1 - d.voices.filter((v) => v?.own).length}` };
@@ -1366,6 +1370,8 @@ function openEdit(slug) {
     onSubmit: async (mind) => { await saveMind(slug, mind); S.needs[slug] = ""; await startCall(slug); },
   });
 }
+$("panel").addEventListener("input", (e) => { if (e.target.id === "voiceHint" && S.draft) S.draft.voiceHint = e.target.value; });
+$("panel").addEventListener("keydown", (e) => { if (e.target.id === "voiceHint" && e.key === "Enter") rollVoices(); });
 $("panel").addEventListener("click", (e) => {
   if (S.scene !== "voice") return;
   const b = e.target.closest("button");
