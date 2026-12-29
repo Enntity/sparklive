@@ -201,6 +201,8 @@ LEAN_ZOOM = 0.012
 # with closed lips finds the way back.
 _AT_REST = "rests and listens: lips closed, no teeth showing, the start of a smile, a calm friendly look"
 _MOUTH = {"instructions": "What is the mouth like?", "criteria": {"closed": "The lips are closed", "open": "The mouth is open, or teeth show"}}
+_EYES = {"instructions": "What are the eyes of this figure like?", "criteria": {
+    "open": "They are open", "closed": "They are closed", "other": "They are covered, or it has none"}}
 # In units of the portrait's own contrast: a repainted face is within 0.32, one whose head moved past 0.55.
 FACE_DRIFT = 0.4
 
@@ -1567,6 +1569,17 @@ class MotionForgeManager:
         except Exception as exc:
             print(f"[studio] could not close the lips of a portrait: {exc}", flush=True)
         return was
+
+    def blinks(self, portrait: bytes, frame: Any) -> bool:
+        """Whether a film of an open-eyed portrait was caught with the eyes closed. It would rest like that for good."""
+        from PIL import Image
+
+        try:
+            eyes = lambda png: self._look(png, "A portrait for a video call.", _EYES)["choice"]
+            return eyes(_png(Image.fromarray(frame))) == "closed" != eyes(portrait)
+        except Exception as exc:
+            print(f"[studio] could not look at the eyes of a home frame: {exc}", flush=True)
+            return False
 
     def film_source_motion(
         self, home: Path, trial: Path, seed: int, *, on_review: Callable[[dict[str, Any]], None] | None = None,

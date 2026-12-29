@@ -67,7 +67,7 @@ def select_frame(video, portrait, *, free_frames=None):
     return best[1], best[2]
 
 
-TAKES = 3  # to find a home frame in: one that strays from the portrait all along has none
+TAKES = 3  # to find a home frame in: one that strays from the portrait all along has none, nor one caught in a blink
 
 
 def film_reference(manager, folder, image, crop, seed):
@@ -89,6 +89,8 @@ def film_reference(manager, folder, image, crop, seed):
             raise ValueError("Cannot isolate a listening performance for the reference")
         try:
             rgb, stats = select_frame(video, cv.cvtColor(portrait, cv.COLOR_BGR2RGB), free_frames=free)
+            if manager.blinks(raw.read_bytes(), rgb):
+                raise ValueError("The eyes are closed in the frame nearest the portrait. Try another take.")
             break
         except ValueError:
             if take == TAKES - 1:
