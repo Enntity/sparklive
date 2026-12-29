@@ -752,13 +752,15 @@ export class SparkLiveClient extends EventTarget {
         // ignore malformed JSON
       }
     };
+    let opened = false;
+    ws.onopen = () => { opened = true; };
     ws.onclose = () => {
       if (this.callWs === ws) this.callWs = null;
-      if (!this._disconnected && this.connected && !this._callWsReconnectTimer) {
+      if (!this._disconnected && !this._callWsReconnectTimer) {
         this._callWsReconnectTimer = setTimeout(() => {
           this._callWsReconnectTimer = null;
           if (!this._disconnected && !this.callWs) this._openCallWs();
-        }, 600);
+        }, opened ? 600 : 150); // refused: the call before is still hanging up
       }
     };
   }
@@ -1039,12 +1041,16 @@ export class SparkLiveClient extends EventTarget {
 
   async switchEntity(entity, { mood = "warm" } = {}) {
     this.entity = String(entity || "").trim();
-    const r = await fetch(`${this.url}/v1/live/switch`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ entity: this.entity, mood }),
-    });
-    return r.json();
+    for (let tries = 1; ; tries++) {
+      const r = await fetch(`${this.url}/v1/live/switch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ entity: this.entity, mood }),
+      });
+      // The call before may still be hanging up. If it is somebody else's, this gives up after a second and a half.
+      if (r.status !== 409 || tries === 10) return r.json();
+      await new Promise((done) => setTimeout(done, 150));
+    }
   }
 
   async setBridgeConfig(patch) {
