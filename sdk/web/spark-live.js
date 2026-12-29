@@ -174,13 +174,7 @@ export class SparkLiveClient extends EventTarget {
 
       const dc = pc.createDataChannel("director");
       this.dc = dc;
-      dc.onmessage = (ev) => {
-        try {
-          this._emit("telemetry", JSON.parse(ev.data));
-        } catch {
-          // ignore non-JSON datachannel message
-        }
-      };
+      dc.onmessage = (ev) => this._hearTelemetry(ev.data);
 
       pc.addTransceiver("video", { direction: "recvonly" });
       const micTrack = this.localMicStream?.getAudioTracks()[0] || null;
@@ -272,6 +266,19 @@ export class SparkLiveClient extends EventTarget {
       this._playoutSerial = (this._playoutSerial || 0) + 1;
       this._wsDropSpeakingUntilIdle = true;
       this._wsDropGuardUntil = performance.now() + 400;
+    }
+  }
+
+  _hearTelemetry(text) {
+    try {
+      const message = JSON.parse(text);
+      if (message.type === "telemetry") this._emit("telemetry", message);
+      if (message.type === "stream.level") {
+        this._voiceLevel = message.level;
+        this._syncGain();
+      }
+    } catch {
+      // not JSON
     }
   }
 
@@ -569,12 +576,7 @@ export class SparkLiveClient extends EventTarget {
         this._playoutSerial = (this._playoutSerial || 0) + 1;
         return;
       }
-      if (typeof ev.data === "string" && ev.data.startsWith('{"type": "stream.level"')) {
-        this._voiceLevel = JSON.parse(ev.data).level;
-        this._syncGain();
-        return;
-      }
-      if (!(ev.data instanceof ArrayBuffer)) return;
+      if (typeof ev.data === "string") return this._hearTelemetry(ev.data);
       const buf = ev.data;
       if (buf.byteLength < 10) return;
       const view = new DataView(buf);

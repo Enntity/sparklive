@@ -20,7 +20,7 @@ from aiohttp.test_utils import AioHTTPTestCase, TestServer
 
 from bridge.adapters import BotEvent, OpenAISSEAdapter
 from bridge.call_contract import Caller
-from bridge.call_session import VOICE_BRIDGE_KEY, DraftTone, Reply, mount_bridge_routes
+from bridge.call_session import VOICE_BRIDGE_KEY, DraftTone, Reply, mount_bridge_routes, pcm16k_to_wav
 from bridge.embodiment import StreamingSentenceSplitter
 from bridge.minds import MindStore
 from bridge.tool_runner import BackgroundToolManager
@@ -79,6 +79,27 @@ class TurnEngineUnitTests(unittest.TestCase):
         more = vad.push_pcm(tone + make_silence(0.72), playing=False)
         self.assertEqual([e.kind for e in more], ["turn_resumed", "eager_end", "turn_end"])
         self.assertGreater(len(more[-1].pcm_bytes), len(tone) * 9)
+
+    def test_an_unfinished_sentence_gets_a_longer_pause_once(self):
+        tone, kinds = make_sine(220, .4, amp=.35), lambda events: [e.kind for e in events]
+        vad = HybridFastVAD(adaptive_floor=False, unfinished_pause_ms=1500)
+        self.assertFalse(vad.wait())  # nobody spoke
+        vad.push_pcm(tone, playing=False)
+        self.assertFalse(vad.wait())  # nobody paused
+        self.assertEqual(kinds(vad.push_pcm(make_silence(.3), playing=False)), ["eager_end"])
+        self.assertTrue(vad.wait())
+        self.assertAlmostEqual(vad.ends_in(), 1.2)
+        self.assertEqual(kinds(vad.push_pcm(make_silence(1.1), playing=False)), [])
+        # They go on. The next pause is an ordinary one, until somebody says otherwise.
+        self.assertEqual(kinds(vad.push_pcm(tone + make_silence(.6), playing=False)), ["turn_resumed", "eager_end", "turn_end"])
+        vad.push_pcm(tone + make_silence(.3), playing=False)
+        vad.wait()
+        ended = vad.push_pcm(make_silence(1.3), playing=False)  # they do not
+        self.assertEqual((kinds(ended), ended[-1].same_speech_as_eager), (["turn_end"], True))
+        self.assertEqual(kinds(vad.push_pcm(tone + make_silence(.6), playing=False)), ["speech_start", "eager_end", "turn_end"])
+        never = HybridFastVAD(adaptive_floor=False, unfinished_pause_ms=0)
+        never.push_pcm(tone + make_silence(.3), playing=False)
+        self.assertFalse(never.wait())
 
     def test_an_utterance_starts_with_its_first_sound(self):
         wait, make_it = make_sine(220, .16, amp=.35), make_sine(330, .3, amp=.35)
@@ -411,11 +432,19 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             return web.json_response({"ok": True, "warmed": 1})
 
         self.score_choice, self.score_share = "warm", .9
-        self.playful, self.agreed, self.means_stop = .9, .9, .9  # shares of a vote, None for no answer
+        self.playful, self.agreed, self.means_stop, self.bursts = .9, .9, .9, .1  # shares of a vote, None for no answer
+
+        self.unfinished, self.pauses = 0., []  # how much a pause sounds like the middle of a sentence
 
         async def m_systemone(_req):
+            asked = await _req.json()
+            if "mid" in asked.get("questions", {}).get("gesture", {}).get("criteria", {}):
+                self.pauses.append(asked["state"])
+                if self.unfinished is None:
+                    return web.json_response({"ok": False}, status=503)
+                return web.json_response({"backend": "qwen4-bank2", "answers": {"gesture": {"probabilities": {"mid": self.unfinished}}}})
             self.systemone_calls += 1
-            self.score_request = await _req.json()
+            self.score_request = asked
             self.call_order.append("systemone")
             if self.score_busy:
                 self.score_busy -= 1
@@ -423,7 +452,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             if "gesture" in self.score_request.get("questions", {}):
                 criteria = self.score_request["questions"]["gesture"]["criteria"]
                 choice = next(({key: share} for key, share in (
-                    ("stop", self.means_stop), ("play", self.playful), ("yes", self.agreed)) if key in criteria), {self.score_choice: self.score_share})
+                    ("stop", self.means_stop), ("play", self.playful), ("yes", self.agreed), ("now", self.bursts)) if key in criteria), {self.score_choice: self.score_share})
                 if None in choice.values():
                     return web.json_response({"ok": False}, status=503)
                 return web.json_response({"backend": "qwen4-bank2", "answers": {"gesture": {"probabilities": choice}}})
@@ -468,6 +497,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         )
         # Tighten HybridFastVAD windows for fast deterministic tests
         self.bridge.fast_vad = HybridFastVAD(
+            unfinished_pause_ms=1500,
             rms_threshold=300.0,
             onset_frames=3,
             barge_in_onset_frames=10,
@@ -1449,12 +1479,11 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.bridge.adapter.pause_request = request
         return ws
 
-    async def test_one_directed_pause_without_a_new_caller_turn(self):
+    async def test_one_directed_word_without_a_new_caller_turn(self):
         self._enable_pauses()
         warmed = asyncio.Event()
         self.bridge._fire_kv_warm = warmed.set
-        self.bridge._manner = {"pause": .8}
-        self.bridge._consider_pause()
+        self.bridge._consider_pause(after=.8)
         await self.bridge._pause_task
         await self.bridge._turn_task
         await asyncio.wait_for(warmed.wait(), 1)
@@ -1462,8 +1491,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertEqual(len(self.spoken_calls), 1)
         self.assertEqual(self.bridge.history, [])  # The session owns its transcript.
         self.assertEqual(self.systemone_calls, 1)
-        for _ in range(2):
-            self.bridge._consider_pause()
+        self.bridge._consider_pause()  # a lull is for a mind with moments of its own
         self.assertEqual(len(self.requests), 2)
 
     async def test_the_first_phrase_is_short_enough_to_be_ready_in_time(self):
@@ -1476,7 +1504,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
     async def test_long_work_begins_with_a_word_and_then_the_hands(self):
         ws = self._enable_pauses()
         b, self.score_choice = self.bridge, "lookup-note"
-        b._pause_cooldown, b.work_gesture_seconds = 2, 60
+        b.work_gesture_seconds = 60
         await b._call_job(ws, dict(stage="progress", id="a", name="draw", label="Drawing", long=True))
         await asyncio.sleep(.3)
         self.assertEqual((self.requests, self.motion_calls), ([], []))  # hands in the air would hold the line up
@@ -1514,11 +1542,11 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertEqual(self.requests, [("pause", ""), ("discard_pause", "")])
         self.assertEqual(self.spoken_calls, [])
 
-    async def test_an_afterthought_is_asked_for_when_the_hands_are_down(self):
+    async def test_a_word_is_asked_for_when_the_hands_are_down(self):
         self._enable_pauses()
         b, down = self.bridge, asyncio.Event()
-        b._manner, b._staging = {"pause": .8}, asyncio.create_task(down.wait())
-        b._consider_pause()
+        b._staging = asyncio.create_task(down.wait())
+        b._consider_pause(after=.8)
         await asyncio.sleep(1)
         self.assertEqual(self.requests, [])  # what it was about may be over by then
         down.set()
@@ -1528,7 +1556,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
 
     async def test_a_gesture_that_would_not_work_is_owned_up_to(self):
         self._enable_pauses()
-        self.bridge._manner, self.bridge._pause_cooldown = {"pause": 60}, 2  # neither holds this up
+        self.bridge._manner = {"pause": 60}  # which does not hold this up
         self.bridge.learn_gesture = lambda *_: False
         await self.bridge.perform("nova", "bow")
         self.assertEqual(self.bridge._learned, {"name": "bow", "learned": False})
@@ -1540,7 +1568,6 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
     async def test_resumption_cancels_inflight_pause_and_prevents_delivery(self):
         self._enable_pauses()
         b = self.bridge
-        b._manner = {"pause": .8}
         started = asyncio.Event()
         discarded = asyncio.Event()
 
@@ -1552,7 +1579,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             self.assertEqual(op, "discard_pause")
             discarded.set()
         b.adapter.pause_request = request
-        b._consider_pause()
+        b._consider_pause(after=.8)
         await asyncio.wait_for(started.wait(), 2)
         await b.ingest_mic_pcm16k(make_sine(240, .18))
         await asyncio.wait_for(discarded.wait(), 1)
@@ -1563,18 +1590,19 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         ws = self._enable_pauses()
         b = self.bridge
         b._answers = ["job"]
-        b._consider_pause()
-        self.assertIsNone(b._pause_task)
-        b._answers = []
+        b._consider_pause(after=.8)
+        await b._pause_task
+        self.assertEqual(self.requests, [])
+        b._answers, b._pause_task = [], None
         b.adapter.info = {"features": []}
-        b._consider_pause()
+        b._consider_pause(after=.8)
         self.assertIsNone(b._pause_task)
-        b.adapter.info = {"features": ["callPause"]}
+        b.adapter.info = {"features": ["callMoments"]}
         b._manner = {"pause": 0}
         b._consider_pause()
         self.assertIsNone(b._pause_task)
-        b._manner = {"pause": .8}
-        b._consider_pause()
+        b.adapter.info = {"features": ["callPause"]}
+        b._consider_pause(after=.8)
         await asyncio.sleep(.02)
         ws.closed = True
         await b._pause_task
@@ -1585,6 +1613,232 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         await b.ingest_mic_pcm16k(make_sine(240, .18))
         self.assertIsNone(b._pause_task)
         self.assertEqual(self.spoken_calls, [])
+
+    def _free_to_speak(self, *lines):
+        """A mind of its own on the call: it answers, and in a lull it may say something or nothing."""
+        b = self.bridge
+        self._listen_closely()
+        adapter, self.turns, self.told = b.adapter, [], []
+        adapter.casual = adapter.autonomic = False
+        adapter.registration, adapter.info = object(), {"features": ["callMoments"], "classifier": False}
+        b._manner = {"pause": .8}
+        lines = list(lines)
+
+        async def stream_turn(text, *, lull=0, cancel_event=None, **_):
+            self.turns.append((text, lull))
+            if line := lines.pop(0) if lines else "":
+                yield BotEvent(kind="text_delta", text=line)
+            yield BotEvent(kind="turn_end")
+
+        async def preview(text, **_):
+            return {"text": "No way, that was my idea!", "tone": ""}
+        adapter.stream_turn, adapter.preview, adapter.cancel_preview = stream_turn, preview, AsyncMock()
+        kept = patch("bridge.call_session.policy", return_value={
+            "disconnect": "detach", "preview": "readonly", "retainTranscript": False})
+        kept.start()
+        self.addCleanup(kept.stop)
+        tell, b.broadcast = b.broadcast, lambda event: (self.told.append(event["type"]), tell(event))[1]
+        return b
+
+    async def test_in_a_lull_the_mind_may_say_something_of_its_own_as_often_as_it_likes(self):
+        b = self._free_to_speak("Hello there.", "That song is still in my head.", "", "And another thing!")
+        await b._launch_turn(text="Hi")
+        for _ in range(3):
+            await asyncio.sleep(0)
+            await b._pause_task
+            await b._turn_task
+        self.assertEqual([text for text, _ in self.turns], ["Hi", "", "", ""])
+        lulls = [lull for _, lull in self.turns]
+        self.assertEqual(lulls[0], 0)
+        self.assertTrue(.7 < lulls[1] < lulls[2] < lulls[3], lulls)  # it is asked less often the longer nobody speaks
+        self.assertEqual([call["text"] for call in self.spoken_calls],
+                         ["Hello there.", "That song is still in my head.", "And another thing!"])
+        self.assertEqual(self.told.count("user.transcript"), 1)  # nobody said anything
+        self.assertEqual(b.history, [])
+
+    async def test_a_lull_is_offered_after_every_turn_whatever_came_of_it(self):
+        b = self._free_to_speak("", "Still here.")
+        turn = b._launch_turn(text="Hm.")
+        await turn
+        await asyncio.sleep(0)
+        await b._pause_task
+        await b._turn_task
+        self.assertEqual([text for text, _ in self.turns], ["Hm.", ""])
+        await b.ingest_mic_pcm16k(make_sine(240, .18), owner=b._call_owner)
+        self.assertEqual(b._lulls, 0)
+        self.assertIsNone(b._pause_task)  # they talk
+
+    async def test_whoever_is_called_may_speak_first(self):
+        b = self._free_to_speak("Oh, hi!")
+        b._lulls = 6  # the call before ended in silence
+        there = b.hub = SimpleNamespace(speaking_hint=False, has_live_frame=False, has_active_viewers=lambda: True)
+        b._consider_pause(began=True)
+        await asyncio.sleep(1)
+        self.assertEqual(self.turns, [])  # they neither see nor hear anybody yet
+        there.has_live_frame = True
+        await asyncio.wait_for(b._pause_task, 1.5)
+        await b._turn_task
+        self.assertEqual([text for text, _ in self.turns], [""])
+        self.assertEqual([call["text"] for call in self.spoken_calls], ["Oh, hi!"])
+        self.assertEqual(b._lulls, 1)
+
+    async def test_a_hello_that_came_by_itself_is_not_followed_by_another(self):
+        b = self._free_to_speak("Oh, hi!")
+        b._consider_pause(began=True)
+        first = b._pause_task
+        self.assertTrue(await b._speak_proactive_text("Hey, you."))
+        await asyncio.wait({first})
+        self.assertEqual(self.turns, [])
+
+    async def test_a_lull_is_offered_after_what_is_said_outside_a_turn_too(self):
+        b = self._free_to_speak("So, how was it?", "Anyway.")
+        self.assertTrue(await b._speak_proactive_text("Hey, you."))  # a hello, or what came of a job
+        await b._pause_task
+        await b._turn_task
+        self.assertEqual([text for text, _ in self.turns], [""])
+
+    async def test_a_mind_with_both_says_a_word_to_pass_the_time_and_has_the_lulls_after_it(self):
+        self._enable_pauses()
+        request = self.bridge.adapter.pause_request
+        b = self._free_to_speak("Nearly there, I think.")
+        b.adapter.info, b.adapter.pause_request = {"features": ["callPause", "callMoments"], "classifier": False}, request
+        with patch.object(b, "_direct_delivery", return_value=True):
+            await b._call_job(b._call_owner, dict(stage="progress", id="a", name="draw", label="Drawing", long=True))
+            await b._pause_task
+            await b._turn_task
+            self.assertEqual(self.requests, [("pause", ""), ("pause_spoken", "candidate")])
+            await b._pause_task
+            await b._turn_task
+        self.assertEqual([text for text, _ in self.turns], [""])
+        self.assertEqual(len(self.requests), 2)
+
+    async def test_a_mind_that_drafts_its_turns_cuts_in_as_well(self):
+        b = self._free_to_speak()
+        self.bursts, confirmed = .9, []
+
+        async def stream_turn(text, *, commit_event=None, cancel_event=None, **_):
+            yield BotEvent(kind="text_delta", text="No way, that was my idea!")
+            yield BotEvent(kind="text_delta", text=" You know it was.")
+            await commit_event.wait()
+            confirmed.append(text)
+            yield BotEvent(kind="turn_end")
+        b.adapter.stream_turn = stream_turn
+        self._stage()
+        self.stt_text_queue = ["So then I told them the whole thing was mine"] * 9
+        with patch("bridge.call_session.policy", return_value={"disconnect": "dispose", "preview": "draft", "retainTranscript": False}):
+            await self._say(.3)
+            for _ in range(100):
+                if b._turn_task:
+                    break
+                await asyncio.sleep(.01)
+            await asyncio.wait_for(b._turn_task, 2)
+        self.assertEqual(confirmed, ["So then I told them the whole thing was mine"])
+
+    async def test_whoever_speaks_in_a_lull_takes_it(self):
+        b = self._free_to_speak()
+        started, stopped = asyncio.Event(), asyncio.Event()
+
+        async def slow(text, *, lull=0, cancel_event=None, **_):
+            started.set()
+            await cancel_event.wait()
+            stopped.set()
+            yield BotEvent(kind="turn_end")
+        b.adapter.stream_turn = slow
+        b._consider_pause()
+        await asyncio.wait_for(started.wait(), 2)
+        await b.ingest_mic_pcm16k(make_sine(240, .18), owner=b._call_owner)
+        self.assertTrue(b._turn_task.done())
+        self.assertEqual(self.spoken_calls, [])
+
+    async def _hear(self, seconds, level=.25):
+        """Their voice, in the small pieces it comes in."""
+        for _ in range(round(seconds / .02)):
+            await self.bridge.ingest_mic_pcm16k(make_sine(220, .02, level), owner=self.bridge._call_owner)
+            await asyncio.sleep(0)
+
+    async def test_it_can_cut_in_and_be_cut_in_on(self):
+        b = self._free_to_speak("No way, that was my idea!")
+        self.stt_text_queue = ["So then I told them the whole thing was mine"] * 9
+        self.bursts, self.means_stop = .9, .9
+        self._stage()
+        hub = b.hub
+        await self._say(.3)
+        while b._turn_task is None:
+            await asyncio.sleep(.01)
+        await asyncio.wait_for(b._turn_task, 2)
+        self.assertEqual(self.turns, [("So then I told them the whole thing was mine", 0)])
+        self.assertFalse(b.fast_vad.in_turn)
+        # They need a moment to notice, and what they say in it stops nothing.
+        await self._hear(.5)
+        self.assertEqual((self.barge_count, b.fast_vad.in_turn), (0, False))
+        hub.speaking_hint = hub._last_broadcast_was_speaking = True
+        hub.voice_frames = 10
+        await self._hear(.5)
+        self.assertEqual(self.barge_count, 0)
+        # They go on all the same: the floor is theirs again.
+        hub.voice_frames = 30
+        self.stt_text_queue = ["and nobody believed me at all"] * 9
+        await self._hear(.5)
+        for _ in range(40):
+            if self.barge_count:
+                break
+            await asyncio.sleep(.02)
+        self.assertEqual(self.barge_count, 1)
+        self.assertTrue(b.fast_vad.in_turn)
+
+    async def test_it_lets_them_finish_unless_it_cannot_hold_it(self):
+        b = self._free_to_speak("Mine!")
+        self._stage()
+        self.stt_text_queue = ["So then I told them"] * 9
+        await self._say(.3)
+        await asyncio.sleep(.1)
+        self.assertEqual(self.score_request["priority"], "over_speech")
+        self.assertIn("So then I told them", self.score_request["state"])
+        self.assertIn("No way, that was my idea!", self.score_request["state"])
+        self.assertEqual((self.turns, b.fast_vad.in_turn), ([], True))
+
+    async def test_a_mind_without_moments_never_cuts_in(self):
+        b = self._free_to_speak("Mine!")
+        self._stage()
+        b.adapter.info, self.bursts = {"features": [], "classifier": False}, .9
+        self.stt_text_queue = ["So then I told them"] * 9
+        await self._say(.3)
+        await asyncio.sleep(.1)
+        self.assertEqual((self.turns, self.systemone_calls), ([], 0))
+        b._consider_pause()
+        self.assertIsNone(b._pause_task)
+
+    async def test_a_hello_is_said_even_while_they_talk(self):
+        b = self._free_to_speak()
+        self.stt_text_queue = ["Hello?"] * 9
+        await self._say(.3)
+        self.assertTrue(b._is_user_speaking())
+        await b._speak_up("Hey, you.", "warm")
+        self.assertEqual([call["text"] for call in self.spoken_calls], ["Hey, you."])
+        self.assertTrue(b._is_user_speaking())  # and none of their words is lost
+
+    async def test_a_long_story_is_heard_from_its_first_word_to_its_last(self):
+        b = self._free_to_speak("What a day.")
+        b.fast_vad.max_frames = HybridFastVAD().max_frames
+        clips = []
+
+        async def read(wav, timeout):
+            clips.append(len(wav) / 32000)
+            return {"text": f"part {len(clips)}"}
+        with patch.object(b, "_read", side_effect=read):
+            voice = b.fast_vad
+            for _ in range(65):
+                self.assertNotIn("turn_end", [event.kind for event in voice.push_pcm(make_sine(220, 1))])
+            self.assertGreater(len(voice.partial_audio()), 64 * 32000)
+            # Quietest 25 seconds in, so that is where it is cut.
+            pcm = make_sine(220, 25) + make_silence(.2) + make_sine(220, 30)
+            self.assertEqual((await b._transcribe(pcm16k_to_wav(pcm), 1))["text"], "part 1 part 2 part 3")
+            self.assertAlmostEqual(clips[0], 25.1, delta=.15)
+            self.assertTrue(all(seconds < 28.1 for seconds in clips), clips)
+            self.assertAlmostEqual(sum(clips), 55.2, delta=.1)
+            # What has been read once is not read again as the story goes on.
+            self.assertEqual((await b._transcribe(pcm16k_to_wav(pcm + make_sine(220, 1)), 1))["text"], "part 1 part 2 part 4")
+            self.assertEqual((await b._transcribe(pcm16k_to_wav(make_sine(220, 3)), 1))["text"], "part 5")
 
     async def test_a_gesture_somebody_waited_for_is_not_talked_over(self):
         self.active_clip = "idle-warm"
@@ -1626,7 +1880,6 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
     async def test_a_gesture_somebody_asked_for_has_the_stage_to_itself(self):
         self._enable_pauses()
         b, self.score_choice = self.bridge, "nod"
-        b._manner = {"pause": .8}
 
         async def turn(gesture=""):
             b._turn_task = asyncio.current_task()
@@ -1634,12 +1887,10 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
                 await b.perform(b.config["entity"], gesture)
             await b._on_playback_drained("Make a heart", "", False, "Here it is.")
             await asyncio.sleep(.1)
-            return b._pause_task
-        self.assertIsNone(await asyncio.create_task(turn("heart-hands")))
-        self.assertEqual(self.motion_calls, ["heart-hands"])  # no nod on top of it, no afterthought to cut it off
-        self.assertIsNotNone(await asyncio.create_task(turn()))
+        await asyncio.create_task(turn("heart-hands"))
+        self.assertEqual(self.motion_calls, ["heart-hands"])  # no nod on top of it
+        await asyncio.create_task(turn())
         self.assertEqual(self.motion_calls, ["heart-hands", "nod"])
-        b._drop_pause()
 
     async def test_a_mind_that_keeps_its_own_memory_has_the_same_body(self):
         b, self.score_choice = self.bridge, "nod"
@@ -1659,7 +1910,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             await asyncio.sleep(.05)
             spoken.assert_not_awaited()
             await asyncio.sleep(.2)
-            spoken.assert_awaited_once_with("Look, snow!", tone="excited", requested=False)
+            spoken.assert_awaited_once_with("Look, snow!", tone="excited", requested=False, over=True)
 
     async def test_motion_only_on_current_pack_vote(self):
         ws = self._enable_phone_clips()
@@ -2204,6 +2455,51 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         res = await asyncio.wait_for(self.bridge._turn_task, 2)
         self.assertEqual((res["user_text"], res["staged_tts_hit"]), ("I might have to get him a raincoat and boots.", True))
         self.assertEqual(len(self.commit_staged_calls), 2)
+
+    async def test_a_caller_in_the_middle_of_a_sentence_is_given_time(self):
+        self.unfinished, self.bridge._said = .9, "What are you up to?"
+        self._listen_closely(*["I was thinking we could."] * 2)
+        self._stage()
+        await self._say(.2)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
+        await asyncio.sleep(.2)
+        # The recognizer ends everything with a full stop, so that is not shown.
+        self.assertEqual(self.pauses, ["Avatar: What are you up to?\nCaller: I was thinking we could"])
+        if self.commit_staged_calls:  # what was on its way is taken back, or her last picture would stand all the while
+            self.assertEqual(self.stage[-1], "silence_audio_queues")
+        begun = len(self.commit_staged_calls)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.7), owner=self.bridge._call_owner)
+        self.assertTrue(self.bridge.fast_vad.in_turn)
+        # They say no more. The line is made in the last part of the pause, and is there when it ends.
+        await asyncio.sleep(.8)
+        await self.bridge._ahead
+        self.assertEqual(len(self.commit_staged_calls), begun + 1)
+        self.assertTrue(300 < self.commit_staged_calls[-1]["hold_ms"] <= 700)
+        await self.bridge.ingest_mic_pcm16k(make_silence(.7), owner=self.bridge._call_owner)
+        res = await asyncio.wait_for(self.bridge._turn_task, 2)
+        self.assertEqual((res["user_text"], res["staged_tts_hit"]), ("I was thinking we could.", True))
+        self.assertEqual(len(self.pauses), 1)
+
+    async def test_a_caller_who_is_done_or_whom_nobody_can_judge_is_answered_as_ever(self):
+        for self.unfinished in (.4, None):
+            self._listen_closely(*["I might have to get him a raincoat."] * 2)
+            self._stage()
+            await self._say(.2)
+            await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
+            await asyncio.sleep(.1)
+            await self.bridge.ingest_mic_pcm16k(make_silence(.58), owner=self.bridge._call_owner)
+            self.assertFalse(self.bridge.fast_vad.in_turn)
+            self.assertTrue((await asyncio.wait_for(self.bridge._turn_task, 2))["staged_tts_hit"])
+            self.assertNotIn("silence_audio_queues", self.stage)
+        self.assertEqual(len(self.pauses), 2)
+
+    async def test_a_line_is_not_given_up_for_an_earlier_one_that_was_taken_back(self):
+        await self._begin_ahead()
+        draft = self.bridge._spec_draft
+        await self.bridge._not_yet(draft)
+        with patch.object(self.bridge, "_cancel_speculative_draft") as given_up:
+            await asyncio.sleep(1.7)
+            given_up.assert_called_once()  # for the one that took its place
 
     async def test_a_line_taken_back_is_ready_again_when_there_were_no_more_words(self):
         self._listen_closely(*["I might have to get him a raincoat."] * 4)

@@ -59,6 +59,9 @@ def avatar_action_to_event(action: Any) -> BotEvent | None:
     return None
 
 
+SNAPSHOT = "enntity/perception/snapshot"
+
+
 class EnntityRuntimeAdapter(BotAdapter):
     name = "enntity-runtime"
 
@@ -75,6 +78,9 @@ class EnntityRuntimeAdapter(BotAdapter):
         self.registration = registration
         self._turn_id = self._last_turn = ""
         self.on_job = None
+        self.on_look = None  # what its caller's camera shows, or it itself: a JPEG in base64
+        self.sees = False
+        self._looks: set[asyncio.Task] = set()
         self.policy = dict(CONTRACT["policy"]["persistent"], retainTranscript=not registration)
         self.command = list(command or [])
         self.url = url.strip()
@@ -142,10 +148,13 @@ class EnntityRuntimeAdapter(BotAdapter):
             if self.on_unprompted and (text := str(aside.get("text") or "").strip()):
                 self.on_unprompted(text, str(aside.get("tone") or ""))
             return
-        if self._turn_id and (self.registration or self.policy["preview"] == "draft") and meta.get(CONTRACT["turn"]) != self._turn_id:
+        if self._updates is None or (self._turn_id and (self.registration or self.policy["preview"] == "draft")
+                                     and meta.get(CONTRACT["turn"]) != self._turn_id):
+            late = avatar_action_to_event(meta.get(CONTRACT["action"]))
+            if late and late.scene and self.on_dream:  # its words were out already, and it makes them true
+                self.on_dream(late.scene, late.text)
             return
-        if self._updates is not None:
-            self._updates.put_nowait(update)
+        self._updates.put_nowait(update)
 
     async def _read_loop(self) -> None:
         try:
@@ -183,8 +192,23 @@ class EnntityRuntimeAdapter(BotAdapter):
         # A call has no review surface, so a permission request is declined, never granted.
         if msg["method"] == "session/request_permission":
             await self._send({"id": msg["id"], "result": {"outcome": {"outcome": "cancelled"}}})
+        elif msg["method"] == SNAPSHOT and self.on_look and not isinstance(self.registration, Caller):
+            # Not awaited here: what follows is read meanwhile.
+            self._looks.add(task := asyncio.create_task(self._look(msg)))
+            task.add_done_callback(self._looks.discard)
         else:
             await self._send({"id": msg["id"], "error": {"code": -32601, "message": "not supported by SparkLive"}})
+
+    async def _look(self, msg: dict[str, Any]) -> None:
+        params = msg.get("params") or {}
+        with contextlib.suppress(ConnectionError):
+            try:
+                mine = params.get("sessionId") == self._session_id
+                jpeg = await self.on_look(params.get("camera") == "self") if mine else None
+            except Exception as exc:
+                print(f"[call] no picture: {exc}", flush=True)
+                jpeg = None
+            await self._send({"id": msg["id"], "result": {"ok": True, "jpegBase64": jpeg} if jpeg else {"ok": False, "cameraOff": True}})
 
     async def _rpc(self, method: str, params: dict[str, Any]) -> asyncio.Future:
         self._next_id += 1
@@ -238,7 +262,7 @@ class EnntityRuntimeAdapter(BotAdapter):
                     {
                         "protocolVersion": ACP_PROTOCOL_VERSION,
                         "clientInfo": {"name": "sparklive", "title": "SparkLive"},
-                        "clientCapabilities": {HELLO: 1},
+                        "clientCapabilities": {HELLO: 1, **({SNAPSHOT: 1} if self.on_look and not isinstance(self.registration, Caller) else {})},
                         "_meta": meta,
                     },
                 ),
@@ -262,6 +286,8 @@ class EnntityRuntimeAdapter(BotAdapter):
             except Exception:
                 await self.close()
                 raise
+            self.sees = not self.policy["exclusive"] or bool(
+                ((init.get("agentCapabilities") or {}).get("promptCapabilities") or {}).get("image"))
             api = imeta.get("enntity/clientApi") or {}
             if int(api.get("version") or 1) > 1:
                 raise ConnectionError("this Enntity Runtime speaks a newer client API than SparkLive understands")
@@ -301,9 +327,11 @@ class EnntityRuntimeAdapter(BotAdapter):
     # ---- turns -------------------------------------------------------------------------------
 
     @staticmethod
-    def _there(scene="", canvas=None, gesture=None, **_) -> dict:
-        """What the caller has in front of them, for a mind that is about to answer them."""
-        return {k: v for k, v in (("sparklive/scene", (scene or "")[:400]), (CANVAS["meta"], canvas), ("sparklive/gesture", gesture)) if v}
+    def _there(scene="", canvas=None, gesture=None, lull=0, **_) -> dict:
+        """What the caller has in front of them, for a mind that is about to answer them, or for how long nobody has
+        spoken, for one that may."""
+        return {k: v for k, v in (("sparklive/scene", (scene or "")[:400]), (CANVAS["meta"], canvas), ("sparklive/gesture", gesture),
+                                  ("sparklive/lull", lull)) if v}
 
     async def preview(self, text: str, *, turn_id: str = "", **there) -> dict:
         """A private projection, never a prompt. Old runtimes stay commit-only."""
@@ -375,7 +403,7 @@ class EnntityRuntimeAdapter(BotAdapter):
             if draft and self.policy["preview"] != "draft":
                 raise ValueError("Tentative prompts are disabled")
             prompt = [{"type": "text", "text": user_text}]
-            if snapshot_b64 and not self.policy["exclusive"]:
+            if snapshot_b64 and self.sees:
                 data = snapshot_b64.split(",", 1)[-1] if snapshot_b64.startswith("data:") else snapshot_b64
                 prompt.append({"type": "image", "mimeType": "image/jpeg", "data": data})
             meta = {CONTRACT["turn"]: turn_id}

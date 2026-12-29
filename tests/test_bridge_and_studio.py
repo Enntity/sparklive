@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+from unittest.mock import patch
 import struct
 import sys
 import tempfile
@@ -518,6 +519,23 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         self.assertTrue(all(c["voice"] == "nova" for c in self.speech_calls))
         self.assertEqual(ref["registers"]["warm"]["codes"], ref["codes"])
         self.assertGreater(len(ref["registers"]), 1)
+
+    async def test_an_uploaded_voice_comes_with_the_words_the_engine_hears(self):
+        """Nobody types what is said in a file: the voice is cloned from it and the words heard in it."""
+        self.voice_encoder = True
+        build = {"name": "Nova", "portrait_b64": base64.b64encode(make_tiny_png()).decode("ascii"), "voice_ref_text": "",
+                 "voice_wav_b64": base64.b64encode(pcm16k_to_wav(make_sine_pcm16k(150.0, 6.0), 16000)).decode("ascii"),
+                 "mint_registers": False}  # fmt: skip
+        with patch("studio.builder._hears", lambda *_: {}):
+            async with self.client.post("/v1/studio/build", json=build) as r:
+                self.assertEqual(r.status, 400)
+                self.assertIn("No words", (await r.json())["error"])
+        self.assertFalse((self.tmp_path / "avatars" / "nova-avatar").exists())
+        with patch("studio.builder._hears", lambda *_: {"text": "The boats come in at six."}):
+            async with self.client.post("/v1/studio/build", json=build) as r:
+                self.assertEqual(r.status, 200, await r.text())
+        ref = json.loads((self.tmp_path / "banks" / "nova_voice_ref.json").read_text())
+        self.assertEqual(ref["transcript"], "The boats come in at six.")
 
     async def test_a_click_in_a_recording_does_not_cost_it_its_voice(self):
         """One loud click (a key, a knock on the desk) used to set the level everything else was

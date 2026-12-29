@@ -125,6 +125,8 @@ class EnntityRuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prompt["_meta"]["sparklive/scene"], "a quiet beach")
         self.assertEqual(prompt["_meta"]["sparklive/gesture"], {"name": "bow", "learned": False})
         self.assertNotIn("client-side history", json.dumps(got))
+        self.assertNotIn("sparklive/lull", prompt["_meta"])
+        self.assertEqual(adapter._there(lull=4.2), {"sparklive/lull": 4.2})
         permission = next(m for m in got if m.get("id") == 900)
         self.assertEqual(permission["result"]["outcome"]["outcome"], "cancelled")
 
@@ -239,6 +241,49 @@ class EnntityRuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(avatar_action_to_event({"action": "none", "name": "x"}))
         self.assertIsNone(avatar_action_to_event({"action": "message", "name": "hello-clip"}))
         self.assertIsNone(avatar_action_to_event("nod"))
+
+
+class SeeingTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.rt = _FakeRuntime()
+
+    async def turn(self, script=FAKE_AGENT, look=None, exclusive=True):
+        self.rt.script.write_text(script)
+        adapter = EnntityRuntimeAdapter(command=self.rt.command, token="tok-1")
+        adapter.policy["exclusive"], adapter.on_look = exclusive, look
+        try:
+            [_ async for _ in adapter.stream_turn("Hi", snapshot_b64="data:image/jpeg;base64,QUJD")]
+            await asyncio.sleep(0.05)
+        finally:
+            await adapter.close()
+        sent = self.rt.received()
+        return next(m for m in sent if m.get("method") == "session/prompt")["params"]["prompt"][1:], sent
+
+    async def test_a_picture_goes_to_whoever_can_see_it(self):
+        """Runtime Lite takes one caller at a time, and was never sent what their camera shows."""
+        picture = [{"type": "image", "mimeType": "image/jpeg", "data": "QUJD"}]
+        self.assertEqual((await self.turn())[0], [])
+        self.rt.log.unlink()
+        self.assertEqual((await self.turn(exclusive=False))[0], picture)
+        self.rt.log.unlink()
+        sees = FAKE_AGENT.replace('"protocolVersion": 1,', '"protocolVersion": 1, "agentCapabilities": {"promptCapabilities": {"image": True}},')
+        self.assertEqual((await self.turn(sees))[0], picture)
+
+    async def test_a_mind_can_look_at_its_own_picture(self):
+        asks = lambda session: FAKE_AGENT.replace("session/request_permission", "enntity/perception/snapshot").replace(
+            '"params": {"sessionId": "s1"}})', f'"params": {{"sessionId": "{session}", "camera": "self"}}}})')
+        looked = []
+
+        async def look(of_itself):
+            looked.append(of_itself)
+            return "TUU="
+
+        for session, answer in (("s1", {"ok": True, "jpegBase64": "TUU="}), ("other", {"ok": False, "cameraOff": True})):
+            _, sent = await self.turn(asks(session), look)
+            self.assertEqual(sent[0]["params"]["clientCapabilities"]["enntity/perception/snapshot"], 1)
+            self.assertEqual(next(m for m in sent if m.get("id") == 900)["result"], answer)
+            self.rt.log.unlink()
+        self.assertEqual(looked, [True])
 
 
 class RuntimeMindHttpTests(AioHTTPTestCase):

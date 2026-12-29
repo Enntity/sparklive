@@ -66,25 +66,28 @@ PERFORMANCE_FREE_FRAMES = 73  # the performance itself, filmed with no end frame
 REST_PASS_LATENTS = 14
 # Naming a zoom, even to forbid one, makes the video model zoom: say only what the camera does.
 _CAMERA = " Static camera, same framing and lighting throughout."
-# A thing the words do not bring into the picture is simply there. Told of both hands, a film finds something to do
-# for the second. The same words stay to the end: new ones for the way down can cut to another picture.
-_HANDS_UP = ("The person looks into the camera, hands out of sight. Then the hand or hands that do it rise slowly into the "
-             "picture from below, with whatever they hold. ")
+# A thing the words do not bring into the picture is simply there, and one they do not take away fades. Told of both
+# hands, a film finds something to do for the second.
+_HANDS = ("The person looks into the camera, hands out of sight. Then the hand or hands that do it come up into the picture "
+          "from below, with whatever they hold. {name}: {words}. Then the hands, and all that they hold, sink back down out "
+          "of the picture." + _CAMERA)
 
 # Takes of one clip, judged by `clip_quality`. Motion and distance are in units of the portrait's
 # own contrast; the clips of a hand-made pack come home to about 0.08 and move at 0.012-0.022, and
 # an idle filmed here comes home to about 0.06 once it is on the portrait's tones.
 MAX_TAKES = 3
 OWN_TAKES = 6  # a move in somebody's own words: nobody has tried it on this avatar, or found how it goes best
-# The film model rarely gets a hand right from words; the image model nearly always does. So the gesture
-# at its height is painted from the portrait first, and the film goes there, stays, and goes home again. It is
-# made in passes of 49 frames, each of which shows 40 new ones, and somebody who waits for it sees each as it is done.
+# The film model rarely gets a hand right from words; the image model nearly always does. So the gesture at its height
+# is painted from the portrait first, and the film goes there and home again, in three seconds and one pass. She moves
+# on the way to the painting and holds still after it, so it comes late; but with less than 20 frames from there to the
+# portrait the hands are gone from one to the next.
 CALL_POSES = 2
-CALL_FILM = {"frames": 144, "pass_latents": 7, "pose_frame": 56}
-# Told of a person's hands, it gives a jellyfish pink ones.
-_POSE = ("Keep this exact close-up and this exact figure. The head stays the same size, in the same place. With its own arms, "
-         "made of what the rest of its body is made of, it now does the {name} gesture: {words}. The hands are held up close "
-         "to the face. The camera stays this close: the head fills the picture as before, and large things are only partly seen.")
+CALL_FILM = {"frames": 72, "pass_latents": 10, "pose_frame": 40, "home_frame": 64}
+# Told of a person's hands, it gives a jellyfish pink ones. Told of the hands, it paints both.
+_POSE = ("Keep this exact close-up and this exact figure. The head stays the same size, in the same place. This is the {name} "
+         "gesture at its height: {words}. Only the hand or hands that do it are in the picture, close to the face, made of what "
+         "the rest of the body is made of. The camera stays this close: the head fills the picture as before, and large things "
+         "are only partly seen.")
 SCENE_WAIT_S = 2.0  # between tries at a take while a scene is showing
 # How many gestures of its own an avatar keeps, besides the standard moves and those it came with.
 GESTURES_KEPT = max(1, int(os.environ.get("SPARKLIVE_GESTURES_KEPT") or 24))
@@ -175,8 +178,10 @@ LEAN_FRAME = 40
 LEAN_TRIES = 6  # a second and a half each
 # What an avatar rests on in a dream is filmed there, on the way through a pose painted a moment later and back, so that
 # one film can follow another. Which directions they have, and the frame that shows the pose. One of them is to spare.
-SCENE_RESTS = (("idle-breath", 40), ("idle-shrug", 56), ("idle-fidget", 48), ("idle-breath", 64))
-SCENE_REST_FILM = {"frames": 168, "pass_latents": 12}  # two passes of 89 frames, that share 9
+# Each is one short pass: people talk, and a film has only the pauses.
+SCENE_RESTS = (("idle-breath", 40), ("idle-shrug", 32), ("idle-fidget", 40),
+               ("idle-breath", 32), ("idle-shrug", 40), ("idle-fidget", 32))
+SCENE_REST_FILM = {"frames": 96, "pass_latents": 13}
 # As `FACE_DRIFT`: less is the portrait again, more is too far to go in a film of a few seconds.
 LEAN_DRIFT = (0.4, 2.0)
 # A film zooms as far as the painting it goes through.
@@ -981,7 +986,7 @@ class MotionForgeManager:
                 manifest = self._manifest(slug)
                 written = manner.clean(own)
                 if not written and persona.strip() and lacks(manifest):
-                    written = manner.parse(ask_mind(self._base(), manner.question(persona), 30.0, temperature=0.4, max_tokens=500), persona)
+                    written = manner.parse(ask_mind(self._base(), manner.question(persona), 30.0, temperature=0.4, max_tokens=700), persona)
                     if not written:
                         raise ValueError("the mind's answer holds no manner")
                 if written and manifest:
@@ -1097,7 +1102,7 @@ class MotionForgeManager:
         # In a dream the engine works from the picture it is living in.
         home = {} if scene else {"image_path": _engine_visible_avatar_path(self._pack_dir(slug) / "identity" / "home.png", self.packs_root)}
         # Without its name, a gesture described by the hands alone is filmed as just that.
-        prompt = f"{_HANDS_UP}{name.capitalize()}: {words}.{_CAMERA}"
+        prompt = _HANDS.format(name=name.capitalize(), words=words)
         prompt = ensure_ltx_prompt(self._base(), prompt, now=bool(show)) or prompt
         read = time.monotonic()
         pose = folder / "pose.png"
@@ -1112,10 +1117,10 @@ class MotionForgeManager:
 
         take = _forge(f"{self._base()}/v1/live/forge_gesture", {
             "id": made, "entity": slug, "prompt": prompt, "mood": spec["mood"], "one_shot": True, **home,
-            **{k: v for k, v in CALL_FILM.items() if k != "pose_frame"}, "decoupled_return": False, "bookend_home": True,
+            **CALL_FILM, "decoupled_return": False, "bookend_home": True,
             "bookend_settle": False, "match_portrait_tone": True, "stream": bool(show), "now": bool(show),
             "seed": random.SystemRandom().randint(1, 2_147_483_646), "live_take": True, "force": True,
-            **({"pose_path": _engine_visible_avatar_path(pose, self.packs_root), "pose_frame": CALL_FILM["pose_frame"]} if pose.exists() else {}),
+            **({"pose_path": _engine_visible_avatar_path(pose, self.packs_root)} if pose.exists() else {}),
         }, on_screen if show else None)
         if show and not shown:  # by an engine that cannot show it any sooner
             on_screen()
@@ -1475,13 +1480,16 @@ class MotionForgeManager:
         try:
             clips.mkdir(parents=True, exist_ok=True)
             with self._resting, tempfile.TemporaryDirectory(prefix=".rest-", dir=clips) as tmp:
-                kept = int(_http_json(stage, {"scene": scene}, timeout=60.0)["rests"])
                 home, pose = Path(tmp) / "home.png", Path(tmp) / "pose.png"
                 home.write_bytes(base64.b64decode(_http_json(stage, timeout=10.0)["image_b64"]))
                 seen, painted = (_engine_visible_avatar_path(p, self.packs_root) for p in (home, pose))
-                for lean, (cid, frame) in list(enumerate(SCENE_RESTS))[kept:]:
+                for take in range(2 * len(SCENE_RESTS)):
+                    kept = int(_http_json(stage, {"scene": scene}, timeout=60.0)["rests"])  # an error, once that is over
+                    if kept >= len(SCENE_RESTS):
+                        return
+                    cid, frame = SCENE_RESTS[kept]
                     try:
-                        if self._paint_lean(seen, home, lean, "warm", pose, scene):
+                        if self._paint_lean(seen, home, take, "warm", pose, scene):
                             prompt = _CATALOG_BY_ID[cid]["prompt"]
                             _http_json(f"{self._base()}/v1/live/forge_gesture", {
                                 "id": f"{scene}-rest", "entity": slug, "scene": scene,
@@ -1490,17 +1498,17 @@ class MotionForgeManager:
                                 "bookend_home": True, "bookend_settle": False, "match_portrait_tone": True, "live_take": True,
                                 "now": False, "force": True, "seed": random.SystemRandom().randint(1, 2_147_483_646)}, timeout=300.0)
                     except Exception as exc:  # the engine drops it for anything the avatar is asked for
-                        print(f"[studio] {slug} in {scene}, film {lean}: {exc}", flush=True)
+                        print(f"[studio] {slug} in {scene}, take {take}: {exc}", flush=True)
         except Exception as exc:
-            print(f"[studio] {slug} rests in {scene} without a film: {exc}", flush=True)
+            print(f"[studio] {slug} in {scene}, no more films: {exc}", flush=True)
 
     def _paint_lean(self, image_path: str, home: Path, which: int, mood: str, pose: Path, scene: str = "") -> bool:
         """Paint the portrait a moment later, in this mood, for a film to go through. Not every figure leans every way."""
         face = FACES[mood][0] if mood in FACES else _AT_REST
         for lean in range(which, which + LEAN_TRIES):
             res = _http_json(f"{self._base()}/v1/images/edits", {
-                "prompt": _LEAN.format(_LEANS[lean % len(_LEANS)], face), "width": 512, "height": 512, "steps": 8, "image_path": image_path,
-                "seed": random.SystemRandom().randint(1, 2_147_483_646), "scene": scene, "response_format": "b64_json"}, timeout=300.0)
+                "prompt": _LEAN.format(_LEANS[lean % len(_LEANS)], face), "width": 512, "height": 512, "steps": 4 if scene else 8,
+                "image_path": image_path, "seed": random.SystemRandom().randint(1, 2_147_483_646), "scene": scene, "response_format": "b64_json"}, timeout=300.0)
             painted = base64.b64decode(res["data"][0]["b64_json"])
             if LEAN_DRIFT[0] <= _face_drift(home.read_bytes(), painted) <= LEAN_DRIFT[1] and zoomed(home.read_bytes(), painted) <= LEAN_ZOOM:
                 pose.write_bytes(painted)

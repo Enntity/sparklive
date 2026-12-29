@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { address, apply, markdown, nothing, sealed } from "../sdk/web/canvas.js";
+import { address, apply, follows, markdown, nothing, sealed } from "../sdk/web/canvas.js";
 
 const { cases } = JSON.parse(readFileSync(new URL("canvas-cases.json", import.meta.url)));
 
@@ -18,6 +18,14 @@ for (const { name, up = [], command, ok, items, place } of cases) if (ok) test("
   }
   assert.deepEqual([...state.items.values()], items);
   assert.equal(state.place, place);
+});
+
+test("a text that grows is followed to its end, also the first time it no longer fits", () => {
+  const fits = { clientHeight: 300, scrollHeight: 300 }, longer = { clientHeight: 300, scrollHeight: 900 };
+  assert.ok(follows(fits, 0, true));
+  assert.ok(follows(longer, 600, false));
+  assert.ok(!follows(longer, 200, true)); // they are reading further up
+  assert.ok(!follows(fits, 0, false)); // a table being written is read from its top
 });
 
 const words = (tree) => (typeof tree === "string" ? tree : tree.slice(2).map(words).join(""));

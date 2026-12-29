@@ -1429,6 +1429,8 @@ def build_avatar_pack(
         effective_codes = encode_voice(base, voice_wav_bytes)
         # A voice is cloned from a recording and its words together: keep the words that were said.
         heard = _hears(base, voice_wav_bytes).get("text", "")
+        if not heard and not voice_ref_text.strip():
+            raise ValueError("No words could be made out in that voice. Use a clear recording of one person speaking, without music.")
         if heard and _said(effective_ref_text, heard) < 0.8:
             effective_ref_text = heard
 

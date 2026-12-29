@@ -81,6 +81,10 @@ standard authentication and streaming behavior.
 Registered calls using the autonomic draft adapter start a tentative
 recognition pass after 20 ms of silence by default. The ordinary commit
 and longer clause timers still decide when the caller has finished.
+A caller whose words stop in the middle of a sentence is given 1.5 s. The
+engine's scorer is asked about the words of each pause while the draft is
+prepared, so a finished sentence waits for nothing. Without an answer the
+usual timers decide. Set `SPARKLIVE_VAD_UNFINISHED_MS=0` not to ask.
 Set `SPARKLIVE_VAD_EAGER_MS` to tune the first pass separately. The
 same splitter handles tentative and live audio. A tentative phrase can
 start synthesis at terminal punctuation before the next token arrives.
@@ -262,20 +266,26 @@ so it can go on from there.
 
 ### Giving the caller space
 
-In an exclusive live call with direct delivery, a Lite runtime advertising
-`callPause` can offer one extra thought after a spoken reply. The bridge
-waits for queued speech to drain, then waits for quiet. The model can
-choose silence. A new turn cancels the pending decision. After a spoken
-continuation the bridge skips the next two eligible replies. A continuation
-cannot trigger another one. Tool jobs have their own completion path. One that
-says it takes `long` begins with a single sentence to pass the time, before the
-avatar's hands get to work. What is found soon is not talked over: an answer
-cannot be written while the avatar speaks.
+A runtime that advertises `callMoments` is free to speak when it wants to. Once
+queued speech has drained and nobody has spoken for a while, the bridge offers
+it the lull: a `session/prompt` without words, with the seconds of quiet under
+`sparklive/lull` in `_meta`. It may say something or nothing. The bridge asks
+again as long as the call lasts, each time after twice the wait, up to 20
+seconds, until the caller speaks. A new turn cancels whatever was about to be said.
 
-How long the quiet lasts belongs to the avatar: `pause` in the `manner` of its
-pack (2.5 seconds if it says nothing, minimum 0.8, and 0 for one who never goes on). Generation,
-voice direction and playout take additional time. A local review marks the
-extra segment with source `call_pause`.
+The same runtime may cut in. While the caller talks, a quick score says whether
+the reply it has drafted can wait until they have finished or comes too late
+then. The caller cuts the avatar off as at any other time. A line that breaks in
+gives them a moment to notice before what they say counts as an interruption.
+
+A Lite runtime that advertises `callPause` is also asked for a single word when a
+gesture would not work, and before a job that says it takes `long`, ahead of the
+avatar's hands. What is found soon is not talked over: an answer cannot be
+written while the avatar speaks.
+
+How long the quiet lasts at first belongs to the avatar: `pause` in the `manner` of its
+pack (2.5 seconds if it says nothing, minimum 0.8, and 0 for one who never speaks up). Generation,
+voice direction and playout take additional time.
 
 On detailed video streams, the gateway spaces out video packet fragments
 for each peer within the first 23 ms of each 40 ms picture. The first

@@ -733,6 +733,8 @@ class GlitterMediaHub:
         self._motion_matches = 0
         self._onset_corrections = 0
         self._idle_trimmed = 0
+        self._asks = 0  # blocks asked for
+        self._joined = 0  # pictures the one on its way takes the place of, left out already
         self._idle_holds = 0
         self._last_broadcast_was_speaking: bool = False
         self._empty_after_speech = 0
@@ -902,6 +904,14 @@ class GlitterMediaHub:
                 self._live_world_mode = False
         if live_world is not None:
             self._live_world_mode = bool(live_world)
+
+    def _showing(self, pair: PreparedFrame) -> None:
+        """Whoever has no direct connection gets JPEG alone. An RGB picture from before is not the one on screen then."""
+        if pair.rgb is None and not pair.jpeg:
+            return
+        self.last_rgb = self.last_rgb if pair.rgb is None else pair.rgb
+        self.last_jpeg = pair.jpeg or self.last_jpeg
+        self.has_live_rgb, self.has_live_frame, self.last_frame_at = pair.rgb is not None, True, time.time()
 
     def _snapshot_current_rgb(self) -> np.ndarray | None:
         if self._changed is not None:
@@ -1210,7 +1220,11 @@ class GlitterMediaHub:
                 async with self._http.get(f"{self.engine_url}/v1/live/voice", timeout=aiohttp.ClientTimeout(total=None)) as r:
                     while r.status == 200:
                         block, size = struct.unpack("<II", await r.content.readexactly(8))
-                        self.voice_came(block, np.frombuffer(await r.content.readexactly(size), np.int16))
+                        said = await r.content.readexactly(size)
+                        if block:
+                            self.voice_came(block, np.frombuffer(said, np.int16))
+                        elif (told := struct.unpack("<II", said))[0] == self._asks:
+                            await self._join(told[1])
             except (aiohttp.ClientError, asyncio.IncompleteReadError, OSError):
                 pass
             await asyncio.sleep(2)
@@ -1308,7 +1322,7 @@ class GlitterMediaHub:
             waits = False  # another picture altogether, which stands for itself
         speed = 1.0
         if waits and self._still is not None:
-            left = silent - self._step + (0 if self._tail_speaking else self._pending_tail_frames)
+            left = silent - self._step + self._joined + (0 if self._tail_speaking else self._pending_tail_frames)
             speed = min(speed, left / SLOWS_OVER_PICTURES, self._speed + 0.2)
         self._speed = speed
         if speed == 1.0:
@@ -1339,6 +1353,15 @@ class GlitterMediaHub:
     def _mute(pairs) -> None:
         for pair in pairs:
             pair.is_speaking, pair.pcm44, pair.pcm48_pkts = False, b"", (_SILENCE, _SILENCE)
+
+    async def _join(self, count: int) -> None:
+        """The next block follows on from so many pictures before the last one queued. Those are left out as soon as that
+        is known. It can take longer to come than the renderer thought, and from a later one she would jump."""
+        more, self._joined = count - self._joined, count
+        if more > 0:
+            if self._pending_tail_frames:
+                await asyncio.wait({self._tail_task})
+            self._idle_trimmed += self._drop_idle(more)
 
     def _drop_idle(self, count: int) -> int:
         """The renderer joined this many frames earlier. Those must never be shown."""
@@ -1897,7 +1920,6 @@ class GlitterMediaHub:
         v_idx = 0
         zero48 = np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)
         quiet = 0
-        raw = False  # whether the newest picture is there as it is, not only as a JPEG
         while True:
             if not self.has_active_viewers():
                 self._empty_after_speech = 0
@@ -1946,16 +1968,7 @@ class GlitterMediaHub:
                 self._pace_place(frame)
                 if frame.transition_ms > 0:
                     self._arm_frame_transition(frame, now_tick)
-                raw = frame.rgb is not None or raw and not frame.jpeg
-                if frame.rgb is not None:
-                    self.last_rgb = frame.rgb
-                    self.has_live_rgb = True
-                    self.has_live_frame = True
-                    self.last_frame_at = time.time()
-                if frame.jpeg:
-                    self.last_jpeg = frame.jpeg
-                    self.has_live_frame = True
-                    self.last_frame_at = time.time()
+                self._showing(frame)
                 pkts48 = frame.pcm48_pkts
                 pcm44 = frame.pcm44
                 is_spk = frame.is_speaking
@@ -1983,7 +1996,7 @@ class GlitterMediaHub:
                 if t_tr >= 1.0:
                     self._trans_from_rgb = self._changed = None
                 else:
-                    self._draw_change(disp_rgb if raw else None, disp_jpeg, max(0.0, t_tr))
+                    self._draw_change(disp_rgb if self.has_live_rgb else None, disp_jpeg, max(0.0, t_tr))
                     disp_rgb, disp_jpeg = self._changed[:2]
 
             out_rgb, out_jpeg, pcm44, pkts48, is_spk = self.compose_output_tick(
@@ -2145,7 +2158,8 @@ class GlitterMediaHub:
             if self._detail:
                 buf_qs += "&upscale=2&progressive=1"
             # Always. A reply can be committed while this request is on its way.
-            buf_qs += f"&idle={self._spare_idle()}"
+            self._asks, self._joined = self._asks + 1, 0
+            buf_qs += f"&idle={self._spare_idle()}&ask={self._asks}"
             self._behind = 0.0  # the renderer counts from here
             if not self.speaking_hint and (short := self._idle_target_frames() - ahead) > 0:
                 buf_qs += f"&want={short}"
@@ -2189,9 +2203,7 @@ class GlitterMediaHub:
                 hdr_trans_ms = int(resp.headers.get("x-sparklive-transition-ms", "0") or 0)
                 hdr_barge_aborted = resp.headers.get("x-sparklive-barge-aborted", "0") == "1"
                 # Before any other await. The sender must not run past the new seam.
-                if (joined := int(resp.headers.get("x-sparklive-drop-idle", 0))) and self._pending_tail_frames:
-                    await asyncio.wait({self._tail_task})
-                self._idle_trimmed += self._drop_idle(joined)
+                await self._join(int(resp.headers.get("x-sparklive-drop-idle", 0)))
                 if hdr_barge_aborted:
                     self.pull_chunks_total += 1
                     continue
@@ -2575,8 +2587,6 @@ if ENABLE_WEBRTC:
             self.hub = hub
             self.q: deque[np.ndarray] = deque(maxlen=6)
             self._shown: np.ndarray | None = None
-            self.hub.video_subscribers[id(self.q)] = self.q
-            self.hub._pull_wake.set()
             self._pts = 0
             self._t0 = _media_time()
 
@@ -2586,8 +2596,11 @@ if ENABLE_WEBRTC:
             super().stop()
 
         async def recv(self):
-            if not self._pts:  # a call opens on a live picture. Until then the page shows the portrait
-                for _ in range(100):
+            if not self._pts and self.readyState == "live":
+                # Not before it is taken: a connection that never comes about would hold up everybody else.
+                self.hub.video_subscribers[id(self.q)] = self.q
+                self.hub._pull_wake.set()
+                for _ in range(100):  # a call opens on a live picture. Until then the page shows the portrait
                     if self.q or self.hub.has_live_rgb:
                         break
                     await asyncio.sleep(.02)
@@ -2612,7 +2625,6 @@ if ENABLE_WEBRTC:
             super().__init__()
             self.hub = hub
             self.q: deque[np.ndarray] = deque(maxlen=12)
-            self.hub.audio_subscribers[id(self.q)] = self.q
             self._pts = 0
             self._t0 = _media_time()
 
@@ -2622,6 +2634,8 @@ if ENABLE_WEBRTC:
             super().stop()
 
         async def recv(self):
+            if not self._pts and self.readyState == "live":
+                self.hub.audio_subscribers[id(self.q)] = self.q
             await _keep_time(self, OPUS_SR, OPUS_SAMPLES_PER_PKT)
             await _wait_for_pair(self.q)
             pcm = self.q.popleft() if self.q else np.zeros(OPUS_SAMPLES_PER_PKT, dtype=np.int16)

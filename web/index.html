@@ -374,8 +374,7 @@ body.dragging #veil { display: grid; }
 body[data-scene=call].beside:not(.drawer) { --fx: -23vw; }
 body[data-scene=call].full:not(.drawer) { --fs: .34; --fx: calc(-50vw + 19vh); }
 #canvas { position: fixed; z-index: 6; right: 4vw; top: max(9vh, 66px); bottom: 17vh; width: min(46vw, 79vh); --canvas-font: var(--font); }
-#canvas:not([data-items="1"]) { width: 50vw; }
-body.full #canvas { width: auto; left: 38vh; --canvas-tile: 420px; }
+body.full #canvas { width: auto; left: 38vh; }
 body.typing #canvas { margin-bottom: calc(152px - 8.5vh); } /* above what is written to them */
 @media (min-width: 741px) {
   body[data-scene=call].beside:not(.drawer) #caption { left: 25vw; max-width: 43vw; font-size: clamp(16px, 1.6vw, 22px); }
@@ -387,7 +386,7 @@ body.drawer #canvas { display: none; }
   body[data-scene=call].full:not(.drawer) { --fs: .3; --fx: -32vw; --fy: -66vh; }
   body[data-scene=call]:is(.beside, .full):not(.drawer) #caption { bottom: 57vh; font-size: 16px; }
   body[data-scene=call].full:not(.drawer) #caption { bottom: 72vh; left: 62vw; max-width: 60vw; }
-  body #canvas, body.full #canvas, body #canvas:not([data-items="1"]) { left: 4vw; right: 4vw; width: auto; top: auto; bottom: 13vh; height: 43vh; }
+  body #canvas, body.full #canvas { left: 4vw; right: 4vw; width: auto; top: auto; bottom: 13vh; height: 43vh; }
   body.full #canvas { height: 51vh; }
 }
 </style>
@@ -454,6 +453,7 @@ body.drawer #canvas { display: none; }
     <button class="link" id="makeReal" title="The same character as a photograph" hidden>Make it real</button>
   </div>
   <input type="file" id="photoFile" accept="image/*" hidden />
+  <input type="file" id="voiceFile" accept="audio/*,video/mp4,video/quicktime" hidden />
   <button class="next" id="faceNext" hidden>Continue</button>
 </section>
 
@@ -878,10 +878,11 @@ function usePhoto(file) {
 }
 $("photoLink").addEventListener("click", () => $("photoFile").click());
 $("photoFile").addEventListener("change", (e) => usePhoto(e.target.files?.[0]));
-window.addEventListener("dragover", (e) => { if (S.scene === "face") { e.preventDefault(); document.body.classList.add("dragging"); } });
+window.addEventListener("dragover", (e) => { if (S.scene === "face" || (S.scene === "voice" && S.canRecord)) { e.preventDefault(); document.body.classList.add("dragging"); } });
 window.addEventListener("dragleave", (e) => { if (!e.relatedTarget) document.body.classList.remove("dragging"); });
 window.addEventListener("drop", (e) => {
   document.body.classList.remove("dragging");
+  if (S.scene === "voice" && S.canRecord) { e.preventDefault(); return useVoiceFile(e.dataTransfer?.files?.[0]); }
   if (S.scene !== "face") return;
   e.preventDefault();
   usePhoto(e.dataTransfer.files?.[0]);
@@ -929,8 +930,10 @@ function renderVoice() {
       <div class="row"><button class="chip on" id="recStop">Stop recording</button></div></div>` : `
     <div class="row">
       <button class="chip" id="roll" ${d.busyVoice ? "disabled" : ""}>Roll again</button>
-      ${S.canRecord ? `<button class="chip" id="recGo" ${d.busyVoice ? "disabled" : ""}>Record your own</button>` : ""}
-    </div>`}
+      ${S.canRecord ? `<button class="chip" id="recGo" ${d.busyVoice ? "disabled" : ""}>Record your own</button>
+      <button class="chip" id="upGo" ${d.busyVoice ? "disabled" : ""}>Upload a voice</button>` : ""}
+    </div>
+    ${S.canRecord ? `<p class="note">An upload is one person speaking, 5 to 25 seconds, without music. Only use a voice that is yours or that you have consent to use.</p>` : ""}`}
     <div class="styles">${keys.map((k) => `<button data-style="${esc(k)}" class="${k === d.style ? "on" : ""}">${esc(k)}</button>`).join("")}</div>
     <button class="go" id="voiceNext" ${d.voice < 0 ? "disabled" : ""}>Continue</button>`;
 }
@@ -1038,14 +1041,45 @@ async function recordStop() {
   const { b64, seconds } = wavOf(chunks, ctx.sampleRate);
   d.recording = false;
   if (seconds < 4) toast("That was short. Read the whole line so the voice has enough to learn from.");
-  else {
-    d.voices = d.voices.filter((v) => !v?.own);
-    d.voices.unshift({ wav: b64, codes: null, own: true, label: "Your recording", peaks: peaks(b64),
-      text: spoken(S.styles[d.style]?.text) || "Yeah, that sounds good to me. I'm around for most of the afternoon, so just let me know when you want to start, and we can go through it one step at a time." });
-    d.voice = 0;
-  }
+  else ownVoice(b64, "Your recording", spoken(S.styles[d.style]?.text) || "Yeah, that sounds good to me. I'm around for most of the afternoon, so just let me know when you want to start, and we can go through it one step at a time.");
   renderVoice();
 }
+function ownVoice(wav, label, text) {
+  const d = S.draft;
+  d.voices = d.voices.filter((v) => !v?.own);
+  d.voices.unshift({ wav, codes: null, own: true, label, text, peaks: peaks(wav) });
+  d.voice = 0;
+}
+// The part of an upload the voice is made from: from where it starts to sound, and a long one ends in its
+// quietest moment between 10 seconds and the most the encoder takes, so it stops between words.
+function voicePart(pcm, rate) {
+  const win = Math.round(rate / 10), loud = [];
+  for (let i = 0; i + win <= pcm.length; i += win) loud.push(pcm.subarray(i, i + win).reduce((a, x) => a + x * x, 0));
+  const top = loud.reduce((a, v) => Math.max(a, v), 0);
+  const from = Math.max(0, loud.findIndex((v) => v > top / 1000) - 1);
+  if (loud.length - from <= REC_MAX_S * 10) return pcm.subarray(from * win);
+  let end = from + 100;
+  for (let k = end; k < from + REC_MAX_S * 10; k++) if (loud[k] < loud[end]) end = k;
+  return pcm.subarray(from * win, end * win + (win >> 1));
+}
+async function useVoiceFile(file) {
+  const d = S.draft;
+  if (!file || !d || S.scene !== "voice" || d.busyVoice) return;
+  try {
+    if (file.size > 200e6) throw new Error("that file is too large. Cut out up to 25 seconds of the voice first");
+    const heard = await new OfflineAudioContext(1, 1, 44100).decodeAudioData(await file.arrayBuffer())
+      .catch(() => { throw new Error("this browser cannot read that file. Try a WAV, MP3 or M4A"); });
+    const mono = new Float32Array(heard.length);
+    for (let c = 0; c < heard.numberOfChannels; c++) heard.getChannelData(c).forEach((x, i) => { mono[i] += x / heard.numberOfChannels; });
+    const { b64, seconds } = wavOf([voicePart(mono, heard.sampleRate)], heard.sampleRate);
+    if (seconds < 4) throw new Error("it is short. Five seconds or more of one person speaking works best");
+    if (S.draft !== d || d.busyVoice || d.recording) return;
+    stopVoice();
+    ownVoice(b64, file.name.replace(/\.[^.]+$/, "") || "Your upload", "");  // its words are heard when the avatar is built
+    renderVoice();
+  } catch (err) { toast(`Could not use that voice: ${err.message}.`); }
+}
+$("voiceFile").addEventListener("change", (e) => { useVoiceFile(e.target.files?.[0]); e.target.value = ""; });
 
 /* ---------- mind ---------- */
 // One form, used while making an avatar (in the panel) and for one that exists (drawer or panel).
@@ -1339,6 +1373,7 @@ $("panel").addEventListener("click", (e) => {
   else if (b.id === "roll") rollVoices();
   else if (b.id === "recGo") recordStart();
   else if (b.id === "recStop") recordStop();
+  else if (b.id === "upGo") $("voiceFile").click();
   else if (b.id === "voiceNext") showMind();
 });
 
@@ -1810,7 +1845,7 @@ $("bCam").addEventListener("click", async () => {
       if (!navigator.mediaDevices?.getUserMedia) throw new Error("the camera needs https or localhost");
       // Unhide #pip BEFORE binding/playing #selfCam so WebKit/Safari & Chrome decode live frames immediately.
       $("pip").hidden = false;
-      await c.startCamera({ intervalMs: 1500, width: 320, height: 240, previewEl: $("selfCam") });
+      await c.startCamera({ intervalMs: 1500, width: 512, height: 384, previewEl: $("selfCam") });
       S.cam = Boolean(c.localCamStream);
       if (S.cam) {
         if ($("selfCam").srcObject !== c.localCamStream) $("selfCam").srcObject = c.localCamStream;

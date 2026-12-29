@@ -604,8 +604,8 @@ def test_in_a_dream_an_avatar_rests_on_films_of_it_there(tmp_path):
 
     from studio.motions import SCENE_RESTS, MotionForgeManager
 
-    studio, filmed, kept, over = MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks"), [], 0, False
-    gives_way = 0
+    studio, filmed, kept, over = MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks"), [], 0, 99
+    lost = set()
 
     def paint(seen, home, which, mood, pose, scene):
         assert home.read_bytes() == b"there" and seen == str(home) and scene == "dream-1"
@@ -613,37 +613,45 @@ def test_in_a_dream_an_avatar_rests_on_films_of_it_there(tmp_path):
         return which != 1  # nothing came of this one
 
     def request(url, payload=None, timeout=None):
+        nonlocal kept
         if payload is None:
             return {"image_b64": base64.b64encode(b"there").decode()}
-        if over:
+        if len(filmed) >= over:
             raise RuntimeError("that scene is over")
         if url.endswith("/stage"):
             assert payload == {"scene": "dream-1"}
             return {"ok": True, "rests": kept}
-        # It gives way to the conversation, and another film can follow it.
-        if payload["pose_frame"] == gives_way:
-            raise RuntimeError("it made way for something that was asked for")
+        # Another film can follow it.
         assert payload["scene"] == "dream-1" and not payload["now"] and not payload["one_shot"] and payload["frames"] % 24 == 0
         filmed.append((Path(payload["pose_path"]).read_bytes(), payload["pose_frame"], payload["prompt"]))
+        if len(filmed) - 1 in lost:
+            raise RuntimeError("it made way for another picture or film")
+        kept += 1
         return {"ok": True}
 
-    with patch("studio.motions._http_json", side_effect=request), patch("studio.motions.ensure_ltx_prompt", side_effect=lambda _, words: words[:20]), \
-            patch.object(studio, "_paint_lean", side_effect=paint) as painted:
-        studio.rest_in("nova", "dream-1")
-        assert [film[:2] for film in filmed] == [(b"leaned %d" % n, SCENE_RESTS[n][1]) for n in (0, 2, 3)]
-        assert len({words for *_, words in filmed}) == 2
-        first = [*filmed]
+    def dream(had, ends=99, loses=()):
+        nonlocal kept, over
+        kept, over = had, ends
+        lost.clear()
+        lost.update(loses)
         filmed.clear()
-        gives_way = SCENE_RESTS[0][1]  # to a gesture it was asked for meanwhile
-        studio.rest_in("nova", "dream-1")
-        assert [film[1] for film in filmed] == [SCENE_RESTS[n][1] for n in (2, 3)]
-        kept = len(SCENE_RESTS)  # when it dreams this again
-        studio.rest_in("nova", "dream-1")
-        assert len(filmed) == 2
-        over = True
         painted.reset_mock()
         studio.rest_in("nova", "dream-1")
-        assert not painted.called  # nobody is there to see any
+        return [film[1] for film in filmed]
+
+    frames = [frame for _, frame in SCENE_RESTS]
+    with patch("studio.motions._http_json", side_effect=request), patch("studio.motions.ensure_ltx_prompt", side_effect=lambda _, words: words[:20]), \
+            patch.object(studio, "_paint_lean", side_effect=paint) as painted:
+        assert dream(had=0) == frames
+        assert [film[0] for film in filmed[:2]] == [b"leaned 0", b"leaned 2"] and len({words for *_, words in filmed}) == 3
+        first = [*filmed]
+        # It gives way to whatever the avatar is asked for, and is filmed again after that.
+        assert dream(had=0, loses=(0, 2)) == [frames[0], *frames[:2], *frames[1:]]
+        assert dream(had=0, loses=range(99))[:3] == frames[:1] * 3 and len(filmed) < 3 * len(frames)
+        assert dream(had=len(frames) - 1) == frames[-1:]
+        assert dream(had=len(frames)) == [] and not painted.called  # when it dreams this again
+        assert dream(had=0, ends=2) == frames[:2] and painted.call_count == 3
+        assert dream(had=0, ends=0) == [] and not painted.called  # nobody is there to see any
     assert not list(tmp_path.rglob("*.png"))
     # Its directions are read when the service starts, not on a call.
     with patch("studio.motions.ensure_ltx_prompt") as read:
