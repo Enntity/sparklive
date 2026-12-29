@@ -236,6 +236,7 @@ class NativeClientStream(AioHTTPTestCase):
     async def get_application(self) -> web.Application:
         self.restored: list[str] = []
         self.on_stage = "default"
+        self.health_takes, self.asked = 0.0, asyncio.Event()
         engine = web.Application()
 
         async def switch(req):  # an engine that restarted: it knows none of the avatars built here
@@ -245,7 +246,10 @@ class NativeClientStream(AioHTTPTestCase):
             return web.json_response({"ok": False, "error": "unknown entity"}, status=404)
 
         async def health(_req):
-            return web.json_response({"ok": True, "entity": self.on_stage, "available_entities": ["bundled", "vale"]})
+            entity = self.on_stage
+            self.asked.set()
+            await asyncio.sleep(self.health_takes)
+            return web.json_response({"ok": True, "entity": entity, "available_entities": ["bundled", "vale"]})
 
         engine.router.add_post("/v1/live/switch", switch)
         engine.router.add_get("/health", health)
@@ -331,6 +335,17 @@ class NativeClientStream(AioHTTPTestCase):
                     break
                 await asyncio.sleep(0.02)
             self.assertEqual(await bridge._resolve_entity(), "bundled")
+
+    async def test_an_answer_from_before_a_switch_does_not_put_the_old_avatar_back(self):
+        """The first call after a start would otherwise get a mind without tools, for as long as it lasts."""
+        bridge = self.app[VOICE_BRIDGE_KEY]
+        self.health_takes = 0.3
+        self.asked.clear()
+        await self.asked.wait()
+        await self.client.post("/v1/live/switch", json={"entity": "bundled"})
+        for _ in range(40):
+            self.assertEqual(await bridge._resolve_entity(), "bundled")
+            await asyncio.sleep(0.01)
 
 
 if __name__ == "__main__":

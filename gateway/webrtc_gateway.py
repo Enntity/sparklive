@@ -778,6 +778,7 @@ class GlitterMediaHub:
         self.detail_ms = self.detail_kernel_ms = self.detail_read_ms = 0.0
         self.detail_frames = self.detail_profiled_frames = 0
         self.telemetry: dict = {"ok": False, "state": "booting"}
+        self.switches = 0  # avatars put on stage so far
         self._tel_wake = asyncio.Event()
         self._shown_scene = ""
         self._scene_waits = 0  # how often the engine was found in a scene that is not on the stage yet
@@ -2526,9 +2527,13 @@ class GlitterMediaHub:
         assert self._http is not None
         while True:
             try:
+                switches = self.switches
                 async with self._http.get(f"{self.engine_url}/health", timeout=aiohttp.ClientTimeout(total=4.0)) as r:
                     if r.status == 200:
-                        self.telemetry = await r.json()
+                        told = await r.json()
+                        if switches != self.switches:  # asked before the switch: it may still name who left
+                            told["entity"] = self.telemetry.get("entity")
+                        self.telemetry = told
                         self.telemetry["shown_scene"] = self._scene_on_stage(str(self.telemetry.get("active_scene") or ""))
                         self.telemetry["buf_frames"] = len(self.frame_q)
                         self.telemetry["webrtc_peers"] = len(self.pcs)
@@ -3062,6 +3067,7 @@ def create_app(
         the engine up to half a second from now: a turn in that gap must not go to the avatar who left."""
         if slug:
             hub.telemetry["entity"] = slug
+            hub.switches += 1
         hub.flush_media_queues()
 
     async def ws_switch(app_ref: web.Application, payload: dict) -> bool:
