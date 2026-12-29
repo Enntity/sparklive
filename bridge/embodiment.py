@@ -140,9 +140,9 @@ REPLY_TONES: dict[str, str] = {
 # Feelings of the avatar's own about somebody. They are for its mind to have: a scorer that hears one line
 # would take a bad day, or a rude joke, for a reason to be cross.
 OWN_TONES: dict[str, str] = {
-    "sarcastic": "dry and a little biting: you tease them, say the opposite of what you mean, or are not impressed at all",
-    "angry": "annoyed or furious: something is unfair, or they crossed a line",
-    "upset": "hurt or let down yourself: what they said or did stings",
+    "sarcastic": "dry, catty or teasing: you mock them a little, mean the opposite of what you say, or are not impressed",
+    "angry": "annoyed or furious: they crossed a line, or something is unfair",
+    "upset": "hurt or let down: what they said or did stings",
 }
 
 TONE_TO_DIRECTIVE: dict[str, dict[str, str]] = {

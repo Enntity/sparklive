@@ -2733,6 +2733,18 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             self.assertEqual(vote.freeze(), expected)
             self.assertLess(time.monotonic() - began, .4)
             self.bridge._heard = "soft"
+        # A joke is asked about once, for what the line itself says. Nothing else a mind says of itself is.
+        async def reads(state, _criteria, _question, *how):
+            asked.append((state, *how))
+            return {"sarcastic": share}
+        asked = []
+        with patch.object(self.bridge, "_vote", reads):
+            for tone, share, expected in (("playful", .9, "sarcastic"), ("playful", .4, "playful"), ("angry", .9, "angry"), ("upset", .9, "upset")):
+                (vote := DraftTone()).write(tone)
+                await self.bridge._read_reply("I baked.", "", vote, "A brick with ambition.")
+                self.assertEqual(vote.freeze(), expected)
+        self.assertEqual(asked, [("You: A brick with ambition.", "over_speech", .2)] * 2)
+        self.bridge._tone_from = None
         # A mind that says how it means its replies is not asked about one it says nothing of.
         await self.bridge._read_reply("Hi.", "", DraftTone(backend="mind"), "Hey!")
         calls, began = self.systemone_calls, time.monotonic()

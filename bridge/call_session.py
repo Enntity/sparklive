@@ -230,6 +230,10 @@ _MEANT = {"on": "listens on: a sound of agreement, interest or amusement",
 # plain reply came to a share of .48 at most, on a call once to .60, and an outburst never to less than .68.
 _FLOOR = {"wait": "waits: it is a reply, and it is as good once they have finished",
           "now": "breaks in: it is an outburst, a correction or a warning that comes too late once they have finished"}
+# A small mind calls every joke playful. The line says which it is: in 16 of them the scorer took 14 as a person would,
+# in 60 ms.
+_JOKE = {"playful": "Laughing along: it is silly, warm or about themselves",
+         "sarcastic": "Dry and biting: mocks the other, is not impressed, or means the opposite"}
 # What a pause means. Asked in these words the scorer told the middle of a sentence from its end best.
 _PAUSE = {"done": "the user is done speaking", "mid": "the user is mid sentence"}
 _ENDING = 8  # frames before its last sound the other side is told of it: an answer needs that long to be heard
@@ -1406,6 +1410,10 @@ class VoiceCallBridge:
         A mind that says so itself leaves no question open when it does not."""
         if delivery.backend == "mind":
             self._tone_from = self.adapter
+            if delivery.selected is None and delivery.choice == "playful":
+                votes = await self._vote(f"You: {line[:240]}", _JOKE, "How is this line meant?", "over_speech", .2)
+                if votes.get("sarcastic", 0) > .5 and delivery.selected is None:
+                    delivery.choice = "sarcastic"
             return
         delivery.until = delivery.until or time.monotonic() + (0 if self._tone_from is self.adapter else .22)
         while delivery.selected is None and (left := delivery.until - time.monotonic()) > 0:
@@ -2330,12 +2338,13 @@ class VoiceCallBridge:
             await asyncio.sleep(0.1)
         return seen
 
-    async def _vote(self, state: str, criteria: dict[str, str], instructions: str, priority: str = "interactive") -> dict[str, float]:
+    async def _vote(self, state: str, criteria: dict[str, str], instructions: str, priority: str = "interactive",
+                    within: float = 0.45) -> dict[str, float]:
         """How much each choice suits the moment, asked beside the conversation. Nothing without a quick answer,
         nor while the avatar writes or speaks, unless the question is `over_speech`."""
         try:
             async with (await self._session()).post(
-                f"{self.engine_url}/v1/systemone", timeout=aiohttp.ClientTimeout(total=0.45), json={
+                f"{self.engine_url}/v1/systemone", timeout=aiohttp.ClientTimeout(total=within), json={
                     "priority": priority, "model": "qwen4-bank2", "remember": False, "state": state[:480],
                     "questions": {"gesture": {"type": "choice", "criteria": criteria, "instructions": instructions}}},
             ) as r:
