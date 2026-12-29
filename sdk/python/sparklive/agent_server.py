@@ -68,6 +68,10 @@ class TurnContext:
     async def clear_overlay(self) -> None:
         await self._send({"type": "assistant.clear_overlay", "turn_id": self.turn_id})
 
+    async def canvas(self, op: str = "show", **command: Any) -> None:
+        """Show something beside the avatar or in its picture, change it or hide it. See docs/CANVAS.md."""
+        await self._send({"type": "assistant.canvas", "turn_id": self.turn_id, "canvas": {"op": op, **command}})
+
 
 class SparkLiveAgent:
     """Bidirectional WebSocket connector for external Python bots (`ws://<host>:8790/ws/agent`)."""

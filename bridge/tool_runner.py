@@ -25,6 +25,8 @@ import json
 import time
 from typing import Any, Awaitable, Callable
 
+from .canvas import CONTRACT as CANVAS
+
 VOICE_BACKGROUND_TOOLS_HINT = (
     "You have background tools that run asynchronously while you keep talking. "
     "When you decide to invoke a tool, first speak a brief, natural one-sentence acknowledgment "
@@ -57,6 +59,68 @@ class ToolSpec:
                 "parameters": self.parameters,
             },
         }
+
+
+def _on_camera(name: str, description: str, /, **properties: dict[str, Any]) -> dict[str, Any]:
+    """A tool for something the caller sees the avatar do. The call carries it out; it never holds up the words."""
+    return ToolSpec(name, description, {"type": "object", "properties": properties, "required": list(properties)},
+                    handler=lambda _: None).to_openai_schema()
+
+
+def _words(limit: int, about: str) -> dict[str, Any]:
+    return {"type": "string", "maxLength": limit, "description": about}
+
+
+def gesture_tool(moves: list[str]) -> dict[str, Any]:
+    """The tool a mind asks for a gesture with, one the avatar has or one it is to learn."""
+    return _on_camera(
+        "gesture",
+        "Make a gesture on camera when the caller asks for one. You can make any gesture at all. "
+        f"You already know: {', '.join(moves) or 'none'}. Any other appears a few seconds after you ask for it.",
+        name=_words(40, "Exactly the gesture asked for, in one to three words"),
+        description=_words(300, "Under 15 words: what the camera sees you do, such as: "
+                           "raises both open hands beside the face and wiggles the fingers, big grin. "
+                           "The picture is only your head and shoulders, so hands go up beside or in front of the face"),
+    )
+
+
+def dream_tool(kinds: list[str]) -> dict[str, Any]:
+    """The tool a mind changes the picture with: itself elsewhere, a scene to talk over, or home again."""
+    about = {"me": "me: you, talking, but in another place, other clothes, other hair, other light, whatever you like. ",
+             "scene": "scene: you leave the picture, and any place, creature or story you describe plays as live video while you talk. "}
+    return _on_camera(
+        "dream",
+        "Dream on camera: change what the caller sees, when they ask or when you want to take them somewhere. "
+        f"{''.join(about[k] for k in kinds)}home: wake up in your own room, as yourself.",
+        comment=_words(140, "What you say as it begins, under 12 words. It drifts in within a few seconds"),
+        show={"type": "string", "enum": [*kinds, "home"]},
+        description=_words(500, "What the camera sees, in one vivid sentence under 30 words. For me: where you are, what you wear, "
+                           "your hair, the light. For scene: the place, who or what is in it and how it moves. Empty for home"),
+    )
+
+
+def canvas_tool() -> dict[str, Any]:
+    """The tool a mind that has no canvas of its own to speak of puts something on this one with."""
+    limits = CANVAS["limits"]
+    return ToolSpec(
+        "canvas",
+        "Your canvas: a surface beside your picture that the caller sees. Show them anything you can write, change it "
+        "while you talk, and take it away when you are done with it. It stays until you do.",
+        {"type": "object", "properties": {
+            "op": {"type": "string", "enum": CANVAS["ops"]},
+            "id": _words(40, "A short name you give it, such as plan. The same name again changes that one. hide without a name clears all"),
+            "kind": {"type": "string", "enum": [k for k, v in CANVAS["kinds"].items() if "text" in v["takes"] or k == "link"],
+                     "description": "markdown for notes, lists and tables. html for a drawing, diagram, chart, slide or small game: one page "
+                                    "with its own SVG, CSS and scripts, no network. link is a card for a web page"},
+            "title": _words(limits["title"], "One line above it"),
+            "text": _words(limits["text"], "What is in it"),
+            "append": {"type": "boolean", "description": "Add the text to what is there"},
+            "url": _words(2000, "Only for a link: https"),
+            "place": {"type": "string", "enum": [p for p in CANVAS["places"] if p != "video"],
+                      "description": "beside: next to you. full: it has the stage, and you are small in the corner"},
+            "seconds": {"type": "number", "description": "Only for something that is to go by itself"},
+        }, "required": ["op"]},
+        handler=lambda _: None).to_openai_schema()
 
 
 @dataclass

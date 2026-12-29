@@ -34,6 +34,13 @@ class RegisteredCalls(unittest.TestCase):
         self.a = self.store.put("alpha", {"brain": {"mode": "runtime"}})
         self.b = self.store.put("bravo", {"brain": {"mode": "runtime", "runtime_url": "wss://runtime.invalid/acp"}})
 
+    def test_studio_persona_only_reaches_lite(self):
+        for mind, lite in ((self.a, True), (self.b, False)):
+            config = adapter_config_for({**mind, "persona": "  A studio assistant. "}, self.store)
+            avatar = config["presentation"]["avatar"]
+            self.assertEqual(avatar.get("persona"), "A studio assistant." if lite else None)
+            self.assertEqual(avatar["continuousPresence"], not lite)
+
     def test_pin_and_route_are_independent_of_editable_mind(self):
         for mind in (self.a, self.b):
             self.assertNotIn("key", self.store.public(mind["slug"]))
@@ -78,6 +85,32 @@ class RegisteredCalls(unittest.TestCase):
         with self.assertRaises(ValueError):
             MindStore(self.root, avatars_root=self.packs)
 
+    def test_a_gesture_learned_here_joins_the_approved_pack(self):
+        pack = self.packs / "third-avatar"
+        (pack / "clips").mkdir(parents=True)
+        (pack / "manifest.json").write_text("{}")
+        self.records.enroll("third", "full", "person-3", ["full"], digest=compute_pack_digest(pack)[0])
+        with self.records.changing("third", pack):
+            (pack / "clips" / "wave.mp4").write_bytes(b"wave")
+        self.assertEqual(MindStore(self.root, avatars_root=self.packs).registry.bound["third"].digest,
+                         compute_pack_digest(pack)[0])
+        # Stopped halfway, the call service still starts, on the pack as it was left.
+        change = self.records.changing("third", pack)
+        change.__enter__()
+        (pack / "clips" / "bow.mp4").write_bytes(b"bow")
+        self.assertEqual(MindStore(self.root, avatars_root=self.packs).registry.bound["third"].digest,
+                         compute_pack_digest(pack)[0])
+        change.__exit__(None, None, None)
+        # What something else changed is never approved along with a clip.
+        (pack / "manifest.json").write_text('{"name": "someone else"}')
+        with self.assertRaises(ValueError):
+            with self.records.changing("third", pack):
+                self.fail("a changed pack was opened for editing")
+        with self.assertRaises(ValueError):
+            MindStore(self.root, avatars_root=self.packs)
+        with self.records.changing("somebody", pack):  # not registered: nothing to follow
+            pass
+
     def test_authenticate_before_adopting_session_capabilities(self):
         for slug, policy in [("alpha", "session"), ("bravo", "persistent")]:
             record = self.records.bound[slug]
@@ -111,8 +144,8 @@ class CallScheduling(unittest.IsolatedAsyncioTestCase):
                 bridge.config["_registration"] = object()
                 bridge.adapter = SimpleNamespace(policy=CONTRACT["policy"][owner])
                 bridge._set_draft_window()
-                self.assertEqual(bridge.fast_vad.eager_hangover_frames, 4)
-                self.assertEqual(bridge.fast_vad.commit_hangover_frames, 26)
+                self.assertEqual(bridge.fast_vad.eager_hangover_frames, 1)
+                self.assertEqual(bridge.fast_vad.commit_hangover_frames, 25)
                 self.assertFalse(await bridge._use_atd())
                 self.assertTrue(bridge._reserve_for_preview())
                 bridge.config["turn_detector"] = "atd"
@@ -147,6 +180,7 @@ class CallScheduling(unittest.IsolatedAsyncioTestCase):
         from types import SimpleNamespace
         from bridge.call_session import VoiceCallBridge
         b = VoiceCallBridge("http://127.0.0.1:1")
+        b.config["voice_consistency_mode"] = "anchored"
         b.adapter = SimpleNamespace(policy=CONTRACT["policy"]["persistent"],
                                     info={"features": ["directedSpeech", "shortSpokenTurns"]})
         self.assertTrue(b._direction_enabled("sample"))
@@ -156,13 +190,13 @@ class CallScheduling(unittest.IsolatedAsyncioTestCase):
         second = " That's a promotion in title only."
         for chunks in [[opening + second], [opening, second], list(opening + second)]:
             splitter = b._sentence_splitter()
-            self.assertEqual([line for chunk in chunks for line in splitter.push(chunk)], [])
-            self.assertEqual(splitter.flush(), [opening + second])
+            self.assertEqual([line for chunk in chunks for line in splitter.push(chunk)], [opening])
+            self.assertEqual(splitter.flush(), [second.strip()])
         splitter = b._sentence_splitter()
         splitter.push(opening)
         self.assertEqual(splitter.flush(), [opening])
         long = "That walk took us past the bakery and the playground all the way to the river."
-        self.assertEqual(b._sentence_splitter().push(long + " Then"), [long])
+        self.assertEqual(b._sentence_splitter().push(long + " Then"), [long[:33], long[34:]])
         plan = b.embodiment.plan_segment("No way!", directed=True, reply_role="reply", knee_tone="excited")
         spoken = b._finalize_speech_plan(plan, entity="sample")
         self.assertEqual(spoken.voice_register, "warm")

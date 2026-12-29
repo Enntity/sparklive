@@ -15,16 +15,20 @@ from __future__ import annotations
 
 import base64
 import json
+import mimetypes
 import os
 from pathlib import Path
 import sys
+import urllib.error
 import urllib.request
 from typing import Any
 
 try:
+    from .canvas import CONTRACT as CANVAS
     from .embodiment import EmbodimentDirector, StreamingSentenceSplitter
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from bridge.canvas import CONTRACT as CANVAS
     from bridge.embodiment import EmbodimentDirector, StreamingSentenceSplitter
 
 AVATAR_URL = os.environ.get("SPARKLIVE_URL", "http://127.0.0.1:8790").rstrip("/")
@@ -67,12 +71,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "avatar_direct",
-        "description": "Set the avatar's facial mood or trigger a subtle physical gesture.",
+        "description": "Set the avatar's facial mood or trigger a physical gesture. A gesture it does not know is learned first (about a minute) and kept.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "mood": {"type": "string", "description": "Mood name (e.g. warm, smile, curious, think, surprised, frown)."},
                 "gesture": {"type": "string", "description": "Gesture name (e.g. nod, wave, laugh, shrug, thumbs-up, head-shake)."},
+                "description": {"type": "string", "description": "What a new gesture looks like, e.g. 'Blow a kiss toward the camera with one hand.'"},
             },
         },
     },
@@ -93,6 +98,30 @@ TOOLS: list[dict[str, Any]] = [
         "name": "avatar_clear_overlay",
         "description": "Fade the video stream back from an active overlay to the live avatar face.",
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "avatar_canvas",
+        "description": "Show the caller something beside the avatar, or in its own picture: notes, a page of HTML with drawings or "
+                       "scripts, an image, a clip, a PDF, a card for a web page. The same id again changes it, hide takes it away.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["op"],
+            "properties": {
+                "op": {"type": "string", "enum": CANVAS["ops"]},
+                "id": {"type": "string", "description": "A short name for it: a-z, 0-9 and -. hide without one clears everything."},
+                "kind": {"type": "string", "enum": list(CANVAS["kinds"])},
+                "title": {"type": "string"},
+                "text": {"type": "string", "description": "For markdown, html, text and link."},
+                "append": {"type": "boolean", "description": "Add the text to what is there."},
+                "path": {"type": "string", "description": "For image, video and pdf: absolute path of a local file, up to 3.9 MB."},
+                "url": {"type": "string", "description": "For link: an https address."},
+                "links": {"type": "array", "description": "Where it comes from, shown under it.", "items": {
+                    "type": "object", "properties": {"title": {"type": "string"}, "url": {"type": "string"}}}},
+                "place": {"type": "string", "enum": CANVAS["places"],
+                          "description": "beside the avatar, full (the avatar is small in the corner), or video: in its own picture."},
+                "seconds": {"type": "number", "description": "Take it away after so long. Without it, it stays."},
+            },
+        },
     },
     {
         "name": "avatar_status",
@@ -144,6 +173,7 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             payload["mood"] = str(args["mood"])
         if args.get("gesture"):
             payload["gesture"] = str(args["gesture"])
+            payload["description"] = str(args.get("description") or "")
         return _http_json("POST", "/v1/live/direct", payload, timeout=5.0)
 
     if name == "avatar_overlay":
@@ -164,6 +194,18 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
     if name == "avatar_clear_overlay":
         return _http_json("POST", "/v1/live/overlay/clear", {}, timeout=5.0)
+
+    if name == "avatar_canvas":
+        command = dict(args)
+        if path := command.pop("path", ""):
+            p = Path(str(path)).expanduser()
+            if not p.is_file():
+                return {"ok": False, "error": f"file not found: {p}"}
+            command.update(data=base64.b64encode(p.read_bytes()).decode("ascii"), mime=mimetypes.guess_type(p.name)[0] or "")
+        try:
+            return _http_json("POST", "/v1/live/canvas", command, timeout=10.0)
+        except urllib.error.HTTPError as exc:  # it says what is wrong with the command
+            return json.loads(exc.read()) if exc.code == 400 else {"ok": False, "error": str(exc)}
 
     if name == "avatar_status":
         return _http_json("GET", "/health", timeout=5.0)
@@ -187,7 +229,7 @@ def main() -> None:
             res = {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "sparklive-mcp", "version": "0.5.0-rc.1"},
+                "serverInfo": {"name": "sparklive-mcp", "version": "1.0.0"},
             }
         elif method == "notifications/initialized":
             continue

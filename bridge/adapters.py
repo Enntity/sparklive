@@ -27,6 +27,8 @@ try:
 except ImportError:  # pragma: no cover - allows zero-dep stdlib usage of embodiment & MCP server
     aiohttp = None  # type: ignore[assignment]
 
+READ_AHEAD_S = 60  # an engine reads the next turn ahead once the voice of the last one is made
+
 DEFAULT_VOICE_SYSTEM_PROMPT = (
     "You are speaking live face-to-face in a real-time voice and video conversation. "
     "Keep replies natural, warm, concise, and spoken (usually 1-3 short sentences, no markdown, "
@@ -38,11 +40,12 @@ DEFAULT_VOICE_SYSTEM_PROMPT = (
 
 @dataclass
 class BotEvent:
-    kind: str  # "text_delta" | "tool_call" | "direct" | "overlay" | "clear_overlay" | "turn_end" | "error"
+    kind: str  # "text_delta" | "tool_call" | "direct" | "forget" | "overlay" | "clear_overlay" | "turn_end" | "error"
     text: str = ""
     tone: str = ""
     mood: str = ""
     gesture: str = ""
+    scene: str = ""  # "me", "scene" or "home": what to dream, in the words of `text`
     image_b64: str = ""
     caption: str = ""
     error: str = ""
@@ -55,6 +58,12 @@ class BotAdapter:
     supports_tools: bool = False
     supports_warm: bool = False
     supports_turn_context: bool = False
+    on_dream: Any = None  # callable(show, words) for a dream that comes after the turn it belongs to
+    on_canvas: Any = None  # callable(command) for what a mind of its own puts on its canvas, also between turns
+    on_unprompted: Any = None  # callable(text, tone) for what it says of its own accord
+
+    async def canvas_state(self, state: dict[str, Any]) -> None:
+        """What became of something on the canvas."""
 
     async def stream_turn(
         self,
@@ -80,10 +89,16 @@ class BotAdapter:
         history: list[dict[str, str]] | None = None,
         tools: list[dict[str, Any]] | None = None,
         kv_bank: int = 0,
+        profile: str | None = None,
+        **_known: Any,
     ) -> bool:
         return False
 
     async def notify_barge_in(self) -> None:
+        return None
+
+    async def note_heard(self, text: str) -> None:
+        """The reply was cut off. The caller heard this much of it."""
         return None
 
     async def close(self) -> None:
@@ -189,6 +204,12 @@ class OpenAISSEAdapter(BotAdapter):
         for turn in (history or [])[-32:]:
             role = turn.get("role")
             content = turn.get("content")
+            for call in turn.get("did") or ():
+                messages += [
+                    {"role": "assistant", "content": None, "tool_calls": [{"id": call["id"], "type": "function", "function": {
+                        "name": call["name"], "arguments": json.dumps(call["arguments"])}}]},
+                    {"role": "tool", "tool_call_id": call["id"], "content": '{"ok": true}'},
+                ]
             if role in ("user", "assistant") and content:
                 messages.append({"role": role, "content": content})
         if user_text:
@@ -208,6 +229,17 @@ class OpenAISSEAdapter(BotAdapter):
                 messages.append({"role": "user", "content": effective_user})
         return messages
 
+    def _thinking(self, tools: Any) -> dict[str, Any]:
+        """How the local model may think. With tools it gets a few tokens to choose in: without
+        them it now and then does its choosing aloud, or describes a gesture instead of making it."""
+        if not self.is_local_glitter or not self.reasoning_effort:
+            return {}
+        if self.reasoning_effort != "off":
+            return {"reasoning_effort": self.reasoning_effort}
+        if tools:
+            return {"reasoning_effort": "low", "skip_thinking": False, "thinking_token_budget": 6}
+        return {"reasoning_effort": "off", "skip_thinking": True}
+
     async def warm_prefix(
         self,
         *,
@@ -215,6 +247,8 @@ class OpenAISSEAdapter(BotAdapter):
         history: list[dict[str, str]] | None = None,
         tools: list[dict[str, Any]] | None = None,
         kv_bank: int = 0,
+        profile: str | None = None,
+        **_known: Any,
     ) -> bool:
         if not self.is_local_glitter:
             return False
@@ -224,8 +258,7 @@ class OpenAISSEAdapter(BotAdapter):
             "messages": messages,
             "kv_bank": kv_bank,
         }
-        if self.reasoning_effort:
-            payload["reasoning_effort"] = self.reasoning_effort
+        payload.update(self._thinking(tools))
         if tools:
             payload["tools"] = tools
         headers = {
@@ -240,7 +273,7 @@ class OpenAISSEAdapter(BotAdapter):
                 self._warm_endpoint(),
                 json=payload,
                 headers=headers,
-                timeout=aiohttp.ClientTimeout(total=3.0),
+                timeout=aiohttp.ClientTimeout(total=READ_AHEAD_S),
             ) as resp:
                 return resp.status == 200
         except Exception:
@@ -302,10 +335,7 @@ class OpenAISSEAdapter(BotAdapter):
             "max_tokens": self.max_tokens,
             "stream": True,
         }
-        if self.reasoning_effort and self.is_local_glitter:
-            payload["reasoning_effort"] = self.reasoning_effort
-            if self.reasoning_effort == "off":
-                payload["skip_thinking"] = True
+        payload.update(self._thinking(tools))
         if tools:
             payload["tools"] = tools
             if tool_choice is not None:
@@ -453,6 +483,11 @@ class AnthropicSSEAdapter(BotAdapter):
         for turn in (history or [])[-12:]:
             role = turn.get("role")
             content = turn.get("content")
+            for call in (turn.get("did") or ()) if tools else ():  # refused in a request that has none
+                messages += [
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": call["id"], "name": call["name"], "input": call["arguments"]}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call["id"]}]},
+                ]
             if role in ("user", "assistant") and content:
                 messages.append({"role": role, "content": content})
         effective_user = f"[Live context]\n{turn_context}\n\n{user_text}" if turn_context else user_text
@@ -832,11 +867,13 @@ class AgentWSAdapter(BotAdapter):
       Bridge -> Bot:
         {"type": "user.speech_start"}
         {"type": "user.turn", "turn_id": "...", "text": "...", "social_hint": "...", "snapshot_b64": "...", "avatar": "..."}
+        {"type": "user.canvas", "canvas": {"id": "...", "state": "shown"}}
       Bot -> Bridge:
         {"type": "assistant.text_delta", "turn_id": "...", "text": "...", "tone": "..."}
         {"type": "assistant.direct", "mood": "smile", "gesture": "nod"}
         {"type": "assistant.overlay", "image_b64": "...", "caption": "..."}
         {"type": "assistant.clear_overlay"}
+        {"type": "assistant.canvas", "canvas": {"op": "show", ...}}   (docs/CANVAS.md, also between turns)
         {"type": "assistant.turn_end", "turn_id": "..."}
     """
 
@@ -872,6 +909,10 @@ class AgentWSAdapter(BotAdapter):
         if mtype == "agent.hello":
             self.agent_info.update({k: v for k, v in msg.items() if k != "type"})
             return
+        if mtype == "assistant.canvas":
+            if callable(self.on_canvas):
+                self.on_canvas(msg.get("canvas"))
+            return
         if mtype in ("assistant.proactive", "tool.started", "tool.progress", "tool.completed", "tool.failed", "tool.cancelled"):
             if callable(self.on_agent_event):
                 self.on_agent_event(msg)
@@ -885,7 +926,9 @@ class AgentWSAdapter(BotAdapter):
         if mtype == "assistant.text_delta":
             target_q.put_nowait(BotEvent(kind="text_delta", text=str(msg.get("text") or ""), tone=str(msg.get("tone") or "")))
         elif mtype == "assistant.direct":
-            target_q.put_nowait(BotEvent(kind="direct", mood=str(msg.get("mood") or ""), gesture=str(msg.get("gesture") or "")))
+            target_q.put_nowait(BotEvent(kind="direct", mood=str(msg.get("mood") or ""), gesture=str(msg.get("gesture") or ""),
+                                         scene=str(msg.get("dream") or ""),
+                                         text=str(msg.get("description") or "")[:600]))
         elif mtype == "assistant.overlay":
             target_q.put_nowait(BotEvent(kind="overlay", image_b64=str(msg.get("image_b64") or ""), caption=str(msg.get("caption") or "")))
         elif mtype == "assistant.clear_overlay":
@@ -894,6 +937,10 @@ class AgentWSAdapter(BotAdapter):
             target_q.put_nowait(BotEvent(kind="turn_end"))
         elif mtype == "assistant.error":
             target_q.put_nowait(BotEvent(kind="error", error=str(msg.get("error") or "agent_error")))
+
+    async def canvas_state(self, state: dict[str, Any]) -> None:
+        if self.connected:
+            await self._ws.send_json({"type": "user.canvas", "canvas": state})
 
     async def notify_barge_in(self) -> None:
         if self.connected:
@@ -1016,7 +1063,11 @@ def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http:/
 
         return LiteAdapter(cfg["presentation"], engine_url, registration=cfg.get("_registration"))
     if kind in ("enntity-runtime", "enntity_runtime", "enntity"):
+        from .call_contract import Caller
         from .enntity_runtime import TOKEN_ENV, EnntityRuntimeAdapter, runtime_command_from_env
+
+        if isinstance(cfg.get("_registration"), Caller):  # nothing of this machine's goes to a caller
+            return EnntityRuntimeAdapter(registration=cfg["_registration"], presentation=cfg["presentation"])
 
         return EnntityRuntimeAdapter(
             command=runtime_command_from_env(), registration=cfg.get("_registration"),

@@ -38,14 +38,41 @@ def clip_metadata(entry: dict) -> dict:
             raise ValueError(f"Clip {entry['id']}: {key} must be a boolean")
         return value
 
+    mood = str(entry.get("mood") or "neutral").lower()
+    anchor = entry.get("anchor_mood", entry.get("anchorMood", "neutral"))
+    if anchor not in ("neutral", mood) or (anchor != "neutral" and not flag("bookended")):
+        raise ValueError(f"Clip {entry['id']}: a separate anchor needs a bookended clip of that mood")
     return {
         "id": entry["id"],
-        "mood": str(entry.get("mood") or "neutral").lower(),
+        "mood": mood,
+        "anchor_mood": anchor,
         "one_shot": flag("one_shot", "oneShot"),
         "is_base_idle": flag("is_base_idle", "isBaseIdle"),
         "bookended": flag("bookended"),
         "playback_style": entry.get("playback_style", entry.get("playbackStyle")) or "",
     }
+
+
+def idle_families(manifest: dict, clips: list[dict]) -> dict:
+    """Expose compiled listening moods, preserving explicit artist choices.
+
+    A mood without a separate portrait can share the neutral listening
+    takes. A one-shot never establishes an ambient mood.
+    """
+    families = dict(manifest.get("idle_mood_families") or manifest.get("idleMoodFamilies") or {})
+    rest = list(dict.fromkeys(
+        c["mood"] for c in clips if c.get("is_base_idle") and not c.get("one_shot")
+        and c.get("mood") in ("warm", "neutral") and c.get("anchor_mood", "neutral") == "neutral"
+    ))
+    if rest:
+        families.setdefault("neutral", rest)
+    for clip in clips:
+        mood = clip.get("mood")
+        if not mood or mood in ("neutral", "warm") or clip.get("one_shot") or not clip.get("bookended"):
+            continue
+        shared = rest if clip.get("anchor_mood", "neutral") == "neutral" else []
+        families.setdefault(mood, [mood, *shared])
+    return families
 
 
 def pack_file(root: Path, name: str) -> Path:

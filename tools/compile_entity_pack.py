@@ -20,8 +20,9 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from studio.builder import _write_safetensors, encode_voice
 from studio.source_pack import (
-    face_crop, home_image, pack_file, read_manifest, resolve_pack_dir, source_videos, voice_registers,
+    face_crop, home_image, idle_families, pack_file, read_manifest, resolve_pack_dir, source_clips, source_videos, voice_registers,
 )
 
 SPARKDRAMA_CODEC_ROOT = os.environ.get(
@@ -59,12 +60,23 @@ def encode_voice_ref(
     entity: str,
     out_path: Path,
     reg_meta: dict,
+    glitter_url: str = "",
 ):
-    sys.path.insert(0, SPARKDRAMA_CODEC_ROOT)
-    from sparkdrama.reference.codec_factory import load_codec
+    if glitter_url:
+        def encode(wav, text):
+            codes = encode_voice(glitter_url.rstrip("/"), wav.read_bytes())
+            return dict(transcript=text, sample_rate=44100, num_frames=len(codes[0]), codes=codes)
+    else:
+        import torch
+        sys.path.insert(0, SPARKDRAMA_CODEC_ROOT)
+        from sparkdrama.reference.codec_factory import load_codec
+        dac = load_codec(drama_dir, device="cuda").eval().float().cuda()
 
-    dac = load_codec(drama_dir, device="cuda").eval().float().cuda()
-    base_entry = _encode_single_wav(dac, wav_path, transcript)
+        @torch.no_grad()
+        def encode(wav, text):
+            return _encode_single_wav(dac, wav, text)
+
+    base_entry = encode(wav_path, transcript)
     spec = {
         "entity": entity,
         **base_entry,
@@ -76,7 +88,7 @@ def encode_voice_ref(
                 continue
             rwav = rinfo["wav"]
             rtxt = str(rinfo.get("text") or transcript)
-            regs_out[str(rname).lower()] = _encode_single_wav(dac, rwav, rtxt)
+            regs_out[str(rname).lower()] = encode(rwav, rtxt)
         if regs_out:
             spec["registers"] = regs_out
             delivery = (reg_meta.get("calibration") or {}).get("delivery")
@@ -95,10 +107,12 @@ def encode_voice_ref(
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pack", required=True, help="Extracted avatar pack dir or .tar archive")
+    ap.add_argument("--glitter-url", default="", help="Use an installed Glitter engine for video and voice encoding")
     ap.add_argument("--vae-dir", default="/workspace/sparklive/eval/checkpoints/SoulX-FlashHead-1_3B/VAE_LTX")
     ap.add_argument("--drama-dir", default="/workspace/drama3")
     ap.add_argument("--out-dir", help="Output banks dir (required unless using --check)")
     ap.add_argument("--check", action="store_true", help="Check manifest and source file paths without GPU dependencies")
+    ap.add_argument("--check-motion", action="store_true", help="Review the decoded clips on CPU and exit without compiling")
     ap.add_argument("--entity", default="", help="Override entity slug (defaults to manifest.entityId/displayName)")
     ap.add_argument("--crop", default="", help="Override normalized x0,y0,x1,y1 crop box")
     ap.add_argument("--home-png", default="", help="Optional override home still")
@@ -107,7 +121,9 @@ def main():
     ap.add_argument("--skip-videos", action="store_true", help="Only encode home anchor + voice ref")
     args = ap.parse_args()
 
-    if not args.check and not args.out_dir:
+    if args.check_motion and args.skip_videos:
+        ap.error("--check-motion requires videos")
+    if not (args.check or args.check_motion) and not args.out_dir:
         ap.error("--out-dir is required unless using --check")
     try:
         with tempfile.TemporaryDirectory(prefix="sal_pack_") as td:
@@ -141,38 +157,59 @@ def compile_pack(args, pack_dir: Path):
     if not isinstance(voice_text, str) or bool(voice_wav) != bool(voice_text.strip()):
         raise ValueError("A voice reference needs both voice.refAudio and voice.refText")
     registers = voice_registers(pack_dir) if voice_wav else {}
+    if args.check_motion:
+        from studio.motion_review import clip_quality, motion_miss, review_landing
+        from studio.motions import canon_motion_id
+
+        if not videos:
+            raise ValueError("No motion clips to review")
+        failed = []
+        windows = {entry["id"]: review_landing(entry) for entry in source_clips(manifest)}
+        for clip, path in videos:
+            cid = canon_motion_id(clip["id"])
+            quality = clip_quality(path, landing=windows[clip["id"]])
+            if quality is None:
+                missed = "could not decode video (check PyAV and NumPy)"
+            else:
+                missed = motion_miss(
+                    quality, one_shot=clip["one_shot"], rest=clip["is_base_idle"], clip_id=cid
+                )
+            print(json.dumps({"id": cid, "ok": not missed, "missed": missed, "quality": quality}))
+            if missed:
+                failed.append(cid)
+        if failed:
+            raise ValueError(f"Motion review failed for {', '.join(failed)}")
+        return
     if args.check:
         print(f"[{entity}] Source files OK: {len(videos)} clips, voice={'yes' if voice_wav else 'no'}")
         for clip, path in videos:
             print(f"  {clip['id']} ({clip['mood']}) {path.name}")
         return
 
-    import torch
-    from safetensors.torch import save_file
     from tools.build_wander_bank import build_visual_bank
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    tensors, clips_meta = build_visual_bank(entity, args.vae_dir, box, home, videos)
+    tensors, clips_meta = build_visual_bank(entity, args.vae_dir, box, home, videos, glitter_url=args.glitter_url)
 
     # Ensure `anchor.warm` exists even for minimal 1-image packs!
     if "anchor.warm" not in tensors:
-        tensors["anchor.warm"] = tensors["anchor.neutral"].clone()
-        tensors["color.warm"] = tensors["color.neutral"].clone()
+        tensors["anchor.warm"] = tensors["anchor.neutral"]
+        tensors["color.warm"] = tensors["color.neutral"]
     pack_tier = "full" if clips_meta else "minimal"
     bank_path = out_dir / f"{entity}_wander_bank.safetensors"
-    save_file(tensors, str(bank_path))
-    os.chmod(bank_path, 0o644)
+    _write_safetensors(bank_path, tensors)
 
-    torch.cuda.empty_cache()
+    if not args.glitter_url:
+        import torch
+        torch.cuda.empty_cache()
     voice_ref_file = ""
     if voice_wav:
         vr_path = out_dir / f"{entity}_voice_ref.json"
-        if vr_path.is_file() and not registers and not Path(SPARKDRAMA_CODEC_ROOT).is_dir():
+        if not args.glitter_url and vr_path.is_file() and not registers and not Path(SPARKDRAMA_CODEC_ROOT).is_dir():
             print(f"[{entity}] Reusing existing voice ref {vr_path.name}", flush=True)
         else:
-            with torch.no_grad():
-                encode_voice_ref(args.drama_dir, voice_wav, voice_text, entity, vr_path, registers)
+            encode_voice_ref(args.drama_dir, voice_wav, voice_text, entity, vr_path, registers, args.glitter_url)
         voice_ref_file = vr_path.name
 
     out_manifest = {
@@ -186,7 +223,7 @@ def compile_pack(args, pack_dir: Path):
         "crop": list(box),
         "vae": "LTX-Video-Causal",
         "voice_ref_file": voice_ref_file,
-        "idle_mood_families": manifest.get("idle_mood_families") or manifest.get("idleMoodFamilies") or {"neutral": ["warm"]},
+        "idle_mood_families": idle_families(manifest, clips_meta) or {"neutral": ["warm"]},
         "anchors": sorted([k.split(".", 1)[1] for k in tensors if k.startswith("anchor.")]),
         "clips": clips_meta,
     }

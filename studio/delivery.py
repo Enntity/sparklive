@@ -11,7 +11,13 @@ SAMPLER = _delivery["sampler"]
 MOODS = frozenset({"playful", "curious", "soft", "thoughtful", "excited"})
 
 
-def profile(file: Path, *, pack_entity: str = "") -> tuple[frozenset[str], frozenset[str]] | None:
+class Profile(tuple):
+    """The mood references that may be used, and the moods the main one covers with a cue."""
+
+    mood_clips = False  # whether a mood speaks from its own reference on a call, as its bank asks for
+
+
+def profile(file: Path, *, pack_entity: str = "") -> Profile | None:
     """Read once on install. Ignore foreign policies, arbitrary instructions and absent references."""
     try:
         bank = json.loads(file.read_bytes())
@@ -33,6 +39,8 @@ def profile(file: Path, *, pack_entity: str = "") -> tuple[frozenset[str], froze
             return None
         registers = frozenset(key for key in MOODS & set(policy["registers"]) if key in refs and usable(key))
         cues = MOODS & set(policy.get("warm_cues", []))
-        return (registers, cues) if registers or cues else None
+        found = Profile((registers, cues))
+        found.mood_clips = policy.get("mood_clips") is True
+        return found if registers or cues else None
     except (KeyError, IndexError, ValueError, TypeError, OSError, AttributeError):
         return None

@@ -13,13 +13,16 @@
 // a 116 ms interval was followed by two packets within 14 ms. Absorb that
 // burst once at onset so adjacent speech samples stay on the same timeline.
 const PAIRED_AUDIO_LEAD_S = 2 / 25 + 0.008;
+const PAIR_SAMPLES = 44100 / 25;
 
 export class SparkLiveClient extends EventTarget {
-  constructor({ url = "", entity = "", mic = false, camera = false, pairedAhead = true } = {}) {
+  constructor({ url = "", entity = "", mic = false, camera = false, pairedAhead = true, autoGainControl = true, canvas = null } = {}) {
     super();
+    this.canvas = canvas; // an EntityCanvas, see canvas.js
     this.url = String(url || globalThis.location?.origin || "http://127.0.0.1:8790").replace(/\/+$/, "");
     this.entity = String(entity || "").trim();
     this.pairedAhead = Boolean(pairedAhead);
+    this.autoGainControl = Boolean(autoGainControl);
     this.micEnabled = Boolean(mic);
     this.cameraEnabled = Boolean(camera);
     this.pc = null;
@@ -48,12 +51,15 @@ export class SparkLiveClient extends EventTarget {
     this._wsDecodeSeq = 0;
     this._wsMediaEpoch = 0;
     this._wsLastVideoPlayAt = 0;
+    this._wsPaintedSeq = -1;
     this._wsDropSpeakingUntilIdle = false;
     this._wsDropGuardUntil = 0;
     this._audioCtx = null;
     this._audioGain = null;
     this._audioSources = new Set();
     this._nextAudioTime = 0;
+    this._voiceSent = []; // [block, when it plays] of each pair whose voice came before its picture
+    this._voiceLevel = 1;
     this._wsAudioLead = PAIRED_AUDIO_LEAD_S;
     this._volSyncHandler = null;
     this._micCtx = null;
@@ -88,7 +94,12 @@ export class SparkLiveClient extends EventTarget {
     this.cameraEnabled = Boolean(camera);
     this.transport = "webrtc";
 
-    // 1. Open interactive `/ws/call` control & event channel
+    // 1. Put the avatar on stage, then open the interactive `/ws/call` control & event channel.
+    //    An open call belongs to the avatar on stage and refuses another one.
+    if (this.entity) {
+      await this.switchEntity(this.entity).catch(() => {});
+      if (this._disconnected) return;
+    }
     this._openCallWs();
 
     // 2. Acquire microphone once (shared by WebRTC uplink OR WebSocket PCM fallback)
@@ -97,11 +108,12 @@ export class SparkLiveClient extends EventTarget {
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
-          autoGainControl: true,
+          autoGainControl: this.autoGainControl,
           channelCount: 1,
         },
         video: false,
       });
+      this._emit("microphone"); // before anything is sent from it
     }
 
     // 3. Establish bidirectional WebRTC connection (gives native browser AEC when mic=true!),
@@ -162,13 +174,7 @@ export class SparkLiveClient extends EventTarget {
 
       const dc = pc.createDataChannel("director");
       this.dc = dc;
-      dc.onmessage = (ev) => {
-        try {
-          this._emit("telemetry", JSON.parse(ev.data));
-        } catch {
-          // ignore non-JSON datachannel message
-        }
-      };
+      dc.onmessage = (ev) => this._hearTelemetry(ev.data);
 
       pc.addTransceiver("video", { direction: "recvonly" });
       const micTrack = this.localMicStream?.getAudioTracks()[0] || null;
@@ -214,9 +220,6 @@ export class SparkLiveClient extends EventTarget {
       await this._startWsMediaFallback(videoEl);
     }
 
-    if (this.entity) {
-      await this.switchEntity(this.entity).catch(() => {});
-    }
     if (this.cameraEnabled) {
       await this.startCamera().catch((err) => this._emit("error", { error: String(err) }));
     }
@@ -230,6 +233,7 @@ export class SparkLiveClient extends EventTarget {
   }
 
   _clearWsVideoQueue() {
+    this._wsMediaEpoch += 1;
     if (this._wsFrameQueue && this._wsFrameQueue.length) {
       for (const item of this._wsFrameQueue) {
         try { item.bmp?.close?.(); } catch {}
@@ -237,10 +241,10 @@ export class SparkLiveClient extends EventTarget {
       this._wsFrameQueue.length = 0;
     }
     this._wsLastVideoPlayAt = 0;
+    this._wsPaintedSeq = -1;
   }
 
   _flushWsAudio({ dropStaleSpeaking = false } = {}) {
-    this._wsMediaEpoch += 1;
     for (const src of this._audioSources) {
       try {
         src.stop();
@@ -250,7 +254,10 @@ export class SparkLiveClient extends EventTarget {
       }
     }
     this._audioSources.clear();
-    this._clearWsVideoQueue();
+    this._voiceSent = [];
+    // The gateway goes on from the last picture it sent. Without the few on
+    // hand she would stand still and then jump. Only a long queue is dropped.
+    if (this._wsLastVideoPlayAt > this._wsNow() + .5) this._clearWsVideoQueue();
     if (this._audioCtx) {
       this._nextAudioTime = 0;
     }
@@ -260,6 +267,23 @@ export class SparkLiveClient extends EventTarget {
       this._wsDropSpeakingUntilIdle = true;
       this._wsDropGuardUntil = performance.now() + 400;
     }
+  }
+
+  _hearTelemetry(text) {
+    try {
+      const message = JSON.parse(text);
+      if (message.type === "telemetry") this._emit("telemetry", message);
+      if (message.type === "stream.level") {
+        this._voiceLevel = message.level;
+        this._syncGain();
+      }
+    } catch {
+      // not JSON
+    }
+  }
+
+  _wsNow() {
+    return this._audioCtx?.state === "running" ? this._audioCtx.currentTime : performance.now() / 1000;
   }
 
   _reportPlayout(ctx, at, received, serial) {
@@ -300,7 +324,74 @@ export class SparkLiveClient extends EventTarget {
     return at;
   }
 
+  /** Her voice is small and a picture is not, so the voice of a block comes first. Its pairs say which it is. */
+  _voiceCame(block, pcm) {
+    const at = this._playPcm(pcm, true);
+    for (let i = 0; i < pcm.length; i += PAIR_SAMPLES) this._voiceSent.push([block & 63, at + i / 44100]);
+  }
+
+  /** When this pair plays, if its voice is there already. */
+  _voiceAt(flags) {
+    if (!(flags & 2)) return undefined;
+    const i = this._voiceSent.findIndex(([block]) => block === flags >> 2);
+    return i < 0 ? undefined : this._voiceSent.splice(0, i + 1).at(-1)[1];
+  }
+
+  /** Softer while somebody talks over her, what is here already included. */
+  _syncGain() {
+    if (!this._audioGain) return;
+    const muted = Boolean(this._videoEl && this._videoEl.muted);
+    const vol = this._videoEl && typeof this._videoEl.volume === "number" ? this._videoEl.volume : 1.0;
+    this._audioGain.gain.setTargetAtTime(muted ? 0.0 : vol * this._voiceLevel, this._audioCtx.currentTime, .013);
+    return !muted && vol > 0;
+  }
+
+  _playPcm(pcm, isSpeaking) {
+    const ctx = this._audioCtx;
+    const audible = this._syncGain();
+    const ab = ctx.createBuffer(1, pcm.length, 44100);
+    const ch = ab.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768.0;
+    const src = ctx.createBufferSource();
+    src.buffer = ab;
+    src.connect(this._audioGain);
+    const playAt = this._schedulePairedAudio(ctx.currentTime, ab.duration);
+    src.start(playAt);
+    if (ctx.state === "running" && audible && isSpeaking && !this._wsSpeechActive) {
+      this._playoutSerial = (this._playoutSerial || 0) + 1;
+      this._reportPlayout(ctx, playAt, performance.now(), this._playoutSerial);
+    }
+    this._wsSpeechActive = isSpeaking;
+    this._audioSources.add(src);
+    src.onended = () => this._audioSources.delete(src);
+    return playAt;
+  }
+
+  _schedulePairedIdle(now) {
+    // A burst can include multiple settle frames while the last syllable
+    // is still playing. Give each frame a distinct slot after that syllable.
+    const prev = this._wsLastVideoPlayAt;
+    if (this._nextAudioTime > now) {
+      return Math.max(this._nextAudioTime, prev ? prev + .040 : now);
+    }
+    this._nextAudioTime = 0;
+    // Use part of the existing audio lead for listening frames. Previously
+    // the first delayed packet reset the clock, then the catch-up burst
+    // could schedule a later pose *before* an earlier one. Keep a steady
+    // cadence under jitter, leaving room for the first speaking pair.
+    const target = now + PAIRED_AUDIO_LEAD_S - .016;
+    if (!prev || prev > now + .5) return target;
+    if (prev < now - .040) return now;
+    if (prev > target) return prev;
+    return Math.min(prev + .040, target);
+  }
+
   _queuePairedFrame(frame) {
+    // Bitmap decodes can complete out of order. Never rewind the face.
+    if (frame.seq <= this._wsPaintedSeq) {
+      frame.bmp.close?.();
+      return;
+    }
     const q = this._wsFrameQueue;
     let pos = q.length;
     while (pos > 0 && q[pos - 1].seq > frame.seq) pos--;
@@ -326,7 +417,7 @@ export class SparkLiveClient extends EventTarget {
       const q = this._wsFrameQueue;
       if (q.length > 0) {
         const ctxRunning = Boolean(this._audioCtx && this._audioCtx.state === "running");
-        const now = ctxRunning ? this._audioCtx.currentTime : performance.now() / 1000;
+        const now = this._wsNow();
         // Draw the most recent frame whose AudioContext presentation timestamp has arrived
         // so video stays tightly lip-locked to the exact audio buffer playing right now!
         let drawIdx = -1;
@@ -350,9 +441,16 @@ export class SparkLiveClient extends EventTarget {
             try { q[i].bmp?.close?.(); } catch {}
           }
           const chosen = q[drawIdx];
+          this._wsPaintedSeq = chosen.seq;
           q.splice(0, drawIdx + 1);
           try {
-            this._wsCtx.drawImage(chosen.bmp, 0, 0, 512, 512);
+            // Present the decoded frame at its native size. No client scaling pass.
+            const canvas = this._wsCtx.canvas;
+            if (canvas && canvas.width !== chosen.bmp.width &&
+                chosen.bmp.width === chosen.bmp.height && [512,1024].includes(chosen.bmp.width)) {
+              canvas.width = canvas.height = chosen.bmp.width;
+            }
+            this._wsCtx.drawImage(chosen.bmp, 0, 0);
           } catch {}
           try { chosen.bmp?.close?.(); } catch {}
           if (!this._wsGotFirstFrame) {
@@ -421,12 +519,7 @@ export class SparkLiveClient extends EventTarget {
     if (AudioCtx) {
       const ctx = new AudioCtx({ sampleRate: 44100 });
       const gain = ctx.createGain();
-      const syncGain = () => {
-        if (!this._audioGain) return;
-        const muted = Boolean(this._videoEl && this._videoEl.muted);
-        const vol = this._videoEl && typeof this._videoEl.volume === "number" ? this._videoEl.volume : 1.0;
-        this._audioGain.gain.value = muted ? 0.0 : vol;
-      };
+      const syncGain = () => this._syncGain();
       // Route WebAudio directly to `ctx.destination` in ws-paired mode (avoids Chrome's hidden
       // 60-120 ms `createMediaStreamDestination -> <video>` audio delay that caused A/V desync!).
       gain.connect(ctx.destination);
@@ -456,7 +549,7 @@ export class SparkLiveClient extends EventTarget {
     }
 
     const entQ = this.entity ? `&entity=${encodeURIComponent(this.entity)}` : "";
-    const ahead = this.pairedAhead ? "&ahead=1" : "";
+    const ahead = this.pairedAhead ? "&ahead=2" : "";
     const ws = new WebSocket(this._wsUrl(`/ws/stream?paired=1&pcm_rate=44100${entQ}${ahead}`));
     ws.binaryType = "arraybuffer";
     this.streamWs = ws;
@@ -483,71 +576,37 @@ export class SparkLiveClient extends EventTarget {
         this._playoutSerial = (this._playoutSerial || 0) + 1;
         return;
       }
-      if (!(ev.data instanceof ArrayBuffer)) return;
+      if (typeof ev.data === "string") return this._hearTelemetry(ev.data);
       const buf = ev.data;
       if (buf.byteLength < 10) return;
       const view = new DataView(buf);
-      if (view.getUint8(0) !== 0x03) return;
+      const alone = view.getUint8(0) === 0x04;
+      if (!alone && view.getUint8(0) !== 0x03) return;
       const flags = view.getUint8(5);
       const isSpeaking = Boolean(flags & 1);
       const pcmLen = view.getUint32(6, true);
       if (10 + pcmLen > buf.byteLength) return;
 
-      // Drop any residual in-flight pre-barge-in speaking packets still draining from the TCP socket
-      if (this._wsDropSpeakingUntilIdle) {
-        if (!isSpeaking || performance.now() > this._wsDropGuardUntil) {
-          this._wsDropSpeakingUntilIdle = false;
-        } else {
-          return;
-        }
-      }
+      // After a barge-in a pair still draining from the TCP socket is only a picture.
+      const cut = this._wsDropSpeakingUntilIdle && isSpeaking && performance.now() <= this._wsDropGuardUntil;
+      this._wsDropSpeakingUntilIdle = cut;
 
       const ctx = this._audioCtx;
-      const ctxRunning = Boolean(ctx && ctx.state === "running");
       if (pcmLen > 0 && ctx && ctx.state === "suspended") {
         ctx.resume?.().catch(() => {});
       }
-      const now = ctxRunning ? ctx.currentTime : performance.now() / 1000;
+      if (alone) {
+        if (!cut && ctx && this._audioGain) this._voiceCame(view.getUint32(1, true), new Int16Array(buf, 10, pcmLen >> 1));
+        return;
+      }
+      const now = this._wsNow();
       let playAt = now;
 
-      if (pcmLen > 0 && ctx && this._audioGain) {
-        const muted = Boolean(this._videoEl && this._videoEl.muted);
-        const vol = this._videoEl && typeof this._videoEl.volume === "number" ? this._videoEl.volume : 1.0;
-        this._audioGain.gain.value = muted ? 0.0 : vol;
-        const nSamples = pcmLen >> 1;
-        const i16 = new Int16Array(buf, 10, nSamples);
-        const ab = ctx.createBuffer(1, nSamples, 44100);
-        const ch = ab.getChannelData(0);
-        for (let i = 0; i < nSamples; i++) ch[i] = i16[i] / 32768.0;
-        const src = ctx.createBufferSource();
-        src.buffer = ab;
-        src.connect(this._audioGain);
-        playAt = this._schedulePairedAudio(ctx.currentTime, ab.duration);
-        src.start(playAt);
-        if (ctxRunning && !muted && vol > 0 && isSpeaking && !this._wsSpeechActive) {
-          this._playoutSerial = (this._playoutSerial || 0) + 1;
-          this._reportPlayout(ctx, playAt, performance.now(), this._playoutSerial);
-        }
-        this._wsSpeechActive = isSpeaking;
-        this._audioSources.add(src);
-        src.onended = () => this._audioSources.delete(src);
+      if (pcmLen > 0 && !cut && ctx && this._audioGain) {
+        playAt = this._voiceAt(flags) ?? this._playPcm(new Int16Array(buf, 10, pcmLen >> 1), isSpeaking);
       } else {
         this._wsSpeechActive = false;
-        // Non-speaking (idle/listening) frame: pace smoothly on a 40 ms grid with a tiny 40 ms
-        // jitter cushion so pairs arriving 17-25 ms apart over Wi-Fi/Tailscale never collapse
-        // onto the same rAF tick, while immediately snapping right after barge-in!
-        if (this._nextAudioTime > now + 0.004) {
-          playAt = this._nextAudioTime;
-        } else if (this._wsLastVideoPlayAt > now - 0.025 && this._wsLastVideoPlayAt < now + 0.16) {
-          playAt = this._wsLastVideoPlayAt + 0.04;
-        } else if (this._wsLastVideoPlayAt === 0) {
-          playAt = now;
-        } else {
-          playAt = now + 0.04;
-        }
-        // An idle packet can arrive before scheduled audio finishes.
-        // Subsequent speech must never overlap that audible tail.
-        if (this._nextAudioTime <= now) this._nextAudioTime = 0;
+        playAt = this._schedulePairedIdle(now);
       }
       this._wsLastVideoPlayAt = playAt;
 
@@ -558,12 +617,7 @@ export class SparkLiveClient extends EventTarget {
         const blob = new Blob([jpgBytes], { type: "image/jpeg" });
         createImageBitmap(blob)
           .then((bmp) => {
-            if (
-              !this._wsCtx ||
-              this.streamWs !== ws ||
-              this._wsMediaEpoch !== myEpoch ||
-              (this._wsDropSpeakingUntilIdle && isSpeaking)
-            ) {
+            if (!this._wsCtx || this.streamWs !== ws || this._wsMediaEpoch !== myEpoch) {
               bmp.close?.();
               return;
             }
@@ -650,8 +704,9 @@ export class SparkLiveClient extends EventTarget {
       clearTimeout(this._callWsReconnectTimer);
       this._callWsReconnectTimer = null;
     }
-    const ws = new WebSocket(this._wsUrl("/ws/call?call_protocol=1"));
+    const ws = new WebSocket(this._wsUrl("/ws/call?call_protocol=1" + (this.canvas ? "&canvas=1" : "")));
     this.callWs = ws;
+    if (this.canvas) this.canvas.onstate = (state) => ws.readyState === 1 && ws.send(JSON.stringify({ type: "call.canvas", canvas: state }));
     ws.onmessage = (ev) => {
       if (typeof ev.data !== "string") return;
       try {
@@ -684,7 +739,9 @@ export class SparkLiveClient extends EventTarget {
         } else if (msg.type === "assistant.speak_segment") {
           this._wsDropSpeakingUntilIdle = false;
         }
+        if (msg.type === "call.canvas") this.canvas?.take(msg.canvas);
         if (msg.type === "bridge.hello") {
+          this.canvas?.clear(); // what is up now comes next
           this.callProtocol = "sessionTools" in msg;
           msg.sessionTools ??= !!msg.lite_tools;
         }
@@ -960,6 +1017,11 @@ export class SparkLiveClient extends EventTarget {
     return r.json();
   }
 
+  /** Take the call somewhere: "me" is the avatar elsewhere, "scene" anything at all, "home" back to its own room. */
+  dream(show, text = "") {
+    this.callWs?.send(JSON.stringify({ type: "user.dream", show, text }));
+  }
+
   sendCallAction(action, data = {}) {
     if (!["cancel", "upload", "displayed"].includes(action)) throw new Error("Unsupported call action");
     this.callWs?.send(JSON.stringify({ ...data, type: (this.callProtocol ? "call." : "lite.") + action }));
@@ -1077,4 +1139,45 @@ export class SparkLiveElement extends HTMLElement {
 
 if (typeof customElements !== "undefined" && !customElements.get("spark-live")) {
   customElements.define("spark-live", SparkLiveElement);
+}
+
+// Caller-owned diagnostic export. No network or storage access. Only committed
+// transcripts and speech sent to the renderer, never draft text or tool payloads.
+export function callReview(now = Date.now) {
+  const start = now(), rows = [];
+  const label = v => typeof v === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(v) ? v : undefined;
+  const limit = 5000;
+  let closed = false;
+  return {
+    observe({ type, text, source, tool, timing, job, reason }) {
+      if (closed || rows.length >= limit) return;
+      let data;
+      switch (type) {
+        case "user.transcript":
+        case "assistant.speak_segment":
+          if (typeof text !== "string" || !text) return;
+          data = { text: text.slice(0,4096), source: label(source) };
+          break;
+        case "assistant.turn_end":
+          data = { staged: label(timing?.stage_outcome) };
+          for (const k of ["stt_ms","first_speak_ack_ms","ttft_ms"])
+            if (Number.isFinite(timing?.[k])) data[k] = timing[k];
+          break;
+        case "call.job": data = { name: label(job?.name), stage: label(job?.stage) }; break;
+        case "call.tool": data = { name: label(tool?.name), ok: tool?.ok === true }; break;
+        case "call.barge_in": data = { reason: label(reason) }; break;
+        case "user.speech_start":
+        case "call.error": data = {}; break;
+        default: return;
+      }
+      rows.push({ ms: now()-start, type, ...data });
+    },
+    finish(discard = false) {
+      closed = true;
+      if (discard || !rows.length) { rows.length = 0; return; }
+      const started = new Date(start).toISOString();
+      const file = { started, truncated: rows.length >= limit, events: rows.splice(0) };
+      return { name: "SparkLive-" + started.replace(/:/g,"-") + ".json", content: JSON.stringify(file, null, 2) };
+    }
+  };
 }
