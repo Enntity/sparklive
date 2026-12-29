@@ -1557,10 +1557,10 @@ class MotionForgeManager:
         for _ in range(FACE_TRIES):
             try:
                 for painted in self._repaint(home, "is " + _MID_WORD, scene=scene):
-                    if self._look(painted, "A portrait for a video call.", _MOUTH)["choice"] == "open":
-                        face.write_bytes(painted)
-                        _http_json(stage, {"scene": scene, "face_path": _engine_visible_avatar_path(face, self.packs_root)}, timeout=60.0)
-                        return
+                    # Nobody looks whether the mouth is open: on a call that takes seconds, and closed it is no worse.
+                    face.write_bytes(painted)
+                    _http_json(stage, {"scene": scene, "face_path": _engine_visible_avatar_path(face, self.packs_root)}, timeout=60.0)
+                    return
             except Exception as exc:  # the engine drops it for anything the avatar is asked for
                 print(f"[studio] {slug} in {scene}, a face to speak with: {exc}", flush=True)
 

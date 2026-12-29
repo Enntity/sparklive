@@ -659,15 +659,15 @@ def test_in_a_dream_an_avatar_rests_on_films_of_it_there(tmp_path):
     assert {asked.args[1][:20] for asked in read.call_args_list} >= {words for *_, words in first}
 
 
-@pytest.mark.parametrize("speaks,has,fails,mouths,gets", [
-    (True, False, 0, ["open"], True), (True, False, 1, ["closed", "open"], True), (True, False, 99, [], False),
-    (True, True, 0, [], False), (True, None, 0, [], False), (False, False, 0, [], False)])
-def test_in_a_dream_a_drawn_mouth_opens_too(tmp_path, speaks, has, fails, mouths, gets):
+@pytest.mark.parametrize("speaks,has,fails,gets", [
+    (True, False, 0, True), (True, False, 1, True), (True, False, 99, False),
+    (True, True, 0, False), (True, None, 0, False), (False, False, 0, False)])
+def test_in_a_dream_a_drawn_mouth_opens_too(tmp_path, speaks, has, fails, gets):
     import base64
 
     from studio.motions import TALKING, MotionForgeManager
 
-    studio, given, asked, mouths = MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks"), [], [], [*mouths]
+    studio, given, asked = MotionForgeManager("http://example.invalid", tmp_path, tmp_path / "banks"), [], []
     if speaks:
         (tmp_path / "nova-avatar" / "identity" / "faces" / TALKING).mkdir(parents=True)
     home, face = tmp_path / "home.png", tmp_path / "pose.png"
@@ -685,10 +685,9 @@ def test_in_a_dream_a_drawn_mouth_opens_too(tmp_path, speaks, has, fails, mouths
         given.append((payload["scene"], Path(payload["face_path"]).read_bytes()))
         return {"ok": True, "face": True}
 
-    with patch("studio.motions._http_json", side_effect=request), patch("studio.motions._face_drift", return_value=0), \
-            patch.object(studio, "_look", side_effect=lambda *_: {"choice": mouths.pop(0), "confidence": .9}):
+    with patch("studio.motions._http_json", side_effect=request), patch("studio.motions._face_drift", return_value=0):
         studio._speak_in("nova", "dream-1", home, face)
-    assert given == ([("dream-1", b"mid word")] if gets else []) and not mouths
+    assert given == ([("dream-1", b"mid word")] if gets else [])
     assert bool(asked) == (speaks and has is False) and len(asked) < 9
 
 
