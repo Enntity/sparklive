@@ -296,8 +296,9 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         self.registered: list[dict] = []
 
         async def mock_encode_anchor(req):
-            assert len(await req.read()) == 512 * 512 * 3
-            lat = base64.b64encode(b"\x01" * (128 * 5 * 16 * 16 * 2)).decode("ascii")
+            rgb = await req.read()
+            assert len(rgb) == 512 * 512 * 3
+            lat = base64.b64encode(rgb[:1] * (128 * 5 * 16 * 16 * 2)).decode("ascii")
             return web.json_response({"ok": True, "latent_b64": lat, "shape": [128, 5, 16, 16], "dtype": "BF16"})
 
         async def mock_register(req):
@@ -443,6 +444,65 @@ class MotionAndVideoInterfaceTests(AioHTTPTestCase):
         own = json.loads((self.packs_dir / "nova-avatar" / "manifest.json").read_text())["clips"]
         self.assertEqual([c["anchor_mood"] for c in own], ["soft", "soft"])
         self.assertEqual({s["id"] for s in STANDARD_MOTION_CATALOG if s.get("home")}, {"idle-soft", "idle-soft-b"})
+
+    async def _give_speech(self):
+        from studio.api import MOTION_MANAGER_KEY
+
+        return await asyncio.to_thread(self.app[MOTION_MANAGER_KEY].give_speech, "nova")
+
+    async def test_a_mouth_that_is_one_drawn_line_speaks_from_paintings_of_it_open(self):
+        from studio.builder import IDLE_MOODS, _read_safetensors
+        from studio.motions import FACES, find_standard_motion
+
+        bank, manifest = await self._build_nova_bank()
+        before = _read_safetensors(bank)
+        # The first painting kept the mouth shut, and nothing shows amusement in the middle of a word.
+        tries = [_png((30 + i, 9, 9)) for i in range(len(FACES) + 2 + 7)]
+        self.paintings = list(tries)
+        self.looks = ["line", "closed", "open", "open", *["closed"] * 8, *["open"] * 3]
+        self.assertTrue(await self._give_speech())
+        paints = [b for p, b in self.glitter_requests if p == "/v1/images/edits"]
+        self.assertEqual(len(paints), len(tries))
+        self.assertTrue(all("in the middle of saying a word" in b["prompt"] for b in paints))
+        self.assertIn("sad eyebrows", paints[2]["prompt"])
+        self.assertFalse(any("lips closed" in b["prompt"] or "lips pressed" in b["prompt"] or "{" in b["prompt"] for b in paints))
+        # Every mood has a face to speak with, and the one that could not be painted has the usual one.
+        after = _read_safetensors(bank)
+        faces = {k[5:]: v for k, v in after.items() if k.startswith("face.")}
+        self.assertEqual(set(faces), {"neutral", "warm", *FACES, *IDLE_MOODS})
+        self.assertEqual(faces["smile"], faces["neutral"])
+        self.assertNotEqual(faces["soft"], faces["neutral"])
+        # It rests as before.
+        self.assertEqual({k: v for k, v in after.items() if not k.startswith("face.")}, before)
+        kept = self.packs_dir / "nova-avatar" / "identity" / "faces" / "talking"
+        self.assertEqual({p.stem for p in kept.iterdir()}, {"neutral", *FACES} - {"smile"})
+        self.assertEqual((self.packs_dir / "nova-avatar" / "bank" / bank.name).read_bytes(), bank.read_bytes())
+
+        # Concerned, it rests with its lips together and speaks with them apart. No other mood is painted again.
+        self.paintings, self.looks = [_png((46, 9, 9))], ["soft"]
+        self.glitter_requests.clear()
+        await self._film("idle-soft")
+        self.assertEqual(len([1 for p, _ in self.glitter_requests if p == "/v1/images/edits"]), 1)
+        rests = _read_safetensors(bank)
+        self.assertEqual({k: v for k, v in rests.items() if k.startswith("face.")}, {f"face.{m}": v for m, v in faces.items()})
+        self.assertNotIn(rests["anchor.soft"], (faces["soft"], before["anchor.neutral"]))
+
+    async def test_lips_and_mouths_nobody_is_sure_of_are_left_alone(self):
+        bank, _ = await self._build_nova_bank()
+        before = bank.read_bytes()
+        for seen, sure in (("lips", 0.9), ("other", 0.9), ("line", 0.55)):
+            self.looks, self.sure = [seen], sure
+            self.assertFalse(await self._give_speech())
+        self.assertEqual(bank.read_bytes(), before)
+        self.assertFalse([1 for p, _ in self.glitter_requests if p == "/v1/images/edits"])
+
+    async def test_a_mouth_that_no_painting_opens_changes_nothing(self):
+        bank, _ = await self._build_nova_bank()
+        before = bank.read_bytes()
+        self.paintings, self.looks = [_png((30, 9, 9))] * 8, ["line", *["closed"] * 8]
+        with self.assertRaisesRegex(RuntimeError, "mouth open"):
+            await self._give_speech()
+        self.assertEqual(bank.read_bytes(), before)
 
     async def test_an_avatar_whose_concern_cannot_be_painted_goes_without(self):
         bank, manifest = await self._build_nova_bank()

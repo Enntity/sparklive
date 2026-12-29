@@ -93,7 +93,7 @@ class Calibration(unittest.TestCase):
             (root / "alex_wander_bank.safetensors").touch()
         with patch.object(builder, "compile_minimal_bank_via_glitter", face), patch.object(
             builder, "_http_json", return_value={"ok": True}
-        ):
+        ), patch("studio.motions.MotionForgeManager.give_speech", return_value=False):
             result = builder.build_avatar_pack(
                 name="Alex", packs_root=root, banks_dir=root, portrait_bytes=b"sample",
                 voice_wav_bytes=tone([160] * 12), voice_ref_text="A warm voice.", activate=True,
@@ -104,6 +104,32 @@ class Calibration(unittest.TestCase):
         self.assertEqual(set(manifest["calibration"]["moods"]), MOODS)
         self.assertEqual(profile(self.bank)[0] | profile(self.bank)[1], MOODS)
         self.assertEqual(json.loads(self.bank.read_bytes())["codes"], codes(88))
+
+    def test_a_new_portrait_gets_its_own_painted_faces_and_a_face_to_speak_with(self):
+        self.engine()
+        root, asked = self.bank.parent, []
+        faces = root / "alex-avatar/identity/faces"
+        faces.mkdir(parents=True)
+        (faces / "soft.png").write_bytes(b"somebody else")
+
+        def face(*a, **kw):
+            (root / "alex_wander_bank.safetensors").touch()
+
+        def speech(manager, slug):
+            asked.append((slug, faces.exists()))
+            raise RuntimeError("no painting showed the mouth open")
+
+        with patch.object(builder, "compile_minimal_bank_via_glitter", face), patch.object(
+            builder, "_http_json", return_value={"ok": True}
+        ), patch("studio.motions.MotionForgeManager.give_speech", speech):
+            result = builder.build_avatar_pack(
+                name="Alex", packs_root=root, banks_dir=root, portrait_bytes=b"sample",
+                voice_wav_bytes=tone([160] * 12), voice_ref_text="A warm voice.", activate=True,
+            )
+        self.assertEqual(asked, [("alex", False)])
+        self.assertTrue(result.activated)  # it still has a face and a voice
+        self.assertEqual(len(result.warnings), 1)
+        self.assertIn("own mouth", result.warnings[0])
 
     def test_transfer_wins_and_reloads_the_tested_codes(self):
         self.engine()

@@ -632,7 +632,7 @@ def add_bank_faces(glitter_url: str, banks_dir: Path, slug: str, faces: dict[str
     tensors, manifest = _read_safetensors(bank_path), _bank_manifest(banks_dir, slug)
     for mood, painted in faces.items():
         tensors[f"face.{mood}"] = _encode_anchor(glitter_url, _center_crop_rgb512(painted))
-        manifest.setdefault("idle_mood_families", {}).setdefault(mood, [mood, "warm"])
+        manifest.setdefault("idle_mood_families", {}).setdefault(mood, list(dict.fromkeys((mood, "warm"))))
     _save_bank(banks_dir, slug, tensors, manifest, {c["id"]: c for c in manifest.get("clips") or []})
 
 
@@ -655,7 +655,7 @@ def add_bank_clip(
     rest = not one_shot and bool(spec.get("is_base_idle"))
     chunks = shape[1] // 5  # the engine plays whole chunks: five latents, 24 frames
     if home := spec.get("home"):  # a mood that rests on its own face is somewhere else, not at the portrait
-        tensors[f"anchor.{home}"] = tensors[f"face.{home}"]
+        tensors[f"anchor.{home}"] = spec["home_face"]
         tensors[f"color.{home}"] = ("U8", [512, 512, 3], _center_crop_rgb512(spec["home_png"].read_bytes()))
         manifest["idle_mood_families"][home] = [home]
         manifest["anchors"] = sorted({*(manifest.get("anchors") or []), home})
@@ -1518,9 +1518,9 @@ def build_avatar_pack(
     bank_file = banks_dir / f"{slug}_wander_bank.safetensors"
     voice_ref_file = banks_dir / f"{slug}_voice_ref.json"
     compiler = _COMPILER
+    native_bank_ok = False
 
     if compile_bank:
-        native_bank_ok = False
         if pack_tier == "minimal":
             _emit("anchor", "Encoding neural face anchor (LTX-VAE)…", 22)
             try:
@@ -1530,6 +1530,7 @@ def build_avatar_pack(
                 native_bank_ok = True
                 for old in (pack_dir / "clips").glob("*.mp4"):
                     old.unlink()  # filmed for the bank this one replaces, which holds none of them
+                shutil.rmtree(pack_dir / "identity" / "faces", ignore_errors=True)  # painted for it, maybe of someone else
             except Exception as exc:
                 warnings.append(f"native encode_anchor fallback: {exc}")
 
@@ -1585,6 +1586,16 @@ def build_avatar_pack(
                 activated_live = True
         except Exception as exc:
             warnings.append(f"live register skipped: {exc}")
+
+    if registered_live and native_bank_ok:
+        from .motions import MotionForgeManager
+
+        _emit("speech", "Looking at how this face speaks…", 38)
+        try:
+            if MotionForgeManager(base, packs_root, banks_dir, source_mount=packs_root).give_speech(slug):
+                register_avatar_live(base, slug, banks_dir, switch_to=False)
+        except Exception as exc:
+            warnings.append(f"speaks with the portrait's own mouth: {exc}")
 
     # 6b. A rolled voice reads its main line again, in the voice it now has (see `reread_main_voice`),
     #     and that take, at the level every clip is kept at, is the voice the moods are made from.

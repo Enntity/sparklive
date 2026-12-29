@@ -36,6 +36,8 @@ from .source_pack import CLIP_SECTIONS, source_clips
 from .builder import (
     IDLE_MOODS,
     LISTENING_NOD,
+    _center_crop_rgb512,
+    _encode_anchor,
     _portrait_square,
     add_bank_clip,
     add_bank_faces,
@@ -144,21 +146,30 @@ def _listening_plan(takes):
     return _listening_direction(takes), fixed, False
 
 
-# How an avatar looks while it speaks in a mood: what the painter is told of its portrait, and what the
-# engine's eyes must then find in the painting. Named by its features: called "amused" or "pensive",
+# How an avatar looks while it speaks in a mood: what the painter is told of its portrait, with what its mouth does, and
+# what the engine's eyes must then find in the painting. Named by its features: called "amused" or "pensive",
 # a face with the same mouth is judged one way or the other by its eyebrows.
 FACES = {
-    "soft": ("is sad and worried for a friend: sad eyebrows, slanting up towards the middle, a creased forehead, "
-             "moist eyes, lips pressed together, not smiling", "Worried or sad, more than on the left"),
-    "smile": ("is amused: a warm closed-lip smile, cheeks lifted, a playful look in the eyes",
-              "The lips are closed in a smile"),
-    "amped": ("beams with delight: a wide open smile showing the upper teeth, cheeks lifted, eyes bright and "
-              "slightly narrowed by the smile", "A wide smile with the teeth showing"),
-    "curious": ("listens to a friend with pleased interest: eyebrows a little raised, bright eyes, lips just "
-                "parted with a hint of a smile", "The lips are parted a little, with a hint of a smile"),
-    "think": ("considers a hard question: relaxed eyebrows, lips closed and level, a serious and gentle look, no smile",
-              "A level mouth and level eyebrows: calm and serious"),
+    "soft": ("is sad and worried for a friend: sad eyebrows, slanting up towards the middle, a creased forehead, moist eyes, {}",
+             "lips pressed together, not smiling", "Worried or sad, more than on the left"),
+    "smile": ("is amused: {}, cheeks lifted, a playful look in the eyes",
+              "a warm closed-lip smile", "The lips are closed in a smile"),
+    "amped": ("beams with delight: {}, cheeks lifted, eyes bright and slightly narrowed by the smile",
+              "a wide open smile showing the upper teeth", "A wide smile with the teeth showing"),
+    "curious": ("listens to a friend with pleased interest: eyebrows a little raised, bright eyes, {}",
+                "lips just parted with a hint of a smile", "The lips are parted a little, with a hint of a smile"),
+    "think": ("considers a hard question: relaxed eyebrows, {}, a serious and gentle look, no smile",
+              "lips closed and level", "A level mouth and level eyebrows: calm and serious"),
 }
+# Speech is animated from a portrait, and a mouth that is one drawn line shows nothing to open: it stays a line. Such a
+# figure speaks from paintings of itself in the middle of a word. Lips are found and moved without that.
+_MID_WORD = ("in the middle of saying a word, the mouth a little open, the upper teeth and the dark inside of the mouth "
+             "showing between the lips")
+_LIPS = {"instructions": "How is the mouth of this figure drawn?", "criteria": {
+    "line": "As a thin line, without lips", "lips": "With lips that have a shape and a colour of their own",
+    "other": "It has no mouth, or a snout, a beak or a machine part"}}
+TALKING = "talking"  # where a pack keeps them, among its faces
+LINE_SURE = 0.7  # less sure than this are a panda's muzzle and a row of lights
 _FACE = ("Keep this exact close-up. The same person, hair, face markings, clothes, light and background. The head "
          "stays the same size, in the same place, facing the same way, eyes on the camera. Only the facial "
          "expression changes: the person now {}.")
@@ -1429,12 +1440,14 @@ class MotionForgeManager:
         portrait, faces = pack / "identity" / "home.png", pack / "identity" / "faces"
         if (faces / f"{needed}.png").is_file():
             return
+        speaks = (faces / TALKING).is_dir()  # it has faces to speak with, and only rests on this one
         found: dict[str, bytes] = {}
-        for mood, (words, _) in FACES.items():
-            for painted in self._repaint(portrait, words):
+        for mood in (needed,) if speaks else FACES:
+            words, lips, _ = FACES[mood]
+            for painted in self._repaint(portrait, words.format(lips)):
                 seen = self._look(_beside(portrait.read_bytes(), painted), "The same face twice on a video call. On the left as it usually is.", {
                     "instructions": "Which expression is on the face on the right?",
-                    "criteria": {name: looks for name, (_, looks) in FACES.items()}})
+                    "criteria": {name: looks for name, (_, _, looks) in FACES.items()}})
                 if seen["choice"] == mood and seen["confidence"] >= 0.8:
                     found[mood] = painted
                     break
@@ -1443,11 +1456,39 @@ class MotionForgeManager:
                 if mood == needed:
                     raise RuntimeError(f"no painting showed the '{mood}' face")
         with self._changing(slug):
-            add_bank_faces(self._base(), self.banks_dir, slug, found)
+            if not speaks:
+                add_bank_faces(self._base(), self.banks_dir, slug, found)
             faces.mkdir(parents=True, exist_ok=True)
             for mood, painted in found.items():
                 (faces / f"{mood}.png").write_bytes(painted)
             copy_bank_to_pack(pack, self.banks_dir, slug)
+
+    def give_speech(self, slug: str) -> bool:
+        """Paint the faces a figure with a line for a mouth speaks with, its usual one and one for each mood. A mood
+        that no painting shows is spoken with the usual one. False for a figure that needs none."""
+        pack = self._pack_dir(slug)
+        portrait, talking = pack / "identity" / "home.png", pack / "identity" / "faces" / TALKING
+        drawn = self._look(_png(_portrait_square(portrait.read_bytes())), "A portrait for a video call.", _LIPS)
+        if drawn["choice"] != "line" or drawn["confidence"] < LINE_SURE:
+            return False
+        found: dict[str, bytes] = {}
+        for mood, words in (("neutral", "is {}"), *((mood, words) for mood, (words, _, _) in FACES.items())):
+            for painted in self._repaint(portrait, words.format(_MID_WORD)):
+                if self._look(painted, "A portrait for a video call.", _MOUTH)["choice"] == "open":
+                    found[mood] = painted
+                    break
+            else:
+                print(f"[studio] {slug}: no painting of the '{mood}' face in the middle of a word", flush=True)
+                if mood == "neutral":
+                    raise RuntimeError("no painting showed the mouth open")
+        with self._changing(slug):
+            usual = dict.fromkeys(("neutral", "warm", *FACES, *IDLE_MOODS), found["neutral"])
+            add_bank_faces(self._base(), self.banks_dir, slug, {**usual, **found})
+            talking.mkdir(parents=True, exist_ok=True)
+            for mood, painted in found.items():
+                (talking / f"{mood}.png").write_bytes(painted)
+            copy_bank_to_pack(pack, self.banks_dir, slug)
+        return True
 
     def _repaint(self, portrait: Path, words: str, side: int = 512) -> Iterator[bytes]:
         """The portrait with another expression, for as long as there are tries. One whose head moved is left out."""
@@ -1504,7 +1545,7 @@ class MotionForgeManager:
 
     def _paint_lean(self, image_path: str, home: Path, which: int, mood: str, pose: Path, scene: str = "") -> bool:
         """Paint the portrait a moment later, in this mood, for a film to go through. Not every figure leans every way."""
-        face = FACES[mood][0] if mood in FACES else _AT_REST
+        face = FACES[mood][0].format(FACES[mood][1]) if mood in FACES else _AT_REST
         for lean in range(which, which + LEAN_TRIES):
             res = _http_json(f"{self._base()}/v1/images/edits", {
                 "prompt": _LEAN.format(_LEANS[lean % len(_LEANS)], face), "width": 512, "height": 512, "steps": 4 if scene else 8,
@@ -1866,6 +1907,8 @@ class MotionForgeManager:
                     dtype = str(res.get("latent_dtype") or "BF16")
                     shape = list(res["latent_shape"])
                     data = base64.b64decode(res["latent_b64"])
+                if home:
+                    spec = {**spec, "home_face": _encode_anchor(self._base(), _center_crop_rgb512(home_png.read_bytes()))}
                 add_bank_clip(
                     self.banks_dir,
                     slug,
