@@ -56,7 +56,7 @@ Read this first.
 ```bash
 git clone https://github.com/Enntity/sparklive.git && cd sparklive
 
-# 1. Build the two images on the Spark: the engine (Glitter 0.4.1) and the gateway
+# 1. Build the two images on the Spark: the engine (Glitter 0.4.2) and the gateway
 docker build -f deploy/Dockerfile.glitter -t sparklive-glitter:sm121 deploy
 docker build -f deploy/Dockerfile.gateway -t sparklive-gateway:latest .
 
