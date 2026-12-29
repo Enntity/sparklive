@@ -343,13 +343,19 @@ class OpenAISSEAdapter(BotAdapter):
             payload["tools"] = tools
             if tool_choice is not None:
                 payload["tool_choice"] = tool_choice
-        payload.update(self.default_extra_body)
-        if extra_body:
-            payload.update(extra_body)
+        plain = {**payload, **(extra_body or {})}
+        payload = {**payload, **self.default_extra_body, **(extra_body or {})}
 
         http = await self._http()
         try:
-            async with http.post(self._endpoint(), json=payload, headers=headers) as resp:
+            resp = await http.post(self._endpoint(), json=payload, headers=headers)
+            if resp.status in (400, 422) and payload != plain:
+                # It may not know the extra fields. Without them it answers, or says what is really wrong.
+                resp.release()
+                resp = await http.post(self._endpoint(), json=plain, headers=headers)
+                if resp.status == 200:
+                    self.default_extra_body = {}
+            async with resp:
                 if resp.status != 200:
                     err_body = (await resp.text())[:300]
                     yield BotEvent(kind="error", error=f"upstream HTTP {resp.status}: {err_body}")
@@ -1046,7 +1052,8 @@ def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http:/
         )
         if on_this_network(base_url) and str(cfg.get("reasoning_effort") or "off") == "off":
             # A self-hosted thinking model (Qwen3/Qwen4 on vLLM, SGLang, llama.cpp) thinks before its first word
-            # unless its chat template is told not to. A cloud API is sent nothing it may not know.
+            # unless its chat template is told not to. A cloud API is sent nothing it may not know, and a server
+            # here that turns the field down is asked again without it.
             adapter.default_extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
         return adapter
     if kind in ("anthropic", "claude", "claude-api", "claude_api"):
