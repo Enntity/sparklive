@@ -237,7 +237,8 @@ _MANNER_WAITS = (10.0, 60.0, 300.0)  # before the engine is asked again for a ma
 MOVES_ASKED = 6  # The engine turns down a longer question. With these, 240 characters of talk fit
 
 FOLLOW_EVERY_S = 2.0  # how often the face follows them. A reply waits for the look that takes
-LISTEN_EVERY_S = .06  # how often the caller's words so far are looked at
+LISTEN_EVERY_S = .4  # how often the caller's words so far are looked at,
+WORD_EVERY_S = .1  # and how often at most when a word ends, which is when there may be a new one
 SPEAK_AHEAD_S = .6  # how long before the end of a turn its first line is begun
 SCENE_ARRIVES = 12.0  # seconds a painted scene has before its story is told without it
 
@@ -469,6 +470,7 @@ class VoiceCallBridge:
         )
         self._partial_enabled = os.getenv("SPARKLIVE_INTERIM_STT", "1") == "1"
         self._partial_started = 0.
+        self._partial_spoken = 0
         self._listened_at = 0.
         self._heard = ""  # the mood the caller's words have so far
         self._pieces: dict[bytes, tuple[int, str]] = {}  # of a long story: how long each is, and what was said in it
@@ -634,7 +636,7 @@ class VoiceCallBridge:
         return now - self._audible_at < 0.6
 
     def _is_user_speaking(self) -> bool:
-        return self.fast_vad.in_turn or self.atd.in_turn
+        return self.fast_vad.holding or self.fast_vad.in_turn or self.atd.in_turn
 
     def _talks_over(self) -> bool:
         """The avatar has begun to talk over the caller. What they still say for a moment is no answer to it."""
@@ -2051,11 +2053,12 @@ class VoiceCallBridge:
         await self._handle_turn_events(events)
         if (self._partial_enabled and (self._direct_delivery() or self._early_call()) and self._call_owner is not None
                 and not playing and self.fast_vad.in_turn
-                and time.monotonic() - self._partial_started >= LISTEN_EVERY_S
+                and time.monotonic() - self._partial_started >= (WORD_EVERY_S if self.fast_vad.between_words else LISTEN_EVERY_S)
+                and self.fast_vad.spoken != self._partial_spoken
                 and (self._partial_task is None or self._partial_task.done())):
             sample = self.fast_vad.partial_audio()
             if sample:
-                self._partial_started = time.monotonic()
+                self._partial_started, self._partial_spoken = time.monotonic(), self.fast_vad.spoken
                 self._partial_task = self._track_aux(self._keep_up(self._call_owner, sample))
 
     async def _keep_up(self, ws, sample):
@@ -3778,6 +3781,8 @@ def mount_bridge_routes(
                         await ws.send_json(wire_event(ws, {"type": "call.receipt", "op": op, **result}))
                     elif mtype == "call.mind" and caller:
                         caller.heard(data.get("frame"))
+                    elif mtype == "caller.turn" and bridge._call_owner is ws:  # from a caller that knows when it is done, such as another avatar
+                        bridge.fast_vad.holding = data.get("open") is True
                     elif mtype == "call.canvas":
                         await bridge._canvas_heard(data.get("canvas"))
                     elif mtype == "user.text":

@@ -97,6 +97,7 @@ class HybridFastVAD:
         self.clause_pause_frames = max(0, min(1000, clause_pause_ms)) // frame_ms
         self.unfinished_pause_frames = max(0, min(5000, unfinished_pause_ms)) // frame_ms
         self._waits = False  # this pause is in the middle of a sentence
+        self.holding = False  # the caller says so itself: it has more to say, however long it is quiet
         self.resume_onset_frames = max(1, int(resume_onset_frames))
         self.max_frames = int(max_utterance_s * 1000 / frame_ms)
         self.adaptive_floor = adaptive_floor
@@ -128,10 +129,18 @@ class HybridFastVAD:
     def eager_pending(self) -> bool:
         return self._eager_pending
 
+    @property
+    def between_words(self) -> bool:
+        """The caller has not made a sound for a moment."""
+        return self._active and self._silence_run * self.frame_ms >= 40
+
+    @property
+    def spoken(self) -> int:
+        """How long the utterance is, in frames, up to its last sound."""
+        return len(self._utt_frames) - self._silence_run if self._active else 0
+
     def partial_audio(self) -> bytes:
-        if self._active and not self._silence_run and not self._eager_pending:
-            return b"".join(self._utt_frames)
-        return b""
+        return b"".join(self._utt_frames) if self._active and not self._eager_pending else b""
 
     def _ends_after(self) -> int:
         # A pause after a long clause can sound like the end of a request. Let STT and the speculative
@@ -183,6 +192,7 @@ class HybridFastVAD:
 
     def reset(self) -> None:
         self._residual.clear()
+        self.holding = False
         self._pre_roll.clear()
         self._recent.clear()
         self._sound_frames = 0
@@ -292,8 +302,9 @@ class HybridFastVAD:
                             )
                 else:
                     self._resume_run = 0
-                    self._silence_run += 1
-                    if not self._eager_pending and self._silence_run == self.eager_hangover_frames:
+                    if not self.holding or self._silence_run < self.eager_hangover_frames - 1:
+                        self._silence_run += 1
+                    if not self.holding and not self._eager_pending and self._silence_run == self.eager_hangover_frames:
                         self._eager_pending = True
                         self._waits = False
                         self._speech_since_eager = False

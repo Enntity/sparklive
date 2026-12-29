@@ -2310,6 +2310,38 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertEqual([call["text"] for call in self.commit_staged_calls], ["A raincoat?"])
         self.assertEqual([call["text"] for call in self.spoken_calls], ["Do it."])
 
+    async def test_a_look_waits_for_a_word_to_end(self):
+        """Each look takes the chip, and each new word one begins a reply. Between looks nothing is lost: the next hears all."""
+        self._listen_closely(*(f"word {n}" for n in range(9)))
+        looks = []
+        self.bridge._keep_up = lambda ws, sample: asyncio.sleep(0, looks.append(len(sample)))
+        hear = lambda pcm: self.bridge.ingest_mic_pcm16k(pcm, owner=self.bridge._call_owner)
+        await hear(make_sine(220, .2))
+        self.assertEqual(len(looks), 0)
+        self.bridge._partial_started = time.monotonic() - .2
+        await hear(make_sine(220, .1))
+        self.assertEqual(len(looks), 0)  # in the middle of a word
+        await hear(make_silence(.04))
+        await asyncio.sleep(.01)
+        self.assertEqual(len(looks), 1)
+        self.bridge._partial_started = 0
+        await hear(make_silence(.02))
+        await asyncio.sleep(.01)
+        self.assertEqual(len(looks), 1)  # nothing was said since
+        await hear(make_sine(220, .1))
+        await asyncio.sleep(.01)
+        self.assertEqual(len(looks), 2)  # somebody who does not pause is looked at too
+        self.assertGreater(looks[1], looks[0])
+
+    async def test_a_caller_that_says_when_it_is_done_may_be_quiet_until_then(self):
+        vad = self.bridge.fast_vad
+        vad.push_pcm(make_sine(220, .3))
+        vad.holding = True
+        self.assertFalse(vad.push_pcm(make_silence(2)))
+        self.assertTrue(vad.in_turn)
+        vad.holding = False
+        self.assertEqual([e.kind for e in vad.push_pcm(make_silence(1))], ["eager_end", "turn_end"])
+
     async def test_words_heard_once_are_not_unheard(self):
         self._listen_closely("It was about money.", "It was about", "It was about mon", "It was about mo ney")
         for _ in range(3):
