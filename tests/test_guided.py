@@ -676,7 +676,7 @@ def test_in_a_dream_a_drawn_mouth_opens_too(tmp_path, speaks, has, fails, mouths
     def request(url, payload=None, timeout=None):
         if url.endswith("/v1/images/edits"):
             asked.append(payload)
-            assert payload["scene"] == "dream-1" and payload["image_path"] == str(home)
+            assert payload["scene"] == "dream-1" and payload["now"] and payload["image_path"] == str(home)
             if len(asked) <= fails:
                 raise RuntimeError("it made way for another picture or film")
             return {"data": [{"b64_json": base64.b64encode(b"mid word").decode()}]}

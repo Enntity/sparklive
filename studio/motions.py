@@ -1496,7 +1496,8 @@ class MotionForgeManager:
         """The portrait with another expression, for as long as there are tries. One whose head moved is left out."""
         for _ in range(FACE_TRIES):
             res = _http_json(f"{self._base()}/v1/images/edits", {
-                "prompt": _FACE.format(words), "width": side, "height": side, "steps": 4 if scene else 8, "scene": scene,
+                "prompt": _FACE.format(words), "width": side, "height": side, "steps": 4 if scene else 8,
+                "scene": scene, "now": bool(scene),  # it is about to speak there
                 "image_path": _engine_visible_avatar_path(portrait, self.packs_root),
                 "seed": random.SystemRandom().randint(1, 2_147_483_646), "response_format": "b64_json"}, timeout=120.0)
             painted = base64.b64decode(res["data"][0]["b64_json"])

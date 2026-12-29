@@ -113,7 +113,7 @@ The checks assume a centered portrait at Studio’s 25 fps. Movement is measured
 
 **A home with its eyes open.** The home portrait is a frame of a first listening take, the one nearest to the picture you gave. If it was caught in a blink, Studio films another take.
 
-**A dream is a new picture.** So a drawn figure gets a face to speak with there too, a few seconds after the dream begins. It is kept with the dream.
+**A dream is a new picture.** So a drawn figure gets a face to speak with there too, as the dream begins. It is kept with the dream.
 
 **A face to speak with.** The engine animates speech from a portrait. Lips it finds and moves. A mouth that is one drawn line, as in anime and flat cartoons, shows it nothing to open, and mostly stays a line. So while it builds, the studio asks the engine how the mouth is drawn. A figure with a line for a mouth is painted in the middle of a word, once as it usually looks and once for each mood, and speaks from those paintings (`face.<mood>` in the bank, `identity/faces/talking/` in the pack). It still rests on its own portrait. Figures with lips are left as they are: on them it makes no difference worth having. If no painting works the avatar speaks from its portrait, and the build says so in `warnings`.
 
