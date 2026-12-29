@@ -198,6 +198,9 @@ def test_a_take_that_strays_is_filmed_again(tmp_path, strays):
             write_movie(path, [255 - image if len(seeds) <= strays else image + 3] * 48)
             return {"free_frames": 33, "seed": seed}
 
+        def blinks(self, portrait, frame):
+            return False
+
     find = lambda: film_reference(Manager(), tmp_path / "take", source, image[:, :, ::-1], 7)
     if strays < TAKES:
         assert find()[1]["seed"] == 8 and seeds == [7, 8]
@@ -205,6 +208,54 @@ def test_a_take_that_strays_is_filmed_again(tmp_path, strays):
         with pytest.raises(ValueError, match="No sharp interior frame"):
             find()
         assert seeds == [7, 8, 9]
+
+
+@pytest.mark.parametrize("sees,blinks,looked", [
+    (["closed", "open"], True, 2), (["closed", "closed"], False, 2), (["open"], False, 1), ([], False, 0)])
+def test_a_home_frame_caught_in_a_blink_is_not_kept(tmp_path, sees, blinks, looked):
+    from studio.guided.reference import film_reference
+
+    image, seeds, asked = pattern(), [], []
+    source = tmp_path / "input.png"
+    Image.fromarray(image).save(source)
+    manager = MotionForgeManager("http://example.invalid", tmp_path, tmp_path)
+
+    def look(png, what, question):
+        asked.append(png)
+        if not sees:
+            raise RuntimeError("no eyes on this engine")
+        return {"choice": sees[len(asked) - 1] if len(asked) <= len(sees) else "open", "confidence": 0.9}
+
+    def film(home, path, seed, **kwargs):
+        seeds.append(seed)
+        write_movie(path, [image + 3] * 48)
+        return {"free_frames": 33, "seed": seed}
+
+    with patch.object(manager, "_look", look), patch.object(manager, "film_source_motion", film):
+        assert film_reference(manager, tmp_path / "take", source, image[:, :, ::-1], 7)[1]["seed"] == (8 if blinks else 7)
+    assert seeds == ([7, 8] if blinks else [7])
+    assert len(asked) == max(1, looked + blinks)
+
+
+@pytest.mark.parametrize("last_strays", [False, True])
+def test_eyes_that_look_closed_in_every_take_do_not_stop_the_build(tmp_path, last_strays):
+    from studio.guided.reference import TAKES, film_reference
+
+    image, seeds = pattern(), []
+    source = tmp_path / "input.png"
+    Image.fromarray(image).save(source)
+
+    class Manager:
+        def film_source_motion(self, home, path, seed, **kwargs):
+            seeds.append(seed)
+            write_movie(path, [255 - image if last_strays and len(seeds) == TAKES else image + 3] * 48)
+            return {"free_frames": 33, "seed": seed}
+
+        def blinks(self, portrait, frame):
+            return True
+
+    assert film_reference(Manager(), tmp_path / "take", source, image[:, :, ::-1], 7)[1]["seed"] == 7
+    assert seeds == [7, 8, 9]
 
 
 @pytest.mark.parametrize("mouths", [["closed"], ["open", "open", "closed"]])
@@ -229,6 +280,8 @@ def test_browser_uses_selected_pixels_on_shared_mount(tmp_path, monkeypatch, mou
         if url.endswith("/health"):
             return caps
         if url.endswith("/v1/systemone"):
+            if "eyes" in payload["questions"]["shows"]["instructions"]:
+                return {"answers": {"shows": {"choice": "open", "confidence": 0.9}}}
             return {"answers": {"shows": {"choice": mouths.pop(0), "confidence": 0.9}}}
         if url.endswith("/v1/images/edits"):  # a laughing portrait is painted at rest, and looked at again
             assert payload["image_path"].startswith("/engine/ava-avatar/identity/") and "lips closed" in payload["prompt"]

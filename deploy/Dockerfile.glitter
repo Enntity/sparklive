@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libx264
 
 ARG GLITTER_REPO=https://github.com/Enntity/glitter.git
-ARG GLITTER_REF=v0.4.1
+ARG GLITTER_REF=v0.4.2
 WORKDIR /src
 RUN git clone --depth 1 --branch "${GLITTER_REF}" "${GLITTER_REPO}" glitter \
     && cmake -S /src/glitter -B /src/glitter/build -G Ninja \
