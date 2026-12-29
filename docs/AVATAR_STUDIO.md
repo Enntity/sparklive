@@ -3,7 +3,7 @@
 
 SparkLive builds a new live 25 fps voice + video avatar from a face and a voice, on the box, with no cloud service. Build time depends on the hardware and installed models. Much of it goes into filming the avatar's idle and gesture clips.
 
-In the browser the studio is four steps in one room: **Face** (describe someone or drop a photo), **Voice** (pick, roll again, or record your own by reading a line aloud), **Mind** (the name, manner and brain this face is for; see `docs/CONNECTING_BOTS.md`), and **Meet**, which builds the avatar, films the core idle and gesture clips from the portrait when a motion model is loaded, and turns the page into the call. More clips can be made from the ✦ drawer during a call. Making a clip there shows the sentence it is filmed from, to keep or rewrite, and a clip the studio made can be deleted. Describe a person, an animal, a puppet or anything else, in any language and style. The engine's mind makes a portrait for a call out of it, a little different for each of the three. A person is a photo unless you say otherwise. The tiers below describe what is built and the command-line equivalents.
+In the browser the studio is four steps in one room: **Face** (describe someone or drop a photo), **Voice** (pick, roll again, record your own by reading a line aloud, or upload a recording), **Mind** (the name, manner and brain this face is for; see `docs/CONNECTING_BOTS.md`), and **Meet**, which builds the avatar, films the core idle and gesture clips from the portrait when a motion model is loaded, and turns the page into the call. More clips can be made from the ✦ drawer during a call. Making a clip there shows the sentence it is filmed from, to keep or rewrite, and a clip the studio made can be deleted. Describe a person, an animal, a puppet or anything else, in any language and style. The engine's mind makes a portrait for a call out of it, a little different for each of the three. A person is a photo unless you say otherwise. The tiers below describe what is built and the command-line equivalents.
 
 ---
 
@@ -39,7 +39,7 @@ Provide either your own assets or let Glitter generate them on-demand:
    - Upload any clear, front-facing head-and-shoulders photo (PNG/JPG), **or**
    - Enter a portrait description in **Avatar Studio (`/studio`)** to generate one locally with the engine's image model, loaded on demand (Qwen-Image-2.1-Turbo in our stack; a `flux2-klein-4b` pack works too).
 2. **Voice Seed (`voice/reference.wav`)**:
-   - Upload a clean 5–15 second WAV clip + its transcript, **or**
+   - Upload a recording of one person speaking for 5 to 25 seconds, without music. The page takes any audio file the browser can play and needs no transcript: the engine hears the words itself. The API and the command line take a WAV. **Or**
    - Click **Roll New Voice Seed** to mint fresh synthetic 44.1 kHz voices locally via Drama 3 until you find one you like.
 3. **Calibrate the voice**
    - Studio keeps the main voice as `warm`. It auditions five moods on new lines and saves the results in the pack. This runs during the build by default. Set `mint_registers` to `false` to skip it.
@@ -153,6 +153,8 @@ A recorded voice is encoded by the engine too (`POST /v1/audio/encode`: a WAV in
   --activate
 ```
 
+An avatar speaks every line from its main reference, with its moods as directions. If its five mood recordings should carry the moods instead, set `"mood_clips": true` under `delivery` in its `<slug>_voice_ref.json`. Mira does: her moods differ more that way. Listen for the speaker changing between moods before you keep it.
+
 For an existing registered avatar, run this on the engine host while the stage is idle. Point `--bank` at the current installed bank in the shared banks directory. The new output directory gets auditions, a portable voice folder and the proposed bank. The command restores the original engine registration after the auditions. It leaves the installed files untouched.
 
 ```bash
@@ -200,6 +202,16 @@ When a pack has no manner, the engine's mind writes one from the persona, once, 
 ### Who can ask for a gesture
 
 Every kind of mind can ask: the built-in one and cloud models with a `gesture` tool, a Runtime or agent with `assistant.direct`. An avatar with a Runtime can also say on the call that a gesture it learned is not like it, and it is deleted, even while it is still being filmed. This needs LTX-2.5 on the engine. Without it, the avatar only has the gestures in its pack.
+
+## Filming a whole pack offline
+
+`tools/film_pack.py` films every standard clip of an avatar with nobody waiting: three takes each, the faulty ones thrown out by measurement and the best of the rest picked by the engine's scorer. The words it uses, and why each one is there, are in `studio/film_kit.py`. This is how Vela was filmed.
+
+```bash
+python3 tools/film_pack.py avatar.json out/ --engine http://127.0.0.1:8791
+```
+
+It writes MP4 files, not a pack: put the ones you like in a [source manifest](#source-manifest) and compile it. It needs an LTX-2.5 pack with a second, 8-bit set of weights (`finisher_glit`), which is not published. Without it, use the studio in the page.
 
 ## Tier 1 — Local Motion Upgrade (~3–5 minutes, 100% local)
 

@@ -147,7 +147,7 @@ def main() -> int:
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     args.add_argument("avatar", type=Path)
     args.add_argument("out", type=Path)
-    args.add_argument("--engine", default="http://127.0.0.1:8793")
+    args.add_argument("--engine", default="http://127.0.0.1:8791")
     args.add_argument("--judge", default="", help="the engine that describes and judges, when it is another one")
     args.add_argument("--only", default="", help="clips to film, with commas between")
     args.add_argument("--takes", type=int, default=3, help="takes in a round")

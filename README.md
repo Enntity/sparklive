@@ -7,27 +7,32 @@
 
 SparkLive gives any AI a face and a voice you can call from a browser. Make an avatar in the web studio (a face, a voice, a mind), then talk to it. The mind is your choice: a model on the box, any cloud model with your key, your own agent, or an Enntity Runtime entity.
 
-## Try Mira with Runtime Lite
+**This is SparkLive 1.0.** A new install comes with two avatars to call, **[Vela](https://huggingface.co/Enntity/SparkLive-Starter-Vela)** and **[Mira](https://huggingface.co/Enntity/SparkLive-Starter-Mira)**, a mind that runs on the box, and the studio to make your own from a sentence or a photo.
 
-[Download the complete Linux ARM64 preview](https://github.com/Enntity/sparklive/releases/download/v0.5.0-rc.1/sparklive-mira-0.5.0-rc.1-linux-arm64.tar.gz) · [Setup and conversation prompts](docs/MIRA_DEMO.md) · [Standalone Lite](https://github.com/Enntity/enntity-runtime-lite/releases/tag/v0.4.1)
+## What is new in 1.0
 
-Talk to Mira while she makes a poster. Ask her to change one detail, then have her use Python to sample the colors. This research preview ships with the matching native Glitter build, a calibrated Mira pack and Runtime Lite 0.4.1. Five model packs download separately (about 81 GB). It targets a 128 GB RTX Spark with a 96 GiB GPU allocation. Use the release archive for this call. The standard Compose profiles below have different dependencies.
-
-Current source builds require [registered runtime calls](docs/REGISTERED_CALLS.md). The preview archive above includes its original matching runtime.
+- **Someone to talk to at once.** Vela and Mira think with the model on the box, through [Runtime Lite](https://github.com/Enntity/enntity-runtime-lite), which is now in the gateway image. No API key, no registration.
+- **She keeps up.** A reply is prepared while you are still finishing your sentence. You can cut in at any time, she can speak up in a lull, and a pause in the middle of a sentence is not taken for its end.
+- **She sees you, and herself.** Turn on the camera in a call and ask what she sees. Ask what she is wearing and she looks.
+- **She moves by herself.** Gestures fit the conversation. Ask for one she does not have and she films it while you wait. She can also dream: be somewhere else, or show you a place.
+- **A canvas beside her picture** for notes, drawings, pages, pictures and code. [docs/CANVAS.md](docs/CANVAS.md)
+- **A sharper picture.** A small network of our own doubles each frame to 1024 × 1024 in about a millisecond.
+- **She hears 40 locales**, with NVIDIA Nemotron ASR.
+- **Better avatars from scratch.** *Make it real* turns a drawn or rendered portrait into a photograph, a voice can be uploaded as well as recorded or rolled, and every clip is measured, looked at by the scorer and filmed again when it fails.
 
 ## What you get
 
 - **Engine ([Glitter](https://github.com/Enntity/glitter), `:8791`)**: one process holds every model.
   - **Voice**: Drama 3, 44.1 kHz, six voice registers per avatar (`warm`, `curious`, `playful`, `excited`, `soft`, `thoughtful`) and inline cues such as `[laughs]` and `[whispering]`.
-  - **Video**: FlashHead 1.3B at 25 fps, lip-synced to the voice. At rest the avatar plays short filmed clips of itself, never a held photograph.
-  - **Ears**: Parakeet 0.6B speech recognition, with pitch, loudness and pace measured on the CPU alongside it.
+  - **Video**: FlashHead 1.3B at 25 fps, lip-synced to the voice, and enlarged from 512 to 1024 pixels by a small network. At rest the avatar plays short filmed clips of itself, never a held photograph.
+  - **Ears**: Nemotron 3.5 ASR 0.6B speech recognition in 40 locales, with pitch, loudness and pace measured on the CPU alongside it.
   - **Delivery** uses Q4 Bank 2 for mood and energy on the local Qwen4 profiles. Runtime Lite streams the model's words directly. If the autonomic decision arrives late, the staged voice stays unchanged. The bridge still accepts explicit cues from connected bots.
   - **Avatar building**: LTX-2.5 films each new avatar's idle and gesture clips, and Qwen-Image draws portraits. Both load when needed and unload afterwards.
 - **Gateway (`gateway/webrtc_gateway.py`, `:8790`)**: WebRTC to the browser (H.264 and Opus down, microphone up on one connection, so the browser's echo cancellation works) and paired audio+video WebSocket frames for native apps.
 - **Voice-Call Bridge (`bridge/`)**: turn-taking, barge-in, sentence-by-sentence speech, and the choice of voice register and expression for each line, so any streaming text model can hold a spoken conversation.
 - **A mind per avatar (`bridge/minds.py`, `/v1/mind/*`)**: each avatar has a name, a short description of who they are, and a brain.
   - **Direct model**: one streaming call per turn. Pick a provider (Anthropic, OpenAI, Google Gemini, Groq, OpenRouter, DeepSeek, Ollama, any OpenAI-compatible endpoint, or the model on this Spark), add your key, choose a model. The avatar knows its name and manner and holds a conversation, and that is all it is.
-  - **Runtime Lite** runs a local agent for the duration of a call. The [Mira demo](docs/MIRA_DEMO.md) includes it with optional Docker project tools and explicit saved notes.
+  - **Runtime Lite**: what answers when the mind is the model on this Spark. A small local agent that lives for one call: gestures, dreams, the canvas and the camera, and, in the page on the box itself (`localhost` or an SSH tunnel), web search and pictures. It remembers nothing after the call unless you [turn that on](docs/REGISTERED_CALLS.md#runtime-lite).
   - **Enntity Runtime**: hands the turn to a connected Enntity Runtime entity, which brings its own identity, memory and body language. SparkLive gives it the face and voice. The runtime is not public yet.
   - **Your own agent**: choose Claude Code or Codex in the same list. The panel shows the one command to run where that agent is signed in, and turns green when it has attached and answered. Any other program can speak over the agent WebSocket (`/ws/agent`). See [docs/CONNECTING_BOTS.md](docs/CONNECTING_BOTS.md).
 - **The canvas**: a second feed beside the avatar's picture, which the avatar controls by itself: notes, drawings, pages, pictures, clips, documents and links, next to it, on the whole stage, or in its own video. One standard for every mind and client: [docs/CANVAS.md](docs/CANVAS.md).
@@ -36,10 +41,10 @@ Current source builds require [registered runtime calls](docs/REGISTERED_CALLS.m
 
 ## Before you start
 
-This is SparkLive 0.5.0-rc.1. The web studio and the one-command install arrived in 0.4.0, so it is young software: read this first.
+Read this first.
 
-- **Hardware**: one NVIDIA DGX Spark (GB10, 128 GB unified memory), with Docker and the NVIDIA container runtime. The default profile holds about 43 GiB of GPU memory at rest and 61 GiB at its peak while an avatar is being built; the [profiles](#profiles) table has the others, including one sized for a 64 GB box.
-- **Models install as packs, each under its own license.** `./bin/sparklive install` fetches every model a profile needs from Hugging Face, checks each file against its checksum, and adds a starter avatar. See [Models and licenses](#models-and-licenses) for what each allows: the video pack and the portrait pack are for research use only.
+- **Hardware**: one NVIDIA DGX Spark (GB10, 128 GB unified memory) or an RTX Spark computer (under Windows: in WSL), with Docker and the NVIDIA container runtime. The default profile holds about 67 GiB of GPU memory at rest and 81 GiB at its peak while an avatar is being built; the [profiles](#profiles) table has the others, including smaller ones. Allow about 150 GB of disk: 104 GB of models and the engine image.
+- **Models install as packs, each under its own license.** `./bin/sparklive install` fetches every model a profile needs from Hugging Face, checks each file against its checksum, and adds the two starter avatars. See [Models and licenses](#models-and-licenses) for what each allows: the video pack and the portrait pack are for research use only.
 - **No access control.** The gateway and the engine have no authentication and listen on every network interface. Anyone who can reach ports `8790`, `8443` and `8791` can call your avatars, make and change them, and spend the API keys you saved. Keep the box on a network you trust, or put your own authenticated proxy in front.
 - **Keys** you save in the studio are stored on the box in the state folder, in a file only its owner can read. They are never sent back to the browser.
 
@@ -48,7 +53,7 @@ This is SparkLive 0.5.0-rc.1. The web studio and the one-command install arrived
 ```bash
 git clone https://github.com/Enntity/sparklive.git && cd sparklive
 
-# 1. Build the two images on the Spark: the engine (from Enntity/glitter main) and the gateway
+# 1. Build the two images on the Spark: the engine (Glitter 0.4.0) and the gateway
 docker build -f deploy/Dockerfile.glitter -t sparklive-glitter:sm121 deploy
 docker build -f deploy/Dockerfile.gateway -t sparklive-gateway:latest .
 
@@ -56,7 +61,8 @@ docker build -f deploy/Dockerfile.gateway -t sparklive-gateway:latest .
 #    and the page is also served over HTTPS on port 8443
 cp deploy/.env.example deploy/.env
 
-# 3. Fetch the model packs (about 77 GB for the default profile) and Mira, the starter avatar
+# 3. Fetch the model packs (about 104 GB for the default profile), Vela and Mira.
+#    On a 128 GB RTX Spark: --profile rtx-96g, here and for `up`
 ./bin/sparklive install
 
 # 4. Start the engine and the gateway
@@ -67,10 +73,10 @@ cp deploy/.env.example deploy/.env
 
 `up` prints where to go next. On the Spark itself open **`http://localhost:8790`**; from another computer open **`https://<your-spark>:8443`** (see [Talking from another computer](#talking-from-another-computer)).
 
-The first screen is "Who are you calling?", with Mira, the starter avatar, already there. On the default `presence` profile (and `single-box`, `rtx-96g`, `rtx-64g`), Qwen4-35B-A3B runs on the box for both conversation and Bank-2 autonomic reactions, so she answers with no API key; you can still click her to swap to Claude, OpenAI, or an Enntity Runtime. On `compact` and `rtx-32g` she is marked "Needs a mind" until you pick a provider. Making your own avatar is four steps:
+The first screen is "Who are you calling?", with Vela and Mira already there. On the default `presence` profile (and `single-box`, `rtx-96g`, `rtx-64g`), Qwen4-35B-A3B runs on the box for both conversation and Bank-2 autonomic reactions, so they answer with no API key; you can still give either one Claude, OpenAI or an agent of your own as its mind. On `compact` and `rtx-32g` they are marked "Needs a mind" until you pick a provider. Making your own avatar is four steps:
 
-1. **Face**: describe a person, a creature or a cartoon in your own words, or drop a photo.
-2. **Voice**: pick one of three voices rolled to suit the face, roll again in another style, or record your own by reading a line aloud. Only record a voice that is yours, or that you have consent to use.
+1. **Face**: describe a person, a creature or a cartoon in your own words, or drop a photo. **Make it real** turns a drawing into a photograph of the same character.
+2. **Voice**: pick one of three voices rolled to suit the face, roll again in another style, record your own by reading a line aloud, or upload a recording: any audio file with one person speaking for 5 to 25 seconds. Only use a voice that is yours, or that you have consent to use.
 3. **Mind**: a name, a manner, and the brain behind it. The panel shows how long the model takes to say its first word.
 4. **Meet**: the avatar is built, the engine films its idle and gesture clips from the portrait (each plays as it lands), and the page becomes the call. Talk, or type.
 
@@ -97,27 +103,27 @@ Port `8790` stays plain HTTP for the box itself, native apps and the command lin
 | `compact` | Voice, video, ears, on-demand Image 2.1 & LTX 2.5 | Off the box | 60 GB | 26 / 43 GiB |
 | `single-box` | Everything in `presence`, plus `qwen3-embedding-4b` (128 GB DGX Spark, zero tradeoffs) | On the box ("This Spark" in the Mind panel), or any of the others | 107 GB | ~75 / ~88 GiB |
 | `rtx-96g` | Voice, video, ears, Qwen4-35B-A3B (resident PLE + Bank-2 `/v1/systemone`), Image 2.1 & LTX 2.5 all loaded, for new gestures and scenes in seconds; on-demand embeddings (128 GB RTX Spark / 96 GiB GPU max) | On the box | 107 GB | ~92 / ~92 GiB |
-| `rtx-64g` | Voice, video, ears, Qwen4-35B-A3B (parallel mmap PLE + Bank-2 `/v1/systemone`), on-demand Image 2.1 (64 GB RTX Spark; drops LTX 2.5) | On the box | 76 GB | ~48–52 / ~54–58 GiB |
-| `rtx-32g` | Voice, video, ears, HybridFastVAD, on-demand Image 2.1 (32 GB RTX Spark; offloads mind & drops LTX 2.5) | Off the box (or smaller local model) | 35 GB | ~23 / ~29 GiB |
+| `rtx-64g` | Voice, video, ears, Qwen4-35B-A3B (parallel mmap PLE + Bank-2 `/v1/systemone`), on-demand Image 2.1 (64 GB RTX Spark; drops LTX 2.5) | On the box | 81 GB | ~48–52 / ~54–58 GiB |
+| `rtx-32g` | Voice, video, ears, HybridFastVAD, on-demand Image 2.1 (32 GB RTX Spark; offloads mind & drops LTX 2.5) | Off the box (or smaller local model) | 37 GB | ~23 / ~29 GiB |
 | `avatar-only` | Voice and video, for avatars you bring yourself | Yours, over the API | 22 GB | 25 GiB (builds no avatars) |
 
 Measured on a 128 GB DGX Spark. `single-box` needs one; it also reaches 97 GiB for a minute as it loads. `compact` and `avatar-only` are sized for a 64 GB box, but we have only run them on a Spark, and the packs' TensorRT engines are built for the Spark's GB10 with TensorRT 10.13: another GPU needs them rebuilt.
 
-Changing profile later is `install --profile <name>` again: packs already on disk are checked, not fetched twice. `--no-starter` leaves Mira out.
+Changing profile later is `install --profile <name>` again: packs already on disk are checked, not fetched twice. `--no-starter` leaves Vela and Mira out.
 
 ### Updating
 
 ```bash
 git pull
-docker build --no-cache -f deploy/Dockerfile.glitter -t sparklive-glitter:sm121 deploy
+docker build -f deploy/Dockerfile.glitter -t sparklive-glitter:sm121 deploy
 docker build -f deploy/Dockerfile.gateway -t sparklive-gateway:latest .
 ./bin/sparklive install --no-starter
 ./bin/sparklive up
 ```
 
-`--no-cache` makes the engine image fetch the current engine. `install` checks the packs already on disk and fetches only what changed, and `--no-starter` leaves the Mira you have alone. Your avatars, minds and keys are kept; the engine restarts, so calls in progress end.
+Each release names the engine it runs on, so a rebuild fetches a new one only when there is one. `install` checks the packs already on disk and fetches only what changed, and `--no-starter` leaves the starter avatars you have alone. From 0.4 the ears and the upscaler are new packs, so `install` is needed before `up`. Your avatars, minds and keys are kept; the engine restarts, so calls in progress end.
 
-To take a newer Mira instead, leave `--no-starter` off. The engine reads each avatar from its own copy of her files: if nobody changed Mira on this box, that copy is replaced with the new one, and if somebody did (a new voice, a filmed clip) it is kept, so there `--no-starter` is the right choice. A box that has only ever run 0.4.2 or earlier kept no note of the Mira it was given: there, update as above first, open the page once, then run `./bin/sparklive install` and reload the page.
+To take the new Mira, and Vela, leave `--no-starter` off. The engine reads each avatar from its own copy of her files: if nobody changed Mira on this box, that copy is replaced with the new one, and if somebody did (a new voice, a filmed clip) it is kept, so there `--no-starter` is the right choice. A box that has only ever run 0.4.2 or earlier kept no note of the Mira it was given: there, update as above first, open the page once, then run `./bin/sparklive install` and reload the page.
 
 ## Models and licenses
 
@@ -127,13 +133,13 @@ SparkLive's code is Apache-2.0. The models are not ours, and each pack carries i
 |---|---|---|---|
 | `drama3-nvfp4` (voice) | Fish Audio Drama 3 | Fish Audio Community License 1.0 | Free for research and non-commercial use. Commercial use only while annual revenue is under USD 500,000. No hosted text-to-speech service. Do not imitate a real person's voice without their consent. |
 | `flashhead-nvfp4` (video) | SoulX-FlashHead 1.3B Lite | Apache-2.0, except the video decoder and encoders: LTX Video 0.9 RAIL-M | **Research use only.** The decoder and encoders come from Lightricks' LTX-Video 0.9, which allows academic and research purposes only. Ask Lightricks before any commercial use. |
-| `parakeet-0.6b` (ears) | NVIDIA Parakeet unified English 0.6B | NVIDIA Open Model License | Commercial use allowed. |
-| `sparkscore-d3` (scorer) | vLLM Semantic Router d3-ultra | Apache-2.0 | Commercial use allowed. |
+| `nemotron-asr-0.6b` (ears) | NVIDIA Nemotron 3.5 ASR streaming 0.6B | OpenMDW 1.1 | Commercial use allowed. |
+| `upscale-2x` (sharper picture) | Our own, trained on the output of 2xNomosUni_compact_otf_medium by Philip Hofmann | CC BY 4.0 | Commercial use allowed, with credit to Philip Hofmann and Enntity. |
 | `ltx25-22b-nvfp4` (avatar motion) | Lightricks LTX-2.5, with a Gemma-4-12B prompt encoder | LTX-2.x Community License; Gemma under Apache-2.0 | Free for research, and for commercial use while annual revenue is under USD 10,000,000. Above that, a paid license from Lightricks. |
 | `qwen-image-2.1-turbo-nvfp4` (portraits) | Qwen-Image 2.1 Turbo | Qwen Research License | **Research and evaluation only.** No commercial use without a license from Alibaba Cloud. You can skip it by uploading a photo instead of describing a face. |
 | `qwen4-35b-a3b` (mind + Bank-2 `/v1/systemone`) | Qwen4-35B-A3B, with a RadixArk DFlash2 drafter | Apache-2.0 | Commercial use allowed. |
 | `qwen3-embedding-4b` (`single-box` / `rtx-96g`) | Qwen3-Embedding-4B | Apache-2.0 | Commercial use allowed. |
-| `mira-avatar` (starter avatar) | Made by us with the models above | CC BY 4.0 | Use, change and share with credit to Enntity. Not a real person: face, motion and voice are all generated. |
+| `vela-avatar`, `mira-avatar` (starter avatars) | Made by us with the models above | CC BY 4.0 | Use, change and share with credit to Enntity. Not real people: face, motion and voice are all generated. The terms of the models they were made with may apply too. |
 
 This table is a summary, not legal advice; the license text in each pack governs. Built with Fish Audio. Built with Qwen.
 
@@ -171,7 +177,9 @@ swift run SparkLiveMac
 
 ## Measured on one DGX Spark
 
-From the receipts in [`results/`](results/) (GB10, 1 December 2026, the `single-box` profile with six models loaded unless noted).
+In recorded calls on an RTX Spark laptop with `rtx-96g`, the avatar's voice starts about 0.9 seconds after the caller stops talking.
+
+The parts, from the receipts of the 0.4 engine in [`results/`](results/) (GB10, 1 December 2026, the `single-box` profile with six models loaded unless noted).
 
 | What | Measured | Notes |
 |---|---|---|

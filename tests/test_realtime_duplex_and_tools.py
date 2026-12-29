@@ -2376,6 +2376,13 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertTrue(self.bridge._spec_draft.paused.is_set())
         self.assertEqual(self.asked, ["I might have to get", "I might have to get him a raincoat"])
 
+    async def _made_ahead(self):
+        """The line is ready and the pause is heard, in either order. Only then is it made."""
+        async with asyncio.timeout(1):
+            while self.bridge._ahead is None:
+                await asyncio.sleep(.001)
+            await self.bridge._ahead
+
     def _stage(self):
         seen = self.stage = []
         self.bridge.hub = SimpleNamespace(
@@ -2389,7 +2396,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         await self._say(.2)
         await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
         await asyncio.wait_for(self.bridge._spec_draft.stage.ack.wait(), 1)
-        await self.bridge._ahead
+        await self._made_ahead()
         self.assertEqual((len(self.commit_staged_calls), self.stage), (1, ["hold_voice", "trim_idle_for_speech_onset"]))
         # The engine hears when it may be shown with the line itself. It could be at work on her next pictures already.
         self.assertTrue(300 < self.commit_staged_calls[0]["hold_ms"] <= 600)
@@ -2419,7 +2426,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         await self._say(.2)
         await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
         await asyncio.wait_for(self.bridge._spec_draft.stage.ack.wait(), 1)
-        await self.bridge._ahead
+        await self._made_ahead()
 
     async def test_a_line_that_was_begun_does_not_wait_for_hands_that_go_up_after_it(self):
         await self._begin_ahead()
@@ -2445,6 +2452,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         await self._say(.2)
         await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
         await asyncio.wait_for(self.bridge._spec_draft.stage.ack.wait(), 1)
+        await self._made_ahead()
         await self._say(.2)
         await self.bridge._taking_back
         self.assertEqual((self.stage[2:], self.barge_count), (["silence_audio_queues"], 1))
@@ -2472,7 +2480,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertTrue(self.bridge.fast_vad.in_turn)
         # They say no more. The line is made in the last part of the pause, and is there when it ends.
         await asyncio.sleep(.8)
-        await self.bridge._ahead
+        await self._made_ahead()
         self.assertEqual(len(self.commit_staged_calls), begun + 1)
         self.assertTrue(300 < self.commit_staged_calls[-1]["hold_ms"] <= 700)
         await self.bridge.ingest_mic_pcm16k(make_silence(.7), owner=self.bridge._call_owner)
@@ -2508,6 +2516,7 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         await self.bridge.ingest_mic_pcm16k(make_silence(.14), owner=self.bridge._call_owner)
         first = self.bridge._spec_draft.stage
         await asyncio.wait_for(first.ack.wait(), 1)
+        await self._made_ahead()
         await self._say(.1)  # the end of a word, or a breath
         await self.bridge._taking_back
         await asyncio.sleep(.05)

@@ -19,9 +19,9 @@ Gateway default port: **`:8790`** (proxies engine endpoints to Glitter on **`:87
 
 ### 1024 × 1024 output
 
-The gateway requests 2× output by default from a CUDA build of Glitter with live detail support. Set `SPARKLIVE_GLITTER_SCALE=1` on the gateway and restart it to use native 512 × 512 output. An older or CPU-only engine continues at 512. This applies to every avatar on that gateway. No pack rebuild, browser filter or extra model is required.
+The gateway requests 2× output by default from a CUDA build of Glitter with live detail support. Set `SPARKLIVE_GLITTER_SCALE=1` on the gateway and restart it to use native 512 × 512 output. An older or CPU-only engine continues at 512. This applies to every avatar on that gateway. No avatar has to be rebuilt.
 
-Glitter applies a spatial luminance filter and cubic reconstruction before encoding. It preserves the native frames used for motion, the 25 fps clock and all audio samples. The gateway can start playing a long speech block after three frames arrive. The local uncompressed RGB path moves 75 MiB/s instead of 18.75 MiB/s per active stream. On a busy machine, check encoder CPU use and dropped frames with the expected viewer count.
+With the `upscale` pack, which every published bundle has, a small network enlarges each picture in about a millisecond. Without it Glitter applies a spatial luminance filter and cubic reconstruction before encoding. It preserves the native frames used for motion, the 25 fps clock and all audio samples. The gateway can start playing a long speech block after three frames arrive. The local uncompressed RGB path moves 75 MiB/s instead of 18.75 MiB/s per active stream. On a busy machine, check encoder CPU use and dropped frames with the expected viewer count.
 
 During a call, check `GET /health` → `live_detail.side` and the received video width. The cumulative `kernel_ms` and `engine_ms` cover only `profiled_frames` (the head of progressive blocks, all frames for other enlarged blocks). The latter includes GPU scheduling and transfers. `read_ms` measures time awaiting packet data at the gateway. These counters do not measure browser playout.
 
@@ -53,7 +53,7 @@ Check `webrtc_enabled` before diagnosing network problems. Setting `SPARKLIVE_EN
 - `POST /v1/live/register_entity` & `POST /v1/live/warm_voice_registers` — Hot-register new avatars and warm Drama 3 voice-register KV caches with zero restart.
 
 ## Speech, Prosody, Vision & LLM
-- `POST /v1/audio/transcriptions` — Parakeet 0.6B STT (raw WAV or OpenAI multipart). `?words=Nova,Enntity` names up to 64 words that may well be said, so it writes them when they are close to what it heard. Returns `text`, timings, AND zero-latency CPU `prosody` (`rms_db`, `peak_db`, `dynamic_range_db`, `brightness_db`, `f0_median_hz`, `f0_range_st`, `f0_end_rise_st`, `voicing_pct`, `speech_ratio`, `active_secs`, `words_per_sec`).
+- `POST /v1/audio/transcriptions` — speech recognition, Nemotron 3.5 ASR 0.6B in the published bundles (raw WAV or OpenAI multipart). `?words=Nova,Enntity` names up to 64 words that may well be said, so it writes them when they are close to what it heard. Returns `text`, timings, AND zero-latency CPU `prosody` (`rms_db`, `peak_db`, `dynamic_range_db`, `brightness_db`, `f0_median_hz`, `f0_range_st`, `f0_end_rise_st`, `voicing_pct`, `speech_ratio`, `active_secs`, `words_per_sec`).
 - `POST /v1/audio/speech` — OpenAI-compatible 44.1 kHz WAV/PCM Drama 3 TTS. `response_format: "json"` answers `{wav_b64, …}` instead, and with `return_codes: true` also `codes` (the 10 codebooks just spoken): how the studio keeps a rolled voice.
 - `POST /v1/systemone` — Typed multi-question text/vision autonomic scoring (`priority: "opportunistic" | "pause" | "interactive" | "over_speech"`; only the last is answered while the avatar speaks), served by Qwen4 Bank-2 (`qwen4-bank2`) by default (with automatic fallback to legacy `sparkscore-d3` when loaded).
 - `POST /v1/chat/completions` — Local Glitter LLM SSE endpoint (when running `single-box` profile).

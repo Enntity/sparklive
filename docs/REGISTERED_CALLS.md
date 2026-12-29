@@ -1,20 +1,32 @@
-# Registered runtime calls
+# Runtime calls
 
-The current gateway requires an installation record for runtime minds. Keep the original 0.5.0-rc.1 preview archive paired with its bundled runtime. Run this source build with the matching call contract.
+## Runtime Lite
+
+An avatar whose mind is the model on this box is answered by [Runtime Lite](https://github.com/Enntity/enntity-runtime-lite), a small agent that the gateway starts for each call and that ends with it. It needs no registration: the gateway makes a credential for the call and gives the avatar the name, persona and manner of its pack. The gateway image has it built in. A gateway you run by hand needs Node.js 22.13 or later and `SPARKLIVE_LITE_CMD="node /path/to/runtime-lite/src/cli.js acp"`.
+
+| Setting | |
+|---|---|
+| `SPARKLIVE_LITE_CMD` | Set but empty turns Lite off: the bare model answers |
+| `SPARKLIVE_LITE_AVATAR` | Avatar slugs with commas between: only these get Lite |
+| `LITE_MEMORY` | A file, such as `/state/notes.sqlite`, for what a caller asks an avatar to remember. Unset, nothing outlives a call |
+| `LITE_TOOLS`, `LITE_IMAGES` | `1`: web search and page reading, drawing, pictures and clips. Only for the page opened on the box itself, by `localhost` or an SSH tunnel |
+| `LITE_WORKSPACE_IMAGE` | A Docker image to run code in, for a gateway outside a container. See the Lite README |
+
+Everything below is for a runtime with a lasting identity of its own, which must be registered.
 
 ## Provisioning
 
 Keep the gateway beside Glitter and send compressed paired packets to viewers. Fetching raw render chunks across a slower network can starve playback even when the WebSocket sequence is intact.
 
-Use separate accounts, storage roots, credentials and tool workspaces. The operator, registration directory, executable and model endpoints are trusted. Give the tool sandbox no access to the ledger or other runtime homes. The shipped demo setup verifies the approved avatar before registering it. For a manual setup choose an immutable subject ID, a pack ID and its approved digest. Compute the digest with `gateway.pack_sync.compute_pack_digest` on the trusted unpacked pack. Built-in engine avatars without a file pack omit the digest. Verify those bundles at installation time.
+Use separate accounts, storage roots, credentials and tool workspaces. The operator, registration directory, executable and model endpoints are trusted. Give the tool sandbox no access to the ledger or other runtime homes. Choose an immutable subject ID, a pack ID and its approved digest. Compute the digest with `gateway.pack_sync.compute_pack_digest` on the trusted unpacked pack. Built-in engine avatars without a file pack omit the digest. Verify those bundles at installation time.
 
 ```sh
 python -m bridge.call_contract --state "$SPARKLIVE_STATE_DIR" \
-  --pack "$AVATAR" --subject "$SUBJECT" --kind lite \
-  --pack-sha256 "$PACK_DIGEST" --command "$SPARKLIVE_LITE_CMD"
+  --pack "$AVATAR" --subject "$SUBJECT" --kind full \
+  --pack-sha256 "$PACK_DIGEST" --command "$SPARKLIVE_ENNTITY_RUNTIME_CMD"
 ```
 
-Set `SPARKLIVE_LITE_AVATAR` to the registered pack ID. The local command must include the `acp` argument. For an existing durable runtime use its protected ID, `--kind full` and either a command matching `SPARKLIVE_ENNTITY_RUNTIME_CMD` or a fixed `--url wss://…`. Prefer a hosted endpoint for a long-running process. Local children receive the record path from the gateway. A remote operator privately installs just that subject's JSON with mode 0600 and sets `ENNTITY_CALL_BINDING` to its path. Ordinary human login remains required. Never put a credential in a URL, mind, pack or repository.
+Use the protected ID of the runtime, and either a command matching `SPARKLIVE_ENNTITY_RUNTIME_CMD` or a fixed `--url wss://…`. A Lite avatar can be registered too, with `--kind lite` and its command, which pins its pack. Prefer a hosted endpoint for a long-running process. Local children receive the record path from the gateway. A remote operator privately installs just that subject's JSON with mode 0600 and sets `ENNTITY_CALL_BINDING` to its path. Ordinary human login remains required. Never put a credential in a URL, mind, pack or repository.
 
 Back up the credential and its pin together, separately from the editable mind. By default the directory is `$SPARKLIVE_STATE_DIR/runtime-identities`. An operator can override it with `SPARKLIVE_RUNTIME_BINDINGS` pointing at a protected directory. Preserve it on recovery. A missing half, wrong digest or unverified pack requires operator recovery. Never recreate a missing identity from a name. The local ledger cannot prevent an administrator replacing an entire installation. There is no conversion, automatic host succession or online pack upgrade.
 

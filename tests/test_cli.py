@@ -25,15 +25,17 @@ def sparklive(*args: str, env: dict | None = None, check: bool = True) -> subpro
 
 
 class SparkLiveCli(unittest.TestCase):
-    def test_install_fetches_the_profiles_bundle_and_then_the_starter_avatar(self):
-        packs, avatars = [line for line in sparklive("install", "--profile", "compact", "--dry-run").stdout.splitlines()]
+    def test_install_fetches_the_profiles_bundle_and_then_the_starter_avatars(self):
+        packs, *avatars = [line for line in sparklive("install", "--profile", "compact", "--dry-run").stdout.splitlines()]
         self.assertTrue(packs.endswith(" install sparklive-compact"), packs)
-        self.assertIn(" install-avatar hf:Enntity/", avatars)
-        for line in (packs, avatars):
+        self.assertEqual(len(avatars), 2)
+        for line in avatars:
+            self.assertRegex(line, r" install-avatar hf:Enntity/SparkLive-Starter-(Vela|Mira)@[0-9a-f]{40}$")
+        for line in (packs, *avatars):
             self.assertIn("run --rm --user ", line)  # what lands belongs to whoever ran it, not to root
             self.assertIn("docker-compose.yml", line)
 
-    def test_install_can_leave_the_starter_avatar_out(self):
+    def test_install_can_leave_the_starter_avatars_out(self):
         self.assertEqual(len(sparklive("install", "--no-starter", "--dry-run").stdout.splitlines()), 1)
 
     def test_install_defaults_to_the_profile_that_up_starts(self):
