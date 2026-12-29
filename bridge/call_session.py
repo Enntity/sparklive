@@ -420,7 +420,7 @@ class VoiceCallBridge:
                 "first_clause_chars": int(os.environ.get("SPARKLIVE_FIRST_CLAUSE_CHARS", "28")),
                 "turn_detector": os.environ.get("SPARKLIVE_TURN_DETECTOR", "auto"),
                 "reasoning_effort": os.environ.get("SPARKLIVE_REASONING_EFFORT", "off"),
-                "voice_consistency_mode": os.environ.get("SPARKLIVE_VOICE_CONSISTENCY_MODE", "single_reference"),
+                "voice_consistency_mode": os.environ.get("SPARKLIVE_VOICE_CONSISTENCY_MODE", ""),
                 "max_history_frames": int(os.environ.get("SPARKLIVE_MAX_HISTORY_FRAMES", "80")),
             }
         )
@@ -1305,12 +1305,12 @@ class VoiceCallBridge:
                 return self._direct_delivery()
         # Opted-in bridge synthesis may direct the anchor on uncalibrated
         # packs. Alternative references still require the Studio allowlist.
-        return (entity in self.voice_profiles or self._feature("directedSpeech")) and self._voice_consistency_mode() in {"anchored", "single_reference"}
+        return (entity in self.voice_profiles or self._feature("directedSpeech")) and self._voice_consistency_mode(entity) in {"anchored", "single_reference"}
 
     def _voice_policy(self, entity: str):
         if not self._direction_enabled(entity):
             return (), ()
-        if self._voice_consistency_mode() == "single_reference":
+        if self._voice_consistency_mode(entity) == "single_reference":
             from studio.delivery import MOODS
             return (), MOODS
         if policy(self.adapter).get("preview") == "draft" and (register_override() or entity not in self.voice_profiles):
@@ -1439,8 +1439,10 @@ class VoiceCallBridge:
         self._drama_last_entity = ""
         self._drama_last_register = ""
 
-    def _voice_consistency_mode(self) -> str:
-        return str(self.config.get("voice_consistency_mode") or "single_reference").strip().lower()
+    def _voice_consistency_mode(self, entity: str) -> str:
+        """The gateway's setting for everybody, or what the avatar's own voice bank asks for."""
+        own = "anchored" if getattr(self.voice_profiles.get(entity), "mood_clips", False) else "single_reference"
+        return str(self.config.get("voice_consistency_mode") or own).strip().lower()
 
     def _max_history_frames(self) -> int:
         try:
@@ -1454,7 +1456,7 @@ class VoiceCallBridge:
         if not plan.text:
             return plan
         clean_start = False
-        mode = self._voice_consistency_mode()
+        mode = self._voice_consistency_mode(entity)
         if mode in {"anchored", "single_reference"} and plan.voice_register != "whisper":
             approved, warm_cues = self._voice_policy(entity)
             clean_start = plan.voice_register in approved or plan.voice_register in warm_cues
@@ -3516,7 +3518,7 @@ class VoiceCallBridge:
                     )
                     regs_s = ",".join(spoken_regs) if spoken_regs else "none"
                     print(
-                        f"[call] entity={entity} mode={self._voice_consistency_mode()} "
+                        f"[call] entity={entity} mode={self._voice_consistency_mode(entity)} "
                         f"segs={seg_idx} regs={regs_s} spec={int(speculative_hit)} staged={int(staged_tts_hit)} "
                         f"stt={t_stt_ms}ms ttft={t_llm_ttft_ms}ms ack={t_first_speak_ack_ms}ms "
                         + ("" if not policy(self.adapter).get("retainTranscript", True) else f"user={user_text[:80]!r} reply={reply_text[:100]!r}"),

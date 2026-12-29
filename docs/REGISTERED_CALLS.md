@@ -45,8 +45,10 @@ the next segment. Text context, facial direction and gestures still work.
 Automatic soft and excited cues become `[gently]` and `[thrilled]`.
 Explicit cues keep their wording. Whispers keep their own register.
 
-Set `SPARKLIVE_VOICE_CONSISTENCY_MODE=anchored` on the gateway to let moods use
-their own Studio-calibrated references. It applies to all avatars it serves.
+An avatar whose moods should speak from their own Studio-calibrated references
+says so in its voice bank, with `"mood_clips": true` under `delivery`. It suits a
+voice that hardly changes from one reference. `SPARKLIVE_VOICE_CONSISTENCY_MODE`
+(`anchored` or `single_reference`) overrides that for all avatars a gateway serves.
 Compare recorded speech with the planned text before accepting a voice.
 A successful stage commit only confirms that the renderer accepted it.
 

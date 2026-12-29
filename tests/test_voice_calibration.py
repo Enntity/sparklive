@@ -13,7 +13,7 @@ import numpy as np
 from bridge.call_session import VoiceCallBridge
 from studio import builder
 from studio.calibration import SCRIPTS, calibrate, contour, mint_bank, score
-from studio.delivery import MOODS, RECIPE, SAMPLER, profile
+from studio.delivery import Profile, MOODS, RECIPE, SAMPLER, profile
 
 
 def tone(notes):
@@ -199,6 +199,17 @@ class PackDirection(unittest.TestCase):
         self.assertEqual({k: getattr(plan, k) for k in SAMPLER}, SAMPLER)
         self.assertEqual(self.plan("alex", "[normal] You did it!").voice_register, "warm")
         self.assertEqual(self.plan("alex", "[whispering] Wait.").voice_register, "whisper")
+
+    def test_an_avatar_whose_bank_asks_for_it_speaks_its_moods_from_their_own_clips(self):
+        self.b.config["voice_consistency_mode"] = ""
+        own = Profile((MOODS, frozenset()))
+        own.mood_clips = True
+        self.b.voice_profiles.update(mira=own, vela=Profile((MOODS, frozenset())))
+        for entity, register, text in (("mira", "excited", "[excited] You did it!"), ("vela", "warm", "[thrilled] You did it!")):
+            plan = self.plan(entity, "You did it!", knee_tone="excited", directed=True)
+            self.assertEqual((plan.voice_register, plan.text), (register, text))
+        self.b.config["voice_consistency_mode"] = "single_reference"  # the gateway's own setting is for everybody
+        self.assertEqual(self.plan("mira", "You did it!", knee_tone="excited", directed=True).voice_register, "warm")
 
     def test_single_reference_keeps_the_speaker_and_directs_automatic_cues(self):
         self.b.config["voice_consistency_mode"] = "single_reference"
