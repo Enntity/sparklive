@@ -272,6 +272,11 @@ class EmbodimentTests(unittest.TestCase):
         note = d.format_bot_context_note(now_s=119.0)
         self.assertIn("without announcing or narrating", note)
         self.assertIn("looks tired", note)
+        for tone, mood in (("angry", None), ("upset", None), ("playful", "smile")):  # who is hurt is not smiled out of it
+            d.remember_delivery("nova", tone)
+            d._last_mirror_at = 0.0
+            self.assertEqual(d.record_vision({"person_present": True, "emotion": "smiling", "emotion_confidence": 0.8}, now_s=200.0), mood)
+            self.assertTrue(d.lets_go("soft"))
 
 
 if __name__ == "__main__":

@@ -2763,6 +2763,13 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
             self.mood_calls = []
             await self.bridge._listen_along("My grandma is in the hospital.", "nova")
             self.assertEqual(self.mood_calls, [mood] if mood else [])
+        # Who has just said they are hurt is not cheered up by how the story sounds, only moved by a sad one.
+        self.bridge.embodiment.remember_delivery("nova", "upset")
+        for choice, moods in (("playful", []), ("soft", ["soft"])):
+            self.score_choice, self.mood_calls = choice, []
+            await self.bridge._listen_along("I was dancing around and the soup went over.", "nova")
+            self.assertEqual(self.mood_calls, moods)
+        self.bridge.embodiment.clear_delivery()
         # "Oh god, we were called" is no bad news to somebody who had just asked for a band's name.
         self.bridge._said = "What was it called?"
         await self.bridge._listen_along("Oh god we were called", "nova")

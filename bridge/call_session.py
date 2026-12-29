@@ -1434,7 +1434,8 @@ class VoiceCallBridge:
         await self._classify_draft(heard, "", vote, said=self._said)
         if vote.choice in ("playful", "excited", "soft") and vote.confidence >= .6 and not self._is_assistant_playing():
             self._heard = vote.choice
-            await self._direct(mood=REGISTER_PROFILES[vote.choice]["mood"])
+            if self.embodiment.lets_go(mood := REGISTER_PROFILES[vote.choice]["mood"]):
+                await self._direct(mood=mood)
 
     async def _direct(self, **what: Any) -> bool:
         """Tell the avatar what to do with its face and hands."""

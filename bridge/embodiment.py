@@ -734,6 +734,12 @@ class EmbodimentDirector:
             return ""
         return tone
 
+    def lets_go(self, mood: str) -> bool:
+        """Whether this mood of the caller's may show on the avatar's face. One that has just said it is angry or
+        hurt is not smiled out of it: what it says next ends that."""
+        tone, when = self.last_delivery
+        return mood not in ("smile", "amped", "warm") or tone not in ("angry", "upset") or time.monotonic() - when >= 40
+
     def reset(self) -> None:
         self.prosody.reset()
         self.clear_delivery()
@@ -771,7 +777,7 @@ class EmbodimentDirector:
         if conf < 0.58:
             return None
         mirror_mood = VISUAL_MIRROR_MOOD.get(emo)
-        if not mirror_mood:
+        if not mirror_mood or not self.lets_go(mirror_mood):
             return None
         if (now - self._last_mirror_at) < 10.0:
             return None
