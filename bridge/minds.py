@@ -329,6 +329,7 @@ def presentation_for(mind: dict[str, Any], motions: dict[str, Any] | None = None
             "emotions": [c["id"] for c in clips if c.get("category") == "emotion"],
             "gestures": [c["id"] for c in clips if c.get("category") == "gesture"],
             "working": {c["id"]: c["work"] for c in clips if c.get("work")},  # what it does while a job runs
+            **({"workingProp": str((motions or {}).get("workingProp") or mind.get("workingProp")).strip()[:300]} if ((motions or {}).get("workingProp") or mind.get("workingProp")) else {}),
             "learnsGestures": bool((motions or {}).get("learns")),  # any other is filmed when it is asked for
             "learned": list((motions or {}).get("learned") or ()),
             "tones": {**REPLY_TONES, **OWN_TONES},  # one word in front of a reply says how it is meant

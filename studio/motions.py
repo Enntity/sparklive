@@ -1387,6 +1387,7 @@ class MotionForgeManager:
             "motion_forge": has_ltx_forge,
             "learns": has_ltx_forge and self._learns(slug),
             "manner": manner.clean(self._manifest(slug).get("manner")),
+            "workingProp": str(self._manifest(slug).get("workingProp") or "").strip()[:300],
             "dreams": [kind for kind, can in (
                 ("me", caps.get("scene_compile")), ("scene", caps.get("ltx_video") and caps.get("ltx_prompt_encoder"))) if can],
             "learned": [c for c, added in bank_gestures(self.banks_dir, slug).items() if added],

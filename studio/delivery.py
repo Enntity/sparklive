@@ -17,6 +17,7 @@ class Profile(tuple):
     """The mood references that may be used, and the moods the main one covers with a cue."""
 
     mood_clips = False  # whether a mood speaks from its own reference on a call, as its bank asks for
+    conversational = False  # hear both sides, keep acoustic history, avoid constant stage directions
 
 
 def profile(file: Path, *, pack_entity: str = "") -> Profile | None:
@@ -43,6 +44,7 @@ def profile(file: Path, *, pack_entity: str = "") -> Profile | None:
         cues = MOODS & set(policy.get("warm_cues", []))
         found = Profile((registers, cues))
         found.mood_clips = policy.get("mood_clips") is True
-        return found if registers or cues else None
+        found.conversational = policy.get("conversational") is True
+        return found if registers or cues or found.conversational else None
     except (KeyError, IndexError, ValueError, TypeError, OSError, AttributeError):
         return None

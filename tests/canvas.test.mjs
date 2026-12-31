@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { address, apply, follows, markdown, nothing, sealed } from "../sdk/web/canvas.js";
+import { address, apply, findChangedChildIndex, follows, markdown, nothing, sealed } from "../sdk/web/canvas.js";
 
 const { cases } = JSON.parse(readFileSync(new URL("canvas-cases.json", import.meta.url)));
 
@@ -26,6 +26,9 @@ test("a text that grows is followed to its end, also the first time it no longer
   assert.ok(follows(longer, 600, false));
   assert.ok(!follows(longer, 200, true)); // they are reading further up
   assert.ok(!follows(fits, 0, false)); // a table being written is read from its top
+  assert.equal(findChangedChildIndex(["a", "b"], ["a", "b", "c"]), 2);
+  assert.equal(findChangedChildIndex(["a", "b", "c"], ["a", "B", "c"]), 1);
+  assert.equal(findChangedChildIndex(["a", "b"], ["a", "b"]), -1);
 });
 
 const words = (tree) => (typeof tree === "string" ? tree : tree.slice(2).map(words).join(""));

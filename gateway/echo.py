@@ -24,7 +24,7 @@ class PlaybackEchoGuard:
     """
 
     def __init__(self):
-        self._reference = np.zeros(8000, dtype=np.float32)
+        self._reference = np.zeros(20000, dtype=np.float32)  # 2.5 s @ 8 kHz (covers early 0x04 voice + room/tunnel delay)
         self._mic = np.zeros(3 * _FRAME, dtype=np.float32)
         self._pending = bytearray()
         self.rejected_frames = 0
@@ -46,7 +46,12 @@ class PlaybackEchoGuard:
         else:
             tail.fill(0)
         if np.any(tail):
-            self._until = time.monotonic() + 1.0
+            self._until = time.monotonic() + 2.0
+
+    def playback_chunk(self, pcm44: bytes):
+        """Feed a multi-frame early-voice PCM block (3528 bytes per 40 ms frame) as soon as it leaves the gateway."""
+        for off in range(0, len(pcm44) - 3527, 3528):
+            self.playback(pcm44[off : off + 3528])
 
     def filter(self, pcm16: bytes) -> bytes:
         if time.monotonic() > self._until:

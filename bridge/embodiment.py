@@ -128,19 +128,19 @@ REGISTER_PROFILES["whisper"] = {
 # How an avatar can sound answering somebody, and when. A mind that knows them writes one in front of its
 # reply, and the scorer picks one for a mind that does not.
 REPLY_TONES: dict[str, str] = {
-    "warm": "at ease: a greeting, small talk, a plain question, thanks, goodbye",
-    "playful": "amused: something funny, silly or embarrassing happened",
-    "excited": "thrilled: they have great news",
+    "warm": "at ease: a casual greeting, quick acknowledgment, thanks, goodbye",
+    "playful": "amused, teasing, joking, light banter, or reacting to something funny or unexpected",
+    "excited": "energized, impressed, delighted, or reacting to good news, a cool idea, or a win",
     # For the soft register, whose face is a worried one. By that name a mind takes it for tender, and says goodnight with it.
-    "concerned": "they are sad, hurt, worried or lost someone",
-    "thoughtful": "pondering: a hard choice or a big question",
-    "curious": "intrigued: a story is starting",
+    "concerned": "gentle and empathetic: they are stressed, tired, worried, sad, hurt, or dealing with something hard",
+    "thoughtful": "reflective or weighing an idea, opinion, choice, or tradeoff",
+    "curious": "interested, surprised, asking a follow-up, or wanting to hear more",
     "whisper": "caller asks you to whisper",
 }
 # Feelings of the avatar's own about somebody. They are for its mind to have: a scorer that hears one line
 # would take a bad day, or a rude joke, for a reason to be cross.
 OWN_TONES: dict[str, str] = {
-    "sarcastic": "dry, catty or teasing: you mock them a little, mean the opposite of what you say, or are not impressed",
+    "sarcastic": "dry and deadpan: you mean the opposite of what you say or are genuinely unimpressed",
     "angry": "annoyed or furious: they crossed a line, or something is unfair",
     "upset": "hurt or let down: what they said or did stings",
 }
@@ -235,6 +235,11 @@ VISION_ATTENTION_CRITERIA: dict[str, str] = {
     "engaged_here": "Facing toward the monitor or camera (including looking slightly below the lens at the screen)",
     "looking_away": "Head clearly turned far to the side, looking at a phone, or facing away from the desk",
     "stepping_away": "Standing or walking away",
+}
+
+VISION_NOTABLE_CRITERIA: dict[str, str] = {
+    "routine": "Ordinary sitting, listening, talking, or smiling at the camera with no hand gesture or item held up",
+    "notable": "Clearly flashing a hand gesture (peace sign, wave, thumbs up, finger guns, heart, salute) or holding up an object to show the camera",
 }
 
 VISUAL_MIRROR_MOOD: dict[str, str] = {
@@ -883,10 +888,13 @@ class EmbodimentDirector:
 
         def plan(register: str, source: str, *, cue: str = "", holds: str = "") -> SpeechSegmentPlan:
             p = REGISTER_PROFILES[register]
+            # Keep the raised-eyebrow `smug` face brief on opening punchlines; relax follow-up
+            # segments to `smile` so sarcasm never locks an avatar's brow up for an entire reply.
+            mood = "smile" if (register == "sarcastic" and previous is not None) else p["mood"]
             return SpeechSegmentPlan(
                 text=f"{cue} {cleaned}".strip(),
                 voice_register=register,
-                mood=p["mood"],
+                mood=mood,
                 temperature=p["temperature"],
                 top_p=p["top_p"],
                 top_k=p["top_k"],

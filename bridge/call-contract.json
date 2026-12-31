@@ -8,6 +8,8 @@
   "speech": "enntity/speechComplete",
   "action": "enntity/avatarAction",
   "preview": "enntity/voice/preview",
+  "room": "enntity/room",
+  "participation": "enntity/participation",
   "methods": [
     "session/commit",
     "session/cancel",

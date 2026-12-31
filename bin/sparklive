@@ -25,55 +25,76 @@ from studio.builder import DEFAULT_VOICE_SEED_TEXT, build_avatar_pack, mint_expr
 # What each profile loads. `on_demand` packs, mostly the ones that build avatars, load when asked for and unload afterwards.
 PROFILES = {
     "presence": {
-        "fits": "a 128 GB Spark (~67 GiB at rest, ~81 GiB building an avatar)",
+        "fits": "a 128 GB Spark (~54 GiB at rest, up to 2 seats, 32K ctx)",
+        "max_seats": 2,
+        "max_ctx": 32768,
+        "live_dreams": True,
         "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale", "qwen4"],
         "on_demand": ["ltx25", "qwen-image"],
-        "description": "Voice, 25 fps video, ears, and Qwen4-35B-A3B (Bank-2 autonomic /v1/systemone + ready local mind), with avatar building. Connect your own mind any time.",
+        "description": "Voice, 25 fps video, ears, and Qwen4-35B-A3B (shared multi-seat engine, 32K ctx + Bank-2 /v1/systemone), with on-demand image & video dreams.",
     },
     "compact": {
-        "fits": "a 64 GB box (26 GiB at rest, 43 GiB building an avatar)",
+        "fits": "a 64 GB box (1 seat, ~26 GiB at rest, ~43 GiB building an avatar)",
+        "max_seats": 1,
+        "max_ctx": 0,
+        "live_dreams": True,
         "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale"],
         "on_demand": ["ltx25", "qwen-image"],
-        "description": "Voice, 25 fps video and ears, with avatar building. No scorer. The mind is a model elsewhere.",
+        "description": "Voice, 25 fps video and ears, with on-demand image & video. External mind.",
     },
     "single-box": {
-        "fits": "a 128 GB DGX Spark (~75 GiB at rest, ~88 GiB building an avatar)",
+        "fits": "a 128 GB DGX Spark (up to 2 seats, 32K ctx, ~66 GiB at rest)",
+        "max_seats": 2,
+        "max_ctx": 32768,
+        "live_dreams": True,
         "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale", "qwen4", "qwen3-embedding"],
         "on_demand": ["ltx25", "qwen-image"],
-        "description": "Everything on the box with zero tradeoffs: Qwen4-35B-A3B (mind + Bank-2 autonomic /v1/systemone), embeddings, Image 2.1, and LTX 2.5.",
+        "description": "Everything on the box: 2 seats, Qwen4-35B-A3B (32K ctx + Bank-2 /v1/systemone), embeddings, Image 2.1, and LTX 2.5.",
     },
     "rtx-96g": {
-        "fits": "a 128 GB RTX Spark laptop (96 GiB GPU max: ~92 GiB, whatever it is doing)",
+        "fits": "a 128 GB RTX Spark (96 GiB GPU: 2 seats, 32K ctx, ~72 GiB at rest, ~24 GiB VRAM headroom)",
+        "max_seats": 2,
+        "max_ctx": 32768,
+        "live_dreams": True,
         "windows_gb": 150,
-        "headroom_gib": "0.5",  # everything is loaded already: nothing else will ask for room
-        "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale", "qwen4", "qwen-image", "ltx25"],
-        "on_demand": ["qwen3-embedding"],
-        "description": "Everything loaded at once on a 96 GiB GPU, so a call can paint, film a new gesture or open a scene in seconds: Qwen4-35B-A3B (mind + Bank-2 /v1/systemone), Image 2.1 and LTX 2.5. Embeddings load when asked for.",
+        "headroom_gib": "0.5",
+        "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale", "qwen4", "qwen-image"],
+        "on_demand": ["ltx25", "qwen3-embedding"],
+        "description": "2-seat 96 GiB tier: Qwen4-35B-A3B (shared engine, 32K ctx/seat) and Image 2.1 resident (0 swaps), with ~24 GiB free VRAM headroom for on-demand LTX 2.5 live dreams.",
     },
     "rtx-64g": {
-        "fits": "a 64 GB RTX Spark (~48-52 GiB at rest, ~54-58 GiB portrait gen)",
+        "fits": "a 64 GB RTX Spark (1 seat, 16K ctx, ~44-48 GiB at rest, no live LTX dreams)",
+        "max_seats": 1,
+        "max_ctx": 16384,
+        "live_dreams": False,
         "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale", "qwen4"],
         "on_demand": ["qwen-image"],
-        "description": "Local Qwen4-35B-A3B (parallel mmap PLE + Bank-2 /v1/systemone) and Image 2.1; drops LTX 2.5 and dedicated SparkScore.",
+        "description": "Single-seat 64 GiB step-down: local Qwen4-35B-A3B (16K ctx, mmap PLE + Bank-2 /v1/systemone) and on-demand Image 2.1; drops 2nd seat and live LTX 2.5 dreams.",
     },
     "rtx-32g": {
-        "fits": "a 32 GB RTX Spark (~23 GiB at rest, ~29 GiB portrait gen)",
+        "fits": "a 32 GB GPU (1 seat, ~22 GiB at rest, external mind, no live LTX dreams)",
+        "max_seats": 1,
+        "max_ctx": 0,
+        "live_dreams": False,
         "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale"],
         "on_demand": ["qwen-image"],
-        "description": "Voice, 25 fps video, STT, HybridFastVAD, and Image 2.1; offloads the mind and drops LTX 2.5.",
+        "description": "Single-seat 32 GiB step-down: voice, 25 fps video, STT, and on-demand Image 2.1; uses external mind and drops LTX 2.5.",
     },
     "avatar-only": {
-        "fits": "a 64 GB box (25 GiB)",
+        "fits": "a 32-64 GB box (1 seat, ~22 GiB)",
+        "max_seats": 1,
+        "max_ctx": 0,
+        "live_dreams": False,
         "sparkles": ["drama3", "flashhead", "upscale"],
         "on_demand": [],
-        "description": "Voice and 25 fps video only, for avatars you bring yourself.",
+        "description": "Single-seat voice and 25 fps video only, for avatars you bring yourself.",
     },
 }
 
 # Who a new install starts with, so there is someone to call before you build your own.
 STARTER_AVATARS = (
-    "hf:Enntity/SparkLive-Starter-Vela@2977008c3081f8278ed0fa320f395453782a0e2b",
-    "hf:Enntity/SparkLive-Starter-Mira@5460e4d0867d27a0719cb5083f3153f5ead75128",
+    "hf:Enntity/SparkLive-Starter-Vela@c94fa018694ab2929428a8967ec0d44769875315",
+    "hf:Enntity/SparkLive-Starter-Mira@0d4fa5eae713f12b318690a61eba7f5b9d8c05c4",
 )
 
 
@@ -138,7 +159,10 @@ def _windows_note(profile: str) -> str:
 
 def cmd_profiles(_args: argparse.Namespace) -> int:
     for name, info in PROFILES.items():
+        ctx = f"{info['max_ctx'] // 1024}K" if info.get("max_ctx") else "external"
+        dreams = "yes" if info.get("live_dreams") else "no"
         print(f"{name:12s}  bundle={_bundle(name)}.json  fits {info['fits']}")
+        print(f"              tier: seats={info.get('max_seats', 1)}  ctx={ctx}  live_dreams={dreams}")
         print(f"              sparkles={', '.join(info['sparkles'])}")
         if info["on_demand"]:
             print(f"              on demand={', '.join(info['on_demand'])}")

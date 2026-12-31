@@ -1247,6 +1247,8 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         from bridge.call_session import misheard
         for heard, name, word in (
             ("Hi Villa, quick question.", "vela", ("Villa", "Vela")),
+            ("Hey Bella, quick question.", "vela", ("Bella", "Vela")),
+            ("Hey Fella, quick question.", "vela", ("Fella", "Vela")),
             ("Dis, Véla, tu viens ?", "vela", ("Véla", "Vela")),
             ("What do you think, Wren?", "Ren", ("Wren", "Ren")),
             ("Aye aye, Captain Bran.", "Captain Brann", ("", "")),  # one of its names is enough
@@ -2097,6 +2099,18 @@ class RealtimeDuplexAndToolsE2ETests(AioHTTPTestCase):
         self.assertEqual(await self._line_over(ws), ["air-guitar"])
         await b._staging
         self.assertEqual((b._learned, self.filmed), ({}, []))
+
+    async def test_working_gesture_is_reported_to_mind_once_seen(self):
+        ws = self._enable_phone_clips()
+        b = self.bridge
+        b._call_job_id = "job-1"
+        b.config["presentation"]["avatar"]["working"] = {"lookup-phone": "looks something up on a phone"}
+        self.score_choice = "lookup-phone"
+        self.active_clip = "lookup-phone"
+        self.assertTrue(await b._choose_motion(ws, "Searching", job="job-1"))
+        b._call_job_id = ""
+        await b._staging
+        self.assertEqual(b._learned, {"name": "looks something up on a phone", "learned": True, "working": True})
 
     async def test_autonomic_reactions_have_a_per_call_rotation(self):
         ws = self._enable_phone_clips()

@@ -511,12 +511,15 @@ def test_the_voice_of_a_block_leaves_before_its_pictures(monkeypatch):
             await asyncio.sleep(.01)
             assert sent(new) == [(3, 3 | 7 << 2)] * 2, "and only once"
             hub.voice_came(74, np.ones(1764, np.int16))  # her next line, whose opening has not had its turn
+            hub.voice_came(75, np.ones(1764, np.int16))
+            hub.voice_came(76, np.ones(1764, np.int16))  # beyond +2 lead cap; stays queued until 74 shows
             block(72, 1)
             await asyncio.sleep(.01)
             assert sent(new) == [(3, 3 | 8 << 2)], "never ahead of a block that is still to be sent"
             block(73, 1)
             await asyncio.sleep(.01)
-            assert sent(new) == [(4, 1), (4, 1), (3, 3 | 9 << 2)]
+            assert sent(new) == [(4, 1), (4, 1), (4, 1), (3, 3 | 9 << 2)]  # sends 73, 74, 75; holds 76
+            assert hub._sent_early == 75 and len(hub._early) == 1 and hub._early[0][0] == 76
             hub.lower_voice(True)
             assert sent(new) == ['{"type": "stream.level", "level": 0.3}']
             hub.silence_audio_queues()

@@ -391,6 +391,135 @@ body.drawer #canvas { display: none; }
   body #canvas, body.full #canvas { left: 4vw; right: 4vw; width: auto; top: auto; bottom: 13vh; height: 43vh; }
   body.full #canvas { height: 51vh; }
 }
+
+/* ---- multi-avatar room, group bar & remote contacts ---- */
+.card .pickbtn { position: absolute; top: 12px; right: 12px; width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center;
+  background: rgba(10,12,20,.65); border: 1px solid var(--line-2); color: var(--soft); font-size: 13px; font-weight: 600;
+  backdrop-filter: blur(10px); opacity: 0; transition: opacity .2s, background .2s, color .2s, border-color .2s; }
+.card:hover .pickbtn, .card .pickbtn:focus-visible, .card.picked .pickbtn { opacity: 1; }
+@media (hover: none) { .card .pickbtn { opacity: 1; } }
+.card.picked .pickbtn { background: #fff; color: #0b0f19; border-color: #fff; }
+.card.picked .ph { border-color: var(--cyan); box-shadow: 0 24px 60px rgba(34,211,238,.28), 0 0 0 2px var(--cyan); }
+.card .addr { display: block; margin-top: 3px; font: 11.5px var(--mono); color: var(--mute); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#groupBar { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); display: flex; align-items: center; flex-wrap: wrap;
+  justify-content: center; gap: 10px; padding: 10px 14px; border-radius: 22px; z-index: 24; max-width: min(760px, 94vw); }
+#groupBar .gnames { font-size: 14.5px; font-weight: 500; padding: 0 6px; white-space: nowrap; }
+#groupBar input { width: 170px; height: 36px; padding: 0 12px; border-radius: 10px; background: rgba(0,0,0,.28);
+  border: 1px solid var(--line-2); font-size: 13.5px; outline: 0; }
+#groupBar input::placeholder { color: var(--mute); }
+#groupBar .gbtn { height: 36px; padding: 0 16px; border-radius: 10px; font-size: 14px; font-weight: 500; background: rgba(255,255,255,.14); transition: background .2s; }
+#groupBar .gbtn:hover { background: rgba(255,255,255,.24); }
+#groupBar .gbtn.pri { background: #fff; color: #0b0f19; }
+#groupBar .gbtn.pri:hover { background: #e8edf7; }
+#roomStage { position: fixed; inset: 0; pointer-events: none; z-index: 4; display: none; }
+body[data-scene=call].multi #roomStage { display: block; }
+body[data-scene=call].multi #call { z-index: 12; pointer-events: none; }
+body[data-scene=call].multi #call > * { pointer-events: auto; }
+body[data-scene=call].multi #stage, body[data-scene=call].multi #caption { display: none !important; }
+#dialDialog .go, #dreamDialog .go { color: #0b0f19; }
+.rseat { position: fixed; bottom: 0; width: 56vw; height: 100vh; display: grid; place-items: end center; pointer-events: auto;
+  transition: left .45s var(--ease), right .45s var(--ease), top .45s var(--ease), bottom .45s var(--ease), width .45s var(--ease), height .45s var(--ease); }
+.rseat.s0 { left: -3vw; --glow: 34,211,238; }
+.rseat.s1 { right: -3vw; --glow: 139,112,246; }
+.rseat::before { content: ""; position: absolute; inset: 0 4%; filter: blur(60px); opacity: .34; transition: opacity .45s; pointer-events: none;
+  background: radial-gradient(closest-side, rgba(var(--glow),.78), rgba(var(--glow),0)); }
+.rseat.talking::before { opacity: .95; }
+.rseat .rframe { position: relative; width: min(94vh, 54vw); aspect-ratio: 1; transition: width .45s var(--ease);
+  -webkit-mask-image: radial-gradient(ellipse 50% 80% at 50% 62%, #000 56%, rgb(0 0 0 / .82) 72%, rgb(0 0 0 / .4) 86%, transparent);
+  mask-image: radial-gradient(ellipse 50% 80% at 50% 62%, #000 56%, rgb(0 0 0 / .82) 72%, rgb(0 0 0 / .4) 86%, transparent); }
+/* Single-seat CallRoom: renders full-bleed center and smoothly glides left if another caller joins mid-call. */
+body[data-scene=call].multi.solo .rseat.s0 { left: 0; right: 0; width: 100vw; height: 100vh; place-items: end center; }
+body[data-scene=call].multi.solo .rseat.s0 .rframe { width: min(94vh, 94vw); }
+body[data-scene=call].multi.solo .rseat .rdrop { display: none; }
+body[data-scene=call].multi.solo .rseat .rname { display: none; }
+body[data-scene=call].multi.solo.beside:not(.drawer) .rseat.s0 { left: 1.5vw; right: auto; top: 0; bottom: 0; width: 42vw; height: 100vh; place-items: end center; }
+body[data-scene=call].multi.solo.beside:not(.drawer) .rseat.s0 .rframe { width: min(86vh, 42vw); }
+body[data-scene=call].multi.solo.full:not(.drawer) .rseat.s0 { top: 10vh; bottom: auto; left: 1.5vw; width: 22vh; height: 22vh; place-items: center; }
+body[data-scene=call].multi.solo.full:not(.drawer) .rseat.s0 .rframe { width: 21vh; }
+/* Shared workspace canvas layout during multi-avatar calls: stack avatars on the left while #canvas owns the right. */
+body[data-scene=call].multi.beside:not(.drawer) #canvas { right: 3vw; width: min(52vw, 86vh); top: max(8vh, 66px); bottom: 16vh; }
+body[data-scene=call].multi.beside:not(.drawer) .rseat { left: 1.5vw; right: auto; width: 42vw; height: 42vh; place-items: center; }
+body[data-scene=call].multi.beside:not(.drawer) .rseat.s0 { top: 6.5vh; bottom: auto; }
+body[data-scene=call].multi.beside:not(.drawer) .rseat.s1 { top: auto; bottom: 13.5vh; }
+body[data-scene=call].multi.beside:not(.drawer) .rseat .rframe { width: min(40vh, 40vw); }
+body[data-scene=call].multi.beside:not(.drawer) .rseat .rwords { bottom: 4px; left: 8%; right: 8%; }
+body[data-scene=call].multi.beside:not(.drawer) .rseat .rline { font-size: clamp(13.5px, 1.15vw, 16px); min-height: 1.6em; }
+body[data-scene=call].multi.beside:not(.drawer) .rseat .rdrop { top: 10px; right: 10%; }
+body[data-scene=call].multi.full:not(.drawer) #canvas { left: 26vh; right: 3vw; width: auto; top: max(8vh, 66px); bottom: 16vh; }
+body[data-scene=call].multi.full:not(.drawer) .rseat { left: 1.5vw; right: auto; width: 22vh; height: 22vh; place-items: center; }
+body[data-scene=call].multi.full:not(.drawer) .rseat.s0 { top: 10vh; bottom: auto; }
+body[data-scene=call].multi.full:not(.drawer) .rseat.s1 { top: 35vh; bottom: auto; }
+body[data-scene=call].multi.full:not(.drawer) .rseat .rframe { width: 21vh; }
+body[data-scene=call].multi.full:not(.drawer) .rseat .rwords { bottom: 2px; left: 2%; right: 2%; }
+body[data-scene=call].multi.full:not(.drawer) .rseat .rname { font-size: 11px; margin-bottom: 2px; }
+body[data-scene=call].multi.full:not(.drawer) .rseat .rline { display: none; }
+body[data-scene=call].multi.full:not(.drawer) .rseat .rdrop { top: 4px; right: 4px; width: 26px; height: 26px; }
+@media (max-width: 740px) {
+  body[data-scene=call].multi:is(.beside, .full):not(.drawer) .rseat { top: 54px; bottom: auto; height: 34vh; width: 48vw; }
+  body[data-scene=call].multi:is(.beside, .full):not(.drawer) .rseat.s0 { left: 1vw; right: auto; }
+  body[data-scene=call].multi:is(.beside, .full):not(.drawer) .rseat.s1 { left: auto; right: 1vw; }
+  body[data-scene=call].multi:is(.beside, .full):not(.drawer) .rseat .rframe { width: min(32vh, 46vw); }
+  body[data-scene=call].multi:is(.beside, .full):not(.drawer) #canvas { left: 3vw; right: 3vw; width: auto; top: auto; bottom: 13vh; height: 46vh; }
+}
+.rseat img, .rseat video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.rseat img { transition: filter .9s var(--ease); }
+.rseat video { opacity: 0; transition: opacity .7s ease; }
+.rseat.on video { opacity: 1; }
+/* Holographic dialing / ringing projection on each seat card until it answers. */
+.rseat[data-line] .rframe img { filter: grayscale(1) brightness(.5) contrast(1.5) sepia(1) hue-rotate(148deg) saturate(3); }
+.rseat[data-line=lost] .rframe img { filter: grayscale(1) brightness(.35); }
+.rseat .rbeam { position: absolute; inset: 0; opacity: 0; transition: opacity .6s; mix-blend-mode: screen; pointer-events: none;
+  background: linear-gradient(transparent 44%, rgb(150 245 255 / .3) 50%, transparent 51%) 0 0 / 100% 300%,
+    repeating-linear-gradient(rgb(120 240 255 / .17) 0 1px, transparent 1px 4px); animation: scan 2.4s linear infinite; }
+.rseat[data-line]:not([data-line=lost]) .rbeam { opacity: 1; }
+.rseat .rring { position: absolute; left: 50%; top: 50%; width: min(90vh, 52vw); aspect-ratio: 1; translate: -50% -50%;
+  opacity: 0; transform: scale(1.35); transition: opacity .55s ease, transform .7s var(--ease); pointer-events: none; z-index: 5; }
+body[data-scene=call].multi.solo .rseat.s0 .rring { width: min(90vh, 90vw); top: 48%; }
+.rseat[data-line] .rring { opacity: 1; transform: none; }
+.rseat .rring * { position: absolute; inset: 0; }
+.rseat .rring svg { width: 100%; height: 100%; fill: none; stroke: #7df3ff; stroke-width: 1.1; rotate: -90deg;
+  filter: drop-shadow(0 0 5px rgb(34 211 238 / .8)); }
+.rseat .rring circle { opacity: .16; transition: opacity .25s; }
+.rseat .rring circle.on { opacity: .95; }
+.rseat[data-line=ringing] .rring svg { animation: spin 14s linear infinite; }
+.rseat[data-line=lost] .rring circle { opacity: .16; }
+.rseat .rring i { inset: 14%; border: 1.5px solid #8ff4ff; border-radius: 50%; opacity: 0;
+  box-shadow: 0 0 26px rgb(34 211 238 / .5), inset 0 0 26px rgb(139 112 246 / .35); }
+.rseat .rwords { position: absolute; left: 14%; right: 14%; bottom: 14.5vh; text-align: center; z-index: 6; pointer-events: none;
+  text-shadow: 0 2px 14px #000, 0 0 3px #000; }
+.rseat .rname { font-size: 13.5px; font-weight: 600; letter-spacing: .13em; text-transform: uppercase; color: rgb(var(--glow)); margin-bottom: 5px; }
+.rseat .rname small { font: 11px var(--mono); letter-spacing: 0; text-transform: none; color: var(--mute); margin-left: 6px; font-weight: 400; }
+.rseat .rline { font-size: clamp(16px, 1.55vw, 21px); font-weight: 500; min-height: 2.8em; opacity: 0; transition: opacity .35s; text-wrap: balance; }
+.rseat .rline.show { opacity: 1; }
+body.nocc .rseat .rline { display: none; }
+.rseat .rdrop { position: absolute; top: 96px; right: 16%; z-index: 8; width: 32px; height: 32px; border-radius: 50%;
+  display: grid; place-items: center; background: rgba(10,12,20,.62); border: 1px solid var(--line-2); color: var(--soft);
+  opacity: 0; transition: opacity .2s, background .2s; backdrop-filter: blur(10px); }
+.rseat:hover .rdrop, .rseat .rdrop:focus-visible { opacity: 1; }
+.rseat .rdrop:hover { background: rgba(240,68,82,.32); color: #fff; }
+.rseat .rdrop svg { width: 15px; height: 15px; }
+#sayTargets { position: absolute; left: 50%; bottom: calc(4.5vh + 146px); transform: translateX(-50%); display: none; gap: 6px; z-index: 16; }
+body.multi.typing #sayTargets { display: flex; }
+#modePill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+  background: rgba(255,255,255,.1); border: 1px solid var(--line); font-size: 12.5px; color: var(--soft); }
+#modePill button { margin-left: 4px; padding: 0 2px; color: #fff; text-decoration: underline; }
+.peer-list { display: grid; gap: 8px; margin: 12px 0 16px; max-height: 230px; overflow-y: auto; }
+.peer-item { display: flex; align-items: center; gap: 12px; width: 100%; padding: 9px 12px; border-radius: 12px;
+  background: rgba(255,255,255,.07); border: 1px solid var(--line); text-align: left; transition: background .2s, border-color .2s; }
+.peer-item:hover { background: rgba(255,255,255,.14); border-color: var(--line-2); }
+.peer-item img { width: 38px; height: 38px; border-radius: 50%; object-fit: cover; flex: none; background: rgba(255,255,255,.08); }
+.peer-item .pi-meta { flex: 1; min-width: 0; }
+.peer-item .pi-name { display: block; font-size: 15px; font-weight: 500; }
+.peer-item .pi-addr { display: block; font: 12px var(--mono); color: var(--mute); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dial-preview { display: flex; align-items: center; gap: 12px; padding: 10px 12px; margin: 10px 0 14px; border-radius: 12px;
+  background: rgba(255,255,255,.07); border: 1px solid var(--line-2); }
+.dial-preview img { width: 44px; height: 44px; border-radius: 50%; object-fit: cover; flex: none; }
+@media (max-width: 860px) {
+  .rseat { width: 52vw; }
+  .rseat.s0 { left: -2vw; }
+  .rseat.s1 { right: -2vw; }
+  .rseat .rwords { bottom: 18vh; left: 6%; right: 6%; }
+}
 </style>
 </head>
 <body data-scene="home">
@@ -400,6 +529,7 @@ body.drawer #canvas { display: none; }
   <div id="figure"><img id="still" alt="" /><div id="beam"></div><video id="clip" playsinline muted loop></video><video id="live" playsinline autoplay muted></video></div>
   <div id="ring"><svg viewBox="-50 -50 100 100"></svg><i></i><i></i></div>
 </div>
+<div id="roomStage" aria-label="Group call stage"></div>
 <canvas id="motes" aria-hidden="true"></canvas>
 
 <header>
@@ -413,6 +543,7 @@ body.drawer #canvas { display: none; }
   </button>
   <div id="status" hidden>
     <span id="livePill" role="status"><i class="dot busy" id="liveDot"></i><span id="liveText"></span></span>
+    <span id="modePill" hidden><span id="modeLabel"></span><button id="modeToggle"></button></span>
     <span id="dreaming" role="status" hidden><span id="dreamText"></span><button id="wake"></button></span>
     <span id="job" role="status" hidden><span id="jobLabel"></span><button id="jobStop">Stop</button></span>
     <span id="note" role="alert"></span>
@@ -433,6 +564,14 @@ body.drawer #canvas { display: none; }
   <h1 id="homeTitle">Who are you calling?</h1>
   <div class="cards" id="cards"></div>
   <div class="quiet" id="homeNote"></div>
+  <div class="glass" id="groupBar" hidden>
+    <span class="gnames" id="groupNames"></span>
+    <input id="groupCaller" maxlength="32" style="width:110px" placeholder="Your name" aria-label="Your name" />
+    <input id="groupTopic" maxlength="140" placeholder="Topic (optional)" aria-label="Call topic" />
+    <button class="gbtn pri" id="groupJoin">Join call</button>
+    <button class="gbtn" id="groupWatch">Let them talk</button>
+    <button class="link" id="groupClear">Clear</button>
+  </div>
 </section>
 
 <section class="scene" id="face">
@@ -473,6 +612,7 @@ body.drawer #canvas { display: none; }
 <section class="scene" id="call">
   <div id="tag"></div>
   <div id="pip" hidden><video id="selfCam" playsinline autoplay muted></video></div>
+  <div id="sayTargets" aria-label="Message recipient"></div>
   <input id="say" autocomplete="off" maxlength="2000" placeholder="Write to them" aria-label="Write a message" />
   <aside id="canvas" aria-label="Canvas" hidden></aside>
   <input id="upload" type="file" accept=".txt,.md,.csv,.js,.py,.json,.png,.jpg,.jpeg,.pdf" hidden>
@@ -480,6 +620,7 @@ body.drawer #canvas { display: none; }
     <button class="db" id="bUpload" aria-label="Add project file" title="Add project file" hidden>＋</button>
     <button class="db" id="bMic" aria-label="Microphone" title="Microphone"></button>
     <button class="db" id="bCam" aria-label="Camera" title="Let them see you"></button>
+    <button class="db" id="bAdd" aria-label="Add avatar to call" title="Add another avatar"></button>
     <button class="db on" id="bCc" aria-label="Captions" title="Captions"></button>
     <button class="db" id="bKey" aria-label="Write a message" title="Write a message"></button>
     <button class="db" id="bMore" aria-label="Expression, motion, mind" title="Expression, motion, mind"></button>
@@ -518,12 +659,44 @@ body.drawer #canvas { display: none; }
     placeholder="A glass whale swims between lanterns in a moonlit garden"></textarea></label>
   <div><button class="ghost" id="dreamNo">Cancel</button><button class="ghost go" id="dreamGo">Start dream</button></div>
 </dialog>
+<dialog id="dialDialog" aria-labelledby="dialTitle">
+  <h2 id="dialTitle">Call by address</h2>
+  <p>Dial any SparkLive avatar on this machine or another host using <code>entity@host</code>.</p>
+  <label class="field">Address
+    <div class="pair">
+      <input id="dialInput" autocomplete="off" placeholder="mira@https://spark04:8790 or mira" />
+      <button class="mini" id="dialCheck" type="button">Check</button>
+    </div>
+    <span class="hint" id="dialHint">Examples: <code>mira</code>, <code>mira@192.168.1.20:8790</code>, <code>vela@https://spark.example.com</code></span>
+  </label>
+  <div class="dial-preview" id="dialPreview" hidden></div>
+  <div class="err" id="dialErr"></div>
+  <div style="margin-top:14px">
+    <button class="ghost" id="dialCancel">Cancel</button>
+    <button class="ghost" id="dialSave" hidden>Save contact</button>
+    <button class="ghost go" id="dialCall" hidden>Call</button>
+  </div>
+</dialog>
+<dialog id="addPeerDialog" aria-labelledby="addPeerTitle">
+  <h2 id="addPeerTitle">Add avatar to call</h2>
+  <p id="addPeerSub">Bring another local or remote avatar into this call.</p>
+  <div class="peer-list" id="peerList"></div>
+  <label class="field">Or dial an address
+    <div class="pair">
+      <input id="addPeerInput" autocomplete="off" placeholder="entity@host:port" />
+      <button class="mini" id="addPeerGo" type="button">Add</button>
+    </div>
+  </label>
+  <div class="err" id="addPeerErr"></div>
+  <div style="margin-top:12px"><button class="ghost" id="addPeerClose">Close</button></div>
+</dialog>
 <div id="toast" role="alert"></div>
 <div id="veil">Drop a photo to use this face</div>
 
 <script type="module">
 import { SparkLiveClient, callReview } from "/sdk/web/spark-live.js";
 import { EntityCanvas } from "/sdk/web/canvas.js";
+import { CallRoom, formatAvatarAddress, parseAvatarAddress, probeAvatarAddress } from "/sdk/web/call-room.js";
 
 const ORIGIN = window.location.origin;
 const $ = (id) => document.getElementById(id);
@@ -546,14 +719,31 @@ const I = {
   redo: svg('<path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/>'),
   x: svg('<path d="M6 6l12 12M18 6 6 18"/>'),
   bin: svg('<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5M10 10.5v6M14 10.5v6"/>'),
+  userPlus: svg('<path d="M15 19v-1a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v1"/><circle cx="8.5" cy="7" r="3.5"/><path d="M19 8v6M16 11h6"/>'),
+  globe: svg('<circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/>'),
 };
 const STEPS = ["face", "voice", "mind", "call"];
 
+const CONTACTS_KEY = "sparklive.contacts.v1";
+const CALLER_NAME_KEY = "sparklive.callerName.v1";
+const loadCallerName = () => { try { return (localStorage.getItem(CALLER_NAME_KEY) || "").trim().slice(0, 32); } catch { return ""; } };
+const saveCallerName = (n) => { try { localStorage.setItem(CALLER_NAME_KEY, String(n || "").trim().slice(0, 32)); } catch {} };
+const loadContacts = () => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(CONTACTS_KEY) || "[]");
+    return Array.isArray(raw) ? raw.filter((c) => c && c.entity && c.url) : [];
+  } catch { return []; }
+};
+const saveContacts = (list) => {
+  try { localStorage.setItem(CONTACTS_KEY, JSON.stringify(list)); } catch {}
+};
+
 const S = {
   scene: "home", health: null, avatars: [], styles: {}, minds: {}, needs: {}, providers: [], moods: [], runtime: {}, agent: {},
-  draft: null, edit: "", slug: "", client: null, mic: false, cam: false, tab: "express",
+  draft: null, edit: "", slug: "", client: null, room: null, remoteUrl: "", mic: false, cam: false, tab: "express",
   audio: null, tested: {}, models: {}, motion: null, fps: 0, mood: "",
   forge: null, made: null, move: { name: "", prompt: "" }, playing: {},
+  contacts: loadContacts(), selected: [], sayTarget: "all",
 };
 
 const j = async (url, opts) => {
@@ -742,34 +932,205 @@ const motes = (() => {
 })();
 
 /* ---------- home ---------- */
+const seatCount = () => Math.max(1, Array.isArray(S.health?.seats) ? S.health.seats.length : 1);
+const targetKey = (t) => `${String(t.entity || "").toLowerCase()}@${String(t.url || ORIGIN).replace(/\/+$/, "")}`;
+const localTarget = (slug) => ({
+  entity: slug,
+  name: nameOf(slug),
+  url: ORIGIN,
+  local: true,
+  address: formatAvatarAddress(slug, ORIGIN, ORIGIN),
+  portraitUrl: portraitOf(slug),
+});
+const allTargets = () => [
+  ...entities().filter((slug) => !S.needs[slug]).map(localTarget),
+  ...S.contacts.map((c) => ({
+    entity: c.entity,
+    name: c.name || cap(c.entity),
+    url: c.url,
+    local: c.url === ORIGIN,
+    address: c.address || formatAvatarAddress(c.entity, c.url, ORIGIN),
+    portraitUrl: c.portraitUrl || `${c.url}/v1/live/portrait?entity=${encodeURIComponent(c.entity)}`,
+  })),
+];
+function toggleSelected(target) {
+  const key = targetKey(target);
+  const idx = S.selected.findIndex((t) => targetKey(t) === key);
+  if (idx >= 0) {
+    S.selected.splice(idx, 1);
+  } else {
+    if (S.selected.length >= 2) S.selected.shift();
+    S.selected.push(target);
+  }
+  renderHome();
+}
+function renderGroupBar() {
+  const bar = $("groupBar");
+  const show = S.scene === "home" && S.selected.length > 0;
+  bar.hidden = !show;
+  if (!show) return;
+  $("groupNames").textContent = S.selected.map((t) => t.name).join(" + ");
+  $("groupJoin").textContent = S.selected.length === 1 ? `Call ${S.selected[0].name}` : "Join call";
+  $("groupWatch").hidden = S.selected.length < 2;
+  $("groupTopic").hidden = S.selected.length < 2;
+  $("groupCaller").hidden = S.selected.length < 2;
+  if (!$("groupCaller").value) $("groupCaller").value = loadCallerName();
+}
 function renderHome() {
   const ents = entities();
   const active = S.health?.entity;
   const order = [...ents].sort((a, b) => (b === active) - (a === active));
   $("homeTitle").textContent = S.health ? (ents.length ? "Who are you calling?" : "Give a mind a face.") : "Waking the engine";
+  const seatsHint = seatCount() > 1 ? `This Spark has ${seatCount()} live seats — pick two avatars with + to call together, or add a remote address.` : "";
   $("homeNote").innerHTML = !S.health ? "SparkLive is waiting for Glitter to come up on this box."
-    : canTalk() ? ""
+    : canTalk() ? esc(seatsHint)
     : talkHere() ? `Here you can type. To talk, open <a class="link" href="${esc(talkHere())}">${esc(talkHere())}</a>: browsers allow the microphone only over https.`
     : "Here you can type. Browsers allow the microphone only over https or on localhost: the README has two ways to talk from another computer.";
-  $("cards").innerHTML = order.map((slug, i) => `
-    <div class="card${i === 0 ? " lead" : ""}">
+  const selKeys = S.selected.map(targetKey);
+  const localCards = order.map((slug, i) => {
+    const k = `${slug}@${ORIGIN}`;
+    const pickIdx = selKeys.indexOf(k);
+    const picked = pickIdx >= 0;
+    return `
+    <div class="card${i === 0 ? " lead" : ""}${picked ? " picked" : ""}">
       <button class="face" data-call="${esc(slug)}">
         <span class="ph">${portraitOf(slug) ? `<img src="${esc(portraitOf(slug))}" alt="" />` : ""}</span>${esc(nameOf(slug))}
         ${NEED[S.needs[slug]] ? `<small class="need">${NEED[S.needs[slug]].label}</small>` : ""}
       </button>
-      ${slug === active ? '<i class="dot ok live" title="On stage"></i>' : ""}
+      ${slug === active && !picked ? '<i class="dot ok live" title="On stage"></i>' : ""}
+      ${!S.needs[slug] ? `<button class="pickbtn" data-pick-local="${esc(slug)}" aria-label="${picked ? "Remove from group" : "Add to group"}" title="${picked ? "Remove from group call" : "Select for group call"}">${picked ? pickIdx + 1 : "+"}</button>` : ""}
       <button class="icon edit" data-edit="${esc(slug)}" aria-label="Edit ${esc(nameOf(slug))}" title="Mind">${I.pencil}</button>
       ${S.avatars.find((a) => a.slug === slug)?.removable ? `<button class="icon bin" data-bin="${esc(slug)}" aria-label="Delete ${esc(nameOf(slug))}" title="Delete">${I.bin}</button>` : ""}
-    </div>`).join("") + (S.health ? `
+    </div>`;
+  }).join("");
+  const remoteCards = S.contacts.map((c, idx) => {
+    const k = targetKey(c);
+    const pickIdx = selKeys.indexOf(k);
+    const picked = pickIdx >= 0;
+    const addr = c.address || formatAvatarAddress(c.entity, c.url, ORIGIN);
+    return `
+    <div class="card${picked ? " picked" : ""}">
+      <button class="face" data-call-remote="${idx}">
+        <span class="ph">${c.portraitUrl ? `<img src="${esc(c.portraitUrl)}" alt="" />` : ""}</span>${esc(c.name || cap(c.entity))}
+        <small class="addr" title="${esc(addr)}">${esc(addr)}</small>
+      </button>
+      <button class="pickbtn" data-pick-remote="${idx}" aria-label="${picked ? "Remove from group" : "Add to group"}" title="${picked ? "Remove from group call" : "Select for group call"}">${picked ? pickIdx + 1 : "+"}</button>
+      <button class="icon bin" data-bin-remote="${idx}" aria-label="Remove contact ${esc(c.name || c.entity)}" title="Remove contact">${I.bin}</button>
+    </div>`;
+  }).join("");
+  $("cards").innerHTML = localCards + remoteCards + (S.health ? `
+    <div class="card"><button class="face" data-dial="1"><span class="ph new">${I.globe}</span>Address</button></div>
     <div class="card"><button class="face" data-new="1"><span class="ph new">${I.plus}</span>New</button></div>` : "");
+  renderGroupBar();
 }
 $("cards").addEventListener("click", (e) => {
   const b = e.target.closest("button");
   if (!b) return;
   if (b.dataset.call) (S.needs[b.dataset.call] ? openEdit(b.dataset.call) : startCall(b.dataset.call));
+  else if (b.dataset.callRemote != null) {
+    const c = S.contacts[Number(b.dataset.callRemote)];
+    if (c) startSingleTarget(c);
+  } else if (b.dataset.pickLocal) toggleSelected(localTarget(b.dataset.pickLocal));
+  else if (b.dataset.pickRemote != null) {
+    const c = S.contacts[Number(b.dataset.pickRemote)];
+    if (c) toggleSelected({ ...c, local: c.url === ORIGIN });
+  } else if (b.dataset.binRemote != null) {
+    S.contacts.splice(Number(b.dataset.binRemote), 1);
+    saveContacts(S.contacts);
+    S.selected = S.selected.filter((t) => t.local || S.contacts.some((c) => targetKey(c) === targetKey(t)));
+    renderHome();
+  } else if (b.dataset.dial) openDialDialog();
   else if (b.dataset.edit) openEdit(b.dataset.edit);
   else if (b.dataset.bin) removeAvatar(b.dataset.bin);
   else if (b.dataset.new) startNew();
+});
+$("groupClear").addEventListener("click", () => { S.selected = []; $("groupTopic").value = ""; renderHome(); });
+$("groupCaller").addEventListener("input", () => saveCallerName($("groupCaller").value));
+$("groupJoin").addEventListener("click", () => {
+  if (!S.selected.length) return;
+  const picks = [...S.selected];
+  const topic = $("groupTopic").value.trim();
+  const callerName = $("groupCaller").value.trim() || loadCallerName() || "Caller";
+  saveCallerName(callerName === "Caller" ? "" : callerName);
+  S.selected = [];
+  if (picks.length === 1) startSingleTarget(picks[0]);
+  else startRoomCall(picks, { mode: "join", topic, callerName });
+});
+$("groupWatch").addEventListener("click", () => {
+  if (S.selected.length < 2) return;
+  const picks = [...S.selected];
+  const topic = $("groupTopic").value.trim();
+  const callerName = $("groupCaller").value.trim() || loadCallerName() || "Caller";
+  saveCallerName(callerName === "Caller" ? "" : callerName);
+  S.selected = [];
+  startRoomCall(picks, { mode: "observe", topic, callerName });
+});
+
+/* ---------- dial / address book dialog ---------- */
+let dialCandidate = null;
+function openDialDialog() {
+  dialCandidate = null;
+  $("dialInput").value = "";
+  $("dialErr").textContent = "";
+  $("dialPreview").hidden = true;
+  $("dialSave").hidden = true;
+  $("dialCall").hidden = true;
+  $("dialDialog").showModal();
+  $("dialInput").focus();
+}
+async function checkDialInput() {
+  const raw = $("dialInput").value.trim();
+  $("dialErr").textContent = "";
+  $("dialPreview").hidden = true;
+  $("dialSave").hidden = $("dialCall").hidden = true;
+  dialCandidate = null;
+  if (!raw) return;
+  $("dialCheck").disabled = true;
+  $("dialCheck").textContent = "Checking…";
+  const res = await probeAvatarAddress(raw, ORIGIN);
+  $("dialCheck").disabled = false;
+  $("dialCheck").textContent = "Check";
+  if (!res.ok) {
+    $("dialErr").textContent = res.error;
+    return;
+  }
+  dialCandidate = res;
+  $("dialPreview").innerHTML = `
+    <img src="${esc(res.portraitUrl)}" alt="" />
+    <div style="flex:1;min-width:0">
+      <div style="font-weight:500">${esc(res.name)}</div>
+      <div style="font:12px var(--mono);color:var(--mute);overflow:hidden;text-overflow:ellipsis">${esc(res.address)}</div>
+    </div>`;
+  $("dialPreview").hidden = false;
+  $("dialSave").hidden = res.local;
+  $("dialCall").hidden = false;
+}
+$("dialCheck").addEventListener("click", checkDialInput);
+$("dialInput").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); checkDialInput(); } });
+$("dialCancel").addEventListener("click", () => $("dialDialog").close());
+$("dialSave").addEventListener("click", () => {
+  if (!dialCandidate) return;
+  const key = targetKey(dialCandidate);
+  const existing = S.contacts.findIndex((c) => targetKey(c) === key);
+  const entry = {
+    entity: dialCandidate.entity,
+    name: dialCandidate.name,
+    url: dialCandidate.url,
+    address: dialCandidate.address,
+    portraitUrl: dialCandidate.portraitUrl,
+  };
+  if (existing >= 0) S.contacts[existing] = entry;
+  else S.contacts.push(entry);
+  saveContacts(S.contacts);
+  $("dialDialog").close();
+  renderHome();
+  toast(`Saved ${entry.name} (${entry.address}).`);
+});
+$("dialCall").addEventListener("click", () => {
+  if (!dialCandidate) return;
+  const target = { ...dialCandidate };
+  $("dialDialog").close();
+  startSingleTarget(target);
 });
 async function removeAvatar(slug) {
   const name = nameOf(slug);
@@ -1603,7 +1964,19 @@ async function refreshRuntime() {
 // The engine has its own words for some moods; the page keeps to the studio's.
 const ENGINE_MOOD = { thoughtful: "think", playful: "smug", excited: "amped", soft: "warm" };
 const studioMood = (m) => Object.keys(ENGINE_MOOD).find((k) => ENGINE_MOOD[k] === m && k !== "soft") || m;
-function drawTag() { $("tag").textContent = S.slug ? `${nameOf(S.slug)}${S.mood ? ` · ${S.mood}` : ""}` : ""; }
+function drawTag(labelOverride = "") {
+  if (S.room) {
+    if (S.room.seats.length === 1) {
+      const label = labelOverride || S.room.seats[0].name;
+      $("tag").textContent = `${label}${S.mood ? ` · ${S.mood}` : ""}`;
+      return;
+    }
+    $("tag").textContent = S.room.seats.map((s) => s.name).join(" · ");
+    return;
+  }
+  const label = labelOverride || (S.slug ? nameOf(S.slug) : "");
+  $("tag").textContent = label ? `${label}${S.mood ? ` · ${S.mood}` : ""}` : "";
+}
 // The buttons sit where hands move, and go when nobody has touched anything for a while.
 let restTimer;
 function stir() {
@@ -1619,10 +1992,22 @@ function stir() {
 for (const touch of ["pointermove", "pointerdown", "keydown", "focusin"]) window.addEventListener(touch, stir);
 function drawDock() {
   stir();
-  $("bMic").innerHTML = S.mic ? I.mic : I.micOff;
-  $("bMic").classList.toggle("on", !S.mic);
+  const inRoom = Boolean(S.room);
+  const multi = inRoom && S.room.seats.length >= 2;
+  const micActive = inRoom ? (S.room.mode === "join" && !S.room.micMuted) : S.mic;
+  $("bMic").innerHTML = micActive ? I.mic : I.micOff;
+  $("bMic").classList.toggle("on", !micActive);
+  $("bMic").title = multi ? (micActive ? "Mute (step back to listen)" : "Join in with microphone") : "Microphone";
   $("bCam").classList.toggle("on", S.cam);
   $("pip").hidden = !S.cam;
+  const activeCount = inRoom ? S.room.seats.length : (S.client ? 1 : 0);
+  $("bAdd").hidden = activeCount >= 2;
+  $("modePill").hidden = !multi;
+  if (multi) {
+    const observing = S.room.mode === "observe" || S.room.micMuted;
+    $("modeLabel").textContent = observing ? "Letting them talk" : "In call (3-way)";
+    $("modeToggle").textContent = observing ? "Join in" : "Step back";
+  }
 }
 function countFrames(video) {
   let n = 0, t0 = performance.now();
@@ -1634,13 +2019,21 @@ function countFrames(video) {
   };
   if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(step);
 }
+const RING_CIRCLES_SVG = Array.from({ length: 9 }, (_, n) =>
+  `<circle r="38" pathLength="90" stroke-dasharray="7 83" stroke-dashoffset="${-10 * n - 1.5}"/>`).join("");
 // A call is dialed, rings and is answered, to be seen and heard. It is as quick as the line, but rings once at least.
 const ringer = (() => {
   const DIGITS = 9, NOTES = [784, 880, 1047, 1175, 1319, 1568, 1760, 2093];
   let turn = 0, name = "", ctx, out;
+  let activeEl = null, activeRing = null, activeFlash = null, activeGlobal = true;
   const wait = (ms) => new Promise((go) => setTimeout(go, ms));
   function line(state) {
-    if (state) document.body.dataset.line = state; else delete document.body.dataset.line;
+    if (activeGlobal) {
+      if (state) document.body.dataset.line = state; else delete document.body.dataset.line;
+    }
+    if (activeEl && activeEl !== document.body) {
+      if (state) activeEl.dataset.line = state; else delete activeEl.dataset.line;
+    }
     if (state === "dialing") motes.start(); else motes.stop();
     if (state) setLive(state === "lost" ? "bad" : "busy", { dialing: `Calling ${name}`, ringing: "Ringing", lost: "No answer" }[state]);
   }
@@ -1669,22 +2062,26 @@ const ringer = (() => {
     voice.start(at);
     voice.stop(at + secs + 0.05);
   }
-  const lit = (count) => $("ring").querySelectorAll("circle").forEach((one, n) => one.classList.toggle("on", n < count));
-  function ring() {
+  const lit = (count, ringEl) => (ringEl || $("ring")).querySelectorAll("circle").forEach((one, n) => one.classList.toggle("on", n < count));
+  function ring(ringEl) {
     for (const after of [0, 0.3]) for (const [hz, loud] of [[523, .3], [784, .22], [1175, .12]]) tone(hz, 0.42, loud, { after, to: hz * 1.01 });
-    if (!calm) $("ring").querySelectorAll("i").forEach((one, n) => one.animate([{ transform: "scale(.9)", opacity: 0 }, { opacity: .9, offset: .12 },
+    if (!calm) (ringEl || $("ring")).querySelectorAll("i").forEach((one, n) => one.animate([{ transform: "scale(.9)", opacity: 0 }, { opacity: .9, offset: .12 },
       { transform: "scale(2.1)", opacity: 0 }], { duration: 1500, delay: n * 300, easing: "cubic-bezier(.2,.6,.3,1)" }));
   }
   return {
     /** Dials, and rings once there is a line. It is done when it has rung once. */
-    async call(who, reached) {
+    async call(who, reached, { el = document.body, ringEl = $("ring"), flashEl = $("figure"), globalLine = true } = {}) {
       const mine = ++turn, over = () => mine !== turn;
       name = who;
+      activeEl = el;
+      activeRing = ringEl;
+      activeFlash = flashEl;
+      activeGlobal = globalLine;
       sound();
       line("dialing");
       for (let n = 0; n < DIGITS; n++) { // everybody has a number of their own
         const key = (name.charCodeAt(n % name.length) * 7 + n * 5) % NOTES.length;
-        lit(n + 1);
+        lit(n + 1, ringEl);
         tone(NOTES[key], 0.09, .3, { side: (n / (DIGITS - 1) - .5) * 1.2 });
         tone(NOTES[key] / 2, 0.07, .12, { type: "triangle" });
         await wait(76);
@@ -1695,110 +2092,94 @@ const ringer = (() => {
       for (await wait(20); !there; await wait(100)) if (over()) return;
       if (over()) return;
       line("ringing");
-      ring();
+      ring(ringEl);
       const again = async () => {
-        for (let n = 0; n < 11; n++) { await wait(2400); if (over()) return; ring(); }
+        for (let n = 0; n < 11; n++) { await wait(2400); if (over()) return; ring(ringEl); }
         await wait(2400);
         if (!over()) this.stop("No answer");
       };
       again();
       await wait(1000);
     },
-    answer() {
-      if (!document.body.dataset.line) return;
-      turn++;
-      line("");
+    answer(elOverride = null, flashOverride = null) {
+      const el = elOverride || activeEl || document.body;
+      const hasLine = Boolean(el?.dataset?.line || document.body.dataset.line);
+      if (!hasLine) return;
+      if (el && el !== document.body) delete el.dataset.line;
+      const anyCardRinging = Boolean(document.querySelector(".rseat[data-line]"));
+      if (!anyCardRinging) {
+        delete document.body.dataset.line;
+        motes.stop();
+      }
+      if (!elOverride || elOverride === activeEl) {
+        turn++;
+        line("");
+      }
       [659, 988, 1319].forEach((hz, n) => tone(hz, 0.32, .2, { after: n * 0.06, side: (n - 1) * .4 }));
       tone(120, 0.4, .35, { to: 60 });
-      if (!calm) $("figure").animate([{ filter: "brightness(2.2) blur(3px)" }, { filter: "none" }], { duration: 700, easing: "ease-out" });
+      const target = flashOverride || activeFlash || $("figure");
+      if (!calm && target) target.animate([{ filter: "brightness(2.2) blur(3px)" }, { filter: "none" }], { duration: 700, easing: "ease-out" });
     },
     /** Hung up, or with nobody there. */
     stop(lost) {
       turn++;
+      document.querySelectorAll(".rseat[data-line]").forEach((el) => {
+        if (lost) el.dataset.line = "lost"; else delete el.dataset.line;
+      });
+      if (!lost) delete document.body.dataset.line;
       line(lost ? "lost" : "");
       if (ctx) for (const n of [0, 1]) tone(lost ? 330 : 659 - n * 165, 0.24, .2, { after: n * (lost ? .32 : .1), to: lost ? 262 : undefined });
     },
   };
 })();
-$("ring").firstElementChild.innerHTML = Array.from({ length: 9 }, (_, n) =>
-  `<circle r="38" pathLength="90" stroke-dasharray="7 83" stroke-dashoffset="${-10 * n - 1.5}"/>`).join("");
+$("ring").firstElementChild.innerHTML = RING_CIRCLES_SVG;
 /** Nobody hears the caller before the call is answered: the ringing is in the room too. */
 function openMic() {
+  if (S.room?._humanMicGain) {
+    const active = S.room.mode === "join" && !S.room.micMuted && !document.body.dataset.line;
+    S.room._humanMicGain.gain.value = active ? 1.0 : 0.0;
+    return;
+  }
   const track = S.client?.localMicStream?.getAudioTracks()[0];
   if (track) track.enabled = S.mic && !document.body.dataset.line;
 }
-async function startCall(slug) {
-  S.slug = slug; S.mood = ""; S.edit = ""; S.draft = null; S.motion = null; S.made = null; S.fps = 0;
-  const video = $("live");
-  video.classList.remove("on");
-  $("clip").classList.remove("on");
-  $("clip").removeAttribute("src");
-  setStill(portraitOf(slug));
-  go("call");
-  drawTag();
-  setCaption("");
-  const line = Promise.withResolvers(), spoken = Promise.withResolvers();
-  const rung = ringer.call(nameOf(slug), line.promise);
-  const client = (S.client = new SparkLiveClient({ url: ORIGIN, entity: slug, autoGainControl: false, canvas }));
-  wire(client);
-  client.addEventListener("microphone", openMic);
-  client.addEventListener("telemetry", (e) => { if (e.detail?.state === "speaking") spoken.resolve(); });
-  const show = async () => {
-    await Promise.race([rung, spoken.promise]); // who is there already is not kept waiting
-    if (S.client !== client || video.classList.contains("on")) return;
-    video.classList.add("on");
-    ringer.answer();
-    openMic();
-    setLive("ok", "Live");
-    countFrames(video);
+async function startSingleTarget(target) {
+  const normalized = {
+    entity: target.entity,
+    name: target.name || nameOf(target.entity),
+    url: target.url || ORIGIN,
+    address: target.address || formatAvatarAddress(target.entity, target.url || ORIGIN, ORIGIN),
+    portraitUrl: target.portraitUrl || portraitOf(target.entity),
   };
-  let reached = true;
-  try {
-    await client.connect(video, { mic: true });
-  } catch (err) {
-    if (S.client !== client) return;
-    try { await client.connect(video, { mic: false }); }
-    catch (err2) { reached = false; if (S.client === client) { ringer.stop("No answer"); toast(`Could not reach the avatar: ${err2.message}`); } }
-  }
-  if (S.client !== client) return;
-  if (reached) line.resolve();
-  // Never show one avatar's face under another's name: the engine must really be on this one.
-  const on = (await j("/health").catch(() => ({}))).entity;
-  if (S.client !== client) return;
-  if (on && on !== slug) {
-    await endCall();
-    return toast(`This engine does not have ${nameOf(slug)} loaded, so the call was ended.`);
-  }
-  video.onplaying = show;
-  if (!video.paused && video.readyState > 2) show();
-  S.mic = Boolean(client.localMicStream);
-  S.cam = false;
-  drawDock();
-  video.muted = false;
-  const startingStream = video.srcObject;
-  video.play().catch(() => {
-    // ICE fallback replaces srcObject, rejecting the old stream's pending play().
-    // An abandoned WebRTC attempt must never mute the new Web Audio output.
-    if (S.client !== client || video.srcObject !== startingStream) return;
-    video.muted = true;
-    video.play().catch(() => {});
-    setCaption("Click anywhere to hear them", { you: true });
+  return startRoomCall([normalized], { mode: "join" });
+}
+async function startCall(slug, { remoteUrl = "", remoteName = "", remotePortrait = "" } = {}) {
+  return startSingleTarget({
+    entity: slug,
+    name: remoteName || nameOf(slug),
+    url: remoteUrl || ORIGIN,
+    portraitUrl: remotePortrait || portraitOf(slug),
   });
-  if (!S.mic) openSay();
-  if (reached && !canTalk()) toast(talkHere() ? `To talk, open ${talkHere()}: browsers allow the microphone only over https. Here you can type.`
-    : "Browsers allow the microphone only over https or on localhost. Here you can type.");
 }
 async function endCall() {
   $("swatches").hidden = true;
   const client = S.client;
-  if (client) { finishReview(client, false); ringer.stop(); }
+  const room = S.room;
+  if (client) finishReview(client, false);
+  if (client || room) ringer.stop();
   hush();
   setDream("");
   canDream = false;
   $("dreamDialog").close();
   $("dreamPrompt").value = "";
   S.client = null;
+  S.room = null;
+  S.remoteUrl = "";
   S.cam = false;
+  document.body.classList.remove("multi", "solo");
+  $("roomStage").innerHTML = "";
+  $("sayTargets").innerHTML = "";
+  $("modePill").hidden = true;
   $("selfCam").srcObject = null;
   $("pip").hidden = true;
   closeSay();
@@ -1807,20 +2188,379 @@ async function endCall() {
   $("live").classList.remove("on");
   canvas.clear();
   $("job").hidden = $("bUpload").hidden = true;
-  await client?.disconnect().catch(() => {});
+  if (room) await room.close().catch(() => {});
+  else await client?.disconnect().catch(() => {});
   $("live").srcObject = null;
   S.slug = "";
   drawDock();
   await goHome();
 }
+
+/* ---------- multi-avatar room call (2 seats, Join or Let them talk) ---------- */
+function renderSayTargets() {
+  const el = $("sayTargets");
+  if (!S.room || S.room.seats.length < 2) { el.innerHTML = ""; S.sayTarget = "all"; return; }
+  const items = [{ id: "all", label: "Everyone" }, ...S.room.seats.map((s) => ({ id: s.id, label: s.name }))];
+  if (!items.some((i) => i.id === S.sayTarget)) S.sayTarget = "all";
+  el.innerHTML = items.map((i) => `<button class="chip${i.id === S.sayTarget ? " on" : ""}" data-say-to="${esc(i.id)}">${esc(i.label)}</button>`).join("");
+}
+$("sayTargets").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-say-to]");
+  if (!b) return;
+  S.sayTarget = b.dataset.sayTo;
+  renderSayTargets();
+  $("say").focus();
+});
+
+function createSeatCard(idx, target) {
+  const sec = document.createElement("section");
+  sec.className = `rseat s${idx}`;
+  const remoteLabel = target.url && target.url !== ORIGIN ? formatAvatarAddress("", target.url, ORIGIN) : "";
+  sec.innerHTML = `
+    <div class="rframe">
+      <img src="${esc(target.portraitUrl || "")}" alt="" />
+      <div class="rbeam"></div>
+      <video playsinline autoplay muted></video>
+    </div>
+    <div class="rring"><svg viewBox="-50 -50 100 100">${RING_CIRCLES_SVG}</svg><i></i><i></i></div>
+    <button class="rdrop" title="Remove ${esc(target.name)} from call" aria-label="Remove ${esc(target.name)} from call">${I.x}</button>
+    <div class="rwords">
+      <div class="rname">${esc(target.name)}${remoteLabel ? `<small>${esc(remoteLabel)}</small>` : ""}</div>
+      <div class="rline"></div>
+    </div>`;
+  return {
+    el: sec,
+    frame: sec.querySelector(".rframe"),
+    ring: sec.querySelector(".rring"),
+    video: sec.querySelector("video"),
+    line: sec.querySelector(".rline"),
+    drop: sec.querySelector(".rdrop"),
+  };
+}
+
+async function startRoomCall(targets, { mode = "join", topic = "", callerName = "" } = {}) {
+  const list = targets.filter(Boolean).slice(0, 2);
+  if (!list.length) return;
+  if (S.room) {
+    const oldRoom = S.room;
+    S.room = null;
+    S.client = null;
+    await oldRoom.close().catch(() => {});
+  } else if (S.client) {
+    const old = S.client;
+    S.client = null;
+    await old.disconnect().catch(() => {});
+  }
+  S.slug = ""; S.remoteUrl = ""; S.mood = ""; S.edit = ""; S.draft = null; S.motion = null; S.made = null; S.fps = 0; S.cam = false; S.sayTarget = "all";
+  document.body.classList.add("multi");
+  document.body.classList.toggle("solo", list.length === 1);
+  const stage = $("roomStage");
+  stage.innerHTML = "";
+  go("call");
+  setLive("busy", `Connecting ${list.map((t) => t.name).join(" & ")}…`);
+
+  const room = (S.room = new CallRoom({ defaultOrigin: ORIGIN, mode, topic, callerName: callerName || loadCallerName() || "Caller", canvas }));
+  const seatDom = new Map();
+  const capTimers = new Map();
+  const ringingCards = new Set();
+  $("bUpload").hidden = false;
+  $("bUpload").title = "Share file on canvas";
+  $("bUpload").onclick = () => $("upload").click();
+  $("upload").onchange = async () => {
+    const file = $("upload").files[0]; $("upload").value = "";
+    if (!file || S.room !== room) return;
+    if (file.size > 3700000) return toast("Choose a file under 3.7 MB");
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (S.room !== room) return;
+      const b64 = String(reader.result || "").split(",")[1] || "";
+      const ok = room.uploadFile({ name: file.name, b64, mime: file.type || "" });
+      toast(ok ? `Shared ${file.name} on canvas` : "Couldn’t share file");
+    };
+    reader.readAsDataURL(file);
+  };
+  $("jobStop").onclick = () => room.cancelJobs();
+
+  const syncSeatLayout = () => {
+    const solo = room.seats.length <= 1;
+    document.body.classList.toggle("solo", solo);
+    room.seats.forEach((s, i) => {
+      const dom = seatDom.get(s.id);
+      if (dom) {
+        dom.el.classList.remove("s0", "s1");
+        dom.el.classList.add(`s${i}`);
+      }
+    });
+    if (solo && room.seats[0]) {
+      const s0 = room.seats[0];
+      S.slug = s0.entity;
+      S.remoteUrl = s0.baseUrl === ORIGIN ? "" : s0.baseUrl;
+      S.client = s0.client;
+    } else {
+      S.slug = "";
+      S.remoteUrl = "";
+      S.client = null;
+    }
+    drawTag();
+    renderSayTargets();
+    drawDock();
+  };
+
+  room.addEventListener("seat.talking", ({ detail: { seat, talking } }) => {
+    seatDom.get(seat.id)?.el.classList.toggle("talking", talking);
+    if (room.seats.length === 1) document.body.classList.toggle("speaking", talking);
+  });
+  room.addEventListener("seat.caption", ({ detail: { seat, text } }) => {
+    const dom = seatDom.get(seat.id);
+    if (!dom) return;
+    dom.line.textContent = text;
+    dom.line.classList.toggle("show", Boolean(text));
+    clearTimeout(capTimers.get(seat.id));
+    if (text) capTimers.set(seat.id, setTimeout(() => dom.line.classList.remove("show"), 6500));
+  });
+  room.addEventListener("seat.telemetry", ({ detail: { seat, telemetry: t } }) => {
+    if (S.room !== room || !t || room.seats.length !== 1 || seat !== room.seats[0]) return;
+    const away = !["", "studio", "home"].includes(t.shown_scene ?? t.active_scene ?? "");
+    if (away !== (dream === "here") && (away || dream !== "coming")) setDream(away ? "here" : "");
+    if (t.mood) {
+      const m = studioMood(t.mood);
+      if (m !== S.mood) { S.mood = m; drawTag(); if (document.body.classList.contains("drawer") && S.tab === "express") renderDrawer(); }
+    }
+  });
+  room.addEventListener("seat.event", ({ detail: { seat, event: ev } }) => {
+    if (S.room !== room || !ev) return;
+    if (ev.type === "bridge.hello") {
+      const caps = S.health?.capabilities;
+      if (room.seats.length === 1) {
+        canDream = !!((ev.sessionTools || ev.config?.kind !== "enntity-runtime") && caps?.ltx_video && caps?.ltx_prompt_encoder);
+        if (ev.localReview === true && seat.client && !reviews.has(seat.client)) reviews.set(seat.client, callReview());
+      }
+    }
+    if (seat.client) reviews.get(seat.client)?.observe(ev);
+    if (ev.type === "call.job" && ev.job) {
+      showJob({ ...ev.job, label: ev.job.label ? `${room.seats.length > 1 ? `${seat.name}: ` : ""}${ev.job.label}` : seat.name });
+    } else if (ev.type === "call.tool" && ev.tool?.ok && Array.isArray(ev.tool.colors)) {
+      showPalette(ev.tool.colors);
+    } else if (ev.type === "call.scene" && ev.stage === "coming") {
+      if (!dream) setDream("coming");
+    } else if (ev.type === "call.scene" && ev.stage === "home") {
+      if (dream === "coming") setDream("");
+    } else if (ev.type === "call.scene") {
+      toast(ev.show === "home" ? "Couldn’t return to the avatar" : "The dream didn’t start");
+      if (dream === "coming") setDream("");
+    } else if (ev.type === "call.error" && ev.error) {
+      toast(`${seat.name}: ${ev.error}`);
+    } else if (ev.type === "bridge.agent_connected" || ev.type === "bridge.agent_disconnected") {
+      refreshRuntime();
+    }
+  });
+  room.addEventListener("seat.state", ({ detail: { seat, state } }) => {
+    if (S.room !== room) return;
+    if (state === "connected") {
+      const dom = seatDom.get(seat.id);
+      if (dom && !ringingCards.has(dom.el)) dom.el.classList.add("on");
+      const ready = room.seats.filter((s) => s.state === "connected").length;
+      if (ready === room.seats.length && !ringingCards.size) setLive("ok", ready === 1 ? "Live" : `${ready} live`);
+    } else if (state === "failed" || state === "disconnected") {
+      setLive("warn", `${seat.name} disconnected`);
+    }
+  });
+  room.addEventListener("mode", () => { if (S.room === room) drawDock(); });
+
+  const attachSeat = async (idx, target, startFirst, { ring = true } = {}) => {
+    const dom = createSeatCard(idx, target);
+    stage.appendChild(dom.el);
+    const isInitialCall = room.seats.length === 0;
+    const line = Promise.withResolvers(), spoken = Promise.withResolvers();
+    let rung = Promise.resolve();
+    if (ring) {
+      ringingCards.add(dom.el);
+      rung = ringer.call(target.name, line.promise, {
+        el: dom.el,
+        ringEl: dom.ring,
+        flashEl: dom.frame,
+        globalLine: isInitialCall,
+      });
+    }
+    try {
+      const seat = await room.addSeat(target, dom.video, { startIfObserve: startFirst });
+      if (S.room !== room) return;
+      seatDom.set(seat.id, dom);
+      if (ring && isInitialCall) openMic();
+      seat.client?.addEventListener("telemetry", (e) => {
+        if (e.detail?.state === "speaking") spoken.resolve();
+      });
+      if (ring) line.resolve();
+      const show = async () => {
+        if (ring) await Promise.race([rung, spoken.promise]);
+        if (S.room !== room || dom.el.classList.contains("on")) return;
+        ringingCards.delete(dom.el);
+        dom.el.classList.add("on");
+        if (ring) {
+          ringer.answer(dom.el, dom.frame);
+          openMic();
+        }
+        const ready = room.seats.filter((s) => s.state === "connected").length;
+        setLive("ok", ready === 1 ? "Live" : `${ready} live`);
+        if (room.seats.length === 1) countFrames(dom.video);
+      };
+      dom.video.onplaying = show;
+      if (!dom.video.paused && dom.video.readyState > 1) show();
+      dom.drop.onclick = async () => {
+        const remaining = room.seats.filter((s) => s.id !== seat.id);
+        await room.removeSeat(seat.id);
+        dom.el.remove();
+        seatDom.delete(seat.id);
+        if (remaining.length === 0) {
+          await endCall();
+        } else {
+          // Keep the remaining participant connected in place — zero disconnect, zero teardown!
+          syncSeatLayout();
+          setLive("ok", remaining.length === 1 ? "Live" : `${remaining.length} live`);
+        }
+      };
+      syncSeatLayout();
+    } catch (err) {
+      ringingCards.delete(dom.el);
+      if (ring) ringer.stop("No answer");
+      dom.el.remove();
+      toast(`Could not connect ${target.name}: ${err?.message || err}`);
+    }
+  };
+
+  // Expose the full card-attachment routine so adding a participant mid-call keeps existing seats live.
+  room._attachCard = attachSeat;
+
+  if (list.length === 1) {
+    await attachSeat(0, list[0], false);
+  } else {
+    // Connect the listener (seat 1) first, then seat 0 (who kicks off the call in observe mode).
+    await attachSeat(1, list[1], false);
+    if (S.room !== room) return;
+    await attachSeat(0, list[0], mode === "observe");
+  }
+  if (S.room !== room) return;
+  if (room.seats.length === 0) {
+    await endCall();
+    return;
+  }
+  S.mic = mode === "join" && !room.micMuted;
+  syncSeatLayout();
+  if (!S.mic && mode === "join") {
+    openSay();
+    if (!canTalk()) toast(talkHere() ? `To talk, open ${talkHere()}: browsers allow the microphone only over https. Here you can type.`
+      : "Browsers allow the microphone only over https or on localhost. Here you can type.");
+  }
+}
+
+function openAddPeerDialog() {
+  const currentKeys = new Set();
+  if (S.room) S.room.seats.forEach((s) => currentKeys.add(`${s.entity}@${s.baseUrl}`));
+  else if (S.slug) currentKeys.add(`${S.slug}@${S.remoteUrl || ORIGIN}`);
+  const candidates = allTargets().filter((t) => !currentKeys.has(targetKey(t)));
+  $("peerList").innerHTML = candidates.length
+    ? candidates.map((c, idx) => `
+      <button class="peer-item" data-add-idx="${idx}">
+        <img src="${esc(c.portraitUrl || "")}" alt="" />
+        <span class="pi-meta">
+          <span class="pi-name">${esc(c.name)}</span>
+          <span class="pi-addr">${esc(c.address)}</span>
+        </span>
+      </button>`).join("")
+    : `<p class="note">No other saved avatars yet. Enter an <code>entity@host</code> address below.</p>`;
+  $("peerList")._candidates = candidates;
+  $("addPeerInput").value = "";
+  $("addPeerErr").textContent = "";
+  $("addPeerDialog").showModal();
+}
+
+async function addTargetToCurrentCall(target) {
+  $("addPeerDialog").close();
+  if (S.room) {
+    if (S.room.seats.length >= 2) return toast("Two avatars are already in this call.");
+    if (typeof S.room._attachCard === "function") {
+      await S.room._attachCard(S.room.seats.length, target, false);
+      drawTag();
+      renderSayTargets();
+      drawDock();
+      return;
+    }
+    const dom = createSeatCard(1, target);
+    $("roomStage").appendChild(dom.el);
+    try {
+      await S.room.addSeat(target, dom.video);
+      drawTag();
+      renderSayTargets();
+      drawDock();
+    } catch (err) {
+      dom.el.remove();
+      toast(`Could not add ${target.name}: ${err?.message || err}`);
+    }
+    return;
+  }
+  if (!S.slug) return startSingleTarget(target);
+  const current = {
+    entity: S.slug,
+    name: nameOf(S.slug),
+    url: S.remoteUrl || ORIGIN,
+    portraitUrl: portraitOf(S.slug),
+  };
+  await startRoomCall([current, target], { mode: S.mic ? "join" : "observe" });
+}
+
+$("bAdd").addEventListener("click", openAddPeerDialog);
+$("addPeerClose").addEventListener("click", () => $("addPeerDialog").close());
+$("peerList").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-add-idx]");
+  if (!b) return;
+  const c = $("peerList")._candidates?.[Number(b.dataset.addIdx)];
+  if (c) addTargetToCurrentCall(c);
+});
+$("addPeerGo").addEventListener("click", async () => {
+  const raw = $("addPeerInput").value.trim();
+  $("addPeerErr").textContent = "";
+  if (!raw) return;
+  $("addPeerGo").disabled = true;
+  const res = await probeAvatarAddress(raw, ORIGIN);
+  $("addPeerGo").disabled = false;
+  if (!res.ok) { $("addPeerErr").textContent = res.error; return; }
+  await addTargetToCurrentCall(res);
+});
+$("addPeerInput").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $("addPeerGo").click(); } });
+
+$("modeToggle").addEventListener("click", async () => {
+  if (!S.room) return;
+  const observing = S.room.mode === "observe" || S.room.micMuted;
+  await S.room.setMode(observing ? "join" : "observe");
+  S.mic = !S.room.micMuted;
+  drawDock();
+});
 function openSay() { document.body.classList.add("typing"); $("bKey").classList.add("on"); $("say").focus(); }
 function closeSay() { document.body.classList.remove("typing"); $("bKey").classList.remove("on"); $("say").blur(); }
 
 $("call").addEventListener("click", () => {
+  if (S.room) {
+    if (S.room.ctx?.state === "suspended") S.room.ctx.resume?.().catch(() => {});
+    for (const s of S.room.seats) {
+      if (s.videoEl?.muted) { s.videoEl.muted = false; s.videoEl.play?.().catch(() => {}); }
+    }
+    return;
+  }
   const v = $("live");
   if (S.client && v.muted) { v.muted = false; v.play().catch(() => {}); setCaption(""); }
 });
 $("bMic").addEventListener("click", async () => {
+  if (S.room) {
+    const mutedNow = S.room.mode === "observe" || S.room.micMuted;
+    if (mutedNow && !canTalk()) {
+      return toast(talkHere() ? `To talk, open ${talkHere()}: browsers allow the microphone only over https.`
+        : "The microphone needs https or localhost. You can still write to them.");
+    }
+    const live = await S.room.setMicMuted(!mutedNow);
+    S.mic = live;
+    drawDock();
+    return;
+  }
   const c = S.client;
   if (!c) return;
   const track = c.localMicStream?.getAudioTracks()[0];
@@ -1841,8 +2581,30 @@ $("bMic").addEventListener("click", async () => {
 });
 let camBusy = false;
 $("bCam").addEventListener("click", async () => {
+  if (camBusy) return;
+  if (S.room) {
+    camBusy = true;
+    try {
+      if (S.cam) {
+        await S.room.setCamera(false);
+        S.cam = false;
+        $("selfCam").srcObject = null;
+      } else {
+        $("pip").hidden = false;
+        S.cam = await S.room.setCamera(true, $("selfCam"));
+      }
+    } catch (err) {
+      S.cam = false;
+      $("selfCam").srcObject = null;
+      toast(`Camera unavailable: ${err?.message || err}`);
+    } finally {
+      camBusy = false;
+      drawDock();
+    }
+    return;
+  }
   const c = S.client;
-  if (!c || camBusy) return;
+  if (!c) return;
   camBusy = true;
   try {
     if (S.cam) {
@@ -1875,7 +2637,13 @@ $("bEnd").addEventListener("click", endCall);
 $("say").addEventListener("keydown", async (e) => {
   if (e.key !== "Enter") return;
   const text = $("say").value.trim();
-  if (!text || !S.client) return;
+  if (!text) return;
+  if (S.room) {
+    $("say").value = "";
+    await S.room.sendText(text, { targetSeatId: S.sayTarget });
+    return;
+  }
+  if (!S.client) return;
   $("say").value = "";
   $("live").muted = false;
   await S.client.bargeIn().catch(() => {});
@@ -1885,10 +2653,12 @@ $("say").addEventListener("keydown", async (e) => {
 
 /* ---------- drawer: expression, motion, mind, engine ---------- */
 function openDrawer(tab) {
-  S.tab = tab || S.tab;
+  const multiRoom = Boolean(S.room && S.room.seats.length >= 2);
+  S.tab = (multiRoom || S.remoteUrl) ? "engine" : (tab || S.tab);
   document.body.classList.add("drawer");
   $("bMore").classList.add("on");
-  $("tabs").querySelectorAll("[data-tab]").forEach((b) => (b.hidden = S.scene !== "call" && b.dataset.tab !== "engine"));
+  const engineOnly = S.scene !== "call" || Boolean(multiRoom || S.remoteUrl);
+  $("tabs").querySelectorAll("[data-tab]").forEach((b) => (b.hidden = engineOnly && b.dataset.tab !== "engine"));
   renderDrawer();
 }
 function closeDrawer() { document.body.classList.remove("drawer"); $("bMore").classList.remove("on"); }
@@ -1956,7 +2726,13 @@ function renderDrawer() {
     });
   } else {
     const h = S.health || {}, rt = S.runtime || {}, mind = S.minds[S.slug]?.brain;
+    const seatRows = S.room
+      ? S.room.seats.map((s, idx) => [`Seat ${idx + 1}`, `${s.name} · ${s.address} (${s.state})`])
+      : Array.isArray(h.seats) && h.seats.length > 1
+        ? [["Seats", h.seats.map((s) => `${s.entity || "free"}${s.busy ? " (busy)" : ""}`).join(" · ")]]
+        : [];
     const rows = [
+      ...seatRows,
       ["Engine", h.state || "offline"], ["Device", h.device || ""], ["On stage", h.entity || ""],
       ["Picture", S.scene === "call" && S.fps ? `${S.fps} fps` : ""],
       ["Voice", h.voice_ms_per_frame ? `${Number(h.voice_ms_per_frame).toFixed(1)} ms / frame` : ""],
@@ -2128,7 +2904,7 @@ window.addEventListener("keydown", (e) => {
 
 $("gear").innerHTML = I.gear;
 $("askGo").innerHTML = I.spark;
-$("bCam").innerHTML = I.cam; $("bCc").innerHTML = I.cc; $("bKey").innerHTML = I.key; $("bMore").innerHTML = I.spark; $("bEnd").innerHTML = I.end;
+$("bCam").innerHTML = I.cam; $("bAdd").innerHTML = I.userPlus; $("bCc").innerHTML = I.cc; $("bKey").innerHTML = I.key; $("bMore").innerHTML = I.spark; $("bEnd").innerHTML = I.end;
 $("drawerX").innerHTML = I.x;
 drawDock();
 

@@ -74,6 +74,19 @@ def test_unmatched_speech_and_disconnect_preserve_call_boundaries():
     assert not guard._reference.any() and not guard._mic.any()
 
 
+def test_early_voice_chunk_suppresses_long_delay_echo():
+    guard = PlaybackEchoGuard()
+    n_frames = 24  # one full 960 ms 0x04 early-voice block
+    far = signal(9, 640 * n_frames)
+    ref44 = np.interp(np.arange(1764 * n_frames) * 16000 / 44100, np.arange(far.size), far)
+    guard.playback_chunk(pcm(ref44))
+    # Simulate delayed speaker echo arriving after early voice left the gateway.
+    leak = pcm(0.42 * far)
+    filtered = guard.filter(leak)
+    assert guard.rejected_frames >= n_frames * 2 - 4
+    assert filtered != leak
+
+
 def test_owner_check_precedes_audio_filter():
     class UnexpectedAudio:
         def filter(self, data):

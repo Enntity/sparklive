@@ -34,6 +34,18 @@ export function apply(state, { op, id, place, append, ...given }) {
  *  the start. Anything else is read from its top. */
 export const follows = ({ clientHeight, scrollHeight }, at, printed) => at + clientHeight > scrollHeight - 4 && (at > 0 || printed);
 
+/** Index of the first block that changed or was appended between two renders, or -1 if identical. */
+export function findChangedChildIndex(prevTexts, nextTexts) {
+  if (!Array.isArray(nextTexts) || !nextTexts.length) return -1;
+  const prev = Array.isArray(prevTexts) ? prevTexts : [];
+  const common = Math.min(prev.length, nextTexts.length);
+  for (let i = 0; i < common; i++) {
+    if (prev[i] !== nextTexts[i]) return i;
+  }
+  if (nextTexts.length > prev.length) return prev.length;
+  return -1;
+}
+
 /** An address somebody can be sent to, or nothing. */
 export function address(url) {
   try {
@@ -194,6 +206,9 @@ article:is([data-kind=image], [data-kind=video]) { width: auto; background: none
 header { display: flex; align-items: center; gap: 2px; min-height: 40px; padding: 8px 10px 0 24px; box-sizing: border-box; }
 header b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; font-size: 11.5px;
   letter-spacing: .12em; text-transform: uppercase; color: #a9bccd; }
+header small.by { flex: none; padding: 2px 8px; border-radius: 999px; background: #ffffff14; font-size: 10.5px; letter-spacing: .04em; color: #c7d9ea; margin-right: 4px; }
+header small.by:empty { display: none; }
+:is([data-kind=image], [data-kind=video]) > header small.by { background: rgba(6, 8, 15, .68); color: #fff; }
 :is([data-kind=image], [data-kind=video], [data-kind=link]) > header, header:has(b:empty) { position: absolute; inset: 0 0 auto; z-index: 1; }
 :is([data-kind=image], [data-kind=video]) > header b { color: #fff; text-shadow: 0 0 10px #000, 0 1px 3px #000; }
 [data-kind=link] > header b { visibility: hidden; } /* it is on the card */
@@ -264,7 +279,7 @@ nav a:hover { opacity: 1; }
 export class EntityCanvas {
   /** `root` is an empty element of the page, which gives it its size. `onplace` hears "beside", "full" or "" for empty. */
   constructor(root, { onplace = () => {} } = {}) {
-    Object.assign(this, { root, onplace, state: nothing(), tiles: new Map() });
+    Object.assign(this, { root, onplace, state: nothing(), tiles: new Map(), authors: new Map() });
     this.onstate = () => {}; // the client passes on what becomes of each item
     this.stage = el("div", { className: "stage" });
     this.shelf = el("div", { className: "shelf", hidden: true });
@@ -273,8 +288,14 @@ export class EntityCanvas {
     this._settle();
   }
 
-  take(command) {
+  take(command, meta = null) {
     apply(this.state, command);
+    if (command.op === "hide") {
+      if (command.id === undefined) this.authors.clear();
+      else this.authors.delete(command.id);
+    } else if (command.op === "show" && meta?.author) {
+      this.authors.set(command.id, String(meta.author));
+    }
     if (command.op === "show") this.picked = null;
     this._settle();
     if (command.op === "show") this._show(this.state.items.get(command.id), command);
@@ -322,11 +343,11 @@ export class EntityCanvas {
 
   _tile(id) {
     const button = (sign, label, onclick) => el("button", { textContent: sign, ariaLabel: label, title: label, onclick });
-    const name = el("b"), body = el("div", { className: "body" }), links = el("nav");
-    const page = el("article", {}, el("header", {}, name, button("↓", "Save", () => this._save(id)),
+    const name = el("b"), by = el("small", { className: "by" }), body = el("div", { className: "body" }), links = el("nav");
+    const page = el("article", {}, el("header", {}, name, by, button("↓", "Save", () => this._save(id)),
       button("×", "Close", () => this._gone(id, "closed"))), body, links);
     const chip = el("button", { hidden: true, onclick: () => { this.picked = id; this._front(); } });
-    const tile = { page, name, body, links, chip, turn: 0 };
+    const tile = { page, name, by, body, links, chip, turn: 0 };
     this.tiles.set(id, tile);
     this.stage.append(page);
     this.shelf.append(chip);
@@ -337,6 +358,7 @@ export class EntityCanvas {
     const tile = this.tiles.get(id) || this._tile(id);
     tile.page.dataset.kind = item.kind;
     tile.page.setAttribute("aria-label", (tile.name.textContent = item.title || ""));
+    tile.by.textContent = this.authors.get(id) || "";
     tile.links.replaceChildren(...(item.links || []).map((one) => el(...link(one.url, one.title || one.url))));
     tile.links.hidden = !item.links?.length;
     if (seconds) {
@@ -349,7 +371,12 @@ export class EntityCanvas {
         // What is there stays until what comes next is ready to be seen.
         const [made, ready] = DRAW[item.kind](item), old = tile.body.lastElementChild;
         const at = old && !old.classList.contains("coming") ? old.scrollTop : 0;
-        const grows = old && !!item.text?.startsWith(tile.text), end = old && follows(old, at, grows && item.kind === "text");
+        const prevText = typeof tile.text === "string" ? tile.text : "";
+        const prevBlocks = old ? [...old.children].map((c) => c.textContent || "") : [];
+        const grows = Boolean(old && prevText && typeof item.text === "string" && item.text.startsWith(prevText) && item.text.length > prevText.length);
+        const textEdited = Boolean(old && typeof item.text === "string" && item.text !== prevText);
+        const userScrolledUp = Boolean(old && at > 0 && at + old.clientHeight < old.scrollHeight - 40);
+        const end = Boolean(old && (follows(old, at, grows && item.kind === "text") || (grows && !userScrolledUp)));
         tile.text = item.text;
         made.classList.add("coming");
         tile.body.append(made);
@@ -362,7 +389,20 @@ export class EntityCanvas {
           else this._free(one);
         }
         made.classList.remove("coming");
-        made.scrollTop = end ? made.scrollHeight : at;
+        if (end) {
+          made.scrollTop = made.scrollHeight;
+        } else if (textEdited && !userScrolledUp) {
+          const nextBlocks = [...made.children].map((c) => c.textContent || "");
+          const changedIdx = findChangedChildIndex(prevBlocks, nextBlocks);
+          if (changedIdx >= 0 && made.children[changedIdx]) {
+            if (changedIdx >= made.children.length - 2) made.scrollTop = made.scrollHeight;
+            else made.children[changedIdx].scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+          } else {
+            made.scrollTop = at;
+          }
+        } else {
+          made.scrollTop = at;
+        }
         if (!grows) {
           tile.page.classList.remove("new");
           void tile.page.offsetWidth; // so that it is drawn again

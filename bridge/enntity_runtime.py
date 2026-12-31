@@ -327,11 +327,13 @@ class EnntityRuntimeAdapter(BotAdapter):
     # ---- turns -------------------------------------------------------------------------------
 
     @staticmethod
-    def _there(scene="", canvas=None, gesture=None, lull=0, **_) -> dict:
+    def _there(scene="", canvas=None, gesture=None, lull=0, room=None, **_) -> dict:
         """What the caller has in front of them, for a mind that is about to answer them, or for how long nobody has
         spoken, for one that may."""
+        room_key = CONTRACT.get("room", "enntity/room") if isinstance(room, dict) else "sparklive/room"
+        room_val = room if isinstance(room, dict) else (str(room or "")[:2200])
         return {k: v for k, v in (("sparklive/scene", (scene or "")[:400]), (CANVAS["meta"], canvas), ("sparklive/gesture", gesture),
-                                  ("sparklive/lull", lull)) if v}
+                                  ("sparklive/lull", lull), (room_key, room_val)) if v}
 
     async def preview(self, text: str, *, turn_id: str = "", **there) -> dict:
         """A private projection, never a prompt. Old runtimes stay commit-only."""
@@ -460,6 +462,10 @@ class EnntityRuntimeAdapter(BotAdapter):
             if cancelled_at or update.get("sessionUpdate") not in ("agent_message_chunk", "tool_call_update"):
                 continue
             umeta = update.get("_meta") or {}
+            participation = umeta.get(CONTRACT.get("participation", "enntity/participation"))
+            if isinstance(participation, dict) and participation.get("action") == "listen":
+                yield BotEvent(kind="listen", meta=participation)
+                continue
             tool = umeta.get(CONTRACT["tool"]) or umeta.get("enntity/liteTool")
             if isinstance(tool, dict):
                 yield BotEvent(kind="call_tool", meta=tool)

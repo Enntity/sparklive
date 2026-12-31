@@ -16,7 +16,7 @@ const PAIRED_AUDIO_LEAD_S = 2 / 25 + 0.008;
 const PAIR_SAMPLES = 44100 / 25;
 
 export class SparkLiveClient extends EventTarget {
-  constructor({ url = "", entity = "", mic = false, camera = false, pairedAhead = true, autoGainControl = true, canvas = null } = {}) {
+  constructor({ url = "", entity = "", mic = false, camera = false, pairedAhead = true, autoGainControl = true, canvas = null, audioContext = null, micStream = null } = {}) {
     super();
     this.canvas = canvas; // an EntityCanvas, see canvas.js
     this.url = String(url || globalThis.location?.origin || "http://127.0.0.1:8790").replace(/\/+$/, "");
@@ -25,6 +25,8 @@ export class SparkLiveClient extends EventTarget {
     this.autoGainControl = Boolean(autoGainControl);
     this.micEnabled = Boolean(mic);
     this.cameraEnabled = Boolean(camera);
+    this._sharedAudioCtx = audioContext || null;
+    this._externalMicStream = micStream || null;
     this.pc = null;
     this.dc = null;
     this.callWs = null;
@@ -103,7 +105,11 @@ export class SparkLiveClient extends EventTarget {
     this._openCallWs();
 
     // 2. Acquire microphone once (shared by WebRTC uplink OR WebSocket PCM fallback)
-    if (this.micEnabled && navigator.mediaDevices?.getUserMedia) {
+    if (this._externalMicStream) {
+      this.localMicStream = this._externalMicStream;
+      this.micEnabled = true;
+      this._emit("microphone");
+    } else if (this.micEnabled && navigator.mediaDevices?.getUserMedia) {
       this.localMicStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
@@ -303,8 +309,8 @@ export class SparkLiveClient extends EventTarget {
 
   _schedulePairedAudio(now, duration) {
     // TCP can deliver seconds of contiguous audio in a burst after a stall.
-    // Keep those samples. Only a runaway stream should force a clock reset.
-    if (this._nextAudioTime > now + 5) {
+    // Keep those samples. Only a genuinely runaway stream (>15 s) should force a clock reset.
+    if (this._nextAudioTime > now + 15) {
       this._emit("audio.overflow", { queuedMs: Math.round((this._nextAudioTime - now) * 1000) });
       this._flushWsAudio();
     }
@@ -424,7 +430,7 @@ export class SparkLiveClient extends EventTarget {
         for (let i = 0; i < q.length; i++) {
           if (q[i].playAt <= now + 0.008) {
             drawIdx = i;
-          } else {
+          } else if (q[i].playAt <= now + 0.5) {
             break;
           }
         }
@@ -516,8 +522,8 @@ export class SparkLiveClient extends EventTarget {
     // Chromium/WebKit's 40 ms cap dropping every 33.3 ms 60 Hz rAF tick down to 15 fps!
     const stream = canvas.captureStream ? canvas.captureStream() : new MediaStream();
     const AudioCtx = globalThis.AudioContext || globalThis.webkitAudioContext;
-    if (AudioCtx) {
-      const ctx = new AudioCtx({ sampleRate: 44100 });
+    if (this._sharedAudioCtx || AudioCtx) {
+      const ctx = this._sharedAudioCtx || new AudioCtx({ sampleRate: 44100 });
       const gain = ctx.createGain();
       const syncGain = () => this._syncGain();
       // Route WebAudio directly to `ctx.destination` in ws-paired mode (avoids Chrome's hidden
@@ -603,7 +609,13 @@ export class SparkLiveClient extends EventTarget {
       let playAt = now;
 
       if (pcmLen > 0 && !cut && ctx && this._audioGain) {
-        playAt = this._voiceAt(flags) ?? this._playPcm(new Int16Array(buf, 10, pcmLen >> 1), isSpeaking);
+        const early = this.pairedAhead && Boolean(flags & 2);
+        // When `flags & 2` is set, the gateway already delivered this block's PCM via `0x04`.
+        // Never fall back to `_playPcm` (prevents double-play after barge-in) and never stamp a
+        // missing block at `_nextAudioTime` via `_schedulePairedIdle` (which would freeze video).
+        playAt = early
+          ? (this._voiceAt(flags) ?? now)
+          : this._playPcm(new Int16Array(buf, 10, pcmLen >> 1), isSpeaking);
       } else {
         this._wsSpeechActive = false;
         playAt = this._schedulePairedIdle(now);
@@ -639,8 +651,9 @@ export class SparkLiveClient extends EventTarget {
   _startWsMicUplink() {
     if (this._micCtx || !this.localMicStream) return;
     const AudioCtx = globalThis.AudioContext || globalThis.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    if (!this._sharedAudioCtx && !AudioCtx) return;
+    const ctx = this._sharedAudioCtx || new AudioCtx();
+    this._micCtxOwned = !this._sharedAudioCtx;
     const src = ctx.createMediaStreamSource(this.localMicStream);
     const node = ctx.createScriptProcessor(512, 1, 1);
     const zero = ctx.createGain();
@@ -692,7 +705,9 @@ export class SparkLiveClient extends EventTarget {
     try { this._micNode?.disconnect(); } catch {}
     try { this._micSource?.disconnect(); } catch {}
     try { this._micZeroGain?.disconnect(); } catch {}
-    try { this._micCtx?.close(); } catch {}
+    if (this._micCtx && this._micCtx !== this._sharedAudioCtx) {
+      try { this._micCtx.close(); } catch {}
+    }
     this._micNode = null;
     this._micSource = null;
     this._micZeroGain = null;
@@ -736,7 +751,7 @@ export class SparkLiveClient extends EventTarget {
         }
         if (msg.type === "call.barge_in") {
           this._flushWsAudio({ dropStaleSpeaking: true });
-        } else if (msg.type === "assistant.speak_segment") {
+        } else if (msg.type === "assistant.speak_segment" && !this.pairedAhead) {
           this._wsDropSpeakingUntilIdle = false;
         }
         if (msg.type === "call.canvas") this.canvas?.take(msg.canvas);
@@ -946,10 +961,15 @@ export class SparkLiveClient extends EventTarget {
       globalThis.removeEventListener?.("keydown", this._resumeAudioHandler);
       this._resumeAudioHandler = null;
     }
-    if (this._audioCtx) {
-      try { await this._audioCtx.close(); } catch {}
-      this._audioCtx = null;
+    if (this._audioGain) {
+      try { this._audioGain.disconnect(); } catch {}
       this._audioGain = null;
+    }
+    if (this._audioCtx) {
+      if (this._audioCtx !== this._sharedAudioCtx) {
+        try { await this._audioCtx.close(); } catch {}
+      }
+      this._audioCtx = null;
     }
     if (this.streamWs) {
       try { this.streamWs.close(); } catch {}
@@ -958,7 +978,9 @@ export class SparkLiveClient extends EventTarget {
     this._wsCanvas = null;
     this._wsCtx = null;
     if (this.localMicStream) {
-      this.localMicStream.getTracks().forEach((t) => t.stop());
+      if (this.localMicStream !== this._externalMicStream) {
+        this.localMicStream.getTracks().forEach((t) => t.stop());
+      }
       this.localMicStream = null;
     }
     if (this.dc) {
@@ -977,18 +999,55 @@ export class SparkLiveClient extends EventTarget {
     this._emit("disconnected", {});
   }
 
-  sendText(text, { attachCamera = false } = {}) {
+  sendText(text, { attachCamera = false, speaker = "" } = {}) {
     const clean = String(text || "").trim();
     if (!clean) return;
     if (this.callWs && this.callWs.readyState === WebSocket.OPEN) {
-      this.callWs.send(JSON.stringify({ type: "user.text", text: clean, attach_camera: attachCamera }));
+      this.callWs.send(JSON.stringify({ type: "user.text", text: clean, attach_camera: attachCamera, ...(speaker ? { speaker } : {}) }));
     } else {
       void fetch(`${this.url}/v1/bridge/turn`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: clean, attach_camera: attachCamera }),
+        body: JSON.stringify({ text: clean, attach_camera: attachCamera, ...(speaker ? { speaker } : {}) }),
       });
     }
+  }
+
+  sendCallerTurn(payload) {
+    if (this.callWs && this.callWs.readyState === WebSocket.OPEN) {
+      this.callWs.send(JSON.stringify({ type: "caller.turn", ...payload }));
+      return true;
+    }
+    return false;
+  }
+
+  sendCallRoom(payload) {
+    if (this.callWs && this.callWs.readyState === WebSocket.OPEN) {
+      this.callWs.send(JSON.stringify({ type: "call.room", ...payload }));
+      return true;
+    }
+    return false;
+  }
+
+  sendCanvasSync(command, author = "", { replay = false } = {}) {
+    if (command && this.callWs && this.callWs.readyState === WebSocket.OPEN) {
+      this.callWs.send(JSON.stringify({
+        type: "call.canvas.sync",
+        canvas: command,
+        ...(author ? { author } : {}),
+        ...(replay ? { replay: true } : {}),
+      }));
+      return true;
+    }
+    return false;
+  }
+
+  sendCameraFrame(jpegB64, source = "") {
+    if (jpegB64 && this.callWs && this.callWs.readyState === WebSocket.OPEN) {
+      this.callWs.send(JSON.stringify({ type: "camera.frame", jpeg_b64: jpegB64, ...(source ? { source } : {}) }));
+      return true;
+    }
+    return false;
   }
 
   async speak(text, { entity = this.entity, mood = "", voiceRegister = "" } = {}) {
@@ -1066,7 +1125,7 @@ export class SparkLiveClient extends EventTarget {
 /**
  * Drop-in `<spark-live url="http://spark:8790" entity="mybot" autoconnect></spark-live>` Web Component.
  */
-export class SparkLiveElement extends HTMLElement {
+export class SparkLiveElement extends (globalThis.HTMLElement || class {}) {
   static get observedAttributes() {
     return ["url", "entity", "mic", "camera", "autoconnect"];
   }

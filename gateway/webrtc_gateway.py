@@ -209,7 +209,7 @@ IDLE_REFILL_LOW_WATER = 8  # 320 ms cushion covers Speech Chunk 0 (~260 ms stage
 SPEAK_TARGET_FRAMES = max(24, min(88, int(os.environ.get("SPARKLIVE_SPEAK_AHEAD") or 44)))  # 1.76 s speech cushion lets Glitter grant 240 ms FG Inkling bursts while keeping >= 32f (1.28 s) floor ahead of long Segment 2 prefills!
 FIRST_BATCH_FRAMES = 3  # Encode & push first 3 frames (~6 ms) before the remaining frames!
 PAIRED_AHEAD_FRAMES = 5  # Bound delivery to 200 ms of already rendered speech.
-WS_CLIENT_QUEUE_MAX = 48  # 1.92 s per-client write buffer; slow/backgrounded clients never stall broadcast clock
+WS_CLIENT_QUEUE_MAX = 128  # 5.12 s per-client write buffer; prevents drops across concurrent dual-seat streams
 WS_SEND_TIMEOUT_SECS = 12.0
 UNREACHABLE_PREFIXES = ("10.100.", "172.17.", "172.18.", "172.19.")
 
@@ -257,10 +257,27 @@ class WsClient:
         if self.ws.closed:
             return
         if self.send_q.full():
-            try:
-                self.send_q.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
+            # Never evict JSON control packets (e.g. stream.flush) or 0x04 early-voice blocks
+            # (dropping a 0.96s early-voice block clips words and desyncs paired 0x03 video).
+            q = getattr(self.send_q, "_queue", None)
+            dropped = False
+            if q is not None:
+                for drop_speaking in (False, True):
+                    for idx, (b, p) in enumerate(q):
+                        if b and len(p) >= 6 and p[0] == 0x03 and (bool(p[5] & 1) == drop_speaking):
+                            del q[idx]
+                            dropped = True
+                            break
+                    if dropped:
+                        break
+            if not dropped:
+                # If only control / 0x04 packets remain and incoming is a 0x03 video frame, drop incoming.
+                if is_bytes and len(payload) >= 1 and payload[0] == 0x03:
+                    return
+                try:
+                    self.send_q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
         try:
             self.send_q.put_nowait((is_bytes, payload))
         except asyncio.QueueFull:
@@ -762,6 +779,8 @@ class GlitterMediaHub:
         self._voice_level = self._voice_goes_to = 1.0
         self._early = deque()  # (block, voice) to be sent as soon as its line is being heard
         self._sent_early = 0  # the newest block whose voice was sent before its pictures
+        self._showing_block = 0  # newest speaking block currently being broadcast (caps early-voice lead)
+        self._echo_fed_early = 0  # newest early-voice block already pushed into echo_guard
         self._unshown = 0  # frames the engine sent that an interruption threw away
         self.caller_talks = lambda: False  # the call says so
         self._tail_speaking = False
@@ -1472,15 +1491,25 @@ class GlitterMediaHub:
     def _send_early_voice(self, showing: int = 0) -> None:
         """A picture is some thirty times the size of its voice. On a slow line her words would wait behind them, with
         next to nothing in hand to play meanwhile, so the voice of a block leaves as soon as it is there. Blocks go in
-        their order: the opening of her next line waits for its turn, and what follows it was made before that."""
-        while self._early and self._early[0][0] <= max(self._sent_early + 1, showing):
+        their order: the opening of her next line waits for its turn, and what follows it was made before that.
+        Cap early voice to at most 2 blocks ahead of the currently shown block so multi-segment / multi-seat bursts
+        never overflow the browser's WebAudio schedule."""
+        if showing > self._showing_block:
+            self._showing_block = showing
+        cap = (self._showing_block + 2) if self._showing_block > 0 else max(self._sent_early + 1, showing)
+        while self._early and self._early[0][0] <= min(max(self._sent_early + 1, showing), cap):
             block, voice = self._early.popleft()
             if block <= self._sent_early:
                 continue
             self._sent_early = block
+            sent_any = False
             for client in self.ws_clients.values():
                 if client.voice_ahead:
                     client.enqueue(True, struct.pack("<BIBI", 0x04, block, 1, len(voice)) + voice)
+                    sent_any = True
+            if sent_any and self.echo_guard is not None and hasattr(self.echo_guard, "playback_chunk"):
+                self.echo_guard.playback_chunk(voice)
+                self._echo_fed_early = block
 
     def silence_audio_queues(self):
         """Stop the voice at once on barge-in. The studio engine continues from the last frame that
@@ -1488,8 +1517,14 @@ class GlitterMediaHub:
         crossfade into the listening pose, keeping `last_rgb`/`last_jpeg` alive (zero black flash)."""
         self._barge_gen += 1
         self._finishing = 0
+        had_speech = (
+            self._last_broadcast_was_speaking
+            or self.speaking_hint
+            or self._sent_early > 0
+            or any(f.is_speaking or bool(f.pcm44) for f in self.frame_q)
+        )
         if self._keeps_motion() and not self._legacy_handoff and not self._has_overlay_media():
-            if self._last_broadcast_was_speaking:
+            if had_speech:
                 self._reset_ws_playout()
             self._cut_voice()
             for aq in list(self.audio_subscribers.values()):
@@ -1498,7 +1533,7 @@ class GlitterMediaHub:
             return
         if self._live_world_mode and not self._has_overlay_media():
             # Only the voice stops. The place goes on.
-            if self._last_broadcast_was_speaking:
+            if had_speech:
                 self._reset_ws_playout()
             self._mute(self.frame_q)
             while self.frame_q and not self._pictured(self.frame_q[-1]):
@@ -1536,6 +1571,8 @@ class GlitterMediaHub:
         self._voice_level = 1.0
         self._early.clear()
         self._sent_early = 0
+        self._showing_block = 0
+        self._echo_fed_early = 0
         self.speaking_hint = False
         self._speech_prefilling = False
         self.force_speech_pulls = 0
@@ -1571,6 +1608,10 @@ class GlitterMediaHub:
         """Instant clean cut on entity switch."""
         self._voice_held = False
         self._voice_first.clear()
+        self._early.clear()
+        self._sent_early = 0
+        self._showing_block = 0
+        self._echo_fed_early = 0
         self._reset_ws_playout()
         self._flush_gen += 1
         if self._tail_task is not None and not self._tail_task.done():
@@ -2028,7 +2069,15 @@ class GlitterMediaHub:
             else:
                 softer = pcm44
             if self.echo_guard is not None:
-                self.echo_guard.playback(softer)
+                # If this block's audio was already fed to echo_guard when `0x04` early voice left,
+                # skip double-pushing the same samples so the 2.5s reference buffer stays accurate.
+                already_fed = (
+                    is_spk
+                    and frame is not None
+                    and 0 < frame.block <= self._echo_fed_early
+                )
+                if not already_fed:
+                    self.echo_guard.playback(softer)
             # Only a stream tick counts. Snapshot and health probes cannot establish display.
             if self._has_overlay_media() and self._overlay_alpha >= 0.5:
                 self._overlay_composited = True
@@ -2422,7 +2471,9 @@ class GlitterMediaHub:
                     keep_rgb_until,
                 )
                 if is_speaking and head and p44.size:
-                    head[0].block_voice = p44.tobytes() + bytes(-2 * p44.size % (2 * PCM44_SAMPLES_PER_FRAME))
+                    target_bytes = max(n_frames, -(-p44.size // PCM44_SAMPLES_PER_FRAME)) * 2 * PCM44_SAMPLES_PER_FRAME
+                    raw_voice = p44.tobytes()
+                    head[0].block_voice = raw_voice + bytes(max(0, target_bytes - len(raw_voice)))
                 if cut_trans_ms > 0 and head:
                     head[0].transition_ms = cut_trans_ms
                     head[0].clear_overlay_on_show = True
@@ -2758,6 +2809,7 @@ def _load_entity_portrait(
 
 
 HTTPS_KEY = web.AppKey("sparklive_https", dict) if hasattr(web, "AppKey") else "sparklive_https"
+SEAT_HUB_KEY = web.AppKey("sparklive_seat_hub", object) if hasattr(web, "AppKey") else "_seat_hub"
 
 
 def https_context(tls_dir: Path) -> ssl.SSLContext:
@@ -2834,6 +2886,9 @@ def create_app(
     admin_token: str | None = None,
     state_dir: Path | None = None,
     avatars_root: Path | None = None,
+    seat_urls: list[str] | tuple[str, ...] | None = None,
+    _seat_index: int = 0,
+    _shared: dict | None = None,
 ) -> web.Application:
     repo_root_path = Path(__file__).resolve().parent.parent
     repo_root_str = str(repo_root_path)
@@ -2875,8 +2930,9 @@ def create_app(
     from bridge.call_contract import PRIVATE_CALL
     from bridge.minds import MindStore
     # Outside optional route handling: a damaged registration must fail closed at startup.
-    mind_store = MindStore(resolved_state_dir, avatars_root=resolved_avatars_root)
+    mind_store = _shared["mind_store"] if _shared else MindStore(resolved_state_dir, avatars_root=resolved_avatars_root)
     managed = mind_store.registry.bound
+    seat_entries: list[dict] = []
 
     def stage_allowed(slug, *, replace=False):
         if not managed:
@@ -3618,6 +3674,10 @@ def create_app(
                 if active_ent in portraits_map:
                     data["portrait_url"] = portraits_map[active_ent]["url"]
                     data["portrait_sha256"] = portraits_map[active_ent]["sha256"]
+                if _seat_index == 0 and seat_entries:
+                    data["seats"] = _snapshot_seats(
+                        fallback_entities=list(data.get("available_entities") or [])
+                    )
                 return web.json_response(data)
         except Exception:
             # the gateway is up before the engine: `sparklive up` reads the HTTPS port from this answer
@@ -3751,14 +3811,20 @@ def create_app(
             SessionAuthManager(secrets.token_urlsafe(32)) if private_port else auth_manager,
             private_keys, ws_switch, port=private_port, page=middleware,
             on_stage=lambda: str(hub.telemetry.get("entity") or ""), in_call=in_call, clear=hub.clear_viewers)
-    app = web.Application(
-        client_max_size=256 * 1024 * 1024,
-        middlewares=[cors_middleware, middleware],
-    )
-    app[HTTPS_KEY] = {"port": 0}  # set by serve() once the HTTPS port is up
+    if _seat_index == 0:
+        app = web.Application(
+            client_max_size=256 * 1024 * 1024,
+            middlewares=[cors_middleware, middleware],
+        )
+        app[HTTPS_KEY] = {"port": 0}  # set by serve() once the HTTPS port is up
+        voice_profiles = {}
+    else:
+        # Sub-app mounted at /s/<idx> inherits parent app middlewares (CORS + auth).
+        app = web.Application(client_max_size=256 * 1024 * 1024)
+        app[HTTPS_KEY] = _shared["https_state"]
+        voice_profiles = _shared["voice_profiles"]
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
-    voice_profiles = {}
 
     def refresh_pack(slug):
         _PORTRAIT_CACHE.pop(slug, None)
@@ -3772,16 +3838,17 @@ def create_app(
         else:
             voice_profiles.pop(slug, None)
 
-    mount_session_auth_routes(app, auth_manager)
-    mount_pack_sync_routes(
-        app,
-        avatars_root=resolved_avatars_root,
-        stage_allowed=stage_allowed,
-        engine_url=engine_url,
-        get_http_session=lambda: hub._http,
-        on_pack_updated=refresh_pack,
-    )
-    app.router.add_get("/", index)
+    if _seat_index == 0:
+        mount_session_auth_routes(app, auth_manager)
+        mount_pack_sync_routes(
+            app,
+            avatars_root=resolved_avatars_root,
+            stage_allowed=stage_allowed,
+            engine_url=engine_url,
+            get_http_session=lambda: hub._http,
+            on_pack_updated=refresh_pack,
+        )
+        app.router.add_get("/", index)
     app.router.add_get("/health", health)
     app.router.add_get("/v1/live/portrait", live_portrait)
     app.router.add_get("/v1/live/snapshot", live_snapshot)
@@ -3872,7 +3939,7 @@ def create_app(
     # Serve the embeddable zero-dep browser SDK (`/sdk/web/*.js`) with no-store so reloads
     # immediately pick up A/V playback and barge-in client updates without hard-refreshing.
     sdk_web_dir = repo_root_path / "sdk" / "web"
-    if sdk_web_dir.is_dir():
+    if _seat_index == 0 and sdk_web_dir.is_dir():
         for sdk_js in sdk_web_dir.glob("*.js"):
             app.router.add_get(
                 f"/sdk/web/{sdk_js.name}",
@@ -3883,48 +3950,165 @@ def create_app(
             )
         app.router.add_static("/sdk/web", sdk_web_dir)
 
-    # Mount Avatar Studio (`/studio`, `/v1/studio/*`) and Voice-Call Bridge (`/ws/call`, `/ws/agent`, `/v1/bridge/*`)
-    try:
-        from studio.api import AVATAR_RESTORE_KEY, AVATARS_GONE_KEY, DELIVERY_KEY, MOTION_MANAGER_KEY, mount_studio_routes
+    # Mount Avatar Studio (`/studio`, `/v1/studio/*`) on seat 0, and Voice-Call Bridge on every seat.
+    if _seat_index == 0:
+        try:
+            from studio.api import AVATAR_RESTORE_KEY, AVATARS_GONE_KEY, DELIVERY_KEY, MOTION_MANAGER_KEY, mount_studio_routes
 
-        motion_manager_key = MOTION_MANAGER_KEY
-        avatar_restore_key, avatars_gone_key = AVATAR_RESTORE_KEY, AVATARS_GONE_KEY
-        mount_studio_routes(
-            app,
-            engine_url=engine_url,
-            web_root=Path(web_root),
-            is_live_active=hub.has_active_viewers,
-            registry=mind_store.registry,
-            hidden=private_keys if private_port else (),
-        )
-        voice_profiles = app[DELIVERY_KEY]
-        for bank in resolved_avatars_root.glob("*/voice_ref.json"):
-            slug = bank.parent.name
-            if _sanitize_entity_slug(slug) == slug:
-                refresh_pack(slug)
-    except Exception as exc:
-        print(f"[gateway] studio routes skipped: {exc}", flush=True)
+            motion_manager_key = MOTION_MANAGER_KEY
+            avatar_restore_key, avatars_gone_key = AVATAR_RESTORE_KEY, AVATARS_GONE_KEY
+            mount_studio_routes(
+                app,
+                engine_url=engine_url,
+                web_root=Path(web_root),
+                is_live_active=hub.has_active_viewers,
+                registry=mind_store.registry,
+                hidden=private_keys if private_port else (),
+            )
+            voice_profiles = app[DELIVERY_KEY]
+            for bank in resolved_avatars_root.glob("*/voice_ref.json"):
+                slug = bank.parent.name
+                if _sanitize_entity_slug(slug) == slug:
+                    refresh_pack(slug)
+        except Exception as exc:
+            print(f"[gateway] studio routes skipped: {exc}", flush=True)
+    else:
+        try:
+            from studio.api import AVATAR_RESTORE_KEY, AVATARS_GONE_KEY
+            from studio.builder import register_avatar_live, slugify_avatar
+
+            avatar_restore_key, avatars_gone_key = AVATAR_RESTORE_KEY, AVATARS_GONE_KEY
+            eff_banks = _shared["banks_dir"]
+
+            def _restore_seat_avatar(slug: str) -> dict | None:
+                clean = slugify_avatar(slug)
+                if not (eff_banks / f"{clean}_wander_bank.safetensors").is_file():
+                    return None
+                return register_avatar_live(engine_url, clean, eff_banks, switch_to=True)
+
+            app[avatar_restore_key] = _restore_seat_avatar
+            if _shared.get("avatars_gone"):
+                app[avatars_gone_key] = _shared["avatars_gone"]
+        except Exception as exc:
+            print(f"[gateway] seat {_seat_index} avatar restore skipped: {exc}", flush=True)
+
+    seat_bridge = None
     try:
         from bridge.call_session import VOICE_BRIDGE_KEY, mount_bridge_routes
 
         voice_bridge_key = VOICE_BRIDGE_KEY
         bridge = mount_bridge_routes(app, engine_url=engine_url, hub=hub)
+        seat_bridge = bridge
         hub.caller_talks = bridge._is_user_speaking
-        from bridge.minds import mount_mind_routes
+        if _seat_index == 0:
+            from bridge.minds import mount_mind_routes
 
-        mount_mind_routes(app, bridge=bridge, store=mind_store)
-        if motion_manager_key is not None and motion_manager_key in app:
-            bridge.motions_for = app[motion_manager_key].inspect_entity_motions
-            bridge.learn_gesture = app[motion_manager_key].learn
-            bridge.forget_gesture = app[motion_manager_key].forget
-            bridge.dreamt = app[motion_manager_key].dreamt
-            bridge.rest_in = app[motion_manager_key].rest_in
-            bridge.find_manner = app[motion_manager_key].find_manner
-            bridge.voice_profiles = app[DELIVERY_KEY]
+            mount_mind_routes(app, bridge=bridge, store=mind_store)
+            if motion_manager_key is not None and motion_manager_key in app:
+                bridge.motions_for = app[motion_manager_key].inspect_entity_motions
+                bridge.learn_gesture = app[motion_manager_key].learn
+                bridge.forget_gesture = app[motion_manager_key].forget
+                bridge.dreamt = app[motion_manager_key].dreamt
+                bridge.rest_in = app[motion_manager_key].rest_in
+                bridge.find_manner = app[motion_manager_key].find_manner
+                bridge.voice_profiles = app[DELIVERY_KEY]
+        else:
+            bridge.minds = mind_store
+            bridge.voice_profiles = voice_profiles
+            for attr in ("motions_for", "find_manner"):
+                if _shared.get(attr) is not None:
+                    setattr(bridge, attr, _shared[attr])
     except Exception as exc:
         if managed:
             raise
         print(f"[gateway] bridge routes skipped: {exc}", flush=True)
+
+    if _seat_index == 0:
+        resolved_seat_urls = (
+            [u.strip().rstrip("/") for u in os.environ.get("SPARKLIVE_SEAT_URLS", "").split(",") if u.strip()]
+            if seat_urls is None
+            else [str(u).strip().rstrip("/") for u in seat_urls if str(u or "").strip()]
+        )
+        eff_banks_dir = Path(os.environ.get("SPARKLIVE_BANKS_DIR") or (repo_root_path / "banks"))
+        seat_entries.append({"seat": 0, "prefix": "", "hub": hub, "bridge": seat_bridge, "app": app})
+        if resolved_seat_urls:
+            shared_ctx = {
+                "mind_store": mind_store,
+                "voice_profiles": voice_profiles,
+                "https_state": app[HTTPS_KEY],
+                "banks_dir": eff_banks_dir,
+                "avatars_gone": app.get(avatars_gone_key),
+                "motions_for": getattr(seat_bridge, "motions_for", None),
+                "find_manner": getattr(seat_bridge, "find_manner", None),
+            }
+            for idx, surl in enumerate(resolved_seat_urls, start=1):
+                sub = create_app(
+                    surl,
+                    web_root,
+                    admin_token=resolved_admin_token,
+                    state_dir=resolved_state_dir,
+                    avatars_root=resolved_avatars_root,
+                    seat_urls=(),
+                    _seat_index=idx,
+                    _shared=shared_ctx,
+                )
+                app.add_subapp(f"/s/{idx}", sub)
+                seat_entries.append(
+                    {
+                        "seat": idx,
+                        "prefix": f"/s/{idx}",
+                        "hub": sub[SEAT_HUB_KEY],
+                        "bridge": sub.get(voice_bridge_key) if voice_bridge_key is not None else None,
+                        "app": sub,
+                    }
+                )
+                print(f"[gateway] mounted seat {idx} at /s/{idx} -> {surl}", flush=True)
+
+        def _snapshot_seats(fallback_entities: list[str] | None = None) -> list[dict]:
+            gone = set(app[avatars_gone_key]() if avatars_gone_key in app else ())
+            bank_entities = sorted(
+                p.name.removesuffix("_wander_bank.safetensors")
+                for p in eff_banks_dir.glob("*_wander_bank.safetensors")
+                if p.is_file()
+            ) if eff_banks_dir.is_dir() else []
+            out = []
+            for entry in seat_entries:
+                s_hub = entry["hub"]
+                s_bridge = entry["bridge"]
+                tel = s_hub.telemetry if isinstance(s_hub.telemetry, dict) else {}
+                avail = list(dict.fromkeys(
+                    [
+                        e
+                        for e in (
+                            list(tel.get("available_entities") or [])
+                            + (fallback_entities or [])
+                            + bank_entities
+                        )
+                        if e and e not in gone
+                    ]
+                ))
+                busy = bool(
+                    s_hub.has_active_viewers()
+                    or (s_bridge is not None and (s_bridge._call_owner is not None or s_bridge._turn_lock.locked()))
+                )
+                out.append(
+                    {
+                        "seat": entry["seat"],
+                        "prefix": entry["prefix"],
+                        "entity": str(tel.get("entity") or ""),
+                        "busy": busy,
+                        "online": bool(tel.get("ok") or tel.get("entity")),
+                        "available_entities": avail,
+                    }
+                )
+            return out
+
+        async def get_seats(_req: web.Request) -> web.Response:
+            return web.json_response({"ok": True, "seats": _snapshot_seats()})
+
+        app.router.add_get("/v1/seats", get_seats)
+    else:
+        app[SEAT_HUB_KEY] = hub
 
     return app
 
@@ -3940,6 +4124,13 @@ def main():
         default="http://127.0.0.1:8791",
         help="Upstream Glitter `glitter serve-avatar` HTTP base URL",
     )
+    ap.add_argument(
+        "--seat-url",
+        dest="seat_urls",
+        action="append",
+        default=None,
+        help="Additional Glitter seat engine URL (repeatable); mounted under /s/1, /s/2, ...",
+    )
     ap.add_argument("--web-root", default=default_web_root)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8790)
@@ -3952,7 +4143,15 @@ def main():
     args = ap.parse_args()
     tls_dir = Path(os.environ.get("SPARKLIVE_STATE_DIR") or (Path(__file__).resolve().parent.parent / "state")) / "tls"
     try:
-        asyncio.run(serve(create_app(args.engine_url, Path(args.web_root)), args.host, args.port, args.https_port, tls_dir))
+        asyncio.run(
+            serve(
+                create_app(args.engine_url, Path(args.web_root), seat_urls=args.seat_urls),
+                args.host,
+                args.port,
+                args.https_port,
+                tls_dir,
+            )
+        )
     except (web.GracefulExit, KeyboardInterrupt):
         pass
 
