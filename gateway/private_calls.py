@@ -26,19 +26,24 @@ def _keys(pairs):
 
 
 # Trusted Runtime installations only. Pack uploads, studio changes, registry
-# operations, raw snapshots and unconstrained switches are never delegated.
+# operations and unconstrained switches are never delegated.
 _MODEL = {
     "/v1/chat/completions", "/v1/chat/warm", "/v1/embeddings",
-    "/v1/systemone", "/v1/score", "/v1/audio/transcriptions",
+    "/v1/systemone", "/v1/score", "/v1/audio/transcriptions", "/v1/audio/speech",
+    "/v1/images/generations", "/v1/images/edits",
+    "/v1/videos/generations", "/v1/videos/avatar", "/v1/videos/compose",
 }
 _LIVE = {"/v1/live/" + route for route in (
     "direct", "gesture", "speak", "stage_speak", "commit_staged",
     "cancel_staged", "play_pcm", "barge_in", "interrupt", "mode", "perform",
-)}
+    "scene", "wake", "dream", "world", "forge_gesture",
+    "overlay", "overlay_video", "overlay/clear",
+)} | {"/v1/scenes/compile"}
 _SESSIONS = "/v1/live/sessions"
 _STREAM = "/ws/stream"
 _CALL = "/ws/call"
 _PORTRAIT = "/v1/live/portrait"
+_SNAPSHOT = "/v1/live/snapshot"
 
 
 def read_keys(filename):
@@ -115,6 +120,20 @@ def private_calls(manager, keys, select, *, port=0, page=None, on_stage=lambda: 
                 if not rec or rec.entity != slug:
                     raise web.HTTPForbidden()
                 return await handler(req)
+            if method == "GET" and path in (_PORTRAIT, _SNAPSHOT):
+                if req.query.getall("entity", [slug]) != [slug]:
+                    raise web.HTTPForbidden()
+                if path == _PORTRAIT:
+                    if "entity" not in req.query:
+                        raise web.HTTPForbidden()
+                    return await handler(req)
+                if active != slug or not ready:
+                    raise web.HTTPConflict(text="No active private stream")
+                pending += 1
+                try:
+                    return await handler(req)
+                finally:
+                    pending -= 1
             if method != "POST" or path not in _MODEL | _LIVE | {_SESSIONS}:
                 raise web.HTTPForbidden()
             if path == _SESSIONS or (path in _LIVE and path != "/v1/live/play_pcm"):
