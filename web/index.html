@@ -263,6 +263,12 @@ h2 { margin: 0 0 18px; font-size: 23px; font-weight: 500; letter-spacing: -.01em
   font-size: clamp(20px, 2.5vw, 31px); line-height: 1.3; opacity: 0; transition: opacity .35s ease, bottom .4s var(--ease);
   pointer-events: none; z-index: 15; }
 #caption.on { opacity: 1; }
+#callers:not([hidden]) { display: flex; position: absolute; top: max(82px, 11vh); left: 50%; transform: translateX(-50%);
+  gap: 8px; max-width: 94vw; overflow-x: auto; padding: 3px; }
+#callers span { color: #fff; background: #081429dc; border: 2px solid transparent; border-radius: 16px;
+  padding: 10px 14px; font-size: clamp(13px, 2vw, 18px); white-space: nowrap; }
+#callers span.active { border-color: #70efdb; color: #70efdb; }
+body.drawer #callers { visibility: hidden; }
 #swatches:not([hidden]) { position: fixed; left: max(18px, 4vw); top: 19vh; display: flex;
   flex-direction: column; overflow: hidden; border-radius: 16px; border: 2px solid #fff9;
   box-shadow: 0 6px 28px #0003; pointer-events: none; animation: revealPalette .3s ease-out; }
@@ -472,6 +478,7 @@ body.drawer #canvas { display: none; }
 
 <section class="scene" id="call">
   <div id="tag"></div>
+  <div id="callers" aria-label="Tentative speaker matches" hidden></div>
   <div id="pip" hidden><video id="selfCam" playsinline autoplay muted></video></div>
   <input id="say" autocomplete="off" maxlength="2000" placeholder="Write to them" aria-label="Write a message" />
   <aside id="canvas" aria-label="Canvas" hidden></aside>
@@ -1539,6 +1546,34 @@ function finishReview(client, discard) {
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 30000);
 }
+// Slots are display placeholders. Only committed speech can name one.
+let clearHighlight;
+function showCallers(ev) {
+  const bar = $("callers");
+  const add = () => {
+    const label = document.createElement("span");
+    label.textContent = "Caller " + (bar.childElementCount + 1);
+    bar.append(label);
+  };
+  if (ev.type === "bridge.hello") {
+    bar.replaceChildren();
+    bar.hidden = !ev.conference;
+    if (bar.hidden) return;
+    const seats = Number(new URLSearchParams(location.search).get("seats"));
+    if (Number.isInteger(seats) && seats > 0 && seats <= 12)
+      for (let i = 0; i < seats; i++) add();
+  }
+  if (bar.hidden || !["call.speaker", "user.speech_start", "assistant.saying"].includes(ev.type)) return;
+  clearTimeout(clearHighlight);
+  for (const label of bar.children) label.classList.remove("active");
+  if (ev.type !== "call.speaker" || !Number.isInteger(ev.caller) || ev.caller < 1 || ev.caller > 128) return;
+  if (!ev.tentative) while (bar.childElementCount < ev.caller) add();
+  const label = bar.children[ev.caller - 1];
+  if (!label) return;
+  if (!ev.tentative && (ev.introduced || ev.name)) label.textContent = ev.introduced || ev.name;
+  label.classList.add("active");
+  clearHighlight = setTimeout(() => label.classList.remove("active"), 1500);
+}
 function wire(client) {
   $("jobStop").onclick = () => client.sendCallAction("cancel", {});
   $("bUpload").onclick = () => $("upload").click();
@@ -1566,6 +1601,7 @@ function wire(client) {
   });
   client.addEventListener("event", (e) => {
     const ev = e.detail || {};
+    if (client === S.client) showCallers(ev);
     if (ev.type === "bridge.hello") {
       inStep = !!ev.captions;
       const caps = S.health?.capabilities;
@@ -1789,6 +1825,9 @@ async function startCall(slug) {
     : "Browsers allow the microphone only over https or on localhost. Here you can type.");
 }
 async function endCall() {
+  clearTimeout(clearHighlight);
+  $("callers").replaceChildren();
+  $("callers").hidden = true;
   $("swatches").hidden = true;
   const client = S.client;
   if (client) { finishReview(client, false); ringer.stop(); }

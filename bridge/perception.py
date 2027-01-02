@@ -109,6 +109,8 @@ class Perception:
         self.vision = ()
         self.profiles = {}
         self.anonymous = {}
+        self.seats = {}
+        self.previewed = None
         self.turn = 0
         self.repaired_at = -math.inf
 
@@ -356,6 +358,41 @@ class Perception:
                 return False
         self.repaired_at = now
         return True
+
+    def caller(self, cues):
+        """Call-local seat for a committed turn. Keep notebook keys off the wire."""
+        from .people import introduction
+        for cue in cues:
+            if cue.kind != "person":
+                continue
+            book, epoch, match, _, _, text = cue.vector
+            if not match or not book or book is not self.people or epoch != book.camera_epoch:
+                break
+            public = match.public()
+            key = public.get("id")
+            if not key or public["via"] == "face":
+                break
+            if key not in self.seats and len(self.seats) >= 128:
+                break
+            return dict(caller=self.seats.setdefault(key, len(self.seats)+1),
+                        introduced=introduction(text), name=public["name"], via=public["via"])
+        return {"via": "uncertain"}
+
+    def preview(self):
+        """A tentative highlight only. No learning, no naming, no new seats."""
+        sample = self.completed_voice
+        if not sample or self.previewed is sample or not self.people:
+            return
+        self.previewed = sample
+        key, stamp, future = sample
+        if key != self.key or time.monotonic() - stamp > .6:
+            return
+        match = None if self.mixed else self.people.encounter(voice=future.result())
+        public = match.public() if match else {}
+        seat = self.seats.get(public.get("id"))
+        if seat and public.get("score", 0.) >= .63:
+            return dict(caller=seat, via="voice")
+        return {"via": "uncertain"}
 
     def commit(self, cues):
         for c in cues:

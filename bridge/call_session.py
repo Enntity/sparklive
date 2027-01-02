@@ -1227,6 +1227,11 @@ class VoiceCallBridge:
     def _active_scene(self) -> str:
         return str((getattr(self.hub, "telemetry", None) or {}).get("active_scene") or "")
 
+    def _conference(self):
+        return (self._call_owner is not None and self.perception.shared
+                and getattr(self.adapter, "name", "") == "enntity-runtime-lite"
+                and os.environ.get("SPARKLIVE_CONFERENCE") == "1")
+
     def _local_voices(self):
         if self.perception.people:
             return (self._call_owner is not None and self.perception.binding is getattr(self.adapter, "registration", None)
@@ -1648,6 +1653,10 @@ class VoiceCallBridge:
                     retry = await read(pcm16k_to_wav(pcm[left:end]))
                     if str(retry.get("text") or "").strip():
                         stt = retry
+        # In a group call the final ASR result can race the voice encoder.
+        # Wait only on a committed utterance, never the streaming mic loop.
+        if timeout >= 1 and self._conference() and job and not job.done():
+            await asyncio.wait({job}, timeout=.080)
         cues = p.finish(key, job, stt.get("perception"), stamp, str(stt.get("text") or "").strip())
         if cues:
             stt["_cues"] = cues
@@ -1997,7 +2006,7 @@ class VoiceCallBridge:
                 await self.broadcast({"type": "user.backchannel", "source": ev.source, **ev.meta})
             elif ev.kind == "eager_end":
                 await self.broadcast({"type": "turn.eager_end", "source": ev.source, **ev.meta})
-                if ev.pcm_bytes and self.config.get("enable_eager_drafting", True):
+                if ev.pcm_bytes and not self._conference() and self.config.get("enable_eager_drafting", True):
                     pcm = ev.pcm_bytes
                     if ev.source == "hybrid_vad" and self._early_call():
                         # Preserve the recognizer's normal trailing context without
@@ -2117,6 +2126,9 @@ class VoiceCallBridge:
         if self.perception.enabled or self.perception.people:
             self.perception.listen(pcm_bytes, self._is_assistant_audible() or self._talks_over(),
                                    schedule=self._sample_events, speech=self.fast_vad.in_turn and self._local_voices())
+        if self._conference() and self.fast_vad.in_turn and self._local_voices():
+            if preview := self.perception.preview():
+                await self.broadcast({"type": "call.speaker", "tentative": True, **preview})
         mode = str(self.config.get("turn_detector") or "auto").strip().lower()
         if mode == "energy_vad":
             # Legacy pure EnergyVAD path if explicitly requested
@@ -2166,7 +2178,7 @@ class VoiceCallBridge:
                 return
             if draft is not None and letters(draft.user_text).startswith(letters(text)):
                 return  # nothing new. Fewer words were only heard worse: nobody can unsay one
-            if self._early_call():
+            if self._early_call() and not self._conference():
                 # The caller may have paused meanwhile. Whether these are all the words is still being checked.
                 check = draft.check if pause else None
                 if check:
@@ -2788,6 +2800,8 @@ class VoiceCallBridge:
         self._pause_task = None
 
     def _consider_pause(self, failed: str = "", *, after: float | None = None, began: bool = False) -> None:
+        if self._conference():
+            return
         # Only on a live call, never from an HTTP prompt. A mind with moments of its own gets the lull itself,
         # as often as there is one, and may do with it what it likes.
         # Asked for, it is a word: about a gesture that would not work, or to pass the time while the avatar works.
@@ -3237,6 +3251,9 @@ class VoiceCallBridge:
 
             if not lull and not repair:
                 self.perception.commit(cues)
+                if self._conference() and self._local_voices():
+                    await self.broadcast({"type": "call.speaker", "tentative": False,
+                                          **self.perception.caller(cues)})
                 await self.broadcast(
                     {
                         "type": "user.transcript",
@@ -3882,6 +3899,7 @@ def mount_bridge_routes(
                 await bridge.perception.connect(getattr(adapter, "registration", None), bridge.minds.dir)
             bridge._track_aux(warm())
             await ws.send_json(wire_event(ws, {"type": "bridge.hello", "config": bridge.public_config(),
+                                             **({"conference": True} if bridge._conference() else {}),
                                              "captions": hasattr(bridge.hub, "voice_frames_due"),
                                              "callerNotes": allow_profile, "sessionTools": tools_enabled,
                                              "localReview": local_call_review(req, adapter)}))

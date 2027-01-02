@@ -90,3 +90,25 @@ A voice-only similarity of 0.55 supports internal clustering. Reusing a name or 
 The gateway sends evidence about the current speaker. It never sends an archive of personal statements. Runtime and Runtime Lite use the same speaker-context module. An unlabelled track can accumulate first-person claims. Giving a name later keeps the original key. Matching names, pets or topics cannot merge people. Face-only observations and uncertain matches cannot retrieve voice notes.
 
 Lite holds the working context for a single bound conversation. Full Runtime keeps up to eight short self-reports per speaker separately in its entity's private hot memory. The admission rules recognize a limited set of English statements about preferences, pets, activities and work. Explicit requests for private treatment or forgetting clear this small collection for the recognized speaker. Normal transcript, relationship and notebook retention remain independent. For deletion, account for the entity's hot/speakers.json and its backups as well as the gateway's people directory. Never reuse a Runtime state directory for a different entity.
+
+## Joining a group as a participant (experimental, Runtime Lite)
+
+Run a separate local Lite gateway with both `SPARKLIVE_SHARED_CALL=1` and
+`SPARKLIVE_CONFERENCE=1`. Use the matching Lite build and a bound avatar with the
+People models installed. No enrolled roster is required. Open the web client
+with `?seats=3` for three empty caller slots, or omit the query and let the row
+grow. The count affects layout only. It does not limit recognition.
+
+The gateway listens to a mixed microphone, keeps interim transcription and
+waits for a committed turn before asking Lite to participate. The last voice
+window may take up to 80 ms extra when recognition is behind transcription.
+This mode suppresses the one-to-one greeting, speculative replies and lull
+prompts. Do not enable personal tools in a room of untrusted speakers.
+
+On an exclusive Lite call, `bridge.hello.conference` signals participation.
+`call.speaker` carries a one-based call-local `caller` and `via`. A tentative
+event can highlight an existing slot only. A committed event precedes
+`user.transcript`. Its `introduced` is a self-report in that utterance and
+`name` is a tentative association from recognition. Uncertain audio has no
+caller number. No embedding, notebook key or probability is sent to the UI.
+Clear the display at disconnect. A label does not authenticate anyone.

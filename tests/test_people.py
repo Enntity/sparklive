@@ -40,6 +40,41 @@ class PeopleTest(unittest.IsolatedAsyncioTestCase):
         self.lite = Binding("lite", "one", "one", self.root, b"")
         self.full = Binding("full", "one", "one", self.root, b"")
 
+    async def test_conference_seats_only_follow_committed_voice(self):
+        p = Perception()
+        p.people = await People.open(self.root, self.lite)
+        p.identify = True
+
+        def sample(voice):
+            job = asyncio.get_running_loop().create_future()
+            job.set_result(voice)
+            p.begin()
+            p._sample_voice(job, p.key, time.monotonic())
+            return job
+
+        def hear(voice, text):
+            job = sample(voice)
+            cues = p.finish(p.key, job, {}, time.monotonic(), text)
+            p.commit(cues)
+            return p.caller(cues)
+
+        sample(a)
+        self.assertEqual(p.preview(), {"via": "uncertain"})
+        self.assertEqual(p.seats, {})
+        self.assertEqual(hear(a, "I have a dog.")["caller"], 1)
+        self.assertEqual(hear(b, "Hi, I'm Pat.")["caller"], 2)
+        sample(a)
+        self.assertEqual(p.preview(), {"caller": 1, "via": "voice"})
+        self.assertIsNone(p.preview())
+        self.assertEqual(hear(a, "I'm Laura."), dict(caller=1, introduced="Laura", name="Laura", via="voice"))
+        self.assertEqual(hear(b, "Laura, hello.")["name"], "Pat")
+        sample(a)
+        p.mixed = True
+        self.assertEqual(p.preview(), {"via": "uncertain"})
+        p.reset()
+        self.assertFalse(p.seats)
+        self.assertIsNone(p.preview())
+
     async def test_context_before_name_and_conversation_lifetimes(self):
         for binding in [self.lite, self.full]:
             book = await People.open(self.root, binding)
