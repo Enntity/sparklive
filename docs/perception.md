@@ -80,3 +80,9 @@ To roll back, unset the new SPARKLIVE and GLITTER options and recreate the two s
 ## Model credits
 
 The optional readers use [Isocue Voice Emotion v0.1.0](https://huggingface.co/isocue/isocue-voice-emotion/tree/v0.1.0), [Voice RCS v0.2.0](https://huggingface.co/isocue/isocue-voice-rcs/tree/v0.2.0) and the advanced 16 kHz [3D-Speaker CAMPPlus](https://www.modelscope.cn/models/iic/speech_campplus_sv_zh_en_16k-common_advanced/summary) model exported for sherpa-onnx. Observe the separate model licenses and [RCS attribution](https://huggingface.co/isocue/isocue-voice-rcs/blob/v0.2.0/ATTRIBUTION.tsv). See the Glitter perception guide for encoder and training data credits.
+
+## Field evaluation of familiarity
+
+The voice-only cosine threshold in this branch is 0.55. A previously paired, consistent face permits a voice score down to 0.48. Ambiguity and disagreement still suppress attribution. Do not interpret these scores as probabilities. Adaptation requires 0.60 by voice or 0.55 with a corroborating face. These are research settings evaluated on a small set of AMI meeting participants. A misheard introduction can persist even when different speakers are correctly separated.
+
+On the matched Lite branch, a short first-person English favorite statement can become a note automatically when the speaker is already familiar and named. Another statement with the same preference category replaces that entry. This changes retention beyond explicitly requested notes. Treat such notes as unverified speech. They share the notebook's retention and deletion behavior. They remain when a face or voice track is forgotten. Full Runtime uses its own existing relationship memory policy.

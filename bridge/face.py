@@ -31,7 +31,7 @@ class Face:
             if faces is None or len(faces) != 1:
                 return
             f = faces[0]
-            if not np.isfinite(f).all() or min(f[2:4]) < 56 or f[-1] < .88:
+            if not np.isfinite(f).all() or min(f[2:4]) < 42 or f[-1] < (.90 if min(f[2:4]) < 56 else .88):
                 return
             crop = self.encoder.alignCrop(frame, f)
             return unit(self.encoder.feature(crop).reshape(-1).copy())

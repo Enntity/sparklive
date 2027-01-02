@@ -79,7 +79,7 @@ class PeopleTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(event.public(), {"via": "uncertain"})
             book.commit(event)
         self.assertEqual(book.tracks, before)
-        weaker = .6*a + .8*axis(192, 2)
+        weaker = .52*a + np.sqrt(1-.52**2)*axis(192, 2)
         self.assertTrue(book.encounter(weaker).conflict)
         self.assertEqual(book.encounter(weaker, (x, 4)).public()["via"], "both")
         book.commit(book.encounter(a, None, "Actually, I'm Casey."))

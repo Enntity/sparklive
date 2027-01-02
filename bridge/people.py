@@ -25,7 +25,7 @@ LIMIT = 128
 TTL = 180 * 86400
 NAME = r"[^\W\d_]+(?:[-'’][^\W\d_]+)?"
 INTRO = re.compile(
-    rf"^(?:(?:hey|hi|hello)(?:,? {NAME})?[,!. ]+|(?:actually|no|sorry)[,!. ]+)?"
+    rf"^(?:(?:hey|hi|hello)(?:,? {NAME})?[,!. ]+|(?:um|uh|actually|no|sorry)[,!. ]+)?"
     rf"(?P<form>my name is|my name's|call me|i'm|i am|it's|this is) "
     rf"(?P<name>{NAME})(?: again| here)?(?=[.,!]| and |$)", re.I)
 # Narrow self-reports only. Never take a name from the assistant, an address,
@@ -229,11 +229,13 @@ class People:
             return unsure
         paired = f is not None and f.voice is not None and fs >= .55
         unlinked = f is not None and f.voice is None and fs >= .60
-        if paired and (f is not v or vs < .56):
+        # Corroboration must be a previously bound face, never just a
+        # visible participant in the room.
+        if paired and (f is not v or vs < .48):
             return unsure
-        if v and v.face is not None and face is not None and vs >= .56 and not paired:
+        if v and v.face is not None and face is not None and vs >= .48 and not paired:
             return unsure
-        repeat = vs >= .67 or (paired and vs >= .56)
+        repeat = vs >= .55 or (paired and vs >= .48)
         if not repeat and vs >= .45:
             return unsure
         t = v if repeat else fresh
@@ -244,7 +246,9 @@ class People:
             # A contradictory introduction can revoke a label. Never transfer
             # an existing person's history to the newly supplied name.
             return replace(unsure, track=replace(t, name=""))
-        adapted = unit(voice + 4 * t.voice) if repeat and vs >= .72 else (t.voice if repeat else voice)
+        adapted = t.voice if repeat else voice
+        if repeat and (vs >= .60 or (paired and vs >= .55)):
+            adapted = unit(voice + min(5, t.count) * t.voice)
         update = replace(t, seen=now, count=t.count + 1, name=t.name or name, voice=adapted)
         if face is not None and (fs < .37 or paired or unlinked):
             if paired:
