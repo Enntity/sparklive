@@ -50,7 +50,7 @@ class LiteAdapter(EnntityRuntimeAdapter):
         )
         self.policy = dict(CONTRACT["policy"]["session"])
         self.child_env = {k: os.environ[k] for k in (
-            "PATH", "HOME", "LANG", "LITE_MEMORY", "LITE_MODEL", "LITE_TOOLS", "LITE_IMAGES",
+            "SPARKLIVE_SHARED_CALL", "SPARKLIVE_PERCEPTION", "PATH", "HOME", "LANG", "LITE_MEMORY", "LITE_MODEL", "LITE_TOOLS", "LITE_IMAGES",
             "LITE_WEB_KEY_FILE", "LITE_WEB_BASE", "LITE_WORKSPACE_IMAGE",
         ) if k in os.environ}
         self.child_env["LITE_MODEL_BASE"] = engine_url.rstrip("/") + "/v1"

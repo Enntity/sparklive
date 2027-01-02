@@ -221,3 +221,7 @@ The engine and its model plugins (C++ and CUDA) live in [`Enntity/glitter`](http
 ## License
 
 Apache License 2.0 ([LICENSE](LICENSE)). Copyright 2026 Enntity Labs. The models SparkLive runs are licensed separately by their authors.
+
+## Optional live perception
+
+[Build and operate matched perception images](docs/perception.md) for local speech cues, a continuous nonverbal listener and optional call-scoped speaker matching. Existing deployments keep their current call policy unless configured.

@@ -316,11 +316,20 @@ class EnntityRuntimeAdapter(BotAdapter):
         if self._http is not None:
             await self._http.close()
         if self._proc is not None and self._proc.returncode is None:
-            self._proc.terminate()
+            # Let the child read the final heard/cancel notification before teardown.
+            # A successful pipe drain only means the OS accepted the bytes.
+            if self._proc.stdin is not None:
+                self._proc.stdin.close()
             try:
-                await asyncio.wait_for(self._proc.wait(), timeout=3.0)
+                await asyncio.wait_for(self._proc.wait(), timeout=.20)
             except asyncio.TimeoutError:
-                self._proc.kill()
+                with contextlib.suppress(ProcessLookupError):
+                    self._proc.terminate()
+                try:
+                    await asyncio.wait_for(self._proc.wait(), timeout=3.0)
+                except asyncio.TimeoutError:
+                    with contextlib.suppress(ProcessLookupError):
+                        self._proc.kill()
         self._ws = self._http = self._proc = None
         self._session_id = ""
 
@@ -413,6 +422,8 @@ class EnntityRuntimeAdapter(BotAdapter):
                 meta["enntity/profile"] = profile
             if system_hint:
                 meta["sparklive/delivery"] = system_hint
+            if observations := getattr(system_hint, "observations", None):
+                meta["sparklive/perception"] = observations
             meta.update(self._there(**kwargs))
             done = await self._rpc("session/prompt", {"sessionId": self._session_id, "prompt": prompt, "_meta": meta})
             done.add_done_callback(lambda _: updates.put_nowait(None))

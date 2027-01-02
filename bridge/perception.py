@@ -1,0 +1,310 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Ephemeral camera, microphone and native Glitter evidence. No I/O on the media loop."""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+import logging
+import math
+import os
+import time
+
+from .embodiment import HumanProsodyTracker, VISION_ATTENTION_CRITERIA, VISION_EMOTION_CRITERIA
+
+EMOTIONS = ("anger", "disgust", "fear", "joy", "neutral", "sadness", "surprise")
+
+
+@dataclass(frozen=True)
+class Cue:
+    source: str
+    kind: str
+    value: str
+    score: float
+    at: float
+    # Private candidate for a new anonymous voice. Never serialized or persisted.
+    vector: object = field(default=None, repr=False, compare=False)
+
+    def fresh(self, now):
+        return 0 <= now - self.at <= (15 if self.source == "vision" else 4)
+
+
+class Delivery(str):
+    """String-compatible hint for old adapters with optional structured evidence for ACP."""
+    def __new__(cls, text, cues, now):
+        obj = super().__new__(cls, text)
+        obj.observations = {"version": 1, "cues": [
+            dict(source=c.source, kind=c.kind, value=c.value, age_ms=int(1000 * (now - c.at)),
+                 score=round(c.score, 4)) for c in cues
+        ]}
+        return obj
+
+
+def native(data, stamp, pooled=None):
+    """Interpret only finite, versioned model output. Margins are not probabilities."""
+    if not isinstance(data, dict) or data.get("version") != 1:
+        return ()
+    def number(v):
+        return type(v) in (int, float) and -10000 <= v <= 10000
+    cues = []
+    raised = data.get("raised")
+    if number(raised) and .95 <= raised <= 1:
+        cues.append(Cue("audio", "intensity", "raised", raised, stamp))
+    for key, threshold in (("laugh", 1.988), ("sigh", 2.365)):
+        score = data.get(key)
+        if number(score) and score >= threshold:
+            cues.append(Cue("audio", "event", key, score, stamp))
+        elif key == "sigh" and number(score) and score >= 1.434:
+            cues.append(Cue("audio", "event", "possible sigh or exhale", score, stamp))
+    logits = data.get("affect_logits")
+    if isinstance(logits, list) and len(logits) == len(EMOTIONS) and all(map(number, logits)):
+        if pooled and -.12 <= stamp - pooled[0] <= .2:
+            logits = [(a + float(b)) / 1.7 for a, b in zip(logits, pooled[1])]
+        if len(logits) == len(EMOTIONS) and all(map(number, logits)):
+            peak = max(logits)
+            score = 1 / sum(math.exp(v - peak) for v in logits)
+            label = EMOTIONS[logits.index(peak)]
+            if score >= .50 and label != "neutral":
+                cues.append(Cue("audio", "affect", label, score, stamp))
+    return tuple(cues)
+
+
+class Perception:
+    def __init__(self):
+        self.enabled = os.getenv("SPARKLIVE_PERCEPTION") == "1"
+        self.root = os.getenv("SPARKLIVE_PERCEPTION_DIR") if self.enabled else None
+        self.shared = os.getenv("SPARKLIVE_SHARED_CALL") == "1"
+        self.gallery = os.getenv("SPARKLIVE_VOICE_GALLERY") if self.shared else None
+        self.identify = self.root and self.shared and (self.gallery or os.getenv("SPARKLIVE_ANONYMOUS_VOICES") == "1")
+        self.rolling = self.enabled and os.getenv("SPARKLIVE_VOCAL_EVENTS") == "1"
+        self.event_job = None
+        self.verifier = self.listener = None
+        self.voice_job = self.stream_job = None
+        self.generation = self.serial = 0
+        self.reset()
+
+    def clear_audio(self):
+        self.serial += 1
+        self.tail = bytearray()
+        self.events = ()
+        self.pool = None
+        self.last = 0.
+        self.voiced = 0.
+        self.recent = bytearray()
+        self.prefetched = None
+        self.next_event = self.next_voice = 0.
+
+    def reset(self):
+        self.generation += 1
+        self.clear_audio()
+        self.vision = ()
+        self.profiles = {}
+        self.anonymous = {}
+        self.turn = 0
+        self.repaired_at = -math.inf
+
+    def begin(self):
+        self.turn += 1
+        self.prefetched = None
+        self.next_voice = 0.
+        # Preserve the onset that made VAD open. A quiet inhalation may lead
+        # the first voiced frame by several hundred milliseconds.
+        del self.recent[:-12800]
+
+    @property
+    def key(self):
+        return self.generation, self.turn
+
+    def see(self, answers, at):
+        def make(key, allowed):
+            item = answers.get(key)
+            if isinstance(item, dict):
+                label = item.get("choice")
+                score = item.get("confidence")
+                if (isinstance(label, str) and label in allowed and type(score) in (int, float)
+                        and .8 <= score <= 1):
+                    return Cue("vision", key, label, score, at)
+        presence = make("people_count", {"none", "one", "two_or_more"})
+        cues = [presence]
+        if presence and presence.value == "one":
+            cues.extend((make("emotion", VISION_EMOTION_CRITERIA), make("attention", VISION_ATTENTION_CRITERIA)))
+        self.vision = tuple(c for c in cues if c)
+
+    def _run(self, chunk, serial):
+        if self.listener is None:
+            from .acoustic_context import Listener
+            self.listener = Listener(self.root)
+        return self.listener.run(chunk, serial)
+
+    def _verify(self, wav, raw=False):
+        if self.verifier is None:
+            from .acoustic_context import Verifier
+            self.verifier = Verifier(self.root, self.gallery)
+        return self.verifier.read(wav, raw) if wav else None
+
+    def _submit(self, lane, fn, *args):
+        current = getattr(self, lane)
+        if current is False or (current and not current.done()):
+            return None
+        job = asyncio.get_running_loop().run_in_executor(None, fn, *args)
+        setattr(self, lane, job)
+        def observe(f):
+            if not f.cancelled() and f.exception() and getattr(self, lane) is f:
+                setattr(self, lane, False)
+                logging.getLogger(__name__).warning("Disabling %s (%s)", lane, type(f.exception()).__name__)
+        job.add_done_callback(observe)
+        return job
+
+    def warm(self):
+        if self.root and self.listener is None:
+            self._submit("stream_job", self._run, b"", self.serial)
+        if self.identify and self.verifier is None:
+            self._submit("voice_job", self._verify, None)
+
+    def listen(self, pcm, playing, *, schedule=None, speech=False):
+        if playing:
+            if self.last or self.events or self.pool:
+                self.clear_audio()
+            return
+        if not pcm or len(pcm) % 2 or not (self.root or self.rolling):
+            return
+        now = time.monotonic()
+        if now - self.last > .5 or len(self.tail) > 12800:
+            self.clear_audio()
+        self.last = now
+        if max(map(abs, memoryview(pcm).cast("h")[::4]), default=0) >= 150:
+            self.voiced = now
+        if now - self.voiced > .48:
+            if self.tail or self.pool or self.voiced:
+                self.tail.clear()
+                self.serial += 1
+                self.voiced, self.pool = 0., None
+                self.recent.clear()
+            return
+        # One pending window each. Voice matching starts while the speaker is
+        # still talking, so it has no deadline on the reply path.
+        if self.identify or self.rolling:
+            self.recent.extend(pcm[-128000:])
+            del self.recent[:-128000]
+            if (self.identify and speech and now >= self.next_voice and len(self.recent) >= 32000
+                    and now - self.voiced < .2):
+                handle = self._submit("voice_job", self._verify, bytes(self.recent[-80000:]), True)
+                if handle is not None:
+                    self.prefetched = self.key, now, handle
+                    self.next_voice = now + .42
+            if (self.rolling and schedule and now >= self.next_event and len(self.recent) >= 16000
+                    and (not self.event_job or self.event_job.done())):
+                self.next_event = now + .25
+                self.event_job = schedule(bytes(self.recent[-64000:]), self.serial, now)
+        if not self.root or self.stream_job is False:
+            return
+        self.tail.extend(pcm[-12800:])
+        if len(self.tail) < 1280:
+            return
+        n = len(self.tail) // 320 * 320
+        serial = self.serial
+        job = self._submit("stream_job", self._run, bytes(self.tail[:n]), serial)
+        if job is None:
+            return
+        del self.tail[:n]
+
+        def publish(f):
+            if f.cancelled() or f.exception() or serial != self.serial:
+                return
+            laugh, logits = f.result()
+            if logits is not None:
+                self.pool = now, logits
+            if laugh >= .9787:
+                self.event(Cue("audio", "event", "laugh", laugh, now))
+        job.add_done_callback(publish)
+
+    def event(self, cue):
+        # A delayed rolling observation cannot replace a more recent sound.
+        if not self.events or cue.at >= self.events[-1].at:
+            self.events = (cue,)
+
+    def start(self, wav):
+        if self.identify:
+            if self.prefetched:
+                key, stamp, job = self.prefetched
+                if key == self.key and time.monotonic() - stamp < .65:
+                    return job
+            return self._submit("voice_job", self._verify, wav)
+
+    def speaker(self, v, stamp):
+        refs = self.verifier.refs if self.gallery else self.anonymous
+        ranked = sorted(((float(v @ ref), name) for name, ref in refs.items()), reverse=True)
+        if ranked:
+            score, name = ranked[0]
+            if score >= .78 and (len(ranked) == 1 or score - ranked[1][0] >= .15):
+                return Cue("audio", "speaker", name, score, stamp)
+            if score > .45:
+                return None
+        if not self.gallery and len(refs) < 8:
+            return Cue("audio", "speaker", f"Voice{len(refs)+1}", 0., stamp, vector=v)
+
+    def finish(self, key, job, data, stamp):
+        if key != self.key or not self.enabled:
+            return ()
+        cues = native(data, stamp, self.pool)
+        if job and job.done() and not job.cancelled() and not job.exception() and job.result() is not None:
+            who = self.speaker(job.result(), stamp)
+            if who:
+                cues += (who,)
+        return cues
+
+    def missed_speech(self, prosody, cues):
+        """Acknowledge a substantial untranscribed burst just once in group calls."""
+        now = time.monotonic()
+        if not (self.enabled and self.shared and isinstance(prosody, dict)) or now - self.repaired_at < 10:
+            return False
+        if any(c.kind == "event" and c.fresh(now) for c in (*self.events, *cues)):
+            return False
+        for key, minimum in (("active_secs", .9), ("voicing_pct", 50), ("speech_ratio", .45)):
+            v = prosody.get(key)
+            if type(v) not in (int, float) or not math.isfinite(v) or v < minimum:
+                return False
+        self.repaired_at = now
+        return True
+
+    def commit(self, cues):
+        for c in cues:
+            if c.kind == "speaker" and c.vector is not None:
+                self.anonymous.setdefault(c.value, c.vector)
+        self.clear_audio()
+
+    def tracker(self, fallback, cues):
+        if not self.identify:
+            return fallback
+        name = next((c.value for c in cues if c.kind == "speaker"), "")
+        return self.profiles.setdefault(name, HumanProsodyTracker())
+
+    def describe(self, note, cues, now=None):
+        if not self.enabled:
+            return note
+        now = time.monotonic() if now is None else now
+        current = {(c.kind, c.value): c for c in (*self.vision, *self.events, *cues) if c.fresh(now)}
+        events = [c for c in current.values() if c.kind == "event"]
+        if len(events) > 1:
+            # Avoid attributing incompatible simultaneous sounds to one person.
+            latest = max(c.at for c in events)
+            events = [c for c in events if latest - c.at < .4]
+            current = {k: c for k, c in current.items() if c.kind != "event"}
+            if len(events) == 1 or all("sigh" in c.value for c in events):
+                c = max(events, key=lambda e: e.score)
+                current[(c.kind, c.value)] = c
+        descriptions = []
+        for c in current.values():
+            if c.kind == "attention" and c.value in ("looking_away", "stepping_away"):
+                descriptions.append("on camera, " + c.value.replace("_", " "))
+            elif c.kind == "people_count" and c.value == "two_or_more":
+                descriptions.append("multiple people visible, face may belong to someone else")
+            elif c.kind == "speaker":
+                descriptions.append("possible voice match " + c.value)
+            elif c.kind == "intensity":
+                descriptions.append("voice sounds raised")
+            elif c.kind == "event":
+                descriptions.append("recent " + c.value + " sound")
+            elif c.kind == "affect":
+                descriptions.append("weak vocal cue of " + c.value)
+        hint = "Tentative cues: " + ", ".join(descriptions) + "." if descriptions else ""
+        return Delivery(" ".join(filter(None, (note, hint))), current.values(), now)

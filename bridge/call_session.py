@@ -40,6 +40,7 @@ from typing import Any
 
 import aiohttp
 from PIL import Image
+from .perception import Cue, Perception, native
 from .canvas import Canvas, result_of
 from .call_contract import PRIVATE_CALL, Caller, policy, wire_event, incoming_event, delivery_override, register_override
 from aiohttp import web
@@ -343,6 +344,7 @@ class SpeculativeDraft:
     user_text: str = ""
     prosody_raw: dict[str, Any] | None = None
     prosody_obs: Any = None
+    evidence: tuple[Cue, ...] = ()
     delivery_hint: str = ""
     social_note: str = ""
     mirror_reg: str = ""
@@ -365,6 +367,7 @@ class SpeculativeDraft:
 
     def hear(self, stt: dict[str, Any]) -> None:
         self.user_text = stt["text"]
+        self.evidence = stt.get("_cues", ())
         if isinstance(stt.get("prosody"), dict):
             self.prosody_raw = dict(stt["prosody"])
 
@@ -430,6 +433,9 @@ class VoiceCallBridge:
             self.config, engine_url=self.engine_url, agent_ws=self.agent_ws
         )
         self.embodiment = EmbodimentDirector()
+        self.perception = Perception()
+        self._group_timing = os.getenv("SPARKLIVE_GROUP_TIMING") == "1"
+        self._camera_generation = 0
         self._energy_posts: set[asyncio.Task[Any]] = set()
         self._aux_tasks: set[asyncio.Task[Any]] = set()
         self.history: list[dict[str, str]] = []
@@ -462,12 +468,12 @@ class VoiceCallBridge:
         self._default_vad = not (initial_config and "turn_detector" in initial_config) and "SPARKLIVE_TURN_DETECTOR" not in os.environ
         self.fast_vad = HybridFastVAD(
             barge_in_rms_ratio=float(os.environ.get("SPARKLIVE_BARGE_IN_RMS_RATIO", "2.0")),
-            eager_hangover_frames=int(os.environ.get("SPARKLIVE_VAD_EAGER_MS", "240")) // 20,
+            eager_hangover_frames=int(os.environ.get("SPARKLIVE_VAD_EAGER_MS", "100" if self._group_timing else "240")) // 20,
             commit_hangover_frames=int(os.environ.get("SPARKLIVE_VAD_COMMIT_MS", "500")) // 20,
             clause_pause_ms=int(os.environ.get("SPARKLIVE_VAD_CLAUSE_MS", "600")),
             unfinished_pause_ms=int(os.environ.get("SPARKLIVE_VAD_UNFINISHED_MS", "1500")),
         )
-        self._partial_enabled = os.getenv("SPARKLIVE_INTERIM_STT", "1") == "1"
+        self._partial_enabled = os.getenv("SPARKLIVE_INTERIM_STT", "0" if self._group_timing else "1") == "1"
         self._partial_started = 0.
         self._listened_at = 0.
         self._heard = ""  # the mood the caller's words have so far
@@ -552,6 +558,7 @@ class VoiceCallBridge:
         return task
 
     async def close(self) -> None:
+        self.perception.reset()
         self._cancel_speculative_draft(reason="close")
         self._reset_drama_voice_history()
         if self._turn_task and not self._turn_task.done():
@@ -601,7 +608,7 @@ class VoiceCallBridge:
         return "hybrid_vad" if mode == "auto" and self._default_vad and self._early_call() else mode
 
     def _set_draft_window(self) -> None:
-        if "SPARKLIVE_VAD_EAGER_MS" not in os.environ:
+        if not self._group_timing and "SPARKLIVE_VAD_EAGER_MS" not in os.environ:
             self.fast_vad.eager_hangover_frames = (
                 min(1, self._initial_eager_frames) if self._early_call() else self._initial_eager_frames
             )
@@ -733,6 +740,8 @@ class VoiceCallBridge:
     def forget_call(self) -> None:
         """What was said and learned in one call is not carried into the next."""
         self.history.clear()
+        self.perception.reset()
+        self._said = ""
         self._learned, self._times_told = {}, 0
 
     async def _sync_mind(self, entity: str, caller: Caller | None = None) -> None:
@@ -1218,11 +1227,18 @@ class VoiceCallBridge:
     def _active_scene(self) -> str:
         return str((getattr(self.hub, "telemetry", None) or {}).get("active_scene") or "")
 
+    def _local_voices(self):
+        return (self._call_owner is not None and getattr(self.adapter, "name", "") == "enntity-runtime-lite"
+                and policy(self.adapter).get("exclusive"))
+
     def _split_prompt_context(
         self, *, identity: str, social_note: str, bg_ctx: str
     ) -> tuple[str, dict[str, Any]]:
         """Keep `system_hint` static (preserving Bank-0 KV cache) and route volatile context to `turn_context`."""
         scene = self._scene_words()
+        if not self._local_voices() and any(c["kind"] == "speaker" for c in
+                                            getattr(social_note, "observations", {}).get("cues", ())):
+            social_note = ""  # the adapter changed after recognition
         if policy(self.adapter):
             # The Runtime owns the stable spoken style and tool context.
             return social_note, {k: v for k, v in (("scene", scene), ("canvas", self._canvas_up()), ("gesture", self._learned)) if v}
@@ -1391,7 +1407,10 @@ class VoiceCallBridge:
     async def _listen_along(self, heard: str, entity: str) -> None:
         """The avatar's face follows a story while it is told: amused, thrilled or concerned."""
         vote = DraftTone(prior=self.embodiment.recent_delivery(entity, heard))
+        key = self.perception.generation, self.perception.turn
         await self._classify_draft(heard, "", vote, said=self._said)
+        if key != (self.perception.generation, self.perception.turn):
+            return
         if vote.choice in ("playful", "excited", "soft") and vote.confidence >= .6 and not self._is_assistant_playing():
             self._heard = vote.choice
             await self._direct(mood=REGISTER_PROFILES[vote.choice]["mood"])
@@ -1549,6 +1568,7 @@ class VoiceCallBridge:
     async def warm_call_session(self) -> dict[str, Any]:
         """Pre-warm Drama 3 voice registers (~980 ms Turn-1 win) and Bank-0 LLM KV prefix."""
         self._session_warmed = True
+        self.perception.warm()
         warmed_voice = False
         warmed_kv = False
         entity = await self._resolve_entity()
@@ -1592,13 +1612,40 @@ class VoiceCallBridge:
         return {**stt, "text": " ".join(filter(None, (*before, stt["text"])))}
 
     async def _read(self, wav: bytes, timeout: float) -> dict[str, Any]:
-        async with (await self._session()).post(
-            f"{self.engine_url}/v1/audio/transcriptions", params={"words": self._words}, data=wav, headers={"Content-Type": "audio/wav"},
-            timeout=aiohttp.ClientTimeout(total=timeout),
-        ) as response:
-            if response.status != 200:
-                raise RuntimeError(f"stt_http_{response.status}")
-            stt = await response.json()
+        p = self.perception
+        key, stamp = p.key, time.monotonic()
+        params = {"words": self._words}
+        if p.enabled:
+            params["perception"] = "1"
+        # A named voice must never be sent to an external adapter. Only a local
+        # registered Lite session owns the lifetime of a voice gallery.
+        job = p.start(wav) if self._local_voices() else None
+
+        async def read(body):
+            async with (await self._session()).post(
+                f"{self.engine_url}/v1/audio/transcriptions", params=params, data=body,
+                headers={"Content-Type": "audio/wav"}, timeout=aiohttp.ClientTimeout(total=timeout),
+            ) as response:
+                if response.status != 200:
+                    raise RuntimeError(f"stt_http_{response.status}")
+                return await response.json()
+
+        stt = await read(wav)
+        # Only attempt a second read for a short, empty, digitally padded turn.
+        # Never replace an existing transcript or double the interim STT budget.
+        if (p.enabled and timeout >= 1 and not str(stt.get("text") or "").strip()
+                and 12844 < len(wav) <= 128044 and wav[20:28] == _OUR_SOUND):
+            pcm = wav[44:]
+            left = (len(pcm) - len(pcm.lstrip(b"\0"))) & ~1
+            end = (len(pcm.rstrip(b"\0")) + 1) & ~1
+            if end - left >= 9600 and left + len(pcm) - end >= 1280:
+                with contextlib.suppress(aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, ValueError):
+                    retry = await read(pcm16k_to_wav(pcm[left:end]))
+                    if str(retry.get("text") or "").strip():
+                        stt = retry
+        cues = p.finish(key, job, stt.get("perception"), stamp)
+        if cues:
+            stt["_cues"] = cues
         return {**stt, "text": str(stt.get("text") or "").strip()}
 
     async def _words_so_far(self, pcm: bytes, timeout: float) -> dict[str, Any]:
@@ -1643,7 +1690,10 @@ class VoiceCallBridge:
             return
         if draft.cancel_event.is_set():
             return
-        if draft.task is not None and letters(stt["text"]) != letters(draft.user_text):
+        def identity(cues):
+            return next((c.value for c in cues if c.kind == "speaker"), None)
+        changed = self.perception.identify and identity(stt.get("_cues", ())) != identity(draft.evidence)
+        if draft.task is not None and (changed or letters(stt["text"]) != letters(draft.user_text)):
             heard, promoted = draft, draft.promoted
             draft = heard.successor = SpeculativeDraft(cancel_event=asyncio.Event()) if promoted else self._new_draft()
             if promoted:  # the turn is over already
@@ -1686,14 +1736,19 @@ class VoiceCallBridge:
             try:
                 http = await self._session()
                 if draft.prosody_raw is not None:
-                    draft.prosody_obs = self.embodiment.prosody.observe(
+                    tracker = self.perception.tracker(self.embodiment.prosody, draft.evidence)
+                    draft.prosody_obs = tracker.observe(
                         draft.prosody_raw, text=draft.user_text, update_baseline=False
                     )
                 if not draft.user_text:
                     return
 
                 draft.delivery_hint = self.embodiment.format_delivery_hint(draft.prosody_obs)
-                draft.social_note = self.embodiment.format_bot_context_note(draft.prosody_obs)
+                draft.social_note = self.perception.describe(
+                    self.embodiment.format_bot_context_note(draft.prosody_obs), draft.evidence
+                )
+                if cancel_ev.is_set():
+                    return
                 draft.mirror_reg = self.embodiment.mirror_register_bias(draft.prosody_obs)
 
                 entity = await self._resolve_entity()
@@ -1916,6 +1971,7 @@ class VoiceCallBridge:
                     self._weighing = self._track_aux(self._weigh(ev))
                     continue
             if ev.kind == "speech_start":
+                self.perception.begin()
                 self._drop_pause()
                 self._heard, self._lulls = "", 0
                 self._cancel_speculative_draft(reason="speech_start")
@@ -2013,6 +2069,30 @@ class VoiceCallBridge:
             await self.broadcast({"type": "user.backchannel", "source": ev.source, **ev.meta})
         return stops
 
+    def _sample_events(self, pcm, serial, stamp):
+        async def sample():
+            try:
+                async with (await self._session()).post(
+                    f"{self.engine_url}/v1/audio/perception", data=pcm,
+                    timeout=aiohttp.ClientTimeout(total=.2),
+                ) as response:
+                    if response.status == 404:
+                        self.perception.rolling = False
+                        return
+                    if response.status != 200:
+                        return
+                    result = await response.json()
+                if serial != self.perception.serial or not isinstance(result, dict):
+                    return
+                if result.get("available") is False:
+                    self.perception.rolling = False
+                for cue in native(result.get("perception"), stamp):
+                    if cue.kind == "event":
+                        self.perception.event(cue)
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                pass
+        return self._track_aux(sample())
+
     async def ingest_mic_pcm16k(self, pcm_bytes: bytes, *, owner: Any = None) -> None:
         """Feed live 16 kHz mono int16 mic PCM (from WebRTC uplink or `/ws/call`)."""
         if self._call_owner is not None and getattr(self.adapter, "on_job", None) and owner is not self._call_owner:
@@ -2022,6 +2102,9 @@ class VoiceCallBridge:
             pcm_bytes = guard.filter(pcm_bytes)
             if not pcm_bytes:
                 return
+        if self.perception.enabled:
+            self.perception.listen(pcm_bytes, self._is_assistant_audible() or self._talks_over(),
+                                   schedule=self._sample_events, speech=self.fast_vad.in_turn and self._local_voices())
         mode = str(self.config.get("turn_detector") or "auto").strip().lower()
         if mode == "energy_vad":
             # Legacy pure EnergyVAD path if explicitly requested
@@ -2841,6 +2924,8 @@ class VoiceCallBridge:
         self._camera_active = False
         self._latest_cam_b64 = ""
         self._latest_cam_at = 0.0
+        self._camera_generation += 1
+        self.perception.vision = ()
         self.embodiment.last_vision = None
         if was_active:
             print("[call] camera stopped", flush=True)
@@ -2860,9 +2945,13 @@ class VoiceCallBridge:
         min_gap = 2.5 if motion_score >= 0.045 else 3.5
         if self._vision_in_flight or (now - self._last_vision_scored_at) < min_gap:
             return
-        asyncio.create_task(self._score_vision_opportunistic(clean))
+        self._vision_in_flight = True
+        self._track_aux(self._score_vision_opportunistic(clean, self._camera_generation))
 
-    async def _score_vision_opportunistic(self, jpeg_b64: str) -> None:
+    async def _score_vision_opportunistic(self, jpeg_b64: str, generation: int | None = None) -> None:
+        if generation is None:
+            generation = self._camera_generation
+        captured = time.monotonic()
         self._vision_in_flight = True
         try:
             http = await self._session()
@@ -2903,7 +2992,10 @@ class VoiceCallBridge:
                         print(f"[call] vision systemone http={r.status}: {err_txt}", flush=True)
                     return
                 data = await r.json()
+            if generation != self._camera_generation or not self._camera_active:
+                return
             ans = data.get("answers") or {}
+            self.perception.see(ans, captured)
             present = (ans.get("people_count") or {}).get("choice", "none") != "none"
             emo = (ans.get("emotion") or {}).get("choice", "relaxed") if present else "none"
             emo_conf = float((ans.get("emotion") or {}).get("confidence") or 0.0)
@@ -3057,6 +3149,8 @@ class VoiceCallBridge:
             tone_task: asyncio.Task[str] | None = None
             delivery_hint = ""
             social_note = ""
+            cues = ()
+            raw = None
             mirror_reg = ""
 
             if speculative_draft is not None:
@@ -3069,8 +3163,11 @@ class VoiceCallBridge:
                     await self.broadcast({"type": "call.error", "error": f"STT failed: {speculative_draft.stt_error[:160]}"})
                     return {"ok": False, "error": speculative_draft.stt_error}
                 user_text = speculative_draft.user_text
-                if speculative_draft.prosody_raw is not None:
-                    prosody_obs = self.embodiment.prosody.observe(
+                cues = speculative_draft.evidence
+                raw = speculative_draft.prosody_raw
+                if raw is not None:
+                    tracker = self.perception.tracker(self.embodiment.prosody, speculative_draft.evidence)
+                    prosody_obs = tracker.observe(
                         speculative_draft.prosody_raw, text=user_text, update_baseline=True
                     )
                 else:
@@ -3091,28 +3188,39 @@ class VoiceCallBridge:
                     stt = await self._transcribe(audio_wav, 15.0)
                     t_stt_ms = round((time.monotonic() - t_stt0) * 1000.0, 1)
                     user_text = await self._by_name(stt["text"])
-                    if isinstance(stt.get("prosody"), dict):
-                        prosody_obs = self.embodiment.prosody.observe(stt["prosody"], text=user_text, update_baseline=True)
+                    cues = stt.get("_cues", ())
+                    raw = stt.get("prosody")
+                    if isinstance(raw, dict):
+                        tracker = self.perception.tracker(self.embodiment.prosody, cues)
+                        prosody_obs = tracker.observe(stt["prosody"], text=user_text, update_baseline=True)
                 except Exception as exc:
                     await self.broadcast({"type": "call.error", "error": f"STT error: {exc}"})
                     return {"ok": False, "error": str(exc)}
 
-            if not (user_text or lull) or cancel_ev.is_set():
+            repair = (not user_text and not lull and not cancel_ev.is_set()
+                      and self._call_owner is not None and self.perception.missed_speech(raw, cues))
+            if not (user_text or lull or repair) or cancel_ev.is_set():
                 if speculative_draft is not None:
                     self._drop_draft(speculative_draft)
+                if not user_text and not cancel_ev.is_set():
+                    evidence = speculative_draft.evidence if speculative_draft else cues
+                    self.perception.events = tuple(c for c in evidence if c.kind == "event") or self.perception.events
                 return {"ok": True, "skipped": "empty_or_cancelled"}
 
             entity = await self._resolve_entity()
             await self._sync_mind(entity)
 
-            if not speculative_hit:
+            if not speculative_hit and not repair:
                 delivery_hint = self.embodiment.format_delivery_hint(prosody_obs)
-                social_note = self.embodiment.format_bot_context_note(prosody_obs)
+                social_note = self.perception.describe(self.embodiment.format_bot_context_note(prosody_obs), cues)
+                if cancel_ev.is_set():
+                    return {"ok": True, "skipped": "cancelled"}
                 mirror_reg = self.embodiment.mirror_register_bias(prosody_obs)
                 if self._runtime_classifier() in (None, "sparkscore-d3") and self._should_run_sparkscore_before_llm():
                     tone_task = asyncio.create_task(self._ask_sparkscore_voice_tone(user_text, delivery_hint))
 
-            if not lull:
+            if not lull and not repair:
+                self.perception.commit(cues)
                 await self.broadcast(
                     {
                         "type": "user.transcript",
@@ -3142,7 +3250,7 @@ class VoiceCallBridge:
             if role and same_avatar:
                 recent = (speculative_draft.recent_tone if speculative_draft else
                           self.embodiment.recent_delivery(entity, user_text))
-            if delivery is None and (self._runtime_classifier() == "qwen4-bank2" or self._can_direct_draft(entity)):
+            if delivery is None and not repair and (self._runtime_classifier() == "qwen4-bank2" or self._can_direct_draft(entity)):
                 delivery = DraftTone(prior=recent)
             after_opening = False
             next_direction = ""
@@ -3319,6 +3427,10 @@ class VoiceCallBridge:
 
             async def _iter_events():
                 nonlocal included_pending_ids, told
+                if repair:
+                    # No invented caller text, mind history, or tool invocation.
+                    yield BotEvent(kind="text_delta", text="I missed that. Could you say it again?", tone="soft")
+                    return
                 begun = False
                 while speculative_draft is not None:
                     if cancel_ev.is_set():
@@ -3530,7 +3642,7 @@ class VoiceCallBridge:
                         + ("" if not policy(self.adapter).get("retainTranscript", True) else f"user={user_text[:80]!r} reply={reply_text[:100]!r}"),
                         flush=True,
                     )
-                score = not lull and self._should_run_sparkscore_post_turn() and tone_task is None
+                score = not lull and not repair and self._should_run_sparkscore_post_turn() and tone_task is None
                 if reply_text or moved:
                     self._fire_kv_warm()
                 if score or reply_text or moved:
@@ -3841,6 +3953,7 @@ def mount_bridge_routes(
                     adapter.on_job = None
                     await adapter.close()
                 bridge.embodiment.clear_delivery()
+                bridge.perception.reset()
                 bridge.clear_camera()
             if exclusive:
                 bridge._call_job_id = ""

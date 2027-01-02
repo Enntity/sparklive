@@ -11,6 +11,9 @@ services:
     container_name: sparklive-glitter
     restart: unless-stopped
     gpus: all
+    environment:
+      GLITTER_PERCEPTION_PLAN: ${GLITTER_PERCEPTION_PLAN:-}
+      GLITTER_VOICE_PROBE: ${GLITTER_VOICE_PROBE:-}
     ipc: host
     network_mode: host
     volumes:
@@ -60,6 +63,13 @@ services:
     depends_on:
       - glitter
     environment:
+      SPARKLIVE_PERCEPTION: ${SPARKLIVE_PERCEPTION:-}
+      SPARKLIVE_PERCEPTION_DIR: ${SPARKLIVE_PERCEPTION_DIR:-}
+      SPARKLIVE_VOCAL_EVENTS: ${SPARKLIVE_VOCAL_EVENTS:-}
+      SPARKLIVE_SHARED_CALL: ${SPARKLIVE_SHARED_CALL:-}
+      SPARKLIVE_VOICE_GALLERY: ${SPARKLIVE_VOICE_GALLERY:-}
+      SPARKLIVE_ANONYMOUS_VOICES: ${SPARKLIVE_ANONYMOUS_VOICES:-}
+      SPARKLIVE_GROUP_TIMING: ${SPARKLIVE_GROUP_TIMING:-}
       SPARKLIVE_STATE_DIR: /state
       SPARKLIVE_PACKS_DIR: /state/avatars
       SPARKLIVE_ASSETS_DIR: /assets
