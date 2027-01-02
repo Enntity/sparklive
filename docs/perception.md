@@ -5,7 +5,7 @@ Automatic familiarity is on by default for Runtime and Lite calls on the matched
 
 ## Matched build
 
-The gateway and engine Dockerfiles pin matching Lite and Glitter commits. Rebuild both images before recreating the services. A persistent Runtime is a separate installation and must also support group listening. For a coordinated build use the following commands on a GB10 with Docker BuildKit. Set GLITTER and LITE to the checkout roots. Set HEADS to the supplied model directory and PACKS to your normal SparkLive packs directory. Use the offline compiler environment described in Glitter's tools/perception/README.md.
+The gateway and engine Dockerfiles pin matching Lite and Glitter commits. Rebuild both images before recreating the services. A persistent Runtime is a separate installation and must also support group listening. For a coordinated build use the following commands on a GB10 with Docker BuildKit. Set GLITTER and LITE to the checkout roots. The first command builds both images with automatic speaker recognition, face matching and CPU laughter detection. Only run the second command for advanced acoustic cues if you have the separate model weights. Set HEADS to that model directory and PACKS to your normal SparkLive packs directory. Use the offline compiler environment described in Glitter's tools/perception/README.md.
 
 ```sh
 python3 tools/build_perception.py --glitter "$GLITTER" --lite "$LITE"
@@ -14,7 +14,7 @@ python3 "$GLITTER/tools/perception/prepare.py" "$HEADS" "$PACKS/perception" --do
 
 The optional prepare flags allow smaller deployments. Without flags only the 24 KiB intensity probe is installed. The compiler verifies hashes and never downloads a plan. Use the same TensorRT version as the engine. Run the compiler in an isolated environment. Do not store enrollment files inside a repository, the web root, packs, or a Docker build context.
 
-For a trial, use separate ports and state from any live service. Set these values in the selected Compose environment, alongside your existing profile settings. The paths on the right are inside the containers.
+For a trial with the optional acoustic heads, use separate ports and state from any live service. Set these values in the selected Compose environment, alongside your existing profile settings. The paths on the right are inside the containers.
 
 ```sh
 SPARKLIVE_GLITTER_IMAGE=sparklive-glitter:perception
@@ -30,7 +30,7 @@ For the lean path leave GLITTER_PERCEPTION_PLAN, SPARKLIVE_PERCEPTION_DIR and SP
 
 ## Learning people automatically
 
-Use the matched build above with the updated Runtime or Lite. No caller enrollment, gallery, shared-call setting, acoustic plan or extra model request is needed. For a source launch install the CPU dependencies from deploy/Dockerfile.gateway and run `python tools/people_models.py "$SPARKLIVE_PEOPLE_DIR"` before starting. Set that variable to a private model directory. The image defaults to `/opt/sparklive/people`. The installer checks three SHA-256 pins. Provisioning requires access to the upstream releases. Review the separate model terms before distributing an image.
+Use the matched build above with the updated Runtime or Lite. No caller enrollment, gallery, shared-call setting, acoustic plan or extra model request is needed. For a source launch install the CPU dependencies from deploy/Dockerfile.gateway and run `python tools/people_models.py "$SPARKLIVE_PEOPLE_DIR"` before starting. Set that variable to a private model directory. The image defaults to `/opt/sparklive/people`. The installer verifies SHA-256 digests for all four models and the RCS license and credits. Provisioning requires access to the upstream releases. Review the separate model terms before distributing an image.
 
 * CAMPPlus compares recent speech with voice vectors in this avatar's local state. YuNet and SFace examine at most one camera frame per 450 ms. Each lane has at most one outstanding request. The bridge never waits for them to begin a reply.
 * A clear English introduction such as “Hi, I’m Robin” or “My name is Robin” can attach a label. Without one a voice or face can still become familiar. A name appears on a later match. Namesakes stay separate. Homophones, quotations, ASR errors and similar voices can fool this heuristic.
