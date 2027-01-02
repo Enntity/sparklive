@@ -40,6 +40,72 @@ class PeopleTest(unittest.IsolatedAsyncioTestCase):
         self.lite = Binding("lite", "one", "one", self.root, b"")
         self.full = Binding("full", "one", "one", self.root, b"")
 
+    async def test_context_before_name_and_conversation_lifetimes(self):
+        for binding in [self.lite, self.full]:
+            book = await People.open(self.root, binding)
+            first = book.encounter(a)
+            book.commit(first)
+            book.commit(book.encounter(b, text="I am David."))
+            self.assertNotEqual(first.track.id, book.encounter(b).track.id)
+            later = book.encounter(a, text="My name is Laura.")
+            self.assertEqual(later.track.id, first.track.id)
+            self.assertEqual(later.name, "Laura")
+            book.commit(later)
+            reopened = await People.open(self.root, binding)
+            if binding.kind == "lite":
+                self.assertIsNone(book.path)
+                self.assertFalse(reopened.tracks)
+            else:
+                self.assertEqual(reopened.encounter(a).name, "Laura")
+
+    async def test_soft_cluster_never_exposes_a_notebook_key(self):
+        book = People()
+        book.commit(book.encounter(a, text="My name is Robin."))
+        weak = .58*a + np.sqrt(1-.58**2)*b
+        hit = book.encounter(weak)
+        self.assertTrue(hit.returning)
+        self.assertEqual(hit.public(), {"via":"uncertain"})
+        self.assertEqual(book.encounter(a).public()["name"], "Robin")
+
+    async def test_one_bounded_speech_window_preserves_legacy_duration(self):
+        from bridge.acoustic_context import Verifier
+        verifier = Verifier.__new__(Verifier)
+        verifier.fixed_gallery = False
+        verifier.vector = lambda x: x
+        pcm = np.array([0]*5000 + [3276]*67000 + [0]*5000, dtype="<i2").tobytes()
+        clipped = verifier.read(pcm, True)
+        self.assertEqual(len(clipped), 64000)
+        self.assertEqual(np.count_nonzero(clipped), 63001)
+        verifier.fixed_gallery = True
+        self.assertEqual(len(verifier.read(pcm, True)), 40000)
+        verifier.fixed_gallery = False
+        self.assertIsNone(verifier.read(np.array([-32768]+[0]*24000,dtype="<i2").tobytes(), True))
+
+    async def test_borderline_voice_requires_independent_committed_support(self):
+        book = People()
+        book.commit(book.encounter(a, text="My name is Robin."))
+        seed = next(iter(book.tracks.values()))
+        weak = .49 * a + np.sqrt(1-.49**2) * b
+        other = .49*a + .68*b + np.sqrt(1-.49**2-.68**2)*axis(192, 3)
+        preview = book.encounter(weak)
+        self.assertEqual(preview.public(), {"via": "uncertain"})
+        self.assertEqual(book.provisional, {})
+        book.commit(preview)
+        book.commit(book.encounter(weak))
+        self.assertIs(seed, book.tracks[seed.id])
+        self.assertIsNone(book.encounter(other, text="My name is Pat.").provisional)
+        with patch("bridge.people.time.monotonic", return_value=time.monotonic()+65):
+            self.assertFalse(book.encounter(other).provisional[2])
+        confirm = book.encounter(other)
+        self.assertEqual(confirm.public(), {"via":"uncertain"})
+        book.commit(confirm)
+        self.assertEqual(book.tracks[seed.id].count, 3)
+        self.assertEqual(book.encounter(other).public()["name"], "Robin")
+        book.forget(seed.id)
+        book.commit(confirm)
+        self.assertFalse(book.tracks)
+        self.assertEqual(introduction("And my name is Lily."), "Lily")
+
     async def test_name_is_not_a_merge_key(self):
         book = People()
         meet(book)
@@ -55,17 +121,17 @@ class PeopleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(introduction("Hi, I'm Irene and I brought fruit."), "Irene")
 
     async def test_restart_no_payload_and_separate_bindings(self):
-        book = await People.open(self.root, self.lite)
+        book = await People.open(self.root, self.full)
         meet(book)
-        other = await People.open(self.root, self.full)
+        other = await People.open(self.root, self.lite)
         self.assertFalse(other.tracks)
-        again = await People.open(self.root, self.lite)
+        again = await People.open(self.root, self.full)
         self.assertEqual(again.encounter(a).public()["name"], "Robin")
         self.assertEqual(again.encounter(sight=(x, 1)).public()["name"], "Robin")
         self.assertEqual(book.path.stat().st_mode & 0o777, 0o600)
         self.assertNotIn("Hi, I'm", book.path.read_text())
         with patch("bridge.people.time.time", return_value=time.time()+181*86400):
-            self.assertFalse((await People.open(self.root, self.lite)).tracks)
+            self.assertFalse((await People.open(self.root, self.full)).tracks)
 
     async def test_tentative_then_both_and_conflicts(self):
         book = People()
@@ -129,7 +195,7 @@ class PeopleTest(unittest.IsolatedAsyncioTestCase):
     async def test_drafts_late_results_camera_stop_and_mixed_voices(self):
         p = Perception()
         with patch.dict(os.environ, {"SPARKLIVE_PEOPLE": "", "SPARKLIVE_PERCEPTION": ""}), patch.object(p, "_verify"):
-            await p.connect(self.lite, self.root)
+            await p.connect(self.full, self.root)
             await p.voice_job
         self.assertTrue(p.identify)
         p.begin()

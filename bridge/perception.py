@@ -192,7 +192,8 @@ class Perception:
     def _verify(self, wav, raw=False):
         if self.verifier is None:
             from .acoustic_context import Verifier
-            self.verifier = Verifier(self.root if self.legacy_identify else self.people_root, self.gallery)
+            self.verifier = Verifier(self.root if self.legacy_identify else self.people_root, self.gallery,
+                                     conversation=not self.legacy_identify)
         return self.verifier.read(wav, raw) if wav else None
 
     def _submit(self, lane, fn, *args):
@@ -241,7 +242,7 @@ class Perception:
             del self.recent[:-128000]
             if (self.identify and speech and now >= self.next_voice and len(self.recent) >= 32000
                     and now - self.voiced < .2):
-                handle = self._submit("voice_job", self._verify, bytes(self.recent[-80000:]), True)
+                handle = self._submit("voice_job", self._verify, bytes(self.recent if self.people else self.recent[-80000:]), True)
                 if handle is not None:
                     self.prefetched = self.key, now, handle
                     if self.people:
@@ -331,7 +332,7 @@ class Perception:
             # If STT won the race, a later embedding can teach the next turn.
             # A cancelled draft never attaches a learning callback.
             evidence = (book, book.camera_epoch, match, job, sight, text)
-            tag = match.track.id if match and not match.conflict else ""
+            tag = match.public().get("id", "") if match else ""
             return cues + (Cue("audio", "person", tag, 0., stamp, evidence),)
         if key != self.key or not self.enabled:
             return ()

@@ -25,7 +25,7 @@ LIMIT = 128
 TTL = 180 * 86400
 NAME = r"[^\W\d_]+(?:[-'’][^\W\d_]+)?"
 INTRO = re.compile(
-    rf"^(?:(?:hey|hi|hello)(?:,? {NAME})?[,!. ]+|(?:um|uh|actually|no|sorry)[,!. ]+)?"
+    rf"^(?:(?:hey|hi|hello)(?:,? {NAME})?[,!. ]+|(?:um|uh|and|actually|no|sorry)[,!. ]+)?"
     rf"(?P<form>my name is|my name's|call me|i'm|i am|it's|this is) "
     rf"(?P<name>{NAME})(?: again| here)?(?=[.,!]| and |$)", re.I)
 # Narrow self-reports only. Never take a name from the assistant, an address,
@@ -78,9 +78,14 @@ class Encounter:
     score: float
     name: str = ""
     conflict: bool = False
+    # Ambiguous observations stay in this call. Never expose a tentative
+    # reference as an identity or write it to the persisted gallery.
+    provisional: object = field(default=None, repr=False)
 
     def public(self):
-        if self.conflict:
+        # Internal clustering can continue while personal recall stays
+        # closed. Do not expose even the stable notebook key on weak audio.
+        if self.conflict or (self.returning and self.via == "voice" and self.score < .60):
             return {"via": "uncertain"}
         return dict(id=self.track.id, via=self.via, familiar=self.returning,
                     name=self.name, score=round(min(1., self.score), 4))
@@ -146,15 +151,21 @@ class People:
         self.tracks = tracks or {}
         self.path = path
         self.last_save = None
+        self.provisional = {}
         self.clear_camera()
 
     @classmethod
     async def open(cls, state, binding):
+        # Recognition follows the same lifetime as the mind. Lite and
+        # transient bindings never load a previous conversation's gallery.
+        if binding.kind != "full" or not binding.kept:
+            return cls()
         path = Path(state) / "people" / (scope_for(binding) + ".json")
         tracks = await asyncio.wrap_future(_DISK.submit(_read, path))
         return cls(tracks, path)
 
     def forget(self, track_id):
+        self.provisional.pop(track_id, None)
         if self.tracks.pop(track_id, None) is not None:
             self._save()
             return True
@@ -235,11 +246,20 @@ class People:
             return unsure
         if v and v.face is not None and face is not None and vs >= .48 and not paired:
             return unsure
+        name = introduction(text)
+        # Only previously bound faces may corroborate a weaker voice.
         repeat = vs >= .55 or (paired and vs >= .48)
         if not repeat and vs >= .45:
-            return unsure
+            if face is not None or v.face is not None or name or v.count >= 3 or "forget" in text.casefold():
+                return unsure
+            prior = self.provisional.get(v.id)
+            if prior and time.monotonic() - prior[0] < 60 and .50 <= float(prior[1] @ voice) < .999:
+                # Update only after two independent committed turns agree
+                # with each other and the seed. Withhold the name throughout.
+                corroborated = unit(prior[1] + voice)
+                return replace(unsure, provisional=(v, corroborated, True))
+            return replace(unsure, provisional=(v, voice, False))
         t = v if repeat else fresh
-        name = introduction(text)
         if (name and t.name and name.casefold() != t.name.casefold()) or (
                 repeat and re.fullmatch(r"(?:please )?forget my (?:face and voice|voice and face)[.!]?",
                                         text.strip(), flags=re.I)):
@@ -247,7 +267,7 @@ class People:
             # an existing person's history to the newly supplied name.
             return replace(unsure, track=replace(t, name=""))
         adapted = t.voice if repeat else voice
-        if repeat and (vs >= .60 or (paired and vs >= .55)):
+        if repeat and vs >= .55:
             adapted = unit(voice + min(5, t.count) * t.voice)
         update = replace(t, seen=now, count=t.count + 1, name=t.name or name, voice=adapted)
         if face is not None and (fs < .37 or paired or unlinked):
@@ -272,6 +292,18 @@ class People:
             return
         t = event.track
         if event.conflict:
+            if event.provisional:
+                ref, obs, confirmed = event.provisional
+                if self.tracks.get(ref.id) is not ref:
+                    return
+                if confirmed:
+                    self.provisional.pop(ref.id, None)
+                    self.tracks[ref.id] = replace(ref, voice=unit(ref.voice + 2 * obs),
+                                                  count=ref.count+2, seen=int(time.time()))
+                    self._save()
+                else:
+                    self.provisional[ref.id] = time.monotonic(), obs
+                return
             if t.id not in self.tracks:
                 return
             # A self-correction withdraws the disputed link, including the
@@ -287,6 +319,8 @@ class People:
                     del self.tracks[other.id]
             if len(self.tracks) >= LIMIT and t.id not in self.tracks:
                 victim = min(self.tracks.values(), key=lambda p: (p.count > 1, p.seen))
+                self.provisional.pop(victim.id, None)
                 del self.tracks[victim.id]
+            self.provisional.pop(t.id, None)
             self.tracks[t.id] = t
         self._save()

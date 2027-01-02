@@ -38,13 +38,14 @@ def samples(wav):
 
 class Verifier:
     """CAMPPlus speaker embeddings, with an optional fixed reference gallery."""
-    def __init__(self, root, gallery=None):
+    def __init__(self, root, gallery=None, *, conversation=True):
         import kaldi_native_fbank as kn
         self.model = session(Path(root) / "voice.onnx", 2)
         self.opts = kn.FbankOptions()
         self.opts.frame_opts.samp_freq = 16000
         self.opts.mel_opts.num_bins = 80
         self.opts.frame_opts.dither = 0
+        self.fixed_gallery = bool(gallery) or not conversation
         self.refs = {}
         if gallery:
             data = json.loads(Path(gallery).read_text())
@@ -68,7 +69,17 @@ class Verifier:
         x = np.frombuffer(wav, dtype="<i2") if raw else samples(wav)
         if len(x) < 16000 or np.max(np.abs(x.astype(np.int32))) < 150:
             return None
-        return self.vector(x[-40000:])
+        # Preserve the enrolled gallery's extraction recipe. For the
+        # conversation matcher, use a single longer, speech-centred window.
+        if self.fixed_gallery:
+            return self.vector(x[-40000:])
+        x = x[-128000:]
+        level = np.abs(x.astype(np.int32))
+        active = np.flatnonzero(level > .049 * level.max())
+        if not active.size:
+            return None
+        x = x[max(0, active[0]-1000):active[-1]+1000]
+        return self.vector(x[-64000:]) if len(x) >= 16000 else None
 
 
 class Listener:
