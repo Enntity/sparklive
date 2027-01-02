@@ -1,11 +1,11 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Live perception
 
-Automatic familiarity is on by default for Runtime and Lite calls on the matched gateway. The optional vocal event and affect heads have separate switches. Calls retain the existing transcription interface, camera controls, interim captions, tools and VAD settings. The optional acoustic models run on the existing Glitter ASR stream or on bounded CPU workers. The gateway does not load CUDA or PyTorch. Use one gateway per privacy boundary.
+Automatic familiarity is on by default for Runtime and Lite calls on the matched gateway. The gateway image includes a CPU laughter detector. Additional native vocal event and affect heads have separate switches. Calls retain the existing transcription interface, camera controls, interim captions, tools and VAD settings. The optional acoustic models run on the existing Glitter ASR stream or on bounded CPU workers. The gateway does not load CUDA or PyTorch. Use one gateway per privacy boundary.
 
 ## Matched build
 
-Use checkouts containing the corresponding changes to Glitter and enntity-runtime-lite. The normal tagged build continues to track the published dependencies. For a coordinated build use the following commands on a GB10 with Docker BuildKit. Set GLITTER and LITE to the checkout roots. Set HEADS to the supplied model directory and PACKS to your normal SparkLive packs directory. Use the offline compiler environment described in Glitter's tools/perception/README.md.
+The gateway and engine Dockerfiles pin matching Lite and Glitter commits. Rebuild both images before recreating the services. A persistent Runtime is a separate installation and must also support group listening. For a coordinated build use the following commands on a GB10 with Docker BuildKit. Set GLITTER and LITE to the checkout roots. Set HEADS to the supplied model directory and PACKS to your normal SparkLive packs directory. Use the offline compiler environment described in Glitter's tools/perception/README.md.
 
 ```sh
 python3 tools/build_perception.py --glitter "$GLITTER" --lite "$LITE"
@@ -30,7 +30,7 @@ For the lean path leave GLITTER_PERCEPTION_PLAN, SPARKLIVE_PERCEPTION_DIR and SP
 
 ## Learning people automatically
 
-Use the matched build above with the updated Runtime or Lite. No caller enrollment, gallery, shared-call setting, acoustic plan or extra model request is needed. The regular Dockerfile still references the previously published Lite until a matching release exists. For a source launch install the CPU dependencies from deploy/Dockerfile.gateway and run `python tools/people_models.py "$SPARKLIVE_PEOPLE_DIR"` before starting. Set that variable to a private model directory. The image defaults to `/opt/sparklive/people`. The installer checks three SHA-256 pins. Provisioning requires access to the upstream releases. Review the separate model terms before distributing an image.
+Use the matched build above with the updated Runtime or Lite. No caller enrollment, gallery, shared-call setting, acoustic plan or extra model request is needed. For a source launch install the CPU dependencies from deploy/Dockerfile.gateway and run `python tools/people_models.py "$SPARKLIVE_PEOPLE_DIR"` before starting. Set that variable to a private model directory. The image defaults to `/opt/sparklive/people`. The installer checks three SHA-256 pins. Provisioning requires access to the upstream releases. Review the separate model terms before distributing an image.
 
 * CAMPPlus compares recent speech with voice vectors in this avatar's local state. YuNet and SFace examine at most one camera frame per 450 ms. Each lane has at most one outstanding request. The bridge never waits for them to begin a reply.
 * A clear English introduction such as “Hi, I’m Robin” or “My name is Robin” can attach a label. Without one a voice or face can still become familiar. A name appears on a later match. Namesakes stay separate. Homophones, quotations, ASR errors and similar voices can fool this heuristic.
@@ -62,9 +62,9 @@ Set SPARKLIVE_VOICE_GALLERY=/state/voices.json for named matching. Restart the g
 
 ## Runtime behavior and checks
 
-The bridge combines timestamped camera and audio cues for each turn. A camera stop revokes pending frames. Audio expires after four seconds and camera evidence after fifteen. Playback clears rolling sound state. The gateway never waits for a speaker job or a rolling request before answering. Unknown versions, optional model failures and late cues do not block transcription. One extra read is possible only for empty, short, digitally padded final turns. A nonempty transcript always wins.
+The bridge combines timestamped camera and audio cues for each turn. A camera stop revokes pending frames. Audio expires after four seconds and camera evidence after fifteen. Playback clears rolling sound state. One-to-one calls never wait for speaker jobs. Group calls give the final voice window up to 80 ms. No turn waits for a rolling request. Unknown versions, optional model failures and late cues do not block transcription. One extra read is possible only for empty, short, digitally padded final turns. A nonempty transcript always wins.
 
-ACP receives version 1 sparklive/perception metadata alongside the existing sparklive/delivery string. Cue age is in milliseconds at prompt construction. Scores have different meanings for different heads. An event margin is not a probability. Only a short tentative hint reaches generic adapters through their normal ephemeral prompt context. Fixed gallery matches are restricted to local Lite. Automatic familiarity requires an active Runtime or Lite binding. Do not enable perception for an external provider unless sharing this context is appropriate. Existing adapter logging and retention policies still apply. No independent Q4 request is added. The responding model handles jokes, irony and the final request in context. It can still miss them.
+ACP receives version 1 sparklive/perception metadata alongside the existing sparklive/delivery string. Cue age is in milliseconds at prompt construction. Scores have different meanings for different heads. An event margin is not a probability. Only a short tentative hint reaches generic adapters through their normal ephemeral prompt context. Fixed gallery matches are restricted to local Lite. Automatic familiarity requires an active Runtime or Lite binding. Do not enable perception for an external provider unless sharing this context is appropriate. Existing adapter logging and retention policies still apply. One-to-one perception adds no independent Q4 request. The responding model handles jokes, irony and the final request in context. It can still miss them.
 
 Check startup for missing model warnings. Test with at least two distinct WAVs that contain a second or more of speech, on an idle instance. The benchmark alternates the order of the two passes and fails on any difference in text or prosody.
 
@@ -74,8 +74,6 @@ TEST_LITE_CLI="$LITE/src/cli.js" python3 -m pytest -q tests
 python3 -m pytest -q tests/test_picture_track.py tests/test_perception.py
 node --test tests/*.mjs
 ```
-
-To roll back, unset the new SPARKLIVE and GLITTER options and recreate the two services using your original image tags. No pack manifest, database migration, identity binding or client update is required. Unsetting only SPARKLIVE_PERCEPTION suppresses the optional acoustic cues but keeps an explicitly loaded plan resident and leaves independent group policies in effect.
 
 ## Model credits
 
@@ -91,24 +89,51 @@ The gateway sends evidence about the current speaker. It never sends an archive 
 
 Lite holds the working context for a single bound conversation. Full Runtime keeps up to eight short self-reports per speaker separately in its entity's private hot memory. The admission rules recognize a limited set of English statements about preferences, pets, activities and work. Explicit requests for private treatment or forgetting clear this small collection for the recognized speaker. Normal transcript, relationship and notebook retention remain independent. For deletion, account for the entity's hot/speakers.json and its backups as well as the gateway's people directory. Never reuse a Runtime state directory for a different entity.
 
-## Joining a group as a participant (experimental, Runtime Lite)
+## Joining a group
 
-Run a separate local Lite gateway with both `SPARKLIVE_SHARED_CALL=1` and
-`SPARKLIVE_CONFERENCE=1`. Use the matching Lite build and a bound avatar with the
-People models installed. No enrolled roster is required. Open the web client
-with `?seats=3` for three empty caller slots, or omit the query and let the row
-grow. The count affects layout only. It does not limit recognition.
+Set `SPARKLIVE_CONFERENCE` in the gateway environment.
 
-The gateway listens to a mixed microphone, keeps interim transcription and
-waits for a committed turn before asking Lite to participate. The last voice
-window may take up to 80 ms extra when recognition is behind transcription.
-This mode suppresses the one-to-one greeting, speculative replies and lull
-prompts. Do not enable personal tools in a room of untrusted speakers.
+| Value | Behavior |
+| --- | --- |
+| `auto` (default) | Start one-to-one. Switch for the rest of the call after distinct introductions on two tracks or two voices each recurring in the last twelve turns. |
+| `1` | Start listening immediately, including during introductions. Use for a known group. |
+| `0` | Keep one-to-one turn-taking. |
 
-On an exclusive Lite call, `bridge.hello.conference` signals participation.
-`call.speaker` carries a one-based call-local `caller` and `via`. A tentative
-event can highlight an existing slot only. A committed event precedes
-`user.transcript`. Its `introduced` is a self-report in that utterance and
-`name` is a tentative association from recognition. Uncertain audio has no
-caller number. No embedding, notebook key or probability is sent to the UI.
-Clear the display at disconnect. A label does not authenticate anyone.
+This requires a registered Runtime or Lite advertising `groupListening` and
+automatic familiarity. Use a local Glitter language model for the floor
+decision. A clear leading address goes directly to the mind. Ambiguous
+questions and potential planning conflicts get one short, tool-free local
+vote with a 1.3 second deadline. If the vote fails, the participant stays
+quiet. A warning has a 20 second cooldown. Incoming speech can interrupt it.
+The gateway suppresses speculative replies and lull prompts during a group
+call. A turn already drafted as a group becomes apparent can still finish.
+
+Lite and Runtime receive the same versioned observation and keep bounded
+working context per anonymous speaker. Listening produces no tool action or
+reply. Only Full can promote a qualifying self-report to private speaker
+memory. Direct requests can still use previously authorized tools. Disable
+personal tools in rooms of untrusted speakers.
+
+The web page shows call-local seats once a group is detected. For a known
+group use `?seats=3` to start with three empty slots. The layout does not
+supply evidence. `bridge.hello.conference` indicates an initial group.
+A committed `call.speaker` can also open the row later. It carries a one-based
+`caller`, channel `via`, and optional self-report `introduced` or tentative
+`name`. Interim events highlight only existing seats. Unknown voices have
+no seat. The UI receives no biometric vector, storage key or probability.
+Mixed speech can still cause missed turns or uncertain names. This is a
+single mixed microphone without source separation.
+
+## Deployment controls
+
+* `SPARKLIVE_PEOPLE=0` disables automatic familiarity and its group policy.
+* `SPARKLIVE_PERCEPTION=0` disables sound and affect cues. In the default
+  image, registered calls with familiarity use the pinned Isocue RCS reader.
+  Its license and credits are in `/opt/sparklive/people/RCS-LICENSE` and
+  `RCS-ATTRIBUTION.tsv`. Explicit model directories take precedence.
+* The advanced heads require separately supplied weights. Building from
+  Git alone does not install a sigh or affect classifier. A model score
+  is evidence for the responding mind, never a diagnosis or ground truth.
+* For rollback, retain both previous images and the previous Runtime revision.
+  Stop the test call, restore those versions and recreate the services.
+  Switching off recognition leaves existing state in place.

@@ -40,7 +40,7 @@ from typing import Any
 
 import aiohttp
 from PIL import Image
-from .perception import Cue, Perception, native
+from .perception import Cue, Delivery, Perception, native
 from .canvas import Canvas, result_of
 from .call_contract import PRIVATE_CALL, Caller, policy, wire_event, incoming_event, delivery_override, register_override
 from aiohttp import web
@@ -1228,9 +1228,25 @@ class VoiceCallBridge:
         return str((getattr(self.hub, "telemetry", None) or {}).get("active_scene") or "")
 
     def _conference(self):
-        return (self._call_owner is not None and self.perception.shared
-                and getattr(self.adapter, "name", "") == "enntity-runtime-lite"
-                and os.environ.get("SPARKLIVE_CONFERENCE") == "1")
+        return bool(self.perception.room.active and self._room_bound())
+
+    def _room_bound(self):
+        # An older runtime would answer every overheard remark. Only route
+        # group turns when the bound process negotiated silent listening.
+        return (self.perception.binding is not None and self._local_voices()
+                and "groupListening" in (getattr(self.adapter, "info", None) or {}).get("features", ()))
+
+    async def _room_vote(self, prompt):
+        # Use the engine on this box, never an avatar's provider or its tools.
+        async with (await self._session()).post(
+            f"{self.engine_url}/v1/chat/completions", allow_redirects=False,
+            headers={"x-lloom-request-class": "foreground", "x-sparklive-bank": "1"},
+            json={"model": "default", "messages": [{"role": "user", "content": prompt}],
+                  "reasoning_effort": "off", "skip_thinking": True, "temperature": 0, "max_tokens": 5},
+        ) as response:
+            if response.status != 200:
+                return ""
+            return (await response.json())["choices"][0]["message"]["content"]
 
     def _local_voices(self):
         if self.perception.people:
@@ -3251,9 +3267,18 @@ class VoiceCallBridge:
 
             if not lull and not repair:
                 self.perception.commit(cues)
-                if self._conference() and self._local_voices():
-                    await self.broadcast({"type": "call.speaker", "tentative": False,
-                                          **self.perception.caller(cues)})
+                room = self.perception.room
+                if self._room_bound() and room.mode != "0":
+                    seat = self.perception.caller(cues)
+                    active = room.active
+                    room.hear(seat, user_text)
+                    if room.active:
+                        if not active:
+                            for caller, label in room.names.items():
+                                if caller != seat.get("caller"):
+                                    await self.broadcast({"type": "call.speaker", "tentative": False,
+                                                          "caller": caller, "introduced": label})
+                        await self.broadcast({"type": "call.speaker", "tentative": False, **seat})
                 await self.broadcast(
                     {
                         "type": "user.transcript",
@@ -3263,6 +3288,16 @@ class VoiceCallBridge:
                         "speculative_hit": speculative_hit,
                     }
                 )
+
+            if not lull and not repair and self._conference() and not speculative_hit:
+                intent = await room.decide(str(self._avatar().get("displayName") or entity),
+                                           user_text, self._room_vote)
+                if cancel_ev.is_set() or room is not self.perception.room or not self._room_bound():
+                    return {"ok": True, "skipped": "cancelled"}
+                if not isinstance(social_note, Delivery):
+                    social_note = Delivery(social_note or "", (), time.monotonic())
+                social_note.binding = self.perception.binding
+                social_note.observations["room"] = {"intent": intent}
 
             snap_b64 = self._fresh_camera_b64() if attach_camera else None
 

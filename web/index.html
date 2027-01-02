@@ -1563,6 +1563,7 @@ function showCallers(ev) {
     if (Number.isInteger(seats) && seats > 0 && seats <= 12)
       for (let i = 0; i < seats; i++) add();
   }
+  if (ev.type === "call.speaker" && !ev.tentative && Number.isInteger(ev.caller)) bar.hidden = false;
   if (bar.hidden || !["call.speaker", "user.speech_start", "assistant.saying"].includes(ev.type)) return;
   clearTimeout(clearHighlight);
   for (const label of bar.children) label.classList.remove("active");

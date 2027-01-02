@@ -19,7 +19,7 @@ def stage(src, dest, names):
                 "__pycache__", ".git", "node_modules", "*.plan", "*.onnx", "*.wav", "*.glit",
                 "*.safetensors", ".env*", "*.npz", "*.npy", "*.bin", ".pytest_cache"))
         else:
-            shutil.copyfile(path, dest / name)
+            shutil.copy2(path, dest / name)
 
 
 def main():

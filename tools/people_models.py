@@ -9,7 +9,14 @@ import tempfile
 import urllib.request
 
 ZOO = "https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/"
+RCS = "https://huggingface.co/isocue/isocue-voice-rcs/resolve/v0.2.0/"
 MODELS = {
+    "laugh.onnx": (RCS + "voice_rcs_v1.int8.onnx",
+                   "60074f352e2dda8abdf8a5d9838174de1b59f34bc2336acddd28ea234387d78b"),
+    "RCS-LICENSE": (RCS + "LICENSE",
+                    "db889abb2c1823bcda9d5743f8188ff3edaea880afb5768002446c6c461b2273"),
+    "RCS-ATTRIBUTION.tsv": (RCS + "ATTRIBUTION.tsv",
+                            "c9fe8edb404ad7be8ebc0f7caadb09f4d55f980d252d9b07763c0b5c1b74f222"),
     "voice.onnx": (
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/"
         "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",

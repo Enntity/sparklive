@@ -25,8 +25,10 @@ COPY tools/ /app/tools/
 RUN if [ "$PERCEPTION_CPU" = 1 ]; then python tools/people_models.py /opt/sparklive/people; fi
 
 # Enntity Runtime Lite: the agent behind an avatar whose mind is the model on this box.
-ARG LITE_SOURCE=https://github.com/Enntity/enntity-runtime-lite.git#v1.0.2
+ARG LITE_SOURCE=https://github.com/Enntity/enntity-runtime-lite.git#10dcc1322e5ffaf5c49e2fa2eb921d6c3d0af6fa
 ADD ${LITE_SOURCE} /opt/runtime-lite
+# A local build context may have been staged with a restrictive umask.
+RUN chmod -R a+rX /opt/runtime-lite
 COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
 RUN echo '{"jsonrpc":"2.0","id":1,"method":"initialize"}' | node /opt/runtime-lite/src/cli.js acp | grep -q enntity-runtime-lite
 

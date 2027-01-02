@@ -7,9 +7,11 @@ from dataclasses import dataclass, field
 import logging
 import math
 import os
+from pathlib import Path
 import secrets
 import time
 
+from .conference import Conference
 from .embodiment import HumanProsodyTracker, VISION_ATTENTION_CRITERIA, VISION_EMOTION_CRITERIA
 
 EMOTIONS = ("anger", "disgust", "fear", "joy", "neutral", "sadness", "surprise")
@@ -82,6 +84,10 @@ class Perception:
         self.voice_job = self.stream_job = None
         self.legacy_identify = self.identify
         self.people_root = os.getenv("SPARKLIVE_PEOPLE_DIR") or "/opt/sparklive/people"
+        self.acoustic_config = None
+        # Resolve packaged CPU assets once, never on a microphone callback.
+        self.packaged_events = (os.getenv("SPARKLIVE_PERCEPTION") != "0" and
+                                (Path(self.people_root) / "laugh.onnx").is_file())
         self.face_job = self.face = None
         self.generation = self.serial = 0
         self.reset()
@@ -103,6 +109,9 @@ class Perception:
     def reset(self):
         self.generation += 1
         self.people = self.binding = None
+        if self.acoustic_config is not None:
+            self.enabled, self.root = self.acoustic_config
+            self.acoustic_config = None
         self.identify = self.legacy_identify
         self.next_face = 0.
         self.clear_audio()
@@ -110,6 +119,7 @@ class Perception:
         self.profiles = {}
         self.anonymous = {}
         self.seats = {}
+        self.room = Conference(os.getenv("SPARKLIVE_CONFERENCE", "auto"))
         self.previewed = None
         self.turn = 0
         self.repaired_at = -math.inf
@@ -126,6 +136,11 @@ class Perception:
             return
         if generation == self.generation:
             self.people, self.binding, self.identify = book, binding, True
+            if self.packaged_events and not self.root:
+                self.acoustic_config = self.enabled, self.root
+                self.enabled, self.root = True, self.people_root
+                if self.listener is None:
+                    self._submit("stream_job", self._run, b"", self.serial)
             if self.voice_job is False:
                 self.voice_job = None
             if self.face_job is False:

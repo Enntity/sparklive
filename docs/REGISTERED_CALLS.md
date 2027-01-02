@@ -8,7 +8,8 @@ An avatar whose mind is the model on this box is answered by [Runtime Lite](http
 |---|---|
 | `SPARKLIVE_LITE_CMD` | Set but empty turns Lite off: the bare model answers |
 | `SPARKLIVE_LITE_AVATAR` | Avatar slugs with commas between: only these get Lite |
-| `LITE_MEMORY` | The Compose default is `/state/lite-notes.sqlite` for notes requested by a caller with a private browser profile. Direct launches without a path keep notes in memory |
+| `LITE_MEMORY` | Bound Lite calls keep notes only until hangup and ignore this path. Existing files remain untouched. |
+| `SPARKLIVE_CONFERENCE` | [Group listening](perception.md#joining-a-group) switches on automatically for multiple participants. Use `1` for a known group or `0` to stay one-to-one. |
 | `SPARKLIVE_PEOPLE` | Automatic [voice and face familiarity](perception.md#learning-people-automatically) for Runtime and Lite. Set to `0` to turn it off. |
 | `LITE_TOOLS`, `LITE_IMAGES` | `1`: web search and page reading, drawing, pictures and clips. Only for the page opened on the box itself, by `localhost` or an SSH tunnel |
 | `LITE_WORKSPACE_IMAGE` | A Docker image to run code in, for a gateway outside a container. See the Lite README |

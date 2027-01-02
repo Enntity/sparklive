@@ -13,9 +13,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 FROM base AS upstream
 ARG GLITTER_REPO=https://github.com/Enntity/glitter.git
-ARG GLITTER_REF=v0.4.2
+ARG GLITTER_REF=59aa8090203e7d858f506f56cd172205dd7081c0
 WORKDIR /src
-RUN git clone --depth 1 --branch "${GLITTER_REF}" "${GLITTER_REPO}" glitter
+RUN git init glitter \
+    && git -C glitter remote add origin "${GLITTER_REPO}" \
+    && git -C glitter fetch --depth 1 origin "${GLITTER_REF}" \
+    && git -C glitter checkout --detach FETCH_HEAD
 
 FROM base AS checkout
 COPY local-glitter/ /src/glitter/

@@ -33,6 +33,7 @@ SparkLive gives any AI a face and a voice you can call from a browser. Make an a
   - **Avatar building**: LTX-2.5 films each new avatar's idle and gesture clips, and Qwen-Image draws portraits. Both load when needed and unload afterwards.
 - **Gateway (`gateway/webrtc_gateway.py`, `:8790`)**: WebRTC to the browser (H.264 and Opus down, microphone up on one connection, so the browser's echo cancellation works) and paired audio+video WebSocket frames for native apps.
 - **Voice-Call Bridge (`bridge/`)**: turn-taking, barge-in, sentence-by-sentence speech, and the choice of voice register and expression for each line, so any streaming text model can hold a spoken conversation.
+- **[People and group calls](docs/perception.md)**: Runtime and Lite can follow familiar voices and faces, learn names as people introduce themselves, and listen while people talk to each other. Lite starts fresh on the next call. A registered full Runtime can remember people across calls.
 - **A mind per avatar (`bridge/minds.py`, `/v1/mind/*`)**: each avatar has a name, a short description of who they are, and a brain.
   - **Direct model**: one streaming call per turn. Pick a provider (Anthropic, OpenAI, Google Gemini, Groq, OpenRouter, DeepSeek, Ollama, any OpenAI-compatible endpoint, or the model on this Spark), add your key, choose a model. The avatar knows its name and manner and holds a conversation, and that is all it is.
   - **Runtime Lite**: what answers when the mind is the model on this Spark. A small local agent that lives for one call: gestures, dreams, the canvas and the camera, and, in the page on the box itself (`localhost` or an SSH tunnel), web search and pictures. It remembers nothing after the call unless you [turn that on](docs/REGISTERED_CALLS.md#runtime-lite).
@@ -222,6 +223,9 @@ The engine and its model plugins (C++ and CUDA) live in [`Enntity/glitter`](http
 
 Apache License 2.0 ([LICENSE](LICENSE)). Copyright 2026 Enntity Labs. The models SparkLive runs are licensed separately by their authors.
 
-## Optional live perception
+## Live perception
 
-[Build and operate matched perception images](docs/perception.md) for local speech cues, a continuous nonverbal listener and optional call-scoped speaker matching. Existing deployments keep their current call policy unless configured.
+The standard gateway image installs the CPU voice, face and laughter models.
+Tell participants that recognition is active. Full Runtime can retain local
+voice and face features. See [live perception](docs/perception.md) for
+storage, removal, the optional acoustic models and the one-to-one overrides.
