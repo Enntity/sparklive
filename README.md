@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-<p align="center"><img src="docs/assets/banner.gif" alt="SparkLive: live AI avatars with voice and 25 fps video on one NVIDIA DGX Spark." width="100%"></p>
+<p align="center"><img src="docs/assets/banner.gif" alt="SparkLive on one DGX Spark. Turn a photo into an avatar, choose a voice and model, and talk face to face. A pixel portrait of Vela floats between audio waves." width="100%"></p>
 
 # SparkLive
 
