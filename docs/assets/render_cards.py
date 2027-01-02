@@ -4,6 +4,7 @@ social preview cards (social-preview.png / social-preview.jpg) with Chromium.
 
     python3 docs/assets/render_cards.py
 
+Install the Press Start 2P font locally (https://fonts.google.com/specimen/Press+Start+2P).
 Needs Playwright Chromium (`pip install playwright && playwright install chromium`),
 Pillow, and ffmpeg (for the animated README hero GIF).
 """
@@ -32,7 +33,7 @@ async def render(skip_gif: bool = False):
             await page.wait_for_selector("body[data-ready]")
             problems = await page.evaluate("document.body.dataset.problems")
             if problems:
-                print(f"WARNING {card}: {problems}", file=sys.stderr)
+                raise RuntimeError(f"{card}: {problems}")
             out = HERE / ("banner.png" if card == "banner" else "social-preview.png")
             await page.screenshot(path=str(out))
             print(out, os.path.getsize(out), "bytes")
@@ -54,7 +55,7 @@ async def render(skip_gif: bool = False):
                 vf = (
                     f"scale={w}:{h}:flags=lanczos,"
                     f"split[s0][s1];"
-                    f"[s0]palettegen=max_colors=256:stats_mode=diff[p];"
+                    f"[s0]palettegen=max_colors=256:stats_mode=full[p];"
                     f"[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"
                 )
                 subprocess.run(
@@ -85,7 +86,7 @@ def main():
     png, jpg = HERE / "social-preview.png", HERE / "social-preview.jpg"
     from PIL import Image
 
-    Image.open(png).convert("RGB").save(jpg, quality=92)
+    Image.open(png).convert("RGB").save(jpg, quality=94, subsampling=0)
     print(jpg, os.path.getsize(jpg), "bytes")
 
 
