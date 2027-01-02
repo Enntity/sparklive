@@ -93,7 +93,8 @@ services:
       SPARKLIVE_LITE_CMD: ${SPARKLIVE_LITE_CMD-node /opt/runtime-lite/src/cli.js acp}
       LITE_TOOLS: ${LITE_TOOLS-1}
       LITE_IMAGES: ${LITE_IMAGES-1}
-      LITE_MEMORY: ${LITE_MEMORY:-}
+      SPARKLIVE_PEOPLE: ${SPARKLIVE_PEOPLE:-1}
+      LITE_MEMORY: ${LITE_MEMORY:-/state/lite-notes.sqlite}
       LITE_WEB_BASE: ${LITE_WEB_BASE:-}
       LITE_WEB_KEY_FILE: ${LITE_WEB_KEY_FILE:-}
     volumes:

@@ -31,7 +31,8 @@ def main():
     args = parser.parse_args()
     if not (args.glitter / "sparkles/parakeet/perception.hpp").is_file():
         parser.error("missing Glitter perception source")
-    if "sparklive/perception" not in (args.lite / "src/cli.js").read_text():
+    if (not (args.lite / "src/familiarity.js").is_file()
+            or "sparklive/perception" not in (args.lite / "src/cli.js").read_text()):
         parser.error("missing Runtime Lite perception support")
     for name in [args.only] if args.only else ["gateway", "glitter"]:
         with tempfile.TemporaryDirectory() as folder:

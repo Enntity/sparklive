@@ -200,6 +200,80 @@ class LiteStdio(unittest.IsolatedAsyncioTestCase):
                 await adapter.close()
 
 
+    async def test_reconnect_by_voice_and_face_recalls_only_that_speakers_note(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from bridge.perception import Perception
+        import time
+        import numpy as np
+
+        prompts = []
+
+        async def respond(request):
+            messages = (await request.json())["messages"]
+            asked = messages[-1]["content"]
+            if asked.startswith("You keep notes"):
+                reply = json.dumps({"note": "I like jasmine tea."})
+            else:
+                prompts.append(asked)
+                reply = "Okay."
+            data = json.dumps({"choices": [{"delta": {"content": reply}}]})
+            return web.Response(text="data: " + data + "\n\ndata: [DONE]\n\n", content_type="text/event-stream")
+
+        async def score(request):
+            return web.json_response({"answers": {"it": {"probabilities": {"remember": .95}}}})
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", respond)
+        app.router.add_post("/v1/systemone", score)
+        server = TestServer(app)
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {
+            "SPARKLIVE_LITE_AVATAR": "test", "LITE_MEMORY": str(Path(root) / "notes.db"),
+            "SPARKLIVE_LITE_CMD": shlex.join([shutil.which("node"), str(CLI), "acp"]),
+            "SPARKLIVE_PERCEPTION": "", "SPARKLIVE_SHARED_CALL": "", "SPARKLIVE_PEOPLE": "",
+        }):
+            Registry(root).enroll("test", "lite", "test", shlex.split(os.environ["SPARKLIVE_LITE_CMD"]))
+            store = MindStore(root)
+            mind = store.put("test", {"brain": {"mode": "runtime"}})
+
+            async def visit(who, text):
+                adapter = create_adapter_from_config(adapter_config_for(mind, store), engine_url=str(server.make_url("/")))
+                p = Perception()
+                try:
+                    await adapter._ready()
+                    with patch.object(p, "_verify"):
+                        await p.connect(adapter.registration, root)
+                        await p.voice_job
+                    p.begin()
+                    t = time.monotonic()
+                    face = np.eye(2, 128, dtype="f")[who]
+                    p.people.see(face, t-.7)
+                    p.people.see(face, t-.1)
+                    voice = asyncio.get_running_loop().create_future()
+                    voice.set_result(np.eye(2, 192, dtype="f")[who])
+                    cues = p.finish(p.key, voice, None, t, text)
+                    delivery = p.describe("", cues)
+                    p.commit(cues)
+                    events = [e async for e in adapter.stream_turn(text, profile="a"*64, system_hint=delivery)]
+                    self.assertEqual(events[-1].kind, "turn_end")
+                    if p.people.last_save:
+                        await asyncio.wrap_future(p.people.last_save)
+                finally:
+                    await adapter.close()
+
+            await visit(0, "My name is Robin.")
+            await visit(0, "Remember that I like jasmine tea.")
+            await visit(1, "What do I drink?")
+            await visit(0, "What do I drink?")
+            self.assertNotIn("jasmine", prompts[-2])
+            self.assertNotIn("Robin", prompts[-2])
+            self.assertIn("Robin", prompts[-1])
+            self.assertIn("familiar voice and face", prompts[-1])
+            self.assertIn("jasmine", prompts[-1])
+
+
 class LiteDelivery(unittest.TestCase):
     def test_casual_lite_preserves_mood_but_avoids_forced_direction(self):
         from bridge.call_session import VoiceCallBridge

@@ -342,14 +342,17 @@ class EnntityRuntimeAdapter(BotAdapter):
         return {k: v for k, v in (("sparklive/scene", (scene or "")[:400]), (CANVAS["meta"], canvas), ("sparklive/gesture", gesture),
                                   ("sparklive/lull", lull)) if v}
 
-    async def preview(self, text: str, *, turn_id: str = "", **there) -> dict:
+    async def preview(self, text: str, *, turn_id: str = "", person=None, **there) -> dict:
         """A private projection, never a prompt. Old runtimes stay commit-only."""
         await self._connect()
         if self.policy["preview"] != "readonly" or "voicePreview" not in self.info.get("features", ()):
             return {}
+        meta = self._there(**there)
+        if person and self.registration:
+            meta["sparklive/perception"] = {"version": 1, "person": person, "cues": []}
         response = await asyncio.wait_for(await self._rpc(
             CONTRACT["preview"], {"sessionId": self._session_id, "text": text,
-                                  "_meta": {**({CONTRACT["turn"]: turn_id} if turn_id else {}), **self._there(**there)}}), timeout=1.6)
+                                  "_meta": {**({CONTRACT["turn"]: turn_id} if turn_id else {}), **meta}}), timeout=1.6)
         return response.get("opening") or {}
 
     async def _ready(self):

@@ -738,7 +738,7 @@ class VoiceCallBridge:
             await old_adapter.close()
 
     def forget_call(self) -> None:
-        """What was said and learned in one call is not carried into the next."""
+        """Drop transient conversation state. Private recognition has its own lifetime."""
         self.history.clear()
         self.perception.reset()
         self._said = ""
@@ -1228,6 +1228,9 @@ class VoiceCallBridge:
         return str((getattr(self.hub, "telemetry", None) or {}).get("active_scene") or "")
 
     def _local_voices(self):
+        if self.perception.people:
+            return (self._call_owner is not None and self.perception.binding is getattr(self.adapter, "registration", None)
+                    and getattr(self.adapter, "name", "") in ("enntity-runtime-lite", "enntity-runtime"))
         return (self._call_owner is not None and getattr(self.adapter, "name", "") == "enntity-runtime-lite"
                 and policy(self.adapter).get("exclusive"))
 
@@ -1236,6 +1239,9 @@ class VoiceCallBridge:
     ) -> tuple[str, dict[str, Any]]:
         """Keep `system_hint` static (preserving Bank-0 KV cache) and route volatile context to `turn_context`."""
         scene = self._scene_words()
+        if getattr(social_note, "binding", None) and (
+                not self._local_voices() or social_note.binding is not self.perception.binding):
+            social_note = ""
         if not self._local_voices() and any(c["kind"] == "speaker" for c in
                                             getattr(social_note, "observations", {}).get("cues", ())):
             social_note = ""  # the adapter changed after recognition
@@ -1617,8 +1623,7 @@ class VoiceCallBridge:
         params = {"words": self._words}
         if p.enabled:
             params["perception"] = "1"
-        # A named voice must never be sent to an external adapter. Only a local
-        # registered Lite session owns the lifetime of a voice gallery.
+        # Recognition stays inside the active Runtime binding.
         job = p.start(wav) if self._local_voices() else None
 
         async def read(body):
@@ -1643,7 +1648,7 @@ class VoiceCallBridge:
                     retry = await read(pcm16k_to_wav(pcm[left:end]))
                     if str(retry.get("text") or "").strip():
                         stt = retry
-        cues = p.finish(key, job, stt.get("perception"), stamp)
+        cues = p.finish(key, job, stt.get("perception"), stamp, str(stt.get("text") or "").strip())
         if cues:
             stt["_cues"] = cues
         return {**stt, "text": str(stt.get("text") or "").strip()}
@@ -1691,7 +1696,12 @@ class VoiceCallBridge:
         if draft.cancel_event.is_set():
             return
         def identity(cues):
-            return next((c.value for c in cues if c.kind == "speaker"), None)
+            for c in cues:
+                if c.kind == "person":
+                    match = c.vector[2]
+                    return (c.value, match.name, match.via) if match else ("", "", "uncertain")
+                if c.kind == "speaker":
+                    return c.value
         changed = self.perception.identify and identity(stt.get("_cues", ())) != identity(draft.evidence)
         if draft.task is not None and (changed or letters(stt["text"]) != letters(draft.user_text)):
             heard, promoted = draft, draft.promoted
@@ -1856,6 +1866,8 @@ class VoiceCallBridge:
                             draft.preview_turn_id = uuid.uuid4().hex
                             extra_kw["preview_turn_id"] = draft.preview_turn_id
                             opts["turn_id"] = extra_kw["preview_turn_id"]
+                            if person := getattr(sys_hint, "observations", {}).get("person"):
+                                opts["person"] = person
                         prediction = asyncio.create_task(preview(asked, **ctx_kw, **opts))
                         confirmation = asyncio.create_task(draft.confirmed.wait())
                         try:
@@ -2102,7 +2114,7 @@ class VoiceCallBridge:
             pcm_bytes = guard.filter(pcm_bytes)
             if not pcm_bytes:
                 return
-        if self.perception.enabled:
+        if self.perception.enabled or self.perception.people:
             self.perception.listen(pcm_bytes, self._is_assistant_audible() or self._talks_over(),
                                    schedule=self._sample_events, speech=self.fast_vad.in_turn and self._local_voices())
         mode = str(self.config.get("turn_detector") or "auto").strip().lower()
@@ -2926,6 +2938,8 @@ class VoiceCallBridge:
         self._latest_cam_at = 0.0
         self._camera_generation += 1
         self.perception.vision = ()
+        if self.perception.people:
+            self.perception.people.clear_camera()
         self.embodiment.last_vision = None
         if was_active:
             print("[call] camera stopped", flush=True)
@@ -2942,6 +2956,8 @@ class VoiceCallBridge:
         self._latest_cam_at = now
         if not self.config.get("enable_vision_perception", True):
             return
+        if self._local_voices():
+            self.perception.camera(clean)
         min_gap = 2.5 if motion_score >= 0.045 else 3.5
         if self._vision_in_flight or (now - self._last_vision_scored_at) < min_gap:
             return
@@ -3862,6 +3878,8 @@ def mount_bridge_routes(
             if capabilities and not capabilities.get("sessionTools"):
                 adapter.on_job = lambda job: bridge._track_aux(forward(job))
             tools_enabled = await authorize()
+            if exclusive and bridge.minds and getattr(adapter, "name", "") in ("enntity-runtime-lite", "enntity-runtime"):
+                await bridge.perception.connect(getattr(adapter, "registration", None), bridge.minds.dir)
             bridge._track_aux(warm())
             await ws.send_json(wire_event(ws, {"type": "bridge.hello", "config": bridge.public_config(),
                                              "captions": hasattr(bridge.hub, "voice_frames_due"),
@@ -3935,6 +3953,8 @@ def mount_bridge_routes(
                             await bridge.adapter.close()
                             tools_enabled = await authorize()
                         bridge.forget_call()
+                        if exclusive and bridge.minds:
+                            await bridge.perception.connect(getattr(adapter, "registration", None), bridge.minds.dir)
                         await bridge.canvas({"op": "hide"})
                         bridge.embodiment.reset()
                         bridge._reset_drama_voice_history()

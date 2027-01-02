@@ -10,8 +10,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # tests/test_gateway_transitions.py first.
 RUN pip install --no-cache-dir aiohttp 'aiortc>=1.17,<1.19' 'av==19.1.0' pillow numpy opencv-python-headless
 
-# CPU-only recurrent observers and voice verification are optional.
-ARG PERCEPTION_CPU=0
+# Local people recognition is standard in the gateway image.
+ARG PERCEPTION_CPU=1
 RUN if [ "$PERCEPTION_CPU" = 1 ]; then pip install --no-cache-dir 'onnxruntime==1.32.0' 'kaldi-native-fbank==1.24.0'; fi
 
 WORKDIR /app
@@ -22,6 +22,7 @@ COPY sdk/ /app/sdk/
 COPY web/ /app/web/
 COPY bin/ /app/bin/
 COPY tools/ /app/tools/
+RUN if [ "$PERCEPTION_CPU" = 1 ]; then python tools/people_models.py /opt/sparklive/people; fi
 
 # Enntity Runtime Lite: the agent behind an avatar whose mind is the model on this box.
 ARG LITE_SOURCE=https://github.com/Enntity/enntity-runtime-lite.git#v1.0.2

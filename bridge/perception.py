@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Ephemeral camera, microphone and native Glitter evidence. No I/O on the media loop."""
+"""Camera, microphone and native Glitter evidence. No I/O on the media loop."""
 from __future__ import annotations
 
 import asyncio
@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import logging
 import math
 import os
+import secrets
 import time
 
 from .embodiment import HumanProsodyTracker, VISION_ATTENTION_CRITERIA, VISION_EMOTION_CRITERIA
@@ -21,7 +22,7 @@ class Cue:
     value: str
     score: float
     at: float
-    # Private candidate for a new anonymous voice. Never serialized or persisted.
+    # Private evidence, excluded from the wire format.
     vector: object = field(default=None, repr=False, compare=False)
 
     def fresh(self, now):
@@ -79,6 +80,9 @@ class Perception:
         self.event_job = None
         self.verifier = self.listener = None
         self.voice_job = self.stream_job = None
+        self.legacy_identify = self.identify
+        self.people_root = os.getenv("SPARKLIVE_PEOPLE_DIR") or "/opt/sparklive/people"
+        self.face_job = self.face = None
         self.generation = self.serial = 0
         self.reset()
 
@@ -91,10 +95,16 @@ class Perception:
         self.voiced = 0.
         self.recent = bytearray()
         self.prefetched = None
+        self.first_voice = self.completed_voice = None
+        self.mixed = False
+        self.candidate_id = None
         self.next_event = self.next_voice = 0.
 
     def reset(self):
         self.generation += 1
+        self.people = self.binding = None
+        self.identify = self.legacy_identify
+        self.next_face = 0.
         self.clear_audio()
         self.vision = ()
         self.profiles = {}
@@ -102,8 +112,52 @@ class Perception:
         self.turn = 0
         self.repaired_at = -math.inf
 
+    async def connect(self, binding, state):
+        if not binding or os.getenv("SPARKLIVE_PEOPLE") == "0" or self.legacy_identify:
+            return
+        from .people import People
+        generation = self.generation
+        try:
+            book = await People.open(state, binding)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("People unavailable (%s)", type(exc).__name__)
+            return
+        if generation == self.generation:
+            self.people, self.binding, self.identify = book, binding, True
+            if self.voice_job is False:
+                self.voice_job = None
+            if self.face_job is False:
+                self.face_job = None
+            if self.verifier is None:
+                self._submit("voice_job", self._verify, None)
+
+    def _look(self, jpeg):
+        if self.face is None:
+            from .face import Face
+            self.face = Face(self.people_root)
+        return self.face.read(jpeg)
+
+    def camera(self, jpeg):
+        book, now = self.people, time.monotonic()
+        if not book or now < self.next_face:
+            return
+        epoch = book.camera_epoch
+        job = self._submit("face_job", self._look, jpeg)
+        if job is None:
+            return
+        self.next_face = now + .45
+
+        def observed(f):
+            if (book is self.people and epoch == book.camera_epoch
+                    and not f.cancelled() and not f.exception()):
+                book.see(f.result(), now)
+        job.add_done_callback(observed)
+
     def begin(self):
         self.turn += 1
+        self.first_voice = self.completed_voice = None
+        self.mixed = False
+        self.candidate_id = None
         self.prefetched = None
         self.next_voice = 0.
         # Preserve the onset that made VAD open. A quiet inhalation may lead
@@ -138,7 +192,7 @@ class Perception:
     def _verify(self, wav, raw=False):
         if self.verifier is None:
             from .acoustic_context import Verifier
-            self.verifier = Verifier(self.root, self.gallery)
+            self.verifier = Verifier(self.root if self.legacy_identify else self.people_root, self.gallery)
         return self.verifier.read(wav, raw) if wav else None
 
     def _submit(self, lane, fn, *args):
@@ -165,7 +219,7 @@ class Perception:
             if self.last or self.events or self.pool:
                 self.clear_audio()
             return
-        if not pcm or len(pcm) % 2 or not (self.root or self.rolling):
+        if not pcm or len(pcm) % 2 or not (self.root or self.rolling or self.people):
             return
         now = time.monotonic()
         if now - self.last > .5 or len(self.tail) > 12800:
@@ -190,6 +244,8 @@ class Perception:
                 handle = self._submit("voice_job", self._verify, bytes(self.recent[-80000:]), True)
                 if handle is not None:
                     self.prefetched = self.key, now, handle
+                    if self.people:
+                        handle.add_done_callback(lambda f, key=self.key: self._sample_voice(f, key, now))
                     self.next_voice = now + .42
             if (self.rolling and schedule and now >= self.next_event and len(self.recent) >= 16000
                     and (not self.event_job or self.event_job.done())):
@@ -217,6 +273,17 @@ class Perception:
                 self.event(Cue("audio", "event", "laugh", laugh, now))
         job.add_done_callback(publish)
 
+    def _sample_voice(self, future, key, stamp):
+        if (self.key != key or not self.people or future.cancelled() or future.exception()
+                or future.result() is None):
+            return
+        voice = future.result()
+        self.completed_voice = key, stamp, future
+        if self.first_voice is None:
+            self.first_voice = voice
+        elif float(self.first_voice @ voice) < .38:
+            self.mixed = True
+
     def event(self, cue):
         # A delayed rolling observation cannot replace a more recent sound.
         if not self.events or cue.at >= self.events[-1].at:
@@ -242,7 +309,30 @@ class Perception:
         if not self.gallery and len(refs) < 8:
             return Cue("audio", "speaker", f"Voice{len(refs)+1}", 0., stamp, vector=v)
 
-    def finish(self, key, job, data, stamp):
+    def finish(self, key, job, data, stamp, text=""):
+        if self.people and key == self.key:
+            cues = native(data, stamp, self.pool) if self.enabled else ()
+            book = self.people
+            sight = book.snapshot(stamp)
+            if sight and sight[1] == book.last_pair:
+                sight = None
+            if any(c.kind == "people_count" and c.value == "two_or_more" and c.fresh(stamp) for c in self.vision):
+                sight = None
+            if job and not job.done() and self.completed_voice:
+                old_key, at, completed = self.completed_voice
+                if key == old_key and 0 <= stamp - at < .55:
+                    job = completed
+            voice = (job.result() if job and job.done() and not job.cancelled() and not job.exception() else None)
+            if self.mixed or (voice is not None and self.first_voice is not None
+                              and float(self.first_voice @ voice) < .38):
+                voice = job = None
+            self.candidate_id = self.candidate_id or secrets.token_hex(16)
+            match = book.encounter(voice, sight, text, self.candidate_id) if voice is not None else None
+            # If STT won the race, a later embedding can teach the next turn.
+            # A cancelled draft never attaches a learning callback.
+            evidence = (book, book.camera_epoch, match, job, sight, text)
+            tag = match.track.id if match and not match.conflict else ""
+            return cues + (Cue("audio", "person", tag, 0., stamp, evidence),)
         if key != self.key or not self.enabled:
             return ()
         cues = native(data, stamp, self.pool)
@@ -268,21 +358,51 @@ class Perception:
 
     def commit(self, cues):
         for c in cues:
+            if c.kind == "person" and self.people is not None:
+                self._learn(*c.vector)
             if c.kind == "speaker" and c.vector is not None:
                 self.anonymous.setdefault(c.value, c.vector)
         self.clear_audio()
 
+    def _learn(self, book, epoch, match, job, sight, text):
+        if not text or book is not self.people or epoch != book.camera_epoch:
+            return
+        if sight:
+            book.last_pair = sight[1]
+        if match:
+            book.commit(match)
+        elif job:
+            def later(f):
+                if (book is self.people and epoch == book.camera_epoch and not f.cancelled()
+                        and not f.exception() and f.result() is not None):
+                    book.commit(book.encounter(f.result(), sight, text))
+            job.add_done_callback(later)
+
     def tracker(self, fallback, cues):
         if not self.identify:
             return fallback
-        name = next((c.value for c in cues if c.kind == "speaker"), "")
+        name = next((c.value for c in cues if c.kind in ("speaker", "person")), "")
         return self.profiles.setdefault(name, HumanProsodyTracker())
 
     def describe(self, note, cues, now=None):
-        if not self.enabled:
+        if not self.enabled and not self.people:
             return note
         now = time.monotonic() if now is None else now
-        current = {(c.kind, c.value): c for c in (*self.vision, *self.events, *cues) if c.fresh(now)}
+        person = None
+        if self.people:
+            candidate = next((c for c in cues if c.kind == "person"), None)
+            if candidate:
+                book, epoch, match, *_ = candidate.vector
+                if book is self.people and epoch == book.camera_epoch and candidate.fresh(now):
+                    person = match.public() if match else {"via": "uncertain"}
+            else:
+                match = self.people.encounter(sight=self.people.snapshot(now))
+                if match:
+                    person = match.public()
+        cues = tuple(c for c in cues if c.kind != "person")
+        if not self.enabled:
+            cues = ()
+        current = {(c.kind, c.value): c for c in (*self.vision, *self.events, *cues) if self.enabled and c.fresh(now)}
         events = [c for c in current.values() if c.kind == "event"]
         if len(events) > 1:
             # Avoid attributing incompatible simultaneous sounds to one person.
@@ -307,4 +427,8 @@ class Perception:
             elif c.kind == "affect":
                 descriptions.append("weak vocal cue of " + c.value)
         hint = "Tentative cues: " + ", ".join(descriptions) + "." if descriptions else ""
-        return Delivery(" ".join(filter(None, (note, hint))), current.values(), now)
+        out = Delivery(" ".join(filter(None, (note, hint))), current.values(), now)
+        if person:
+            out.observations["person"] = person
+            out.binding = self.binding
+        return out

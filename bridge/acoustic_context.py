@@ -37,7 +37,7 @@ def samples(wav):
 
 
 class Verifier:
-    """Read-only consented centroids, or anonymous within-call matching."""
+    """CAMPPlus speaker embeddings, with an optional fixed reference gallery."""
     def __init__(self, root, gallery=None):
         import kaldi_native_fbank as kn
         self.model = session(Path(root) / "voice.onnx", 2)
@@ -66,7 +66,7 @@ class Verifier:
 
     def read(self, wav, raw=False):
         x = np.frombuffer(wav, dtype="<i2") if raw else samples(wav)
-        if len(x) < 16000:
+        if len(x) < 16000 or np.max(np.abs(x.astype(np.int32))) < 150:
             return None
         return self.vector(x[-40000:])
 

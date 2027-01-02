@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Live perception
 
-This is an opt-in extension for a trusted SparkLive installation. Ordinary calls retain the existing transcription interface, camera controls, interim captions, tools, memory policy and VAD settings. The optional acoustic models run on the existing Glitter ASR stream or on bounded CPU workers. The gateway does not load CUDA or PyTorch. Use one gateway per privacy boundary.
+Automatic familiarity is on by default for Runtime and Lite calls on the matched gateway. The optional vocal event and affect heads have separate switches. Calls retain the existing transcription interface, camera controls, interim captions, tools and VAD settings. The optional acoustic models run on the existing Glitter ASR stream or on bounded CPU workers. The gateway does not load CUDA or PyTorch. Use one gateway per privacy boundary.
 
 ## Matched build
 
@@ -28,13 +28,27 @@ SPARKLIVE_VOCAL_EVENTS=1
 
 For the lean path leave GLITTER_PERCEPTION_PLAN, SPARKLIVE_PERCEPTION_DIR and SPARKLIVE_VOCAL_EVENTS unset. This reuses Nemotron encoder features on the CPU for raised voice only. The plan adds affect, intensity, laughter and breath cues to transcriptions. The directory enables CPU recurrent observers when installed. SPARKLIVE_VOCAL_EVENTS adds short independent event windows, at most four per second during activity. Omit it to minimize GPU use. Start with the existing bin/sparklive up command for your profile.
 
+## Learning people automatically
+
+Use the matched build above with the updated Runtime or Lite. No caller enrollment, gallery, shared-call setting, acoustic plan or extra model request is needed. The regular Dockerfile still references the previously published Lite until a matching release exists. For a source launch install the CPU dependencies from deploy/Dockerfile.gateway and run `python tools/people_models.py "$SPARKLIVE_PEOPLE_DIR"` before starting. Set that variable to a private model directory. The image defaults to `/opt/sparklive/people`. The installer checks three SHA-256 pins. Provisioning requires access to the upstream releases. Review the separate model terms before distributing an image.
+
+* CAMPPlus compares recent speech with voice vectors in this avatar's local state. YuNet and SFace examine at most one camera frame per 450 ms. Each lane has at most one outstanding request. The bridge never waits for them to begin a reply.
+* A clear English introduction such as “Hi, I’m Robin” or “My name is Robin” can attach a label. Without one a voice or face can still become familiar. A name appears on a later match. Namesakes stay separate. Homophones, quotations, ASR errors and similar voices can fool this heuristic.
+* A sustained single face can be remembered silently. A visible face has to coincide with the voice across two distinct confirmed turns before it can corroborate a speaker. Two faces, a stale frame or a stopped camera cannot supply that evidence. A view alone describes someone visible. It does not identify a speaker. Strong disagreement or an ambiguous match withholds attribution. Two people repeatedly sharing one camera can still cause a false association. There is no liveness check or source separation.
+* The version 1 `sparklive/perception.person` observation carries a random track ID, whether this person is familiar, a possible name and the matching channel and score. A conflict carries only `via=uncertain`. Generic bots do not receive these fields. Runtime checks a unique known alias against the current relationship before adding a recent, already accessible moment to the fast voice context. Lite scopes notes within the existing avatar and browser profile. Legacy notes explicitly naming the speaker can surface too. Changing profiles never imports another caller's notebook. A shared call keeps personal notes off.
+* A name or match cannot grant access. Every participant can hear what the entity says. Tell people that recognition is active before using it around them. Use one gateway and one writer per private state directory. Do not expose this setup as a public demo.
+
+Private `people/` files under gateway state contain biometric vectors and first names in plaintext, with owner-only permissions. Protect that directory and any backups. This component saves no audio, photos or transcripts. The separate Runtime, tool and media retention policies still apply. Each namespace is capped at 128 tracks. Entries older than 180 days are pruned when that namespace next opens. Pinned bindings use kind, pack and subject. Passing Lite credentials and app-mediated calls use kind and pack. Clear the corresponding state before recycling a pack name.
+
+A matched speaker can say “Please forget my face and voice.” A conflicting self-introduction also withdraws a disputed association. A fresh introduction establishes a new one. Removing a track leaves existing memories and notebook records in place. Hangup and clear-history remove temporary context only. To erase all recognition records administratively, stop the gateway, remove only the dedicated `people/` directory and handle any backups separately. Set `SPARKLIVE_PEOPLE=0` to disable automatic learning. The explicit legacy gallery and anonymous modes below take precedence when configured. To disable all matching also unset those modes.
+
 ## Groups and privacy
 
 SPARKLIVE_SHARED_CALL=1 enables short group replies and suppresses persistent personal memory in Runtime Lite. It also permits a rate-limited English request to repeat when substantial voiced speech has no usable words and no recent sound event. Tools and camera access still follow the existing host permissions. Only enable tools suitable for everyone in the room.
 
 SPARKLIVE_GROUP_TIMING=1 independently starts eager work after 100 ms and disables interim reads. The ordinary commit timer and clause checks are preserved. Leave this unset if you want interim captions. Direct gateway launches can still override SPARKLIVE_VAD_EAGER_MS, SPARKLIVE_VAD_COMMIT_MS and SPARKLIVE_INTERIM_STT.
 
-Both matching modes require an opted-in shared call, SPARKLIVE_PERCEPTION, SPARKLIVE_PERCEPTION_DIR, voice.onnx and the local Runtime Lite call owner. Use SPARKLIVE_ANONYMOUS_VOICES=1 for up to eight ephemeral labels. Uncertain matches may be left unlabelled or split into separate speakers. Hangup and clear-history discard these references. For named matching, use a permissioned gallery instead. Every caller on this installation may hear a matched name. Keep it off on public endpoints.
+Both legacy matching modes require an opted-in shared call, SPARKLIVE_PERCEPTION, SPARKLIVE_PERCEPTION_DIR, voice.onnx and the local Runtime Lite call owner. Use SPARKLIVE_ANONYMOUS_VOICES=1 for up to eight ephemeral labels. Uncertain matches may be left unlabelled or split into separate speakers. Hangup and clear-history discard these references. For named matching, use a permissioned gallery instead. Every caller on this installation may hear a matched name. Keep it off on public endpoints.
 
 Administer the gallery offline. Use a trusted owner account, Python with ONNX Runtime, kaldi-native-fbank and NumPy, three to eight distinct mono 16 kHz PCM16 WAVs per consenting speaker and short first-name labels. Use a separate private state folder for each deployment. The CLI stores normalized vectors in a mode 0600 file. These are sensitive voiceprints. The operator controls access, backup retention, withdrawal and deletion of the original samples.
 
@@ -50,7 +64,7 @@ Set SPARKLIVE_VOICE_GALLERY=/state/voices.json for named matching. Restart the g
 
 The bridge combines timestamped camera and audio cues for each turn. A camera stop revokes pending frames. Audio expires after four seconds and camera evidence after fifteen. Playback clears rolling sound state. The gateway never waits for a speaker job or a rolling request before answering. Unknown versions, optional model failures and late cues do not block transcription. One extra read is possible only for empty, short, digitally padded final turns. A nonempty transcript always wins.
 
-ACP receives version 1 sparklive/perception metadata alongside the existing sparklive/delivery string. Cue age is in milliseconds at prompt construction. Scores have different meanings for different heads. An event margin is not a probability. Only a short tentative hint reaches generic adapters through their normal ephemeral prompt context. Named matches are restricted to local Lite. Do not enable perception for an external provider unless sharing this context is appropriate. Existing adapter logging and retention policies still apply. No independent Q4 request is added. The responding model handles jokes, irony and the final request in context. It can still miss them.
+ACP receives version 1 sparklive/perception metadata alongside the existing sparklive/delivery string. Cue age is in milliseconds at prompt construction. Scores have different meanings for different heads. An event margin is not a probability. Only a short tentative hint reaches generic adapters through their normal ephemeral prompt context. Fixed gallery matches are restricted to local Lite. Automatic familiarity requires an active Runtime or Lite binding. Do not enable perception for an external provider unless sharing this context is appropriate. Existing adapter logging and retention policies still apply. No independent Q4 request is added. The responding model handles jokes, irony and the final request in context. It can still miss them.
 
 Check startup for missing model warnings. Test with at least two distinct WAVs that contain a second or more of speech, on an idle instance. The benchmark alternates the order of the two passes and fails on any difference in text or prosody.
 
@@ -61,7 +75,7 @@ python3 -m pytest -q tests/test_picture_track.py tests/test_perception.py
 node --test tests/*.mjs
 ```
 
-To roll back, unset the new SPARKLIVE and GLITTER options and recreate the two services using your original image tags. No pack manifest, database migration, identity binding or client update is required. Unsetting only SPARKLIVE_PERCEPTION suppresses cues but keeps an explicitly loaded plan resident and leaves independent group policies in effect.
+To roll back, unset the new SPARKLIVE and GLITTER options and recreate the two services using your original image tags. No pack manifest, database migration, identity binding or client update is required. Unsetting only SPARKLIVE_PERCEPTION suppresses the optional acoustic cues but keeps an explicitly loaded plan resident and leaves independent group policies in effect.
 
 ## Model credits
 
